@@ -5,10 +5,23 @@ use object::read::elf::{Rela, SectionHeader, Sym};
 use object::{Architecture, Object, ObjectKind, SectionIndex};
 
 pub(crate) fn terminal_import_stubs(file: &object::File<'_>) -> BTreeSet<u64> {
-    verified_stubs(file).unwrap_or_default()
+    plt_import_stubs(file)
+        .into_iter()
+        .filter_map(|(address, name)| {
+            matches!(
+                name.as_str(),
+                "__cxa_throw@plt" | "_ZSt9terminatev@plt" | "__stack_chk_fail@plt"
+            )
+            .then_some(address)
+        })
+        .collect()
 }
 
-fn verified_stubs(file: &object::File<'_>) -> Option<BTreeSet<u64>> {
+pub(crate) fn plt_import_stubs(file: &object::File<'_>) -> BTreeMap<u64, String> {
+    verified_plt_stubs(file).unwrap_or_default()
+}
+
+fn verified_plt_stubs(file: &object::File<'_>) -> Option<BTreeMap<u64, String>> {
     let object::File::Elf64(image) = file else {
         return None;
     };
@@ -48,15 +61,16 @@ fn verified_stubs(file: &object::File<'_>) -> Option<BTreeSet<u64>> {
 
     let got_start = got.sh_addr(endian);
     let got_end = got_start.checked_add(got.sh_size(endian))?;
-    let mut slots = BTreeMap::new();
+    let mut slots: BTreeMap<u64, Option<String>> = BTreeMap::new();
     for entry in entries {
         let address = entry.r_offset(endian);
         if !address.is_multiple_of(8) || address < got_start || address.checked_add(8)? > got_end {
             continue;
         }
-        let terminal = entry.r_type(endian, false) == elf::R_AARCH64_JUMP_SLOT
+        let symbol_name = if entry.r_type(endian, false) == elf::R_AARCH64_JUMP_SLOT
             && entry.r_addend(endian) == 0
-            && entry
+        {
+            entry
                 .symbol(endian, false)
                 .and_then(|index| symbols.symbol(index).ok())
                 .filter(|symbol| {
@@ -77,17 +91,21 @@ fn verified_stubs(file: &object::File<'_>) -> Option<BTreeSet<u64>> {
                                 }))
                 })
                 .and_then(|symbol| symbols.symbol_name(endian, symbol).ok())
-                .is_some_and(|name| {
-                    matches!(
-                        name,
-                        b"__cxa_throw" | b"_ZSt9terminatev" | b"__stack_chk_fail"
-                    )
-                });
+                .and_then(|name| std::str::from_utf8(name).ok())
+                .filter(|name| {
+                    !name.is_empty()
+                        && name.len() <= 256
+                        && !name.chars().any(char::is_control)
+                })
+                .map(|name| format!("{name}@plt"))
+        } else {
+            None
+        };
         // Multiple relocations for a slot give it an ambiguous runtime target.
         slots
             .entry(address)
-            .and_modify(|value| *value = false)
-            .or_insert(terminal);
+            .and_modify(|value| *value = None)
+            .or_insert(symbol_name);
     }
 
     let plt_address = plt.sh_addr(endian);
@@ -104,7 +122,8 @@ fn verified_stubs(file: &object::File<'_>) -> Option<BTreeSet<u64>> {
             .filter_map(|(index, bytes)| {
                 let address = plt_address.checked_add(index as u64 * 16)?;
                 let slot = plt_slot(address, bytes)?;
-                (slots.get(&slot) == Some(&true)).then_some(address)
+                let name = slots.get(&slot)?.as_ref()?.clone();
+                Some((address, name))
             })
             .collect(),
     )

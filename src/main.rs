@@ -3,6 +3,7 @@ mod deep_control_flow;
 mod deep_elf;
 mod deep_flow;
 mod deep_il2cpp_dispatch;
+mod deep_il2cpp_helpers;
 mod deep_il2cpp_metadata;
 mod deep_memory;
 mod deep_parameters;
@@ -132,22 +133,31 @@ fn run(out: &mut impl Write) -> inspect::Result<()> {
                 out,
             )?;
         }
-        Some(action @ ("decompile-map" | "--decompile-worker")) if matches!(args.len(), 2 | 4) => {
+        Some(action @ ("decompile-map" | "--decompile-worker")) if matches!(args.len(), 2 | 4 | 6) => {
             let path = args.next().expect("one file argument");
             let map = args.next().expect("one map argument");
-            let metadata = match args.next() {
-                None => None,
-                Some(flag) if flag == "--il2cpp-metadata" => Some(args.next().ok_or(HELP)?),
-                _ => return Err(HELP.into()),
-            };
+            let mut metadata = None;
+            let mut precomputed = None;
+            while let Some(flag) = args.next() {
+                match flag.to_str() {
+                    Some("--il2cpp-metadata") if metadata.is_none() => {
+                        metadata = Some(args.next().ok_or(HELP)?);
+                    }
+                    Some("--precomputed") if action == "--decompile-worker" && precomputed.is_none() => {
+                        precomputed = Some(args.next().ok_or(HELP)?);
+                    }
+                    _ => return Err(HELP.into()),
+                }
+            }
             let binary = Path::new(&path);
             let map = Path::new(&map);
             let metadata = metadata.as_deref().map(Path::new);
+            let precomputed = precomputed.as_deref().map(Path::new);
             let input = read_input(binary)?;
             if action == "decompile-map" {
                 deep::decompile_map(input, binary, map, metadata, out)?;
             } else {
-                deep::decompile_worker(input, map, metadata, io::stdin().lock(), out)?;
+                deep::decompile_worker(input, map, metadata, precomputed, io::stdin().lock(), out)?;
             }
         }
         _ => return Err(HELP.into()),

@@ -9,13 +9,19 @@ use ghidra_decompiler::program::Program;
 
 pub(crate) type RegisterParameters = BTreeMap<String, String>;
 
+#[derive(Default)]
+pub(crate) struct CapturedParameters {
+    pub(crate) integer: RegisterParameters,
+    pub(crate) float: RegisterParameters,
+}
+
 pub(crate) struct ParameterCapture {
-    parameters: Arc<Mutex<RegisterParameters>>,
+    parameters: Arc<Mutex<CapturedParameters>>,
 }
 
 impl ParameterCapture {
     pub(crate) fn install(program: &mut Program) -> Self {
-        let parameters = Arc::new(Mutex::new(RegisterParameters::new()));
+        let parameters = Arc::new(Mutex::new(CapturedParameters::default()));
         let actions = &mut program.architecture().allacts;
         if let Some(name) = actions.currentact.clone()
             && let Some(action) = actions.actionmap.remove(&name)
@@ -32,7 +38,7 @@ impl ParameterCapture {
         Self { parameters }
     }
 
-    pub(crate) fn take(&self) -> RegisterParameters {
+    pub(crate) fn take(&self) -> CapturedParameters {
         self.parameters
             .lock()
             .ok()
@@ -44,7 +50,7 @@ impl ParameterCapture {
 pub(crate) fn capture<T>(
     program: &mut Program,
     decompile: impl FnOnce(&mut Program) -> T,
-) -> (T, RegisterParameters) {
+) -> (T, CapturedParameters) {
     let capture = ParameterCapture::install(program);
     let result = decompile(program);
     (result, capture.take())
@@ -52,7 +58,7 @@ pub(crate) fn capture<T>(
 
 struct CaptureParameters {
     base: ActionBase,
-    parameters: Arc<Mutex<RegisterParameters>>,
+    parameters: Arc<Mutex<CapturedParameters>>,
 }
 
 impl Action for CaptureParameters {
@@ -70,43 +76,49 @@ impl Action for CaptureParameters {
 
     fn apply(&mut self, function: &mut Funcdata, arch: &mut Architecture) -> Result<i32> {
         if let Ok(mut parameters) = self.parameters.lock() {
-            *parameters = integer_parameters(function, arch);
+            *parameters = register_parameters(function, arch);
         }
         Ok(0)
     }
 }
 
-fn integer_parameters(function: &mut Funcdata, arch: &Architecture) -> RegisterParameters {
+fn register_parameters(function: &mut Funcdata, arch: &Architecture) -> CapturedParameters {
     let (Ok(translate), Some(symbols)) = (arch.translator(), arch.symboltab.as_deref()) else {
-        return RegisterParameters::new();
+        return CapturedParameters::default();
     };
     let proto = function.get_func_proto_mut();
-    let bindings = (0..proto.num_params(arch)).filter_map(|index| {
-        let parameter = proto.get_param(index, arch)?;
-        let address = parameter.get_address(arch);
-        let register = translate
-            .get_register_name(
-                address.get_space()?,
-                address.get_offset(),
-                parameter.get_size(arch),
-            )
-            .to_ascii_lowercase();
-        let [b'x' | b'w', lane @ b'0'..=b'7'] = register.as_bytes() else {
-            return None;
+    let mut int_lanes: BTreeMap<u8, Option<(String, String)>> = BTreeMap::new();
+    let mut float_lanes: BTreeMap<u8, Option<(String, String)>> = BTreeMap::new();
+    for index in 0..proto.num_params(arch) {
+        let Some(parameter) = proto.get_param(index, arch) else {
+            continue;
         };
-        let symbol = symbols.symbol(parameter.get_symbol().ok()?);
+        let address = parameter.get_address(arch);
+        let Some(space) = address.get_space() else {
+            continue;
+        };
+        let register = translate
+            .get_register_name(space, address.get_offset(), parameter.get_size(arch))
+            .to_ascii_lowercase();
+        let (target_map, lane) = match register.as_bytes() {
+            [b'x' | b'w', lane @ b'0'..=b'7'] => (&mut int_lanes, *lane),
+            [b's' | b'd', lane @ b'0'..=b'7'] => (&mut float_lanes, *lane),
+            _ => continue,
+        };
+        let Ok(sym_id) = parameter.get_symbol() else {
+            continue;
+        };
+        let symbol = symbols.symbol(sym_id);
         let name = symbol.get_display_name();
-        let lane = *lane;
         let binding =
             (!symbol.has_merge_problems() && !name.is_empty()).then(|| (register, name.to_owned()));
-        Some((lane, binding))
-    });
-    let mut by_lane = BTreeMap::new();
-    for (lane, binding) in bindings {
-        by_lane
+        target_map
             .entry(lane)
             .and_modify(|entry| *entry = None)
             .or_insert(binding);
     }
-    by_lane.into_values().flatten().collect()
+    CapturedParameters {
+        integer: int_lanes.into_values().flatten().collect(),
+        float: float_lanes.into_values().flatten().collect(),
+    }
 }

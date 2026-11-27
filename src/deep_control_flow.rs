@@ -6,7 +6,10 @@ use ghidra_decompiler::address::Address;
 use ghidra_decompiler::architecture::Architecture;
 use serde::Serialize;
 
-use crate::deep_flow::{direct_branch_target, unnamed_tail_transfer};
+use crate::deep_flow::{
+    direct_branch_target, is_epilogue_tail_branch, is_tail_indirect_branch_instruction,
+    unnamed_tail_transfer,
+};
 use crate::deep_il2cpp_dispatch::ResolvedCall;
 
 const WORD_BYTES: u64 = 4;
@@ -32,7 +35,16 @@ pub(crate) struct ControlFlow {
     blocks: Vec<Block>,
     calls: Vec<Call>,
     incomplete: bool,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     limitations: BTreeSet<Limitation>,
+    #[serde(skip)]
+    reachable_indirect_calls: BTreeSet<u64>,
+}
+
+impl ControlFlow {
+    pub(crate) fn is_reachable_indirect_call(&self, address: u64) -> bool {
+        self.reachable_indirect_calls.contains(&address)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -146,6 +158,7 @@ pub(crate) fn analyze(
         calls: Vec::new(),
         incomplete: false,
         limitations: BTreeSet::new(),
+        reachable_indirect_calls: BTreeSet::new(),
     };
     let scan_length = length.min(MAX_INSTRUCTIONS as u64 * WORD_BYTES);
     let mut bytes = vec![0u8; scan_length as usize];
@@ -188,7 +201,11 @@ impl ControlFlow {
         unnamed_tail: Option<u64>,
         dispatch_sites: &BTreeSet<u64>,
     ) {
-        let mut visited = vec![None; bytes.len() / WORD_BYTES as usize];
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("word")))
+            .collect();
+        let mut visited = vec![None; words.len()];
         let mut leaders = vec![false; visited.len()];
         // Walk reachable instructions first. A backward edge may split an already visited range.
         let index_of = |address: u64| -> Option<usize> {
@@ -204,10 +221,22 @@ impl ControlFlow {
                 continue;
             }
             let pc = pc_at(index);
-            let offset = index * WORD_BYTES as usize;
-            let word = u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("word"));
-            let instruction = decode(word, pc, extent, context, unnamed_tail, dispatch_sites);
+            let instruction = decode(
+                &words,
+                index,
+                pc,
+                extent,
+                context,
+                unnamed_tail,
+                dispatch_sites,
+            );
             visited[index] = Some(instruction);
+            if matches!(
+                instruction,
+                Instruction::IndirectCall | Instruction::IndirectTail(_)
+            ) {
+                self.reachable_indirect_calls.insert(pc);
+            }
             let jump = match instruction {
                 Instruction::Jump(target) | Instruction::Conditional { target, .. } => target,
                 _ => None,
@@ -369,13 +398,15 @@ fn unconditional_flags(word: u32) -> bool {
 }
 
 fn decode(
-    word: u32,
+    words: &[u32],
+    index: usize,
     pc: u64,
     extent: &Range<u64>,
     context: &AnalysisContext<'_>,
     unnamed_tail: Option<u64>,
     dispatch_sites: &BTreeSet<u64>,
 ) -> Instruction {
+    let word = words[index];
     match word & 0xfc00_0000 {
         0x9400_0000 => return Instruction::DirectCall(direct_branch_target(word, pc)),
         0x1400_0000 => {
@@ -416,7 +447,9 @@ fn decode(
     if matches!(masked_register, 0xd61f_0000 | 0xd61f_081f | 0xd61f_0c1f)
         || matches!(masked_register_pair, 0xd71f_0800 | 0xd71f_0c00)
     {
-        return if dispatch_sites.contains(&pc) {
+        return if dispatch_sites.contains(&pc)
+            || (is_tail_indirect_branch_instruction(word) && is_epilogue_tail_branch(words, index))
+        {
             Instruction::IndirectTail(word)
         } else {
             Instruction::IndirectJump(word)
@@ -517,6 +550,7 @@ mod tests {
             calls: Vec::new(),
             incomplete: false,
             limitations: BTreeSet::new(),
+            reachable_indirect_calls: BTreeSet::new(),
         };
         graph.walk(&bytes, &extent, context, None, dispatch_sites);
         graph
@@ -612,5 +646,24 @@ mod tests {
             graph.limitations,
             BTreeSet::from([Limitation::OutsideBounds])
         );
+    }
+
+    #[test]
+    fn recognizes_epilogue_indirect_tail_calls_as_tail_indirect() {
+        let targets = BTreeMap::new();
+        let entries = BTreeSet::new();
+        let context = AnalysisContext {
+            targets: &targets,
+            known_entries: &entries,
+            executable_ranges: &[],
+            noreturn: &entries,
+        };
+        // ldr x30, [sp], #0x20 ; br x2
+        let graph = walk(&[0xf842_07fe, 0xd61f_0040], &context, &entries);
+        assert!(!graph.incomplete);
+        assert_eq!(graph.calls.len(), 1);
+        assert_eq!(graph.calls[0].kind, CallKind::TailIndirect);
+        assert_eq!(graph.blocks[0].edges[0].kind, EdgeKind::TailCall);
+        assert!(graph.is_reachable_indirect_call(0x1004));
     }
 }

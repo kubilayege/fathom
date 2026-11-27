@@ -9,7 +9,6 @@ use ghidra_decompiler::funcdata::Funcdata;
 use ghidra_decompiler::loadimage::LoadImage;
 
 const AARCH64_INSTRUCTION_BYTES: u64 = 4;
-const SCAN_CHUNK_BYTES: usize = 4096;
 const HELPER_SCAN_INSTRUCTIONS: usize = 32;
 const TAIL_PROLOGUE_SCAN_BYTES: usize = 32 * AARCH64_INSTRUCTION_BYTES as usize;
 const PROOF_INSTRUCTION_BUDGET: usize = 512;
@@ -53,25 +52,105 @@ pub(crate) fn apply_tail_transfers(
             .get_override()
             .insert_flow_override(&site, "callreturn")?;
     }
-    if known_entries.is_empty() {
-        return Ok(());
-    }
 
-    let mut buffer = [0u8; SCAN_CHUNK_BYTES];
-    for offset in (0..scan_length).step_by(SCAN_CHUNK_BYTES) {
-        let chunk_bytes = (scan_length - offset).min(SCAN_CHUNK_BYTES as u64) as usize;
-        let chunk = &mut buffer[..chunk_bytes];
-        loader.load_fill(chunk, &start.add(offset as i64))?;
-        for (index, instruction) in arm64_words(chunk).enumerate() {
-            let site = offset + index as u64 * AARCH64_INSTRUCTION_BYTES;
-            if is_tail_transfer(instruction, first + site, &extent, known_entries) {
-                function
-                    .get_override()
-                    .insert_flow_override(&start.add(site as i64), "callreturn")?;
-            }
+    let mut bytes = vec![0u8; scan_length as usize];
+    loader.load_fill(&mut bytes, start)?;
+    let words: Vec<u32> = arm64_words(&bytes).collect();
+    for (index, &instruction) in words.iter().enumerate() {
+        let site_offset = index as u64 * AARCH64_INSTRUCTION_BYTES;
+        let pc = first + site_offset;
+        let is_direct_tail = is_tail_transfer(instruction, pc, &extent, known_entries);
+        let is_indirect_tail = is_tail_indirect_branch_instruction(instruction)
+            && is_epilogue_tail_branch(&words, index);
+        if is_direct_tail || is_indirect_tail {
+            function
+                .get_override()
+                .insert_flow_override(&start.add(site_offset as i64), "callreturn")?;
         }
     }
     Ok(())
+}
+
+pub(crate) fn is_tail_indirect_branch_instruction(instruction: u32) -> bool {
+    let masked_register = instruction & 0xffff_fc1f;
+    let masked_register_pair = instruction & 0xffff_fc00;
+    if !(matches!(masked_register, 0xd61f_0000 | 0xd61f_081f | 0xd61f_0c1f)
+        || matches!(masked_register_pair, 0xd71f_0800 | 0xd71f_0c00))
+    {
+        return false;
+    }
+    let reg = (instruction >> 5) & 31;
+    // Exclude x16/x17 (linker/PLT thunks) and x30 (return).
+    reg != 16 && reg != 17 && reg != 30
+}
+
+/// Checks whether the instructions immediately preceding `words[index]` tear down
+/// the current stack frame (restoring `x30` from `sp` and releasing `sp`). An
+/// intra-function branch or jump table never restores `x30` and tears down `sp`.
+pub(crate) fn is_epilogue_tail_branch(words: &[u32], index: usize) -> bool {
+    let window_start = index.saturating_sub(8);
+    let mut restored_lr = false;
+    let mut released_sp = false;
+    for &word in words[window_start..index].iter().rev() {
+        if restores_lr_and_releases_sp(word) {
+            restored_lr = true;
+            released_sp = true;
+            break;
+        }
+        if releases_sp_imm(word) {
+            released_sp = true;
+            continue;
+        }
+        if restores_lr_from_sp(word) {
+            restored_lr = true;
+            if released_sp {
+                break;
+            }
+            continue;
+        }
+        if !is_straight_line_instruction(word) {
+            break;
+        }
+        // If x30 is overwritten after being restored (e.g. a non-epilogue load), stop.
+        if !restored_lr && writes_x30(word) {
+            return false;
+        }
+    }
+    restored_lr && released_sp
+}
+
+fn restores_lr_and_releases_sp(word: u32) -> bool {
+    // ldp x30, xR, [sp], #imm  OR  ldp xR, x30, [sp], #imm
+    let ldp_post = word & 0xffc0_03e0 == 0xa8c0_03e0
+        && ((word & 31) == 30 || ((word >> 10) & 31) == 30);
+    // ldr x30, [sp], #imm
+    let ldr_post = word & 0xffe0_0fff == 0xf840_07fe;
+    ldp_post || ldr_post
+}
+
+fn restores_lr_from_sp(word: u32) -> bool {
+    // ldp x30, xR, [sp, #imm]  OR  ldp xR, x30, [sp, #imm]
+    let ldp_off = word & 0xffc0_03e0 == 0xa940_03e0
+        && ((word & 31) == 30 || ((word >> 10) & 31) == 30);
+    // ldr x30, [sp, #imm]  (unsigned offset)
+    let ldr_off = word & 0xffc0_03ff == 0xf940_03fe;
+    // ldur x30, [sp, #simm]
+    let ldur_off = word & 0xffe0_0fff == 0xf840_03fe;
+    ldp_off || ldr_off || ldur_off
+}
+
+fn releases_sp_imm(word: u32) -> bool {
+    // add sp, sp, #imm  (64-bit)
+    word & 0xff80_03ff == 0x9100_03ff
+}
+
+fn writes_x30(word: u32) -> bool {
+    // Conservative check: any load/data-processing writing rd=30, except stores/branches.
+    let op0 = (word >> 25) & 0xf;
+    if matches!(op0, 8 | 9 | 5 | 13) && (word & 31) == 30 {
+        return true;
+    }
+    false
 }
 
 fn is_tail_transfer(
@@ -179,7 +258,7 @@ pub(crate) fn direct_branch_target(instruction: u32, site: u64) -> Option<u64> {
     site.checked_add_signed(displacement)
 }
 
-fn executable_address(ranges: &[Range<u64>], address: u64) -> bool {
+pub(crate) fn executable_address(ranges: &[Range<u64>], address: u64) -> bool {
     address.is_multiple_of(AARCH64_INSTRUCTION_BYTES)
         && address.checked_add(3).is_some_and(|last| {
             ranges
@@ -189,36 +268,23 @@ fn executable_address(ranges: &[Range<u64>], address: u64) -> bool {
 }
 
 /// Infer wrappers only when a straight-line path reaches a verified noreturn callee.
-/// The final BL in a metadata extent supplies a candidate rather than proving anything.
-pub(crate) fn discover_noreturn(
-    architecture: &Architecture,
+/// Checks both final-instruction BL targets and extra observed call targets.
+pub(crate) fn discover_noreturn_from_bytes(
+    read: impl Fn(u64) -> Option<u32>,
     targets: impl IntoIterator<Item = (u64, u64)>,
+    extra_candidates: impl IntoIterator<Item = u64>,
     known_entries: &BTreeSet<u64>,
     terminal_entries: &BTreeSet<u64>,
     executable_ranges: &[Range<u64>],
-) -> Result<BTreeSet<u64>> {
-    let space = architecture
-        .manager
-        .get_default_code_space()
-        .ok_or_else(|| Error::Lowlevel("Missing ARM64 address space".into()))?;
-    let loader = architecture
-        .loader
-        .as_deref()
-        .ok_or_else(|| Error::Lowlevel("Missing method image".into()))?;
-    let read = |address| {
-        let mut bytes = [0; 4];
-        loader
-            .load_fill(&mut bytes, &Address::new(space.clone(), address))
-            .ok()?;
-        Some(u32::from_le_bytes(bytes))
-    };
-    Ok(infer_noreturn(
+) -> BTreeSet<u64> {
+    infer_noreturn_with_candidates(
         read,
         targets,
+        extra_candidates,
         known_entries,
         terminal_entries,
         executable_ranges,
-    ))
+    )
 }
 
 pub(crate) fn mark_noreturn(
@@ -255,9 +321,28 @@ pub(crate) fn mark_noreturn(
     Ok(())
 }
 
+#[cfg(test)]
 fn infer_noreturn(
     read: impl Fn(u64) -> Option<u32>,
     targets: impl IntoIterator<Item = (u64, u64)>,
+    known_entries: &BTreeSet<u64>,
+    terminal_entries: &BTreeSet<u64>,
+    ranges: &[Range<u64>],
+) -> BTreeSet<u64> {
+    infer_noreturn_with_candidates(
+        read,
+        targets,
+        std::iter::empty(),
+        known_entries,
+        terminal_entries,
+        ranges,
+    )
+}
+
+fn infer_noreturn_with_candidates(
+    read: impl Fn(u64) -> Option<u32>,
+    targets: impl IntoIterator<Item = (u64, u64)>,
+    extra_candidates: impl IntoIterator<Item = u64>,
     known_entries: &BTreeSet<u64>,
     terminal_entries: &BTreeSet<u64>,
     ranges: &[Range<u64>],
@@ -270,7 +355,7 @@ fn infer_noreturn(
     if proven.is_empty() {
         return proven;
     }
-    let candidates: BTreeSet<_> = targets
+    let mut candidates: BTreeSet<_> = targets
         .into_iter()
         .filter_map(|(start, length)| {
             let site = start.checked_add(length.checked_sub(AARCH64_INSTRUCTION_BYTES)?)?;
@@ -284,6 +369,11 @@ fn infer_noreturn(
             direct_branch_target(instruction, site)
         })
         .collect();
+    candidates.extend(
+        extra_candidates
+            .into_iter()
+            .filter(|&address| executable_address(ranges, address)),
+    );
     let mut proof = NoreturnProof {
         read,
         known_entries,

@@ -13,7 +13,7 @@ use object::{
     Architecture, BinaryFormat, Object, ObjectKind, ObjectSection, ObjectSymbol, SectionFlags,
     SymbolKind,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::deep_control_flow::{self, AnalysisContext, CallTarget, ControlFlow};
 use crate::deep_il2cpp_dispatch::{DispatchResolution, ResolvedCall, ResolvedSwitch};
@@ -86,6 +86,8 @@ struct Decompiled<'a> {
     range: Option<&'static str>,
     #[serde(skip_serializing_if = "RegisterParameters::is_empty")]
     integer_parameters: RegisterParameters,
+    #[serde(skip_serializing_if = "RegisterParameters::is_empty")]
+    float_parameters: RegisterParameters,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     resolved_calls: Vec<ResolvedCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -268,8 +270,22 @@ pub fn decompile_offset(
     let address = elf.address_at(offset, 0).ok_or(
         "The offset does not identify an aligned ARM64 instruction in an executable section",
     )?;
+    let plt_stubs = crate::deep_elf::plt_import_stubs(&elf.file);
+    let method_slice = length.and_then(|length| {
+        let start = usize::try_from(offset).ok()?;
+        let end = usize::try_from(offset.checked_add(length)?).ok()?;
+        input.get(start..end)
+    });
+    let branch_targets = method_slice
+        .map(|slice| scan_direct_targets_in_slice(slice, address))
+        .unwrap_or_default();
+    let helpers: BTreeMap<u64, String> =
+        crate::deep_il2cpp_helpers::recognize_helpers(&elf.file, branch_targets.iter().copied(), &plt_stubs)
+            .into_iter()
+            .map(|(addr, name)| (addr, name.to_owned()))
+            .collect();
     let call_targets = length.map(|_| {
-        let mut targets = call_targets(&elf, &[]);
+        let mut targets = call_targets(&elf, &[], &plt_stubs, &helpers);
         targets.insert(
             address,
             CallTarget {
@@ -290,7 +306,12 @@ pub fn decompile_offset(
                 .keys()
                 .copied()
                 .collect();
-            let terminal_entries = crate::deep_elf::terminal_import_stubs(&elf.file);
+            let mut terminal_entries = crate::deep_elf::terminal_import_stubs(&elf.file);
+            for (&addr, helper_name) in &helpers {
+                if crate::deep_il2cpp_helpers::is_noreturn_helper(helper_name) {
+                    terminal_entries.insert(addr);
+                }
+            }
             Ok((
                 length,
                 known_entries,
@@ -307,6 +328,7 @@ pub fn decompile_offset(
         _ => DispatchResolution::default(),
     };
     let mut program = program(input)?;
+    install_aux_symbols(&mut program, &plt_stubs, &helpers, Some(address))?;
     let symbol = install_name(&mut program, address, name)?;
     if let Some(return_type) = return_type {
         let architecture = program.architecture();
@@ -317,6 +339,7 @@ pub fn decompile_offset(
         let noreturn = install_noreturn(
             &mut program,
             [(address, *length)],
+            branch_targets.iter().copied(),
             entries,
             terminals,
             ranges,
@@ -333,8 +356,8 @@ pub fn decompile_offset(
         (None, BTreeSet::new())
     };
     let mut row = interactive_row(&mut program, name, address, Some(offset), map_range);
-    attach_dispatch(&mut row, dispatch, &noreturn);
-    if let (Some((length, entries, _, executable_ranges)), Some(targets)) = (&bounds, &call_targets)
+    let flow = if let (Some((length, entries, _, executable_ranges)), Some(targets)) =
+        (&bounds, &call_targets)
     {
         let context = AnalysisContext {
             targets,
@@ -342,14 +365,18 @@ pub fn decompile_offset(
             executable_ranges,
             noreturn: &noreturn,
         };
-        row.control_flow = deep_control_flow::analyze(
+        deep_control_flow::analyze(
             program.architecture(),
             address,
             *length,
             &context,
-            &row.resolved_calls,
-        );
-    }
+            &dispatch.calls,
+        )
+    } else {
+        None
+    };
+    attach_dispatch(&mut row, dispatch, &noreturn, flow.as_ref());
+    row.control_flow = flow;
     write_json(out, &row)
 }
 
@@ -357,10 +384,22 @@ fn attach_dispatch(
     row: &mut Decompiled<'_>,
     dispatch: DispatchResolution,
     noreturn: &BTreeSet<u64>,
+    flow: Option<&ControlFlow>,
 ) {
-    if row.range == Some("metadata") && row.code.is_some() {
-        row.resolved_calls = dispatch.calls;
-        if let Some((handler, summary)) = dispatch.switch_summary
+    if row.code.is_some() && (row.range == Some("metadata") || flow.is_some()) {
+        row.resolved_calls = match flow {
+            Some(flow) => dispatch
+                .calls
+                .into_iter()
+                .filter(|call| {
+                    call.instruction_address()
+                        .is_some_and(|addr| flow.is_reachable_indirect_call(addr))
+                })
+                .collect(),
+            None => dispatch.calls,
+        };
+        if row.range == Some("metadata")
+            && let Some((handler, summary)) = dispatch.switch_summary
             && noreturn.contains(&handler)
         {
             row.resolved_switch = Some(summary);
@@ -384,6 +423,153 @@ fn read_method_table(path: &Path) -> Result<String> {
     Ok(map)
 }
 
+#[derive(Deserialize, Serialize)]
+struct Precomputed {
+    plt_stubs: BTreeMap<u64, String>,
+    helpers: BTreeMap<u64, String>,
+    dispatch: BTreeMap<usize, DispatchResolution>,
+    noreturn: BTreeSet<u64>,
+}
+
+struct TempFileGuard(std::path::PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_precomputed(data: &Precomputed) -> Result<TempFileGuard> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let path = std::env::temp_dir().join(format!(
+        ".strata-precomputed-{}-{nonce}.json",
+        std::process::id()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path)?;
+    let guard = TempFileGuard(path);
+    let mut writer = std::io::BufWriter::new(file);
+    serde_json::to_writer(&mut writer, data)?;
+    writer.flush()?;
+    Ok(guard)
+}
+
+fn scan_direct_targets_in_slice(slice: &[u8], start: u64) -> BTreeSet<u64> {
+    let mut targets = BTreeSet::new();
+    for (index, chunk) in slice.chunks_exact(4).enumerate() {
+        let word = u32::from_le_bytes(chunk.try_into().expect("word"));
+        let opcode = word & 0xfc00_0000;
+        if opcode == 0x9400_0000 || opcode == 0x1400_0000 {
+            let pc = start + index as u64 * 4;
+            if let Some(target) = crate::deep_flow::direct_branch_target(word, pc) {
+                targets.insert(target);
+            }
+        }
+    }
+    targets
+}
+
+fn compute_batch_facts(
+    elf: &Elf<'_>,
+    input: &[u8],
+    methods: &[Method<'_>],
+    targets: &[&Method<'_>],
+    metadata: Option<&Path>,
+) -> Result<Precomputed> {
+    let plt_stubs = crate::deep_elf::plt_import_stubs(&elf.file);
+    let mut observed_targets = BTreeSet::new();
+    for method in targets {
+        if let Some(address) = method.address
+            && let Some(start) = usize::try_from(method.offset).ok()
+            && let Some(end) = method
+                .offset
+                .checked_add(method.length)
+                .and_then(|v| usize::try_from(v).ok())
+            && let Some(slice) = input.get(start..end)
+        {
+            observed_targets.extend(scan_direct_targets_in_slice(slice, address));
+        }
+    }
+    let known_method_addrs: BTreeSet<u64> = methods.iter().filter_map(|m| m.address).collect();
+    let unnamed_targets: Vec<u64> = observed_targets
+        .iter()
+        .copied()
+        .filter(|addr| !known_method_addrs.contains(addr))
+        .collect();
+    let helpers: BTreeMap<u64, String> =
+        crate::deep_il2cpp_helpers::recognize_helpers(&elf.file, unnamed_targets.iter().copied(), &plt_stubs)
+            .into_iter()
+            .map(|(addr, name)| (addr, name.to_owned()))
+            .collect();
+    let dispatch = if let Some(metadata) = metadata {
+        let regions = targets.iter().map(|method| {
+            let address = method.address?;
+            let start = usize::try_from(method.offset).ok()?;
+            let end = usize::try_from(method.offset.checked_add(method.length)?).ok()?;
+            Some((input.get(start..end)?, address))
+        });
+        crate::deep_il2cpp_dispatch::resolve_batch(&elf.file, regions, metadata)?
+    } else {
+        BTreeMap::new()
+    };
+
+    let executable_ranges = elf.executable_ranges();
+    let mut terminal_entries = crate::deep_elf::terminal_import_stubs(&elf.file);
+    for (&addr, name) in &helpers {
+        if crate::deep_il2cpp_helpers::is_noreturn_helper(name) {
+            terminal_entries.insert(addr);
+        }
+    }
+    let mut known_entries = known_method_addrs;
+    known_entries.extend(plt_stubs.keys().copied());
+    known_entries.extend(helpers.keys().copied());
+    for (addr, _) in elf.symbols() {
+        known_entries.insert(addr);
+    }
+    let code_ranges: Vec<&CodeRange> = elf.code.values().collect();
+    let read_word = |va: u64| -> Option<u32> {
+        for range in &code_ranges {
+            if let Some(delta) = va.checked_sub(range.address)
+                && delta + 4 <= range.size
+            {
+                let off = (range.offset + delta) as usize;
+                let bytes = input.get(off..off + 4)?;
+                return Some(u32::from_le_bytes(bytes.try_into().ok()?));
+            }
+        }
+        None
+    };
+    let noreturn = if terminal_entries.is_empty() {
+        BTreeSet::new()
+    } else {
+        crate::deep_flow::discover_noreturn_from_bytes(
+            read_word,
+            targets
+                .iter()
+                .filter_map(|method| Some((method.address?, method.length))),
+            unnamed_targets.iter().copied(),
+            &known_entries,
+            &terminal_entries,
+            &executable_ranges,
+        )
+    };
+    Ok(Precomputed {
+        plt_stubs,
+        helpers,
+        dispatch,
+        noreturn,
+    })
+}
+
 pub fn decompile_map(
     input: Vec<u8>,
     binary: &Path,
@@ -392,14 +578,19 @@ pub fn decompile_map(
     out: &mut impl Write,
 ) -> Result<()> {
     let map = read_method_table(path)?;
-    let methods = parse_methods(&map, &Elf::parse(&input)?)?;
+    let elf = Elf::parse(&input)?;
+    let methods = parse_methods(&map, &elf)?;
     let targets: Vec<_> = methods.iter().filter(|method| method.target).collect();
+    let precomputed = compute_batch_facts(&elf, &input, &methods, &targets, metadata)?;
+    let precomputed_file = write_precomputed(&precomputed)?;
     let file_size = input.len();
+    drop(elf);
     drop(input);
     crate::deep_pool::run(
         binary,
         path,
         metadata,
+        Some(&precomputed_file.0),
         targets.len(),
         file_size,
         out,
@@ -407,6 +598,7 @@ pub fn decompile_map(
             let method = targets.get(index).ok_or("Invalid method result index")?;
             let record = Decompiled {
                 integer_parameters: RegisterParameters::new(),
+                float_parameters: RegisterParameters::new(),
                 resolved_calls: Vec::new(),
                 resolved_switch: None,
                 control_flow: None,
@@ -429,6 +621,7 @@ pub fn decompile_worker(
     input: Vec<u8>,
     path: &Path,
     metadata: Option<&Path>,
+    precomputed_path: Option<&Path>,
     requests: impl BufRead,
     out: &mut impl Write,
 ) -> Result<()> {
@@ -436,31 +629,23 @@ pub fn decompile_worker(
     let elf = Elf::parse(&input)?;
     let methods = parse_methods(&map, &elf)?;
     let targets: Vec<_> = methods.iter().filter(|method| method.target).collect();
-    let call_targets = call_targets(&elf, &methods);
+    let Precomputed {
+        plt_stubs,
+        helpers,
+        dispatch,
+        noreturn,
+    } = if let Some(precomputed_path) = precomputed_path {
+        let file = File::open(precomputed_path)?;
+        serde_json::from_reader(std::io::BufReader::new(file))?
+    } else {
+        compute_batch_facts(&elf, &input, &methods, &targets, metadata)?
+    };
+    let call_targets = call_targets(&elf, &methods, &plt_stubs, &helpers);
     let known_entries: BTreeSet<_> = call_targets.keys().copied().collect();
     let executable_ranges = elf.executable_ranges();
-    let terminal_entries = crate::deep_elf::terminal_import_stubs(&elf.file);
-    let dispatch = if let Some(metadata) = metadata {
-        let regions = targets.iter().map(|method| {
-            let address = method.address?;
-            let start = usize::try_from(method.offset).ok()?;
-            let end = usize::try_from(method.offset.checked_add(method.length)?).ok()?;
-            Some((input.get(start..end)?, address))
-        });
-        crate::deep_il2cpp_dispatch::resolve_batch(&elf.file, regions, metadata)?
-    } else {
-        BTreeMap::new()
-    };
-    let mut program = named_program(input, &methods)?;
-    let noreturn = install_noreturn(
-        &mut program,
-        targets
-            .iter()
-            .filter_map(|method| Some((method.address?, method.length))),
-        &known_entries,
-        &terminal_entries,
-        &executable_ranges,
-    )?;
+    drop(elf);
+    let mut program = named_program(input, &methods, &plt_stubs, &helpers)?;
+    crate::deep_flow::mark_noreturn(program.architecture(), &noreturn)?;
     let flow_context = AnalysisContext {
         targets: &call_targets,
         known_entries: &known_entries,
@@ -487,21 +672,27 @@ pub fn decompile_worker(
         if let Some(parameters) = &parameters {
             let captured = parameters.take();
             if record.code.is_some() {
-                record.integer_parameters = captured;
+                record.integer_parameters = captured.integer;
+                record.float_parameters = captured.float;
             }
         }
-        if let Some(dispatch) = dispatch.get(&index) {
-            attach_dispatch(&mut record, dispatch.clone(), &noreturn);
-        }
-        if let Some(address) = method.address {
-            record.control_flow = deep_control_flow::analyze(
+        let method_dispatch = dispatch.get(&index).cloned();
+        let dispatch_calls = method_dispatch
+            .as_ref()
+            .map_or(&[][..], |d| d.calls.as_slice());
+        let flow = method.address.and_then(|address| {
+            deep_control_flow::analyze(
                 program.architecture(),
                 address,
                 method.length,
                 &flow_context,
-                &record.resolved_calls,
-            );
+                dispatch_calls,
+            )
+        });
+        if let Some(dispatch) = method_dispatch {
+            attach_dispatch(&mut record, dispatch, &noreturn, flow.as_ref());
         }
+        record.control_flow = flow;
         let recycle = record.error.as_deref() == Some(DECOMPILER_PANIC);
         if recycle {
             out.write_all(&[crate::deep_pool::RECYCLE_AFTER_ROW])?;
@@ -515,7 +706,12 @@ pub fn decompile_worker(
     Ok(())
 }
 
-fn call_targets<'a>(elf: &Elf<'_>, methods: &[Method<'a>]) -> BTreeMap<u64, CallTarget<'a>> {
+fn call_targets<'a>(
+    elf: &Elf<'_>,
+    methods: &[Method<'a>],
+    plt_stubs: &'a BTreeMap<u64, String>,
+    helpers: &'a BTreeMap<u64, String>,
+) -> BTreeMap<u64, CallTarget<'a>> {
     let mut targets = BTreeMap::new();
     for method in methods {
         let Some(address) = method.address else {
@@ -549,12 +745,19 @@ fn call_targets<'a>(elf: &Elf<'_>, methods: &[Method<'a>]) -> BTreeMap<u64, Call
                 file_offset: None,
             });
     }
+    for (&address, name) in plt_stubs.iter().chain(helpers.iter()) {
+        targets.entry(address).or_insert_with(|| CallTarget {
+            name: Some(Cow::Borrowed(name.as_str())),
+            file_offset: None,
+        });
+    }
     targets
 }
 
 fn install_noreturn(
     program: &mut Program,
     targets: impl IntoIterator<Item = (u64, u64)>,
+    extra_candidates: impl IntoIterator<Item = u64>,
     known_entries: &BTreeSet<u64>,
     terminal_entries: &BTreeSet<u64>,
     executable_ranges: &[Range<u64>],
@@ -563,18 +766,54 @@ fn install_noreturn(
         return Ok(BTreeSet::new());
     }
     let architecture = program.architecture();
-    let noreturn = crate::deep_flow::discover_noreturn(
-        architecture,
+    let space = architecture
+        .manager
+        .get_default_code_space()
+        .ok_or("Missing ARM64 address space")?;
+    let loader = architecture
+        .loader
+        .as_deref()
+        .ok_or("Missing method image")?;
+    let read = |address| {
+        let mut bytes = [0; 4];
+        loader
+            .load_fill(&mut bytes, &Address::new(space.clone(), address))
+            .ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+    let noreturn = crate::deep_flow::discover_noreturn_from_bytes(
+        read,
         targets,
+        extra_candidates,
         known_entries,
         terminal_entries,
         executable_ranges,
-    )?;
+    );
     crate::deep_flow::mark_noreturn(architecture, &noreturn)?;
     Ok(noreturn)
 }
 
-fn named_program(input: Vec<u8>, methods: &[Method<'_>]) -> Result<Program> {
+fn install_aux_symbols(
+    program: &mut Program,
+    plt_stubs: &BTreeMap<u64, String>,
+    helpers: &BTreeMap<u64, String>,
+    skip_address: Option<u64>,
+) -> Result<()> {
+    for (&address, name) in helpers.iter().chain(plt_stubs.iter()) {
+        if skip_address == Some(address) {
+            continue;
+        }
+        install_name(program, address, name)?;
+    }
+    Ok(())
+}
+
+fn named_program(
+    input: Vec<u8>,
+    methods: &[Method<'_>],
+    plt_stubs: &BTreeMap<u64, String>,
+    helpers: &BTreeMap<u64, String>,
+) -> Result<Program> {
     let mut program = program(input)?;
     let mut named = BTreeSet::new();
     let mut outputs = BTreeMap::new();
@@ -595,6 +834,11 @@ fn named_program(input: Vec<u8>, methods: &[Method<'_>]) -> Result<Program> {
                 }
                 crate::deep_types::lock_output(architecture, symbol, &outputs[&return_type])?;
             }
+        }
+    }
+    for (&address, name) in helpers.iter().chain(plt_stubs.iter()) {
+        if named.insert(address) {
+            install_name(&mut program, address, name)?;
         }
     }
     Ok(program)
@@ -721,6 +965,7 @@ fn decompile_named(
     program: &mut Program,
     address: u64,
     bounds: Option<MethodBounds<'_>>,
+    anchor_length: Option<u64>,
 ) -> Result<PrintOutput> {
     use ghidra_decompiler::error::Error;
 
@@ -769,19 +1014,12 @@ fn decompile_named(
                     action.reset(function, architecture);
                     action.perform(function, architecture)
                 })?;
-                let (_, code) = architecture.with_printer(Some(function), |printer, context| {
-                    printer.doc_function(context)
-                })?;
-                let anchors = bounds.map_or_else(Vec::new, |bounds| {
-                    deep_print::capture_anchors(
-                        function,
-                        architecture,
-                        &first,
-                        bounds.length,
-                        &code,
-                    )
-                });
-                Ok(PrintOutput { code, anchors })
+                deep_print::print_with_anchors(
+                    function,
+                    architecture,
+                    &first,
+                    bounds.map(|b| b.length).or(anchor_length),
+                )
             })();
             let reclaimed = crate::deep_memory::reclaim(function, architecture);
             code.and_then(|text| reclaimed.map(|()| text))
@@ -802,7 +1040,8 @@ fn interactive_row<'a>(
         decompiled(program, name, Some(address), offset, map_range)
     });
     if row.code.is_some() {
-        row.integer_parameters = parameters;
+        row.integer_parameters = parameters.integer;
+        row.float_parameters = parameters.float;
     }
     row
 }
@@ -819,13 +1058,13 @@ fn decompiled<'a>(
         (Some(address), Some(bounds)) => {
             range = Some("control-flow");
             if bounds.length > 0 {
-                match decompile_named(program, address, Some(bounds)) {
+                match decompile_named(program, address, Some(bounds), Some(bounds.length)) {
                     Err(error)
                         if error
                             .to_string()
                             .starts_with("Function flow out of bounds:") =>
                     {
-                        decompile_named(program, address, None)
+                        decompile_named(program, address, None, Some(bounds.length))
                     }
                     result => {
                         range = Some("metadata");
@@ -833,7 +1072,7 @@ fn decompiled<'a>(
                     }
                 }
             } else {
-                decompile_named(program, address, None)
+                decompile_named(program, address, None, None)
             }
         }
         (Some(address), None) => program
@@ -867,6 +1106,7 @@ fn decompiled<'a>(
         file_offset: offset.map(|value| format!("{value:#x}")),
         range,
         integer_parameters: RegisterParameters::new(),
+        float_parameters: RegisterParameters::new(),
         resolved_calls: Vec::new(),
         resolved_switch: None,
         control_flow: None,
@@ -905,6 +1145,11 @@ mod tests {
             ]),
             "{raw}"
         );
+        assert_eq!(
+            row.float_parameters,
+            RegisterParameters::from([("s0".to_owned(), "param_1".to_owned())]),
+            "{raw}"
+        );
     }
 
     #[test]
@@ -917,11 +1162,11 @@ mod tests {
         let parameters = deep_parameters::ParameterCapture::install(&mut program);
         let first = decompiled(&mut program, "FUN_1000", Some(address), None, None);
         assert!(first.code.is_some());
-        assert!(parameters.take().contains_key("x0"));
+        assert!(parameters.take().integer.contains_key("x0"));
 
         let second = decompiled(&mut program, "FUN_100c", Some(address + 12), None, None);
         assert!(second.code.is_some());
-        assert!(parameters.take().is_empty());
+        assert!(parameters.take().integer.is_empty());
     }
 
     #[test]
@@ -1108,6 +1353,7 @@ mod tests {
                 known_entries: &BTreeSet::from([entry, callee]),
                 executable_ranges: &[],
             }),
+            Some(24),
         )
         .unwrap()
         .code;

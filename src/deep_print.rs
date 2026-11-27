@@ -25,15 +25,68 @@ pub(crate) struct CodeAnchor {
     pub(crate) addresses: Vec<String>,
 }
 
-pub(crate) fn capture_anchors(
+/// Print the function in a single markup pass, reconstructing exact plain text
+/// and instruction-to-line anchors simultaneously. Falls back to plain-text
+/// printing with no anchors if markup generation or parsing fails.
+pub(crate) fn print_with_anchors(
     function: &mut Funcdata,
     architecture: &mut Architecture,
     start: &Address,
-    length: u64,
-    code: &str,
-) -> Vec<CodeAnchor> {
+    anchor_length: Option<u64>,
+) -> ghidra_decompiler::error::Result<PrintOutput> {
+    let Some(length) = anchor_length else {
+        let (_, code) = architecture.with_printer(Some(function), |printer, context| {
+            printer.doc_function(context)
+        })?;
+        return Ok(PrintOutput {
+            code,
+            anchors: Vec::new(),
+        });
+    };
+
+    let operations = collect_operations(function, start, length);
+    if operations.is_empty() {
+        let (_, code) = architecture.with_printer(Some(function), |printer, context| {
+            printer.doc_function(context)
+        })?;
+        return Ok(PrintOutput {
+            code,
+            anchors: Vec::new(),
+        });
+    }
+
+    let markup = architecture.with_printer(Some(function), |printer, context| {
+        printer.set_markup(true);
+        printer.set_packed_output(false);
+        let result = catch_unwind(AssertUnwindSafe(|| printer.doc_function(context)));
+        if !matches!(&result, Ok(Ok(()))) {
+            printer.clear();
+        }
+        printer.set_markup(false);
+        result.unwrap_or_else(|_| {
+            Err(Error::Lowlevel(
+                "Could not capture printer provenance".into(),
+            ))
+        })
+    });
+    if let Ok(((), markup)) = markup
+        && markup.len() <= MAX_MARKUP_BYTES
+        && let Some(output) = output_from_markup(&markup, &operations)
+    {
+        return Ok(output);
+    }
+    let (_, code) = architecture.with_printer(Some(function), |printer, context| {
+        printer.doc_function(context)
+    })?;
+    Ok(PrintOutput {
+        code,
+        anchors: Vec::new(),
+    })
+}
+
+fn collect_operations(function: &Funcdata, start: &Address, length: u64) -> BTreeMap<u32, u64> {
     let Some(end) = start.get_offset().checked_add(length) else {
-        return Vec::new();
+        return BTreeMap::new();
     };
     let mut operations = BTreeMap::new();
     let mut id = function.begin_op_alive();
@@ -58,31 +111,7 @@ pub(crate) fn capture_anchors(
         }
         id = function.obank.next_in_list(op_id, PcodeOp::INSERT_LIST);
     }
-    if operations.is_empty() {
-        return Vec::new();
-    }
-
-    let markup = architecture.with_printer(Some(function), |printer, context| {
-        printer.set_markup(true);
-        printer.set_packed_output(false);
-        let result = catch_unwind(AssertUnwindSafe(|| printer.doc_function(context)));
-        if !matches!(&result, Ok(Ok(()))) {
-            printer.clear();
-        }
-        // The printer hands its output back through the plain text stream after restoring mode.
-        printer.set_markup(false);
-        result.unwrap_or_else(|_| {
-            Err(Error::Lowlevel(
-                "Could not capture printer provenance".into(),
-            ))
-        })
-    });
-    match markup {
-        Ok(((), markup)) if markup.len() <= MAX_MARKUP_BYTES => {
-            anchors_from_markup(code, &markup, &operations).unwrap_or_default()
-        }
-        _ => Vec::new(),
-    }
+    operations
 }
 
 fn printed_token<'a>(node: Node<'a, '_>) -> Option<&'a str> {
@@ -93,13 +122,9 @@ fn printed_token<'a>(node: Node<'a, '_>) -> Option<&'a str> {
     }
 }
 
-fn anchors_from_markup(
-    code: &str,
-    markup: &str,
-    operations: &BTreeMap<u32, u64>,
-) -> Option<Vec<CodeAnchor>> {
+fn output_from_markup(markup: &str, operations: &BTreeMap<u32, u64>) -> Option<PrintOutput> {
     let doc = Document::parse(markup).ok()?;
-    let mut reconstructed = String::with_capacity(code.len());
+    let mut reconstructed = String::with_capacity(markup.len() / 2);
     let mut line = 1usize;
     let mut marks = BTreeMap::<u64, (u8, usize)>::new();
     let mut statement_tokens = BTreeMap::new();
@@ -143,20 +168,12 @@ fn anchors_from_markup(
         }
         reconstructed.push_str(token);
         line += token.bytes().filter(|byte| *byte == b'\n').count();
-        if reconstructed.len() > code.len() {
-            return None;
-        }
     }
-    // Formatting and entities must decode to exactly the plain printer text. A mismatch
-    // leaves the original method usable and never attaches guessed line numbers.
-    if reconstructed != code {
-        return None;
-    }
-    let leading_lines = code[..code.len() - code.trim_start().len()]
+    let leading_lines = reconstructed[..reconstructed.len() - reconstructed.trim_start().len()]
         .bytes()
         .filter(|byte| *byte == b'\n')
         .count();
-    let line_count = code.trim().lines().count();
+    let line_count = reconstructed.trim().lines().count();
     let mut by_line = BTreeMap::<usize, Vec<String>>::new();
     for (address, (_, line)) in marks {
         if let Some(line) = line
@@ -169,13 +186,25 @@ fn anchors_from_markup(
                 .push(format!("{address:#x}"));
         }
     }
-    Some(
-        by_line
-            .into_iter()
-            .take(MAX_ANCHORS)
-            .map(|(line, addresses)| CodeAnchor { line, addresses })
-            .collect(),
-    )
+    let anchors = by_line
+        .into_iter()
+        .take(MAX_ANCHORS)
+        .map(|(line, addresses)| CodeAnchor { line, addresses })
+        .collect();
+    Some(PrintOutput {
+        code: reconstructed,
+        anchors,
+    })
+}
+
+#[cfg(test)]
+fn anchors_from_markup(
+    code: &str,
+    markup: &str,
+    operations: &BTreeMap<u32, u64>,
+) -> Option<Vec<CodeAnchor>> {
+    let output = output_from_markup(markup, operations)?;
+    (output.code == code).then_some(output.anchors)
 }
 
 fn record_mark(marks: &mut BTreeMap<u64, (u8, usize)>, address: u64, priority: u8, line: usize) {

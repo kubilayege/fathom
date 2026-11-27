@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::Path;
 
 use object::{Object, ObjectSection, SectionFlags, SectionKind};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::deep_il2cpp_metadata::InterfaceMethod;
 use crate::inspect::Result;
@@ -14,7 +14,7 @@ const MIN_LOOKUP_INSTRUCTIONS: usize = 18;
 const MAX_METHOD_BYTES: usize = 128 * 1024;
 const MAX_METADATA_BYTES: u64 = 128 * 1024 * 1024;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ResolvedCall {
     block_address: String,
@@ -26,7 +26,7 @@ pub(crate) struct ResolvedCall {
     direct_argument_count: Option<u16>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ResolvedSwitch {
     field_offset: u32,
@@ -34,7 +34,7 @@ pub(crate) struct ResolvedSwitch {
     cases: [SwitchCase; 2],
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SwitchCase {
     value: u32,
@@ -44,7 +44,7 @@ struct SwitchCase {
     return_field_offset: Option<u32>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct DispatchResolution {
     pub(crate) calls: Vec<ResolvedCall>,
     pub(crate) switch_summary: Option<(u64, ResolvedSwitch)>,
@@ -417,7 +417,7 @@ fn is_metadata_flag(file: &object::File<'_>, address: u64) -> bool {
     })
 }
 
-fn is_metadata_initializer(file: &object::File<'_>, address: u64) -> bool {
+pub(crate) fn is_metadata_initializer(file: &object::File<'_>, address: u64) -> bool {
     // Stock Unity initialization wrapper with an acquire/release barrier.
     const WRAPPER: [u32; 5] = [0xf81f0ffe, 0x94000000, 0xd5033bbf, 0xf84107fe, 0xd65f03c0];
     let Some(body) = executable_words(file, address, WRAPPER.len()) else {
@@ -426,9 +426,10 @@ fn is_metadata_initializer(file: &object::File<'_>, address: u64) -> bool {
     if !fingerprint(file, address, &body, &WRAPPER) {
         return false;
     }
-    let Some(thunk) = branch_target(body[1], address + 4) else {
-        return false;
-    };
+    branch_target(body[1], address + 4).is_some_and(|thunk| is_metadata_usage_thunk(file, thunk))
+}
+
+pub(crate) fn is_metadata_usage_thunk(file: &object::File<'_>, thunk: u64) -> bool {
     let Some(thunk_body) = executable_words(file, thunk, 2) else {
         return false;
     };
@@ -594,18 +595,21 @@ fn invoke_at(code: &Code, start: usize, receiver: u32) -> Option<Invocation> {
     }
     let mut restored_link = false;
     let mut restored_callee = false;
-    let mut simple_arguments = Some(0);
-    for index in start + 2..start + 9 {
+    let mut arg_mask: Option<u8> = Some(0);
+    for index in start + 2..start + 12 {
         let word = *code.instructions.get(index)?;
         let tail_transfer = word == (0xd61f0000 | function << 5);
         if tail_transfer || word == (0xd63f0000 | function << 5) {
             if restored_link != tail_transfer {
                 return None;
             }
-            // A direct call display needs x0 = receiver and x(arity + 1) = MethodInfo.
-            // Permit a single x1 argument setup and no other argument-register writes.
-            let integer_argument_count = simple_arguments.filter(|&count| {
-                method == u32::from(count) + 1 && (tail_transfer || !restored_callee)
+            // A direct call display needs x0 = receiver, contiguous x1..xN user args,
+            // and x(arity + 1) = MethodInfo.
+            let integer_argument_count = arg_mask.and_then(|mask| {
+                let count = mask.count_ones() as u16;
+                let contiguous = count <= 4 && mask == ((1u8 << count) - 1);
+                (contiguous && method == u32::from(count) + 1 && (tail_transfer || !restored_callee))
+                    .then_some(count)
             });
             return Some(Invocation {
                 index,
@@ -621,8 +625,10 @@ fn invoke_at(code: &Code, start: usize, receiver: u32) -> Option<Invocation> {
             && destination != function
             && (19..=28).contains(&source)
         {
-            simple_arguments = match (simple_arguments, destination, restored_callee) {
-                (Some(0), 1, false) => Some(1),
+            arg_mask = match (arg_mask, destination, restored_callee) {
+                (Some(mask), 1..=4, false) if mask & (1u8 << (destination - 1)) == 0 => {
+                    Some(mask | (1u8 << (destination - 1)))
+                }
                 _ => None,
             };
             continue;
@@ -637,7 +643,10 @@ fn invoke_at(code: &Code, start: usize, receiver: u32) -> Option<Invocation> {
             restored_callee = true;
             continue;
         }
-        if word & 0xffc003ff != 0xa8c003fe || !(19..=29).contains(&second) || restored_link {
+        // ldp x30, xR, [sp], #imm  OR  ldr x30, [sp], #imm
+        let restores_lr_pair = word & 0xffc003ff == 0xa8c003fe && (19..=29).contains(&second);
+        let restores_lr_single = word & 0xffe00fff == 0xf84007fe;
+        if (!restores_lr_pair && !restores_lr_single) || restored_link {
             return None;
         }
         restored_link = true;
@@ -715,7 +724,7 @@ fn executable_words(file: &object::File<'_>, address: u64, count: usize) -> Opti
 /// Fingerprint the stock v31 slow-path wrapper. Position-dependent direct calls
 /// are validated as executable; the first helper must contain the stock
 /// variance lookup ending in the same vtable entry calculation.
-fn slow_path(file: &object::File<'_>, address: u64) -> bool {
+pub(crate) fn slow_path(file: &object::File<'_>, address: u64) -> bool {
     // Save receiver, interface and slot; look up class, then test the optional
     // COM path. All internal branches must retain their exact destinations.
     const BODY: [u32; 34] = [

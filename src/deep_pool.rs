@@ -40,6 +40,7 @@ impl Worker {
         binary: &Path,
         map: &Path,
         metadata: Option<&Path>,
+        precomputed: Option<&Path>,
         id: usize,
         sender: SyncSender<Message>,
     ) -> Result<Self> {
@@ -47,6 +48,9 @@ impl Worker {
         command.arg("--decompile-worker").arg(binary).arg(map);
         if let Some(metadata) = metadata {
             command.arg("--il2cpp-metadata").arg(metadata);
+        }
+        if let Some(precomputed) = precomputed {
+            command.arg("--precomputed").arg(precomputed);
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -193,6 +197,7 @@ pub(crate) fn run(
     binary: &Path,
     map: &Path,
     metadata: Option<&Path>,
+    precomputed: Option<&Path>,
     count: usize,
     file_size: usize,
     out: &mut impl Write,
@@ -233,7 +238,8 @@ pub(crate) fn run(
             .saturating_sub(workers.len())
             .min(count.saturating_sub(next_job + ready));
         for _ in 0..to_spawn {
-            let worker = Worker::spawn(binary, map, metadata, next_id, sender.clone())?;
+            let worker =
+                Worker::spawn(binary, map, metadata, precomputed, next_id, sender.clone())?;
             workers.insert(next_id, worker);
             next_id += 1;
         }
