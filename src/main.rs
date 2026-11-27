@@ -7,6 +7,7 @@ mod deep_il2cpp_metadata;
 mod deep_memory;
 mod deep_parameters;
 mod deep_pool;
+mod deep_print;
 mod deep_types;
 mod inspect;
 

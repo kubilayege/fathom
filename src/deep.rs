@@ -18,6 +18,7 @@ use serde::Serialize;
 use crate::deep_control_flow::{self, AnalysisContext, CallTarget, ControlFlow};
 use crate::deep_il2cpp_dispatch::{DispatchResolution, ResolvedCall, ResolvedSwitch};
 use crate::deep_parameters::{self, RegisterParameters};
+use crate::deep_print::{self, CodeAnchor, PrintOutput};
 use crate::deep_types::HfaReturn;
 use crate::inspect::Result;
 
@@ -91,6 +92,8 @@ struct Decompiled<'a> {
     resolved_switch: Option<ResolvedSwitch>,
     #[serde(skip_serializing_if = "Option::is_none")]
     control_flow: Option<ControlFlow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    code_anchors: Vec<CodeAnchor>,
 }
 
 struct Method<'a> {
@@ -407,6 +410,7 @@ pub fn decompile_map(
                 resolved_calls: Vec::new(),
                 resolved_switch: None,
                 control_flow: None,
+                code_anchors: Vec::new(),
                 name: method.name,
                 address: method.address.map(|address| format!("{address:#x}")),
                 code: None,
@@ -717,7 +721,7 @@ fn decompile_named(
     program: &mut Program,
     address: u64,
     bounds: Option<MethodBounds<'_>>,
-) -> Result<String> {
+) -> Result<PrintOutput> {
     use ghidra_decompiler::error::Error;
 
     let architecture = program.architecture();
@@ -765,11 +769,19 @@ fn decompile_named(
                     action.reset(function, architecture);
                     action.perform(function, architecture)
                 })?;
-                architecture
-                    .with_printer(Some(function), |printer, context| {
-                        printer.doc_function(context)
-                    })
-                    .map(|(_, text)| text)
+                let (_, code) = architecture.with_printer(Some(function), |printer, context| {
+                    printer.doc_function(context)
+                })?;
+                let anchors = bounds.map_or_else(Vec::new, |bounds| {
+                    deep_print::capture_anchors(
+                        function,
+                        architecture,
+                        &first,
+                        bounds.length,
+                        &code,
+                    )
+                });
+                Ok(PrintOutput { code, anchors })
             })();
             let reclaimed = crate::deep_memory::reclaim(function, architecture);
             code.and_then(|text| reclaimed.map(|()| text))
@@ -824,18 +836,28 @@ fn decompiled<'a>(
                 decompile_named(program, address, None)
             }
         }
-        (Some(address), None) => program.decompile(address).map_err(Into::into),
+        (Some(address), None) => program
+            .decompile(address)
+            .map(|code| PrintOutput {
+                code,
+                anchors: Vec::new(),
+            })
+            .map_err(Into::into),
         (None, _) => Err("The method range is outside a file-backed ARM64 code section".into()),
     };
-    let (code, error) = match result {
-        Ok(code) if code.trim().is_empty() => {
-            (None, Some("The decompiler returned no pseudocode".into()))
-        }
-        Ok(code) if code.len() > MAX_CODE_BYTES => {
-            (None, Some("The pseudocode exceeds 512 KiB".into()))
-        }
-        Ok(code) => (Some(code), None),
-        Err(error) => (None, Some(error.to_string())),
+    let (code, code_anchors, error) = match result {
+        Ok(output) if output.code.trim().is_empty() => (
+            None,
+            Vec::new(),
+            Some("The decompiler returned no pseudocode".into()),
+        ),
+        Ok(output) if output.code.len() > MAX_CODE_BYTES => (
+            None,
+            Vec::new(),
+            Some("The pseudocode exceeds 512 KiB".into()),
+        ),
+        Ok(output) => (Some(output.code), output.anchors, None),
+        Err(error) => (None, Vec::new(), Some(error.to_string())),
     };
     Decompiled {
         name,
@@ -848,6 +870,7 @@ fn decompiled<'a>(
         resolved_calls: Vec::new(),
         resolved_switch: None,
         control_flow: None,
+        code_anchors,
     }
 }
 
@@ -1086,7 +1109,8 @@ mod tests {
                 executable_ranges: &[],
             }),
         )
-        .unwrap();
+        .unwrap()
+        .code;
         assert!(code.contains("Vector2 get_size"), "{code}");
         assert!(code.contains(".width"), "{code}");
         assert!(code.contains(".height"), "{code}");
