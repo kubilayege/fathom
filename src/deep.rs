@@ -98,6 +98,13 @@ struct Method<'a> {
     return_type: Option<HfaReturn>,
 }
 
+#[derive(Clone, Copy)]
+struct MethodBounds<'a> {
+    length: u64,
+    known_entries: &'a BTreeSet<u64>,
+    executable_ranges: &'a [Range<u64>],
+}
+
 impl<'data> Elf<'data> {
     fn parse(input: &'data [u8]) -> Result<Self> {
         let file = object::File::parse(input)?;
@@ -291,7 +298,14 @@ pub fn decompile_offset(
             terminals,
             ranges,
         )?;
-        (Some((*length, entries)), noreturn)
+        (
+            Some(MethodBounds {
+                length: *length,
+                known_entries: entries,
+                executable_ranges: ranges,
+            }),
+            noreturn,
+        )
     } else {
         (None, BTreeSet::new())
     };
@@ -415,7 +429,17 @@ pub fn decompile_worker(
     for request in requests.lines() {
         let index: usize = request?.parse()?;
         let method = targets.get(index).ok_or("Invalid method request index")?;
-        let mut record = decompiled_method(&mut program, method, &known_entries);
+        let mut record = decompiled(
+            &mut program,
+            method.name,
+            method.address,
+            Some(method.offset),
+            Some(MethodBounds {
+                length: method.length,
+                known_entries: &known_entries,
+                executable_ranges: &executable_ranges,
+            }),
+        );
         if let Some(parameters) = &parameters {
             let captured = parameters.take();
             if record.code.is_some() {
@@ -606,8 +630,7 @@ fn c_identifier(name: &str) -> String {
 fn decompile_named(
     program: &mut Program,
     address: u64,
-    length: Option<u64>,
-    known_entries: &BTreeSet<u64>,
+    bounds: Option<MethodBounds<'_>>,
 ) -> Result<String> {
     use ghidra_decompiler::error::Error;
 
@@ -626,7 +649,7 @@ fn decompile_named(
         .ok_or("Missing method symbol")?;
 
     let original_flow = architecture.flowoptions;
-    if length.is_some() {
+    if bounds.is_some() {
         architecture.flowoptions |= ERROR_OUTOFBOUNDS;
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -636,16 +659,21 @@ fn decompile_named(
                 if function.has_no_code() {
                     return Err(Error::Lowlevel("The function has no code".into()));
                 }
-                if let Some(length) = length {
+                if let Some(bounds) = bounds {
                     crate::deep_flow::apply_tail_transfers(
                         function,
                         architecture,
                         &first,
-                        length,
-                        known_entries,
+                        bounds.length,
+                        bounds.known_entries,
+                        bounds.executable_ranges,
                     )?;
                     // ActionStart uses existing basic blocks when flow has already been followed.
-                    function.follow_flow(&first, &first.add(length as i64 - 1), architecture)?;
+                    function.follow_flow(
+                        &first,
+                        &first.add(bounds.length as i64 - 1),
+                        architecture,
+                    )?;
                 }
                 architecture.with_current_action(|action, architecture| {
                     action.reset(function, architecture);
@@ -665,26 +693,12 @@ fn decompile_named(
     Ok(result.map_err(|_| DECOMPILER_PANIC)??)
 }
 
-fn decompiled_method<'a>(
-    program: &mut Program,
-    method: &Method<'a>,
-    known_entries: &BTreeSet<u64>,
-) -> Decompiled<'a> {
-    decompiled(
-        program,
-        method.name,
-        method.address,
-        Some(method.offset),
-        Some((method.length, known_entries)),
-    )
-}
-
 fn interactive_row<'a>(
     program: &mut Program,
     name: &'a str,
     address: u64,
     offset: Option<u64>,
-    map_range: Option<(u64, &BTreeSet<u64>)>,
+    map_range: Option<MethodBounds<'_>>,
 ) -> Decompiled<'a> {
     let (mut row, parameters) = deep_parameters::capture(program, |program| {
         decompiled(program, name, Some(address), offset, map_range)
@@ -700,20 +714,20 @@ fn decompiled<'a>(
     name: &'a str,
     address: Option<u64>,
     offset: Option<u64>,
-    map_range: Option<(u64, &BTreeSet<u64>)>,
+    map_range: Option<MethodBounds<'_>>,
 ) -> Decompiled<'a> {
     let mut range = None;
     let result = match (address, map_range) {
-        (Some(address), Some((length, known_entries))) => {
+        (Some(address), Some(bounds)) => {
             range = Some("control-flow");
-            if length > 0 {
-                match decompile_named(program, address, Some(length), known_entries) {
+            if bounds.length > 0 {
+                match decompile_named(program, address, Some(bounds)) {
                     Err(error)
                         if error
                             .to_string()
                             .starts_with("Function flow out of bounds:") =>
                     {
-                        decompile_named(program, address, None, known_entries)
+                        decompile_named(program, address, None)
                     }
                     result => {
                         range = Some("metadata");
@@ -721,7 +735,7 @@ fn decompiled<'a>(
                     }
                 }
             } else {
-                decompile_named(program, address, None, known_entries)
+                decompile_named(program, address, None)
             }
         }
         (Some(address), None) => program.decompile(address).map_err(Into::into),
@@ -832,7 +846,11 @@ mod tests {
             name,
             Some(address),
             Some(0),
-            Some((8, &entries)),
+            Some(MethodBounds {
+                length: 8,
+                known_entries: &entries,
+                executable_ranges: &[],
+            }),
         );
         assert_eq!(bounded.range, Some("metadata"));
         assert!(
@@ -847,7 +865,11 @@ mod tests {
             name,
             Some(address),
             Some(0),
-            Some((4, &entries)),
+            Some(MethodBounds {
+                length: 4,
+                known_entries: &entries,
+                executable_ranges: &[],
+            }),
         );
         assert_eq!(extended.range, Some("control-flow"));
         assert_eq!(extended.code, bounded.code);
@@ -867,7 +889,11 @@ mod tests {
             "forward",
             Some(address),
             Some(0),
-            Some((4, &entries)),
+            Some(MethodBounds {
+                length: 4,
+                known_entries: &entries,
+                executable_ranges: &[],
+            }),
         );
         assert_eq!(row.range, Some("metadata"));
         assert!(
@@ -878,6 +904,63 @@ mod tests {
             row.code,
             row.error
         );
+    }
+
+    #[test]
+    fn unnamed_tail_callee_preserves_fallthrough_from_earlier_call() {
+        let address = 0x1000;
+        // Store at +8, call a stripped helper, store at +16, then tail-call the same helper.
+        let words = [
+            0xd100_83ffu32,
+            0xa901_7bfd,
+            0xf900_03f3,
+            0xaa00_03f3,
+            0xf900_0401,
+            0x9400_0006,
+            0xf900_0a7f,
+            0xf940_03f3,
+            0xa941_7bfd,
+            0x9100_83ff,
+            0x1400_0001,
+            0xd65f_03c0,
+        ];
+        let decompile = |words: [u32; 12], executable_end| {
+            let bytes = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let mut program = Program::from_raw_bytes(bytes, "AARCH64:LE:64:v8A", address).unwrap();
+            install_name(&mut program, address, "store_twice").unwrap();
+            decompiled(
+                &mut program,
+                "store_twice",
+                Some(address),
+                Some(0),
+                Some(MethodBounds {
+                    length: 44,
+                    known_entries: &BTreeSet::from([address]),
+                    executable_ranges: std::slice::from_ref(&(address..executable_end)),
+                }),
+            )
+        };
+        let row = decompile(words, address + 48);
+        let code = row.code.as_deref().unwrap();
+        assert_eq!(row.range, Some("metadata"), "{code}");
+        assert!(
+            code.contains(" + 8)") && code.contains(" + 0x10)"),
+            "{code}"
+        );
+        assert!(!code.contains("Changing call to branch"), "{code}");
+
+        let unmapped = decompile(words, address + 44);
+        assert_eq!(unmapped.range, Some("control-flow"));
+
+        let mut mismatched_frame = words;
+        mismatched_frame[8] = 0xa940_7bfd; // Restore LR from a different stack slot.
+        let mismatched_frame = decompile(mismatched_frame, address + 48);
+        assert_eq!(mismatched_frame.range, Some("control-flow"));
+
+        let mut absent_call = words;
+        absent_call[5] = 0xd503_201f; // NOP in place of BL.
+        let absent_call = decompile(absent_call, address + 48);
+        assert_eq!(absent_call.range, Some("control-flow"));
     }
 
     #[test]
@@ -910,8 +993,11 @@ mod tests {
         let code = decompile_named(
             &mut program,
             entry,
-            Some(24),
-            &BTreeSet::from([entry, callee]),
+            Some(MethodBounds {
+                length: 24,
+                known_entries: &BTreeSet::from([entry, callee]),
+                executable_ranges: &[],
+            }),
         )
         .unwrap();
         assert!(code.contains("Vector2 get_size"), "{code}");

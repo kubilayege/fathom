@@ -6,10 +6,12 @@ use ghidra_decompiler::architecture::Architecture;
 use ghidra_decompiler::database::Database;
 use ghidra_decompiler::error::{Error, Result};
 use ghidra_decompiler::funcdata::Funcdata;
+use ghidra_decompiler::loadimage::LoadImage;
 
 const AARCH64_INSTRUCTION_BYTES: u64 = 4;
 const SCAN_CHUNK_BYTES: usize = 4096;
 const HELPER_SCAN_INSTRUCTIONS: usize = 32;
+const TAIL_PROLOGUE_SCAN_BYTES: usize = 32 * AARCH64_INSTRUCTION_BYTES as usize;
 const PROOF_INSTRUCTION_BUDGET: usize = 512;
 const PROOF_DEPTH_LIMIT: usize = 8;
 
@@ -19,8 +21,9 @@ pub(crate) fn apply_tail_transfers(
     start: &Address,
     length: u64,
     known_entries: &BTreeSet<u64>,
+    executable_ranges: &[Range<u64>],
 ) -> Result<()> {
-    if length == 0 || known_entries.is_empty() {
+    if length == 0 {
         return Ok(());
     }
     let first = start.get_offset();
@@ -42,13 +45,24 @@ pub(crate) fn apply_tail_transfers(
     let scan_length =
         length.min(u64::from(architecture.max_instructions) * AARCH64_INSTRUCTION_BYTES);
     let extent = first..end;
+    if scan_length == length
+        && let Some(site) =
+            unnamed_tail_transfer(loader, start, &extent, known_entries, executable_ranges)?
+    {
+        function
+            .get_override()
+            .insert_flow_override(&site, "callreturn")?;
+    }
+    if known_entries.is_empty() {
+        return Ok(());
+    }
+
     let mut buffer = [0u8; SCAN_CHUNK_BYTES];
     for offset in (0..scan_length).step_by(SCAN_CHUNK_BYTES) {
         let chunk_bytes = (scan_length - offset).min(SCAN_CHUNK_BYTES as u64) as usize;
         let chunk = &mut buffer[..chunk_bytes];
         loader.load_fill(chunk, &start.add(offset as i64))?;
-        for (index, bytes) in chunk.chunks_exact(4).enumerate() {
-            let instruction = u32::from_le_bytes(bytes.try_into().expect("four instruction bytes"));
+        for (index, instruction) in arm64_words(chunk).enumerate() {
             let site = offset + index as u64 * AARCH64_INSTRUCTION_BYTES;
             if is_tail_transfer(instruction, first + site, &extent, known_entries) {
                 function
@@ -67,12 +81,97 @@ fn is_tail_transfer(
     known_entries: &BTreeSet<u64>,
 ) -> bool {
     // B is a signed PC-relative imm26 scaled by four. BL, conditional and indirect branches
-    // retain their ordinary decompiler semantics. A jump into an unnamed block does too.
+    // retain their ordinary decompiler semantics.
     if instruction & 0xfc00_0000 != 0x1400_0000 {
         return false;
     }
     direct_branch_target(instruction, site)
         .is_some_and(|target| !extent.contains(&target) && known_entries.contains(&target))
+}
+
+// A terminal jump into a stripped helper can make the decompiler absorb the callee as
+// an internal block and misclassify earlier calls to it. Require a matching frame
+// restore and a call to the same address on the straight-line path from the entry.
+fn unnamed_tail_transfer(
+    loader: &dyn LoadImage,
+    start: &Address,
+    extent: &Range<u64>,
+    known_entries: &BTreeSet<u64>,
+    executable_ranges: &[Range<u64>],
+) -> Result<Option<Address>> {
+    let length = extent.end - extent.start;
+    const EPILOGUE_BYTES: u64 = 12;
+    if length < 24 || executable_ranges.is_empty() {
+        return Ok(None);
+    }
+    let tail = start.add((length - AARCH64_INSTRUCTION_BYTES) as i64);
+    let mut epilogue = [0; EPILOGUE_BYTES as usize];
+    loader.load_fill(&mut epilogue, &start.add((length - EPILOGUE_BYTES) as i64))?;
+    let mut words = arm64_words(&epilogue);
+    let load_link = words.next().expect("three epilogue words");
+    let restore_sp = words.next().expect("three epilogue words");
+    let branch = words.next().expect("three epilogue words");
+    if branch & 0xfc00_0000 != 0x1400_0000 {
+        return Ok(None);
+    }
+    let Some(target) = direct_branch_target(branch, tail.get_offset()) else {
+        return Ok(None);
+    };
+    if extent.contains(&target)
+        || known_entries.contains(&target)
+        || !executable_address(executable_ranges, target)
+    {
+        return Ok(None);
+    }
+
+    // Match ldp x29, x30, [sp, #slot] and add sp, sp, #frame_size.
+    let frame_size = (restore_sp >> 10) & 0xfff;
+    let stack_slot = (load_link >> 15) & 0x7f;
+    if load_link & 0xffc0_7fff != 0xa940_7bfd
+        || restore_sp & 0xffc0_03ff != 0x9100_03ff
+        || !frame_size.is_multiple_of(16)
+        || stack_slot >= 64
+        || stack_slot * 8 + 16 > frame_size
+    {
+        return Ok(None);
+    }
+
+    let mut prefix = [0; TAIL_PROLOGUE_SCAN_BYTES];
+    let bytes =
+        &mut prefix[..(length - EPILOGUE_BYTES).min(TAIL_PROLOGUE_SCAN_BYTES as u64) as usize];
+    loader.load_fill(bytes, start)?;
+    let mut words = arm64_words(bytes);
+    // The corresponding sub and stp must save the same frame and link register slot.
+    if words.next() != Some(restore_sp ^ 0x4000_0000)
+        || words.next() != Some(load_link ^ 0x0040_0000)
+    {
+        return Ok(None);
+    }
+    for (index, word) in words.enumerate() {
+        if word & 0xfc00_0000 == 0x9400_0000 {
+            let site = extent.start + (index as u64 + 2) * AARCH64_INSTRUCTION_BYTES;
+            if direct_branch_target(word, site) == Some(target) {
+                return Ok(Some(tail));
+            }
+        } else if !is_straight_line_instruction(word) {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+fn arm64_words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    bytes
+        .chunks_exact(4)
+        .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four instruction bytes")))
+}
+
+fn is_straight_line_instruction(instruction: u32) -> bool {
+    matches!((instruction >> 25) & 0xf, 4..=9 | 12..=15)
+        || matches!(
+            instruction,
+            0xd503_201f | 0xd503_245f | 0xd503_233f | 0xd503_237f
+        )
 }
 
 fn direct_branch_target(instruction: u32, site: u64) -> Option<u64> {
@@ -257,12 +356,7 @@ impl<F: Fn(u64) -> Option<u32>> NoreturnProof<'_, F> {
                 if opcode == 0x1400_0000 {
                     break;
                 }
-            } else if !matches!((instruction >> 25) & 0xf, 4..=9 | 12..=15)
-                && !matches!(
-                    instruction,
-                    0xd503_201f | 0xd503_245f | 0xd503_233f | 0xd503_237f
-                )
-            {
+            } else if !is_straight_line_instruction(instruction) {
                 // A conditional or indirect transfer, a return, a trap, and uncovered
                 // instruction classes make any later part of this path unsuitable as proof.
                 break;
