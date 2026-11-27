@@ -92,7 +92,7 @@ fn is_tail_transfer(
 // A terminal jump into a stripped helper can make the decompiler absorb the callee as
 // an internal block and misclassify earlier calls to it. Require a matching frame
 // restore and a call to the same address on the straight-line path from the entry.
-fn unnamed_tail_transfer(
+pub(crate) fn unnamed_tail_transfer(
     loader: &dyn LoadImage,
     start: &Address,
     extent: &Range<u64>,
@@ -174,7 +174,7 @@ fn is_straight_line_instruction(instruction: u32) -> bool {
         )
 }
 
-fn direct_branch_target(instruction: u32, site: u64) -> Option<u64> {
+pub(crate) fn direct_branch_target(instruction: u32, site: u64) -> Option<u64> {
     let displacement = i64::from((instruction as i32) << 6 >> 6) * 4;
     site.checked_add_signed(displacement)
 }

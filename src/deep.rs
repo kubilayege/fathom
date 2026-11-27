@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::File;
 use std::io::{BufRead, Read, Write};
@@ -14,6 +15,7 @@ use object::{
 };
 use serde::Serialize;
 
+use crate::deep_control_flow::{self, AnalysisContext, CallTarget, ControlFlow};
 use crate::deep_il2cpp_dispatch::{DispatchResolution, ResolvedCall, ResolvedSwitch};
 use crate::deep_parameters::{self, RegisterParameters};
 use crate::deep_types::HfaReturn;
@@ -87,6 +89,8 @@ struct Decompiled<'a> {
     resolved_calls: Vec<ResolvedCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resolved_switch: Option<ResolvedSwitch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control_flow: Option<ControlFlow>,
 }
 
 struct Method<'a> {
@@ -261,12 +265,28 @@ pub fn decompile_offset(
     let address = elf.address_at(offset, 0).ok_or(
         "The offset does not identify an aligned ARM64 instruction in an executable section",
     )?;
+    let call_targets = length.map(|_| {
+        let mut targets = call_targets(&elf, &[]);
+        targets.insert(
+            address,
+            CallTarget {
+                name: Some(Cow::Borrowed(name)),
+                file_offset: Some(offset),
+            },
+        );
+        targets
+    });
     let bounds = length
         .map(|length| -> Result<_> {
             if length == 0 || elf.address_at(offset, length) != Some(address) {
                 return Err("The method length must cover aligned, file-backed ARM64 code".into());
             }
-            let known_entries = elf.symbols().map(|(entry, _)| entry).collect();
+            let known_entries = call_targets
+                .as_ref()
+                .expect("bounded method call targets")
+                .keys()
+                .copied()
+                .collect();
             let terminal_entries = crate::deep_elf::terminal_import_stubs(&elf.file);
             Ok((
                 length,
@@ -311,6 +331,22 @@ pub fn decompile_offset(
     };
     let mut row = interactive_row(&mut program, name, address, Some(offset), map_range);
     attach_dispatch(&mut row, dispatch, &noreturn);
+    if let (Some((length, entries, _, executable_ranges)), Some(targets)) = (&bounds, &call_targets)
+    {
+        let context = AnalysisContext {
+            targets,
+            known_entries: entries,
+            executable_ranges,
+            noreturn: &noreturn,
+        };
+        row.control_flow = deep_control_flow::analyze(
+            program.architecture(),
+            address,
+            *length,
+            &context,
+            &row.resolved_calls,
+        );
+    }
     write_json(out, &row)
 }
 
@@ -370,6 +406,7 @@ pub fn decompile_map(
                 integer_parameters: RegisterParameters::new(),
                 resolved_calls: Vec::new(),
                 resolved_switch: None,
+                control_flow: None,
                 name: method.name,
                 address: method.address.map(|address| format!("{address:#x}")),
                 code: None,
@@ -395,11 +432,8 @@ pub fn decompile_worker(
     let elf = Elf::parse(&input)?;
     let methods = parse_methods(&map, &elf)?;
     let targets: Vec<_> = methods.iter().filter(|method| method.target).collect();
-    let known_entries: BTreeSet<_> = methods
-        .iter()
-        .filter_map(|method| method.address)
-        .chain(elf.symbols().map(|(address, _)| address))
-        .collect();
+    let call_targets = call_targets(&elf, &methods);
+    let known_entries: BTreeSet<_> = call_targets.keys().copied().collect();
     let executable_ranges = elf.executable_ranges();
     let terminal_entries = crate::deep_elf::terminal_import_stubs(&elf.file);
     let dispatch = if let Some(metadata) = metadata {
@@ -423,6 +457,12 @@ pub fn decompile_worker(
         &terminal_entries,
         &executable_ranges,
     )?;
+    let flow_context = AnalysisContext {
+        targets: &call_targets,
+        known_entries: &known_entries,
+        executable_ranges: &executable_ranges,
+        noreturn: &noreturn,
+    };
     let parameters = metadata.map(|_| deep_parameters::ParameterCapture::install(&mut program));
     writeln!(out, "READY")?;
     out.flush()?;
@@ -449,6 +489,15 @@ pub fn decompile_worker(
         if let Some(dispatch) = dispatch.get(&index) {
             attach_dispatch(&mut record, dispatch.clone(), &noreturn);
         }
+        if let Some(address) = method.address {
+            record.control_flow = deep_control_flow::analyze(
+                program.architecture(),
+                address,
+                method.length,
+                &flow_context,
+                &record.resolved_calls,
+            );
+        }
         let recycle = record.error.as_deref() == Some(DECOMPILER_PANIC);
         if recycle {
             out.write_all(&[crate::deep_pool::RECYCLE_AFTER_ROW])?;
@@ -460,6 +509,43 @@ pub fn decompile_worker(
         }
     }
     Ok(())
+}
+
+fn call_targets<'a>(elf: &Elf<'_>, methods: &[Method<'a>]) -> BTreeMap<u64, CallTarget<'a>> {
+    let mut targets = BTreeMap::new();
+    for method in methods {
+        let Some(address) = method.address else {
+            continue;
+        };
+        targets
+            .entry(address)
+            .and_modify(|target: &mut CallTarget<'_>| {
+                if target.name.as_deref() != Some(method.name) {
+                    target.name = None;
+                }
+                if target.file_offset != Some(method.offset) {
+                    target.file_offset = None;
+                }
+            })
+            .or_insert(CallTarget {
+                name: Some(Cow::Borrowed(method.name)),
+                file_offset: Some(method.offset),
+            });
+    }
+    for (address, function) in elf.symbols() {
+        targets
+            .entry(address)
+            .and_modify(|target| {
+                if target.file_offset.is_none() && target.name.as_deref() != Some(&function.name) {
+                    target.name = None;
+                }
+            })
+            .or_insert_with(|| CallTarget {
+                name: Some(Cow::Owned(function.name)),
+                file_offset: None,
+            });
+    }
+    targets
 }
 
 fn install_noreturn(
@@ -761,6 +847,7 @@ fn decompiled<'a>(
         integer_parameters: RegisterParameters::new(),
         resolved_calls: Vec::new(),
         resolved_switch: None,
+        control_flow: None,
     }
 }
 

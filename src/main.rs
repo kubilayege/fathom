@@ -1,4 +1,5 @@
 mod deep;
+mod deep_control_flow;
 mod deep_elf;
 mod deep_flow;
 mod deep_il2cpp_dispatch;

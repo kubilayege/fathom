@@ -62,6 +62,10 @@ struct DispatchSite {
 }
 
 impl ResolvedCall {
+    pub(crate) fn instruction_address(&self) -> Option<u64> {
+        u64::from_str_radix(self.address.strip_prefix("0x")?, 16).ok()
+    }
+
     fn from_site(site: &DispatchSite, method: &InterfaceMethod) -> Self {
         Self {
             block_address: format!("{:#x}", site.block),
