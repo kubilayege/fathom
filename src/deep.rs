@@ -1,0 +1,922 @@
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::fs::File;
+use std::io::{BufRead, Read, Write};
+use std::ops::Range;
+use std::path::Path;
+
+use ghidra_decompiler::address::Address;
+use ghidra_decompiler::database::{Database, SymbolId};
+use ghidra_decompiler::flow::{ERROR_BADDATA, ERROR_OUTOFBOUNDS, ERROR_UNIMPLEMENTED};
+use ghidra_decompiler::program::Program;
+use object::{
+    Architecture, BinaryFormat, Object, ObjectKind, ObjectSection, ObjectSymbol, SectionFlags,
+    SymbolKind,
+};
+use serde::Serialize;
+
+use crate::deep_il2cpp_dispatch::{DispatchResolution, ResolvedCall, ResolvedSwitch};
+use crate::deep_parameters::{self, RegisterParameters};
+use crate::deep_types::HfaReturn;
+use crate::inspect::Result;
+
+const MAX_SYMBOLS: usize = 20_000;
+const MAX_NAME_BYTES: usize = 512;
+const MAX_MAP_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_MAP_ROWS: usize = 250_000;
+const MAX_CODE_BYTES: usize = 512 * 1024;
+const MAX_INSTRUCTIONS: u32 = 32_768;
+const DECOMPILER_PANIC: &str = "Internal decompiler error while processing the method range";
+
+struct CodeRange {
+    address: u64,
+    offset: u64,
+    size: u64,
+}
+
+impl CodeRange {
+    fn contains(start: u64, size: u64, position: u64, length: u64) -> bool {
+        position
+            .checked_sub(start)
+            .is_some_and(|delta| length <= size.saturating_sub(delta))
+    }
+
+    fn address_at(&self, offset: u64, length: u64) -> Option<u64> {
+        if !length.is_multiple_of(4)
+            || !Self::contains(self.offset, self.size, offset, length.max(4))
+        {
+            return None;
+        }
+        let address = self.address + (offset - self.offset);
+        address.is_multiple_of(4).then_some(address)
+    }
+}
+
+struct Elf<'data> {
+    file: object::File<'data>,
+    code: BTreeMap<usize, CodeRange>,
+}
+
+#[derive(Serialize)]
+struct Function {
+    name: String,
+    address: String,
+    size: u64,
+}
+
+#[derive(Serialize)]
+struct FunctionList {
+    functions: Vec<Function>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Decompiled<'a> {
+    name: &'a str,
+    address: Option<String>,
+    code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_offset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    range: Option<&'static str>,
+    #[serde(skip_serializing_if = "RegisterParameters::is_empty")]
+    integer_parameters: RegisterParameters,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    resolved_calls: Vec<ResolvedCall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_switch: Option<ResolvedSwitch>,
+}
+
+struct Method<'a> {
+    name: &'a str,
+    offset: u64,
+    length: u64,
+    address: Option<u64>,
+    target: bool,
+    return_type: Option<HfaReturn>,
+}
+
+impl<'data> Elf<'data> {
+    fn parse(input: &'data [u8]) -> Result<Self> {
+        let file = object::File::parse(input)?;
+        if file.format() != BinaryFormat::Elf
+            || file.architecture() != Architecture::Aarch64
+            || !matches!(file.kind(), ObjectKind::Dynamic | ObjectKind::Executable)
+            || !file.is_64()
+            || !file.is_little_endian()
+        {
+            return Err("Deep decompile expects a 64-bit little-endian ARM64 ELF library".into());
+        }
+        let code: BTreeMap<_, _> = file
+            .sections()
+            .filter_map(|section| {
+                let SectionFlags::Elf { sh_flags, .. } = section.flags() else {
+                    return None;
+                };
+                if !sh_flags.contains(object::elf::SHF_EXECINSTR) {
+                    return None;
+                }
+                let (offset, file_size) = section.file_range()?;
+                let size = section.size().min(file_size);
+                let address = section.address();
+                address.checked_add(size)?;
+                if size < 4 || offset.checked_add(size)? > input.len() as u64 {
+                    return None;
+                }
+                Some((
+                    section.index().0,
+                    CodeRange {
+                        address,
+                        offset,
+                        size,
+                    },
+                ))
+            })
+            .collect();
+        if code.is_empty() {
+            return Err("The library has no file-backed executable section".into());
+        }
+        Ok(Self { file, code })
+    }
+
+    fn address_at(&self, offset: u64, length: u64) -> Option<u64> {
+        let mut matches = self
+            .code
+            .values()
+            .filter_map(|range| range.address_at(offset, length));
+        let address = matches.next()?;
+        matches.next().is_none().then_some(address)
+    }
+
+    fn has_address(&self, address: u64) -> bool {
+        address.is_multiple_of(4)
+            && self
+                .code
+                .values()
+                .any(|range| CodeRange::contains(range.address, range.size, address, 4))
+    }
+
+    fn function_symbol<'a>(&self, symbol: impl ObjectSymbol<'a>) -> Option<(u64, Function)> {
+        if symbol.kind() != SymbolKind::Text || symbol.is_undefined() {
+            return None;
+        }
+        let section = self.code.get(&symbol.section_index()?.0)?;
+        let address = symbol.address();
+        if !address.is_multiple_of(4)
+            || !CodeRange::contains(section.address, section.size, address, symbol.size().max(4))
+        {
+            return None;
+        }
+        let name = symbol.name().ok()?;
+        if !valid_name(name) {
+            return None;
+        }
+        Some((
+            address,
+            Function {
+                name: name.to_owned(),
+                address: format!("{address:#x}"),
+                size: symbol.size(),
+            },
+        ))
+    }
+
+    fn symbols(&self) -> impl Iterator<Item = (u64, Function)> {
+        self.file
+            .symbols()
+            .chain(self.file.dynamic_symbols())
+            .filter_map(|symbol| self.function_symbol(symbol))
+    }
+
+    fn executable_ranges(&self) -> Vec<Range<u64>> {
+        self.code
+            .values()
+            .map(|range| range.address..range.address + range.size)
+            .collect()
+    }
+}
+
+pub fn number(text: &str) -> Result<u64> {
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Ok(u64::from_str_radix(hex, 16)?)
+    } else {
+        Ok(text.parse()?)
+    }
+}
+
+pub fn write_functions(input: &[u8], out: &mut impl Write) -> Result<()> {
+    let elf = Elf::parse(input)?;
+    let mut functions = BTreeMap::new();
+    let mut truncated = false;
+    for (address, function) in elf.symbols() {
+        if functions.len() == MAX_SYMBOLS && !functions.contains_key(&address) {
+            truncated = true;
+            break;
+        }
+        functions.entry(address).or_insert(function);
+    }
+    write_json(
+        out,
+        &FunctionList {
+            functions: functions.into_values().collect(),
+            truncated,
+        },
+    )
+}
+
+pub fn decompile(input: Vec<u8>, address: u64, out: &mut impl Write) -> Result<()> {
+    let elf = Elf::parse(&input)?;
+    if !elf.has_address(address) {
+        return Err("The virtual address must start in a file-backed ARM64 code section".into());
+    }
+    let function = elf.symbols().find(|(start, _)| *start == address);
+    let name = function.map_or_else(|| format!("FUN_{address:x}"), |(_, function)| function.name);
+    let mut program = program(input)?;
+    let row = interactive_row(&mut program, &name, address, None, None);
+    write_json(out, &row)
+}
+
+pub fn decompile_offset(
+    input: Vec<u8>,
+    offset: u64,
+    name: &str,
+    return_type: Option<HfaReturn>,
+    length: Option<u64>,
+    metadata: Option<&Path>,
+    out: &mut impl Write,
+) -> Result<()> {
+    if !valid_name(name) {
+        return Err("The method name is empty, too long, or contains a control character".into());
+    }
+    let elf = Elf::parse(&input)?;
+    let address = elf.address_at(offset, 0).ok_or(
+        "The offset does not identify an aligned ARM64 instruction in an executable section",
+    )?;
+    let bounds = length
+        .map(|length| -> Result<_> {
+            if length == 0 || elf.address_at(offset, length) != Some(address) {
+                return Err("The method length must cover aligned, file-backed ARM64 code".into());
+            }
+            let known_entries = elf.symbols().map(|(entry, _)| entry).collect();
+            let terminal_entries = crate::deep_elf::terminal_import_stubs(&elf.file);
+            Ok((
+                length,
+                known_entries,
+                terminal_entries,
+                elf.executable_ranges(),
+            ))
+        })
+        .transpose()?;
+    let dispatch = match (length, metadata) {
+        (Some(length), Some(path)) => {
+            let method = &input[offset as usize..(offset + length) as usize];
+            crate::deep_il2cpp_dispatch::resolve(&elf.file, method, address, path)?
+        }
+        _ => DispatchResolution::default(),
+    };
+    let mut program = program(input)?;
+    let symbol = install_name(&mut program, address, name)?;
+    if let Some(return_type) = return_type {
+        let architecture = program.architecture();
+        let output = return_type.output(architecture)?;
+        crate::deep_types::lock_output(architecture, symbol, &output)?;
+    }
+    let (map_range, noreturn) = if let Some((length, entries, terminals, ranges)) = &bounds {
+        let noreturn = install_noreturn(
+            &mut program,
+            [(address, *length)],
+            entries,
+            terminals,
+            ranges,
+        )?;
+        (Some((*length, entries)), noreturn)
+    } else {
+        (None, BTreeSet::new())
+    };
+    let mut row = interactive_row(&mut program, name, address, Some(offset), map_range);
+    attach_dispatch(&mut row, dispatch, &noreturn);
+    write_json(out, &row)
+}
+
+fn attach_dispatch(
+    row: &mut Decompiled<'_>,
+    dispatch: DispatchResolution,
+    noreturn: &BTreeSet<u64>,
+) {
+    if row.range == Some("metadata") && row.code.is_some() {
+        row.resolved_calls = dispatch.calls;
+        if let Some((handler, summary)) = dispatch.switch_summary
+            && noreturn.contains(&handler)
+        {
+            row.resolved_switch = Some(summary);
+        }
+    }
+}
+
+fn read_method_table(path: &Path) -> Result<String> {
+    let mut map = String::new();
+    if !path.metadata()?.is_file() {
+        return Err("Choose a regular method map file".into());
+    }
+    let map_file = File::open(path)?;
+    if !map_file.metadata()?.is_file() {
+        return Err("Choose a regular method map file".into());
+    }
+    map_file.take(MAX_MAP_BYTES + 1).read_to_string(&mut map)?;
+    if map.len() as u64 > MAX_MAP_BYTES {
+        return Err("The method map exceeds 32 MiB".into());
+    }
+    Ok(map)
+}
+
+pub fn decompile_map(
+    input: Vec<u8>,
+    binary: &Path,
+    path: &Path,
+    metadata: Option<&Path>,
+    out: &mut impl Write,
+) -> Result<()> {
+    let map = read_method_table(path)?;
+    let methods = parse_methods(&map, &Elf::parse(&input)?)?;
+    let targets: Vec<_> = methods.iter().filter(|method| method.target).collect();
+    let file_size = input.len();
+    drop(input);
+    crate::deep_pool::run(
+        binary,
+        path,
+        metadata,
+        targets.len(),
+        file_size,
+        out,
+        |index, message| {
+            let method = targets.get(index).ok_or("Invalid method result index")?;
+            let record = Decompiled {
+                integer_parameters: RegisterParameters::new(),
+                resolved_calls: Vec::new(),
+                resolved_switch: None,
+                name: method.name,
+                address: method.address.map(|address| format!("{address:#x}")),
+                code: None,
+                error: Some(message.to_owned()),
+                file_offset: Some(format!("{:#x}", method.offset)),
+                range: None,
+            };
+            let mut row = Vec::new();
+            write_json(&mut row, &record)?;
+            Ok(row)
+        },
+    )
+}
+
+pub fn decompile_worker(
+    input: Vec<u8>,
+    path: &Path,
+    metadata: Option<&Path>,
+    requests: impl BufRead,
+    out: &mut impl Write,
+) -> Result<()> {
+    let map = read_method_table(path)?;
+    let elf = Elf::parse(&input)?;
+    let methods = parse_methods(&map, &elf)?;
+    let targets: Vec<_> = methods.iter().filter(|method| method.target).collect();
+    let known_entries: BTreeSet<_> = methods
+        .iter()
+        .filter_map(|method| method.address)
+        .chain(elf.symbols().map(|(address, _)| address))
+        .collect();
+    let executable_ranges = elf.executable_ranges();
+    let terminal_entries = crate::deep_elf::terminal_import_stubs(&elf.file);
+    let dispatch = if let Some(metadata) = metadata {
+        let regions = targets.iter().map(|method| {
+            let address = method.address?;
+            let start = usize::try_from(method.offset).ok()?;
+            let end = usize::try_from(method.offset.checked_add(method.length)?).ok()?;
+            Some((input.get(start..end)?, address))
+        });
+        crate::deep_il2cpp_dispatch::resolve_batch(&elf.file, regions, metadata)?
+    } else {
+        BTreeMap::new()
+    };
+    let mut program = named_program(input, &methods)?;
+    let noreturn = install_noreturn(
+        &mut program,
+        targets
+            .iter()
+            .filter_map(|method| Some((method.address?, method.length))),
+        &known_entries,
+        &terminal_entries,
+        &executable_ranges,
+    )?;
+    let parameters = metadata.map(|_| deep_parameters::ParameterCapture::install(&mut program));
+    writeln!(out, "READY")?;
+    out.flush()?;
+    for request in requests.lines() {
+        let index: usize = request?.parse()?;
+        let method = targets.get(index).ok_or("Invalid method request index")?;
+        let mut record = decompiled_method(&mut program, method, &known_entries);
+        if let Some(parameters) = &parameters {
+            let captured = parameters.take();
+            if record.code.is_some() {
+                record.integer_parameters = captured;
+            }
+        }
+        if let Some(dispatch) = dispatch.get(&index) {
+            attach_dispatch(&mut record, dispatch.clone(), &noreturn);
+        }
+        let recycle = record.error.as_deref() == Some(DECOMPILER_PANIC);
+        if recycle {
+            out.write_all(&[crate::deep_pool::RECYCLE_AFTER_ROW])?;
+        }
+        write_json(out, &record)?;
+        out.flush()?;
+        if recycle {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn install_noreturn(
+    program: &mut Program,
+    targets: impl IntoIterator<Item = (u64, u64)>,
+    known_entries: &BTreeSet<u64>,
+    terminal_entries: &BTreeSet<u64>,
+    executable_ranges: &[Range<u64>],
+) -> Result<BTreeSet<u64>> {
+    if terminal_entries.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let architecture = program.architecture();
+    let noreturn = crate::deep_flow::discover_noreturn(
+        architecture,
+        targets,
+        known_entries,
+        terminal_entries,
+        executable_ranges,
+    )?;
+    crate::deep_flow::mark_noreturn(architecture, &noreturn)?;
+    Ok(noreturn)
+}
+
+fn named_program(input: Vec<u8>, methods: &[Method<'_>]) -> Result<Program> {
+    let mut program = program(input)?;
+    let mut named = BTreeSet::new();
+    let mut outputs = BTreeMap::new();
+    // If an offset has aliases, prefer a name requested for decompilation.
+    for method in methods
+        .iter()
+        .filter(|method| method.target)
+        .chain(methods.iter())
+    {
+        if let Some(address) = method.address
+            && named.insert(address)
+        {
+            let symbol = install_name(&mut program, address, method.name)?;
+            if let Some(return_type) = method.return_type {
+                let architecture = program.architecture();
+                if let Entry::Vacant(entry) = outputs.entry(return_type) {
+                    entry.insert(return_type.output(architecture)?);
+                }
+                crate::deep_types::lock_output(architecture, symbol, &outputs[&return_type])?;
+            }
+        }
+    }
+    Ok(program)
+}
+
+fn parse_methods<'a>(map: &'a str, elf: &Elf<'_>) -> Result<Vec<Method<'a>>> {
+    let mut methods = Vec::new();
+    for (index, line) in map.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        if methods.len() == MAX_MAP_ROWS {
+            return Err("The method map exceeds 250,000 entries".into());
+        }
+        let bad_row = || {
+            format!(
+                "Invalid method map row {}. Expected offset, name, 1 or 0, byte length, and optional ARM64 return type",
+                index + 1
+            )
+        };
+        let mut fields = line.split('\t');
+        let (Some(offset), Some(name), Some(target), Some(size), return_type, None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(bad_row().into());
+        };
+        let target = match target {
+            "0" => false,
+            "1" => true,
+            _ => return Err(bad_row().into()),
+        };
+        if !valid_name(name) {
+            return Err(bad_row().into());
+        }
+        let offset = number(offset).map_err(|_| bad_row())?;
+        let length = size.parse().map_err(|_| bad_row())?;
+        let address = elf.address_at(offset, length);
+        let return_type = match return_type {
+            None | Some("") => None,
+            Some(value) => Some(HfaReturn::parse(value).ok_or_else(bad_row)?),
+        };
+        methods.push(Method {
+            name,
+            offset,
+            length,
+            address,
+            target,
+            return_type,
+        });
+    }
+    if !methods.iter().any(|method| method.target) {
+        return Err("The method map contains no requested functions".into());
+    }
+    Ok(methods)
+}
+
+fn program(input: Vec<u8>) -> Result<Program> {
+    let mut program = Program::from_image("library", input, None)?;
+    let architecture = program.architecture();
+    architecture.max_instructions = MAX_INSTRUCTIONS;
+    architecture.flowoptions |= ERROR_BADDATA | ERROR_UNIMPLEMENTED;
+    Ok(program)
+}
+
+fn install_name(program: &mut Program, address: u64, name: &str) -> Result<SymbolId> {
+    let architecture = program.architecture();
+    let space = architecture
+        .manager
+        .get_default_code_space()
+        .ok_or("Missing ARM64 address space")?;
+    let position = Address::new(space, address);
+    let symbols = architecture.symboltab_mut()?;
+    let scope = symbols
+        .get_global_scope()
+        .ok_or("Missing global symbol scope")?;
+
+    // Use the address and name indexes for a whole Cpp2IL map rather than testing
+    // each imported label against a linear scan of previously seeded functions.
+    let known = symbols.scope_find_function(scope, &position);
+    let base_name = c_identifier(name);
+    let unique_name = if symbols
+        .scope_query_function_by_name(scope, &base_name)
+        .is_some_and(|existing| Some(existing) != known)
+    {
+        format!("{base_name}_{address:x}")
+    } else {
+        base_name
+    };
+    if let Some(symbol) = known {
+        symbols.scope_rename_symbol(scope, symbol, &unique_name)?;
+        Ok(symbol)
+    } else {
+        Ok(Database::scope_add_function(
+            architecture,
+            scope,
+            &position,
+            &unique_name,
+        )?)
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_NAME_BYTES && !name.chars().any(char::is_control)
+}
+
+fn c_identifier(name: &str) -> String {
+    let mut result = String::with_capacity(name.len() + 1);
+    if name.starts_with(|first: char| first.is_ascii_digit()) {
+        result.push('_');
+    }
+    result.extend(
+        name.chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }),
+    );
+    result
+}
+
+fn decompile_named(
+    program: &mut Program,
+    address: u64,
+    length: Option<u64>,
+    known_entries: &BTreeSet<u64>,
+) -> Result<String> {
+    use ghidra_decompiler::error::Error;
+
+    let architecture = program.architecture();
+    let space = architecture
+        .manager
+        .get_default_code_space()
+        .ok_or("Missing ARM64 address space")?;
+    let first = Address::new(space, address);
+    let symbols = architecture.symboltab_mut()?;
+    let scope = symbols
+        .get_global_scope()
+        .ok_or("Missing global symbol scope")?;
+    let symbol = symbols
+        .scope_find_function(scope, &first)
+        .ok_or("Missing method symbol")?;
+
+    let original_flow = architecture.flowoptions;
+    if length.is_some() {
+        architecture.flowoptions |= ERROR_OUTOFBOUNDS;
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        architecture.with_function(symbol, |function, architecture| {
+            architecture.clear_analysis(function);
+            let code = (|| {
+                if function.has_no_code() {
+                    return Err(Error::Lowlevel("The function has no code".into()));
+                }
+                if let Some(length) = length {
+                    crate::deep_flow::apply_tail_transfers(
+                        function,
+                        architecture,
+                        &first,
+                        length,
+                        known_entries,
+                    )?;
+                    // ActionStart uses existing basic blocks when flow has already been followed.
+                    function.follow_flow(&first, &first.add(length as i64 - 1), architecture)?;
+                }
+                architecture.with_current_action(|action, architecture| {
+                    action.reset(function, architecture);
+                    action.perform(function, architecture)
+                })?;
+                architecture
+                    .with_printer(Some(function), |printer, context| {
+                        printer.doc_function(context)
+                    })
+                    .map(|(_, text)| text)
+            })();
+            let reclaimed = crate::deep_memory::reclaim(function, architecture);
+            code.and_then(|text| reclaimed.map(|()| text))
+        })
+    }));
+    architecture.flowoptions = original_flow;
+    Ok(result.map_err(|_| DECOMPILER_PANIC)??)
+}
+
+fn decompiled_method<'a>(
+    program: &mut Program,
+    method: &Method<'a>,
+    known_entries: &BTreeSet<u64>,
+) -> Decompiled<'a> {
+    decompiled(
+        program,
+        method.name,
+        method.address,
+        Some(method.offset),
+        Some((method.length, known_entries)),
+    )
+}
+
+fn interactive_row<'a>(
+    program: &mut Program,
+    name: &'a str,
+    address: u64,
+    offset: Option<u64>,
+    map_range: Option<(u64, &BTreeSet<u64>)>,
+) -> Decompiled<'a> {
+    let (mut row, parameters) = deep_parameters::capture(program, |program| {
+        decompiled(program, name, Some(address), offset, map_range)
+    });
+    if row.code.is_some() {
+        row.integer_parameters = parameters;
+    }
+    row
+}
+
+fn decompiled<'a>(
+    program: &mut Program,
+    name: &'a str,
+    address: Option<u64>,
+    offset: Option<u64>,
+    map_range: Option<(u64, &BTreeSet<u64>)>,
+) -> Decompiled<'a> {
+    let mut range = None;
+    let result = match (address, map_range) {
+        (Some(address), Some((length, known_entries))) => {
+            range = Some("control-flow");
+            if length > 0 {
+                match decompile_named(program, address, Some(length), known_entries) {
+                    Err(error)
+                        if error
+                            .to_string()
+                            .starts_with("Function flow out of bounds:") =>
+                    {
+                        decompile_named(program, address, None, known_entries)
+                    }
+                    result => {
+                        range = Some("metadata");
+                        result
+                    }
+                }
+            } else {
+                decompile_named(program, address, None, known_entries)
+            }
+        }
+        (Some(address), None) => program.decompile(address).map_err(Into::into),
+        (None, _) => Err("The method range is outside a file-backed ARM64 code section".into()),
+    };
+    let (code, error) = match result {
+        Ok(code) if code.trim().is_empty() => {
+            (None, Some("The decompiler returned no pseudocode".into()))
+        }
+        Ok(code) if code.len() > MAX_CODE_BYTES => {
+            (None, Some("The pseudocode exceeds 512 KiB".into()))
+        }
+        Ok(code) => (Some(code), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    Decompiled {
+        name,
+        address: address.map(|value| format!("{value:#x}")),
+        code,
+        error,
+        file_offset: offset.map(|value| format!("{value:#x}")),
+        range,
+        integer_parameters: RegisterParameters::new(),
+        resolved_calls: Vec::new(),
+        resolved_switch: None,
+    }
+}
+
+fn write_json(out: &mut impl Write, record: &impl Serialize) -> Result<()> {
+    serde_json::to_writer(&mut *out, record)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_parameters_use_register_storage_instead_of_print_order() {
+        let address = 0x1000;
+        // Store an incoming float and integer through the incoming pointer.
+        let words = [0xbd00_0000u32, 0xb900_0401, 0xd65f_03c0];
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut baseline =
+            Program::from_raw_bytes(bytes.clone(), "AARCH64:LE:64:v8A", address).unwrap();
+        let mut inspected = Program::from_raw_bytes(bytes, "AARCH64:LE:64:v8A", address).unwrap();
+
+        let raw = baseline.decompile(address).unwrap();
+        let row = interactive_row(&mut inspected, "FUN_1000", address, None, None);
+        assert_eq!(row.code.as_deref(), Some(raw.as_str()));
+        assert_eq!(
+            row.integer_parameters,
+            RegisterParameters::from([
+                ("x0".to_owned(), "param_2".to_owned()),
+                ("w1".to_owned(), "param_3".to_owned()),
+            ]),
+            "{raw}"
+        );
+    }
+
+    #[test]
+    fn reused_parameter_capture_does_not_leak_bindings_between_methods() {
+        let address = 0x1000;
+        // The first method stores two incoming values; the second just returns.
+        let words = [0xbd00_0000u32, 0xb900_0401, 0xd65f_03c0, 0xd65f_03c0];
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut program = Program::from_raw_bytes(bytes, "AARCH64:LE:64:v8A", address).unwrap();
+        let parameters = deep_parameters::ParameterCapture::install(&mut program);
+        let first = decompiled(&mut program, "FUN_1000", Some(address), None, None);
+        assert!(first.code.is_some());
+        assert!(parameters.take().contains_key("x0"));
+
+        let second = decompiled(&mut program, "FUN_100c", Some(address + 12), None, None);
+        assert!(second.code.is_some());
+        assert!(parameters.take().is_empty());
+    }
+
+    #[test]
+    fn file_offsets_map_to_executable_addresses_and_respect_section_extent() {
+        let code = CodeRange {
+            address: 0x11000,
+            offset: 0x1000,
+            size: 16,
+        };
+
+        assert_eq!(code.address_at(0x1004, 12), Some(0x11004));
+        assert_eq!(code.address_at(0x100c, 0), Some(0x1100c));
+        assert_eq!(code.address_at(0x1004, 16), None);
+        assert_eq!(code.address_at(0x1004, 5), None);
+        assert_eq!(code.address_at(0x1002, 4), None);
+        assert_eq!(code.address_at(0x11004, 4), None);
+        assert_eq!(code.address_at(0xffc, 4), None);
+    }
+
+    #[test]
+    fn mapped_method_distinguishes_metadata_extent_from_control_flow() {
+        // add x0, x0, #1 followed by ret
+        let bytes = vec![0x00, 0x04, 0x00, 0x91, 0xc0, 0x03, 0x5f, 0xd6];
+        let address = 0x1000;
+        let name = "increment";
+        let mut program = Program::from_raw_bytes(bytes, "AARCH64:LE:64:v8A", address).unwrap();
+        install_name(&mut program, address, name).unwrap();
+        let entries = BTreeSet::from([address]);
+
+        let bounded = decompiled(
+            &mut program,
+            name,
+            Some(address),
+            Some(0),
+            Some((8, &entries)),
+        );
+        assert_eq!(bounded.range, Some("metadata"));
+        assert!(
+            bounded
+                .code
+                .as_ref()
+                .is_some_and(|code| code.contains("return"))
+        );
+
+        let extended = decompiled(
+            &mut program,
+            name,
+            Some(address),
+            Some(0),
+            Some((4, &entries)),
+        );
+        assert_eq!(extended.range, Some("control-flow"));
+        assert_eq!(extended.code, bounded.code);
+    }
+
+    #[test]
+    fn direct_tail_transfer_keeps_the_named_callee() {
+        let address = 0x1000;
+        let words = [0x1400_0002u32, 0xd503_201f, 0x5280_00e0, 0xd65f_03c0];
+        let bytes = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut program = Program::from_raw_bytes(bytes, "AARCH64:LE:64:v8A", address).unwrap();
+        install_name(&mut program, address, "forward").unwrap();
+        install_name(&mut program, address + 8, "build_value").unwrap();
+        let entries = BTreeSet::from([address, address + 8]);
+        let row = decompiled(
+            &mut program,
+            "forward",
+            Some(address),
+            Some(0),
+            Some((4, &entries)),
+        );
+        assert_eq!(row.range, Some("metadata"));
+        assert!(
+            row.code
+                .as_ref()
+                .is_some_and(|code| code.contains("build_value")),
+            "{:?} {:?}",
+            row.code,
+            row.error
+        );
+    }
+
+    #[test]
+    fn aggregate_return_preserves_components_from_a_typed_callee() {
+        let entry = 0x1000;
+        let callee = entry + 24;
+        // ARM64 caller returns the sum and difference of its callee's s2 and s3 outputs.
+        let words = [
+            0xa9bf_7bfdu32,
+            0x9400_0005,
+            0x1e23_2840,
+            0x1e22_3861,
+            0xa8c1_7bfd,
+            0xd65f_03c0,
+            0x1e2e_1000,
+            0x1e20_1001,
+            0x1e21_1002,
+            0x1e22_1003,
+            0xd65f_03c0,
+        ];
+        let bytes = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut program = Program::from_raw_bytes(bytes, "AARCH64:LE:64:v8A", entry).unwrap();
+        let entry_symbol = install_name(&mut program, entry, "get_size").unwrap();
+        let callee_symbol = install_name(&mut program, callee, "get_rect").unwrap();
+        let architecture = program.architecture();
+        let size = HfaReturn::Vector2.output(architecture).unwrap();
+        let rect = HfaReturn::Rect.output(architecture).unwrap();
+        crate::deep_types::lock_output(architecture, entry_symbol, &size).unwrap();
+        crate::deep_types::lock_output(architecture, callee_symbol, &rect).unwrap();
+        let code = decompile_named(
+            &mut program,
+            entry,
+            Some(24),
+            &BTreeSet::from([entry, callee]),
+        )
+        .unwrap();
+        assert!(code.contains("Vector2 get_size"), "{code}");
+        assert!(code.contains(".width"), "{code}");
+        assert!(code.contains(".height"), "{code}");
+        assert!(code.contains(" + ") && code.contains(" - "), "{code}");
+    }
+}

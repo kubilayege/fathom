@@ -1,0 +1,371 @@
+use std::collections::BTreeSet;
+use std::ops::Range;
+
+use ghidra_decompiler::address::Address;
+use ghidra_decompiler::architecture::Architecture;
+use ghidra_decompiler::database::Database;
+use ghidra_decompiler::error::{Error, Result};
+use ghidra_decompiler::funcdata::Funcdata;
+
+const AARCH64_INSTRUCTION_BYTES: u64 = 4;
+const SCAN_CHUNK_BYTES: usize = 4096;
+const HELPER_SCAN_INSTRUCTIONS: usize = 32;
+const PROOF_INSTRUCTION_BUDGET: usize = 512;
+const PROOF_DEPTH_LIMIT: usize = 8;
+
+pub(crate) fn apply_tail_transfers(
+    function: &mut Funcdata,
+    architecture: &mut Architecture,
+    start: &Address,
+    length: u64,
+    known_entries: &BTreeSet<u64>,
+) -> Result<()> {
+    if length == 0 || known_entries.is_empty() {
+        return Ok(());
+    }
+    let first = start.get_offset();
+    let end = first
+        .checked_add(length)
+        .ok_or_else(|| Error::Lowlevel("The method range overflows the address space".into()))?;
+    if !first.is_multiple_of(AARCH64_INSTRUCTION_BYTES)
+        || !length.is_multiple_of(AARCH64_INSTRUCTION_BYTES)
+    {
+        return Err(Error::Lowlevel(
+            "The method range must be ARM64-aligned".into(),
+        ));
+    }
+
+    let loader = architecture
+        .loader
+        .as_deref()
+        .ok_or_else(|| Error::Lowlevel("Missing method image".into()))?;
+    let scan_length =
+        length.min(u64::from(architecture.max_instructions) * AARCH64_INSTRUCTION_BYTES);
+    let extent = first..end;
+    let mut buffer = [0u8; SCAN_CHUNK_BYTES];
+    for offset in (0..scan_length).step_by(SCAN_CHUNK_BYTES) {
+        let chunk_bytes = (scan_length - offset).min(SCAN_CHUNK_BYTES as u64) as usize;
+        let chunk = &mut buffer[..chunk_bytes];
+        loader.load_fill(chunk, &start.add(offset as i64))?;
+        for (index, bytes) in chunk.chunks_exact(4).enumerate() {
+            let instruction = u32::from_le_bytes(bytes.try_into().expect("four instruction bytes"));
+            let site = offset + index as u64 * AARCH64_INSTRUCTION_BYTES;
+            if is_tail_transfer(instruction, first + site, &extent, known_entries) {
+                function
+                    .get_override()
+                    .insert_flow_override(&start.add(site as i64), "callreturn")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_tail_transfer(
+    instruction: u32,
+    site: u64,
+    extent: &Range<u64>,
+    known_entries: &BTreeSet<u64>,
+) -> bool {
+    // B is a signed PC-relative imm26 scaled by four. BL, conditional and indirect branches
+    // retain their ordinary decompiler semantics. A jump into an unnamed block does too.
+    if instruction & 0xfc00_0000 != 0x1400_0000 {
+        return false;
+    }
+    direct_branch_target(instruction, site)
+        .is_some_and(|target| !extent.contains(&target) && known_entries.contains(&target))
+}
+
+fn direct_branch_target(instruction: u32, site: u64) -> Option<u64> {
+    let displacement = i64::from((instruction as i32) << 6 >> 6) * 4;
+    site.checked_add_signed(displacement)
+}
+
+fn executable_address(ranges: &[Range<u64>], address: u64) -> bool {
+    address.is_multiple_of(AARCH64_INSTRUCTION_BYTES)
+        && address.checked_add(3).is_some_and(|last| {
+            ranges
+                .iter()
+                .any(|range| range.contains(&address) && range.contains(&last))
+        })
+}
+
+/// Infer wrappers only when a straight-line path reaches a verified noreturn callee.
+/// The final BL in a metadata extent supplies a candidate rather than proving anything.
+pub(crate) fn discover_noreturn(
+    architecture: &Architecture,
+    targets: impl IntoIterator<Item = (u64, u64)>,
+    known_entries: &BTreeSet<u64>,
+    terminal_entries: &BTreeSet<u64>,
+    executable_ranges: &[Range<u64>],
+) -> Result<BTreeSet<u64>> {
+    let space = architecture
+        .manager
+        .get_default_code_space()
+        .ok_or_else(|| Error::Lowlevel("Missing ARM64 address space".into()))?;
+    let loader = architecture
+        .loader
+        .as_deref()
+        .ok_or_else(|| Error::Lowlevel("Missing method image".into()))?;
+    let read = |address| {
+        let mut bytes = [0; 4];
+        loader
+            .load_fill(&mut bytes, &Address::new(space.clone(), address))
+            .ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+    Ok(infer_noreturn(
+        read,
+        targets,
+        known_entries,
+        terminal_entries,
+        executable_ranges,
+    ))
+}
+
+pub(crate) fn mark_noreturn(
+    architecture: &mut Architecture,
+    entries: &BTreeSet<u64>,
+) -> Result<()> {
+    let space = architecture
+        .manager
+        .get_default_code_space()
+        .ok_or_else(|| Error::Lowlevel("Missing ARM64 address space".into()))?;
+    let scope = architecture
+        .symboltab_mut()?
+        .get_global_scope()
+        .ok_or_else(|| Error::Lowlevel("Missing global symbol scope".into()))?;
+    for &offset in entries {
+        let address = Address::new(space.clone(), offset);
+        let symbol = match architecture
+            .symboltab_mut()?
+            .scope_find_function(scope, &address)
+        {
+            Some(symbol) => symbol,
+            None => Database::scope_add_function(
+                architecture,
+                scope,
+                &address,
+                &format!("FUN_{offset:x}"),
+            )?,
+        };
+        architecture.with_function(symbol, |function, _| {
+            function.get_func_proto_mut().set_no_return(true);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn infer_noreturn(
+    read: impl Fn(u64) -> Option<u32>,
+    targets: impl IntoIterator<Item = (u64, u64)>,
+    known_entries: &BTreeSet<u64>,
+    terminal_entries: &BTreeSet<u64>,
+    ranges: &[Range<u64>],
+) -> BTreeSet<u64> {
+    let proven: BTreeSet<_> = terminal_entries
+        .iter()
+        .copied()
+        .filter(|&address| executable_address(ranges, address))
+        .collect();
+    if proven.is_empty() {
+        return proven;
+    }
+    let candidates: BTreeSet<_> = targets
+        .into_iter()
+        .filter_map(|(start, length)| {
+            let site = start.checked_add(length.checked_sub(AARCH64_INSTRUCTION_BYTES)?)?;
+            if !executable_address(ranges, site) {
+                return None;
+            }
+            let instruction = read(site)?;
+            if instruction & 0xfc00_0000 != 0x9400_0000 {
+                return None;
+            }
+            direct_branch_target(instruction, site)
+        })
+        .collect();
+    let mut proof = NoreturnProof {
+        read,
+        known_entries,
+        candidates: &candidates,
+        ranges,
+        proven,
+    };
+    for &candidate in &candidates {
+        let mut budget = PROOF_INSTRUCTION_BUDGET;
+        proof.proves(candidate, &mut BTreeSet::new(), &mut budget);
+    }
+    proof.proven
+}
+
+struct NoreturnProof<'a, F> {
+    read: F,
+    known_entries: &'a BTreeSet<u64>,
+    candidates: &'a BTreeSet<u64>,
+    ranges: &'a [Range<u64>],
+    proven: BTreeSet<u64>,
+}
+
+impl<F: Fn(u64) -> Option<u32>> NoreturnProof<'_, F> {
+    fn proves(&mut self, start: u64, active: &mut BTreeSet<u64>, budget: &mut usize) -> bool {
+        if self.proven.contains(&start) {
+            return true;
+        }
+        if active.len() == PROOF_DEPTH_LIMIT || *budget == 0 || !active.insert(start) {
+            return false;
+        }
+        let proven = self.proves_straight_line(start, active, budget);
+        active.remove(&start);
+        if proven {
+            self.proven.insert(start);
+        }
+        proven
+    }
+
+    fn proves_straight_line(
+        &mut self,
+        start: u64,
+        active: &mut BTreeSet<u64>,
+        budget: &mut usize,
+    ) -> bool {
+        let mut calls = [0; HELPER_SCAN_INSTRUCTIONS];
+        let mut call_count = 0;
+        let mut site = start;
+        for index in 0..HELPER_SCAN_INSTRUCTIONS {
+            if *budget == 0 || !executable_address(self.ranges, site) {
+                break;
+            }
+            if index != 0 && (self.known_entries.contains(&site) || self.candidates.contains(&site))
+            {
+                break;
+            }
+            *budget -= 1;
+            let Some(instruction) = (self.read)(site) else {
+                break;
+            };
+            let opcode = instruction & 0xfc00_0000;
+            if matches!(opcode, 0x1400_0000 | 0x9400_0000) {
+                let Some(target) = direct_branch_target(instruction, site) else {
+                    break;
+                };
+                if self.proven.contains(&target) {
+                    return true;
+                }
+                calls[call_count] = target;
+                call_count += 1;
+                if opcode == 0x1400_0000 {
+                    break;
+                }
+            } else if !matches!((instruction >> 25) & 0xf, 4..=9 | 12..=15)
+                && !matches!(
+                    instruction,
+                    0xd503_201f | 0xd503_245f | 0xd503_233f | 0xd503_237f
+                )
+            {
+                // A conditional or indirect transfer, a return, a trap, and uncovered
+                // instruction classes make any later part of this path unsuitable as proof.
+                break;
+            }
+            let Some(next) = site.checked_add(AARCH64_INSTRUCTION_BYTES) else {
+                break;
+            };
+            site = next;
+        }
+        // The most useful call in a compiler-generated wrapper is usually at its end.
+        // Proving any earlier unconditional call also suffices, even if later flow is unknown.
+        calls[..call_count]
+            .iter()
+            .rev()
+            .any(|&callee| self.proves(callee, active, budget))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{infer_noreturn, is_tail_transfer};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn marks_only_direct_branches_to_known_external_entries() {
+        let extent = 0x1000..0x1100;
+        let known_entries = BTreeSet::from([0xff0, 0x1080, 0x1100]);
+
+        assert!(is_tail_transfer(
+            0x1400_0040,
+            0x1000,
+            &extent,
+            &known_entries
+        ));
+        assert!(is_tail_transfer(
+            0x17ff_fffc,
+            0x1000,
+            &extent,
+            &known_entries
+        ));
+        assert!(!is_tail_transfer(
+            0x1400_0020,
+            0x1000,
+            &extent,
+            &known_entries
+        ));
+        assert!(!is_tail_transfer(
+            0x1400_0041,
+            0x1000,
+            &extent,
+            &known_entries
+        ));
+        assert!(!is_tail_transfer(
+            0x9400_0040,
+            0x1000,
+            &extent,
+            &known_entries
+        ));
+        assert!(!is_tail_transfer(
+            0x5400_0800,
+            0x1000,
+            &extent,
+            &known_entries
+        ));
+    }
+
+    #[test]
+    fn does_not_wrap_the_destination_address() {
+        assert!(!is_tail_transfer(
+            0x17ff_fffc,
+            0,
+            &(0..4),
+            &BTreeSet::from([u64::MAX - 15]),
+        ));
+    }
+
+    #[test]
+    fn proves_wrappers_bottom_up_without_following_returns_or_conditional_flow() {
+        fn bl(from: u64, to: u64) -> u32 {
+            0x9400_0000 | (((to as i64 - from as i64) / 4) as u32 & 0x03ff_ffff)
+        }
+        let words = BTreeMap::from([
+            (0x1000, 0xf81f_0ffe), // str x30, [sp, #-16]!
+            (0x1004, bl(0x1004, 0x1040)),
+            (0x1040, bl(0x1040, 0x1080)),
+            (0x1080, bl(0x1080, 0x10c0)),
+            (0x1100, 0xd65f_03c0), // ret
+            (0x1104, bl(0x1104, 0x10c0)),
+            (0x1140, 0xb400_0000), // cbz x0, .
+            (0x1144, bl(0x1144, 0x10c0)),
+            (0x1180, bl(0x1180, 0x1180)),
+            (0x11c0, bl(0x11c0, 0x1000)),
+            (0x11c4, bl(0x11c4, 0x1100)),
+            (0x11c8, bl(0x11c8, 0x1140)),
+            (0x11cc, bl(0x11cc, 0x1180)),
+        ]);
+        let proven = infer_noreturn(
+            |address| words.get(&address).copied(),
+            [(0x11c0, 4), (0x11c4, 4), (0x11c8, 4), (0x11cc, 4)],
+            &BTreeSet::from([0x1000, 0x1100, 0x1140, 0x1180]),
+            &BTreeSet::from([0x10c0]),
+            &std::iter::once(0x1000..0x1200).collect::<Vec<_>>(),
+        );
+        assert_eq!(proven, BTreeSet::from([0x1000, 0x1040, 0x1080, 0x10c0]));
+    }
+}
