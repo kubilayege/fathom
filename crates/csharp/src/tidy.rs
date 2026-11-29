@@ -51,6 +51,8 @@ fn runs_nothing_before(before: &str) -> bool {
     let mut rest = before.trim_start();
     if let Some(r) = rest.strip_prefix("return ") {
         rest = r;
+    } else if let Some(r) = rest.strip_prefix("yield return ") {
+        rest = r;
     } else if let Some(at) = rest.find(" = ") {
         let left = &rest[..at];
         if left.contains('(') || left.contains('[') {
@@ -58,6 +60,8 @@ fn runs_nothing_before(before: &str) -> bool {
         }
         rest = &rest[at + 3..];
     }
+    // `await` applies to what follows, evaluated first.
+    let rest = rest.strip_prefix("await ").unwrap_or(rest);
     // `M(`, `x.M(`, `new T(`: each opening bracket right after a name.
     let mut word = String::new();
     for c in rest.chars() {
@@ -193,7 +197,10 @@ fn initializers(stmts: &mut Vec<Stmt>, whole: &str) {
     }
 }
 
-/// `T v = x; use(v);` with `x` a variable, as `use(x);`.
+/// `T v = e; use(v);` as `use(e);`: a variable set right before its only
+/// use, where nothing in the using statement runs before it would have and
+/// it is not passed by reference. `e` keeps parentheses where an operator
+/// around it would bind it otherwise.
 fn copies(stmts: &mut Vec<Stmt>, whole: &str) {
     let mut index = 0;
     while index + 1 < stmts.len() {
@@ -203,6 +210,16 @@ fn copies(stmts: &mut Vec<Stmt>, whole: &str) {
         };
         let (name, value) = (name.to_string(), value.to_string());
         let simple = value == "this" || is_ident(&value);
+        // A primary expression (a name, member access, call, creation)
+        // binds tighter than anything around it; a cast or an operator
+        // does not.
+        let primary = value.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '@')
+            && !value.contains(' ')
+            || value.starts_with("new ") && value.ends_with(')') && {
+                let head = value.split('(').next().unwrap_or(&value);
+                !head[4..].contains(' ')
+            };
+        let tight = simple || structure::wrapped(&value) || primary;
         let Some(use_text) = line(&stmts[index + 1]).map(structure::tidy) else {
             index += 1;
             continue;
@@ -221,14 +238,34 @@ fn copies(stmts: &mut Vec<Stmt>, whole: &str) {
                     || before.ends_with("out")
             })
         };
-        if !is_temporary(&name)
-            || !simple
+        let generated = is_temporary(&name)
+            || name
+                .strip_prefix('l')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        // Passed by reference, or written through (`v.F = x` on a struct
+        // copy): the variable itself is needed. A temporary written through
+        // holds a reference (IL stores into a struct only by address).
+        let by_reference = occurrences(use_text, &name).first().is_some_and(|&at| {
+            let before = use_text[..at].trim_end();
+            let target = !is_temporary(&name) && assigned_through(&use_text[at + name.len()..]);
+            before.ends_with("ref")
+                || before.ends_with("out")
+                || before.ends_with(" in")
+                || before.ends_with('&')
+                || target
+        });
+        // A local copied from another variable is a copy (of a struct,
+        // maybe, that its use then changes): only temporaries go.
+        if !generated
+            || (!is_temporary(&name) && (simple || !value.ends_with(')')))
             || occurrences(whole, &name).len() != 2
             || writes(use_text)
+            || by_reference
         {
             index += 1;
             continue;
         }
+        let value = if tight { value } else { format!("({value})") };
         match substitute(use_text, &name, &value) {
             Some(replaced) => {
                 stmts.splice(index..=index + 1, [Stmt::Line(replaced)]);
@@ -236,6 +273,55 @@ fn copies(stmts: &mut Vec<Stmt>, whole: &str) {
             None => index += 1,
         }
     }
+}
+
+/// Whether `after` (the text after a variable) assigns to a member or an
+/// element of it: `.F = x`, `.F += x`, `[i]++`.
+fn assigned_through(after: &str) -> bool {
+    let bytes = after.as_bytes();
+    let mut i = 0;
+    let mut accessed = false;
+    loop {
+        match bytes.get(i) {
+            Some(b'.') => {
+                i += 1;
+                while bytes
+                    .get(i)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'@')
+                {
+                    i += 1;
+                }
+                accessed = true;
+            }
+            Some(b'[') => {
+                let mut depth = 0;
+                while let Some(&b) = bytes.get(i) {
+                    match b {
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                accessed = true;
+            }
+            _ => break,
+        }
+    }
+    let rest = after[i..].trim_start();
+    accessed
+        && ((rest.starts_with('=') && !rest.starts_with("=="))
+            || [
+                "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "??=", "++", "--",
+            ]
+            .iter()
+            .any(|op| rest.starts_with(op)))
 }
 
 #[cfg(test)]

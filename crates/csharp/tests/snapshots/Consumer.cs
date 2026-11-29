@@ -32,29 +32,29 @@ namespace Consumer
 
         public static string Run(global::Consumer.Uses target, global::System.Func<int> work)
         {
-            long l0 = 0L;
-            int l1 = global::Fixture.Square<global::Consumer.Uses>.Classify(3, ref l0, out string l2, ref target.Layout);
+            long num = 0L;
+            int num2 = global::Fixture.Square<global::Consumer.Uses>.Classify(3, ref num, out string text, ref target.Layout);
             target.Scale<double>(2.0d);
-            global::System.EventHandler v16 = new global::System.EventHandler((object sender, global::System.EventArgs args) =>
+            global::System.EventHandler eventHandler = new global::System.EventHandler((object sender, global::System.EventArgs args) =>
         {
             return;
         });
-            global::Consumer.Uses s43_0 = target;
-            object s43_1 = (object)(v16);
-            s43_0.Changed += (global::System.EventHandler)(s43_1);
-            double l3 = (((global::Fixture.IShape<double>)(target)).Area) + target.Area;
-            global::Consumer.Uses l4 = global::Fixture.Square<global::Consumer.Uses>.Make<string, global::Consumer.Uses>("x");
-            string[] v27 = new string[7];
-            v27[0] = l2;
-            v27[1] = l1.ToString();
-            v27[2] = l3.ToString();
-            v27[3] = global::Fixture.Square<global::Consumer.Uses>.Guard(work);
-            int l5 = (global::Fixture.Square<global::Consumer.Uses>.Table).Length;
-            v27[4] = l5.ToString();
-            l5 = (new global::Consumer.Deeper()).Size();
-            v27[5] = l5.ToString();
-            v27[6] = l4.Role.ToString();
-            return string.Concat(v27);
+            global::Consumer.Uses uses = target;
+            object obj = (object)(eventHandler);
+            uses.Changed += (global::System.EventHandler)(obj);
+            double num3 = (((global::Fixture.IShape<double>)(target)).Area) + target.Area;
+            global::Consumer.Uses uses2 = global::Fixture.Square<global::Consumer.Uses>.Make<string, global::Consumer.Uses>("x");
+            string[] array = new string[7];
+            array[0] = text;
+            array[1] = num2.ToString();
+            array[2] = num3.ToString();
+            array[3] = global::Fixture.Square<global::Consumer.Uses>.Guard(work);
+            int length = (global::Fixture.Square<global::Consumer.Uses>.Table).Length;
+            array[4] = length.ToString();
+            length = (new global::Consumer.Deeper()).Size();
+            array[5] = length.ToString();
+            array[6] = uses2.Role.ToString();
+            return string.Concat(array);
         }
 
         public static int Count()

@@ -1803,6 +1803,19 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 translated.initializer = translated
                     .initializer
                     .map(|i| self.expand_lambdas(&i, 0, &reserved));
+                // Names for the variables, the same in the body and in the
+                // initializer that may declare some (`out var`).
+                let mut reserved_names = reserved.clone();
+                reserved_names.insert("this".into());
+                let mut texts = vec![translated.text.as_str()];
+                if let Some(initializer) = &translated.initializer {
+                    texts.push(initializer.as_str());
+                }
+                let mut named = crate::naming::name_variables(&texts, &reserved_names).into_iter();
+                translated.text = named.next().unwrap_or_default();
+                if translated.initializer.is_some() {
+                    translated.initializer = named.next();
+                }
                 for (_, value) in translated.field_initializers.iter_mut() {
                     *value = self.expand_lambdas(value, 0, &reserved);
                 }

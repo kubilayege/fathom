@@ -12,6 +12,7 @@ pub mod delegates;
 pub mod iterators;
 pub mod lambda;
 pub mod names;
+pub mod naming;
 pub mod pinned;
 pub mod statements;
 pub mod structure;
