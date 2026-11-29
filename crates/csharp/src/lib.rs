@@ -1,0 +1,18 @@
+//! Writes C# from Fathom's typed IL graphs.
+//!
+//! The first goal is output that compiles and behaves like the original;
+//! readable structure (if/else, loops, expression recovery) builds on it.
+
+pub mod body;
+pub mod decl;
+pub mod names;
+
+pub use decl::Stats;
+
+use fathom_cil::Universe;
+use fathom_cil::universe::ModuleId;
+
+/// The C# source of one module, and what could not be translated.
+pub fn decompile_module(universe: &Universe, module: ModuleId) -> (String, Stats) {
+    decl::ModuleWriter::new(universe, module).write()
+}

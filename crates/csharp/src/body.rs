@@ -1,0 +1,3262 @@
+//! Method bodies: one typed graph to C# statements.
+//!
+//! This first form is correct before it is pretty. Every block becomes a
+//! labelled run of statements ending in `goto`, `return` or `throw`;
+//! exception regions become real `try`/`catch`/`finally` statements; a stack
+//! value is inlined into its single consumer only when the instructions that
+//! computed it are exactly the ones before that consumer, so C#'s left-to-right
+//! evaluation reproduces the IL order; anything else goes through a temporary.
+//! Constructs this does not support make the whole method unsupported rather
+//! than approximate.
+
+use crate::names::{Generics, TypeNamer, ident, string_literal};
+use fathom_cil::Token;
+use fathom_cil::ir::*;
+use fathom_cil::sig::{self, MethodSig, Primitive, TypeKind, TypeSig, header};
+use fathom_cil::tables::*;
+use fathom_cil::universe::{MemberDef, MemberTarget, MethodDefId, ModuleId, TypeDefId};
+use fathom_cil::{TableId, Universe};
+use std::collections::{HashMap, HashSet};
+
+/// Why a body could not be written.
+pub type Unsupported = String;
+
+macro_rules! unsupported {
+    ($($arg:tt)*) => { return Err(format!($($arg)*)) };
+}
+
+/// What the body translation needs to know about the method.
+pub struct MethodContext {
+    pub universe_module: ModuleId,
+    pub method: MethodDefId,
+    pub declaring: TypeDefId,
+    /// Argument names by IL index, `this` first for instance methods.
+    pub arg_names: Vec<String>,
+    /// Argument types by IL index; `this` of a struct is `ref`.
+    pub arg_sigs: Vec<TypeSig>,
+    /// For each IL argument: `ref`, `out`, `in` or empty.
+    pub arg_modes: Vec<&'static str>,
+    pub ret: TypeSig,
+    pub generics: Generics,
+    pub is_instance_ctor: bool,
+    pub is_value_type: bool,
+}
+
+/// A translated body.
+pub struct Translated {
+    pub text: String,
+    /// `: base(...)` or `: this(...)` for a constructor.
+    pub initializer: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct Expr {
+    text: String,
+    /// The C# static type; `None` for the `null` literal or when unknown.
+    ty: Option<TypeSig>,
+    /// The text denotes a variable the value is the address of.
+    byref: bool,
+    /// The text mentions a local, temporary or stack variable.
+    uses_locals: bool,
+}
+
+impl Expr {
+    fn new(text: impl Into<String>, ty: Option<TypeSig>) -> Self {
+        Self {
+            text: text.into(),
+            ty,
+            byref: false,
+            uses_locals: false,
+        }
+    }
+
+    fn local(text: impl Into<String>, ty: Option<TypeSig>) -> Self {
+        Self {
+            uses_locals: true,
+            ..Self::new(text, ty)
+        }
+    }
+
+    fn reference(mut self) -> Self {
+        self.byref = true;
+        self
+    }
+}
+
+fn int() -> TypeSig {
+    TypeSig::Primitive(Primitive::I4)
+}
+
+fn prim(p: Primitive) -> TypeSig {
+    TypeSig::Primitive(p)
+}
+
+fn unmodified(sig: &TypeSig) -> &TypeSig {
+    match sig {
+        TypeSig::Modified { ty, .. } | TypeSig::Pinned(ty) => unmodified(ty),
+        other => other,
+    }
+}
+
+fn paren(text: &str) -> String {
+    let simple = text
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == ':' || c == '@');
+    if simple {
+        text.to_string()
+    } else {
+        format!("({text})")
+    }
+}
+
+/// A method's C# name, declaring type text, substituted signature, explicit
+/// type arguments and declaring type.
+type MethodRef = (
+    String,
+    Option<String>,
+    MethodSig,
+    Vec<String>,
+    Option<TypeSig>,
+);
+
+/// How a callee is called: what its parameters take and what kind of member
+/// it is in C#.
+#[derive(Clone, Debug, Default)]
+struct Callee {
+    modes: Vec<&'static str>,
+    property: Option<(String, bool, usize)>,
+    event: Option<(String, bool)>,
+    operator: Option<&'static str>,
+    is_virtual: bool,
+    is_delegate_ctor: bool,
+    /// For an explicit interface implementation: the interface and the
+    /// interface member's name.
+    explicit: Option<(String, String)>,
+}
+
+pub struct BodyWriter<'c, 'u, 'a> {
+    universe: &'u Universe<'a>,
+    namer: TypeNamer<'u, 'a>,
+    cx: &'c MethodContext,
+    function: &'c Function,
+    uses: Vec<u32>,
+    edge_uses: HashSet<ValueId>,
+    temps: HashMap<ValueId, Expr>,
+    pending: Vec<(ValueId, Expr)>,
+    lines: Vec<String>,
+    indent: usize,
+    counter: usize,
+    initializer: Option<String>,
+    callees: HashMap<Token, Callee>,
+    end_labels: HashMap<u32, String>,
+    /// Arguments and locals no instruction writes or takes the address of:
+    /// loading them gives the same value anywhere in the method.
+    stable_args: HashSet<u16>,
+    stable_locals: HashSet<u16>,
+    /// Values whose expression is a constant or a load of a stable slot.
+    deferrable: HashSet<ValueId>,
+    /// Arrays being filled in order by stelem, written as `new T[] { ... }`
+    /// if the filling completes before anything else happens.
+    initializers: Vec<ArrayInit>,
+    /// Index in the current block of the instruction being written, and of
+    /// the instruction (or terminator) that consumes each value.
+    current: usize,
+    consumer: HashMap<ValueId, usize>,
+    /// The ldflda being written reads a field of an object, not of a struct
+    /// in a variable, so it null-checks the object.
+    object_field_address: bool,
+    /// conv.r.un results by their text, with the unsigned source they convert:
+    /// the JIT turns conv.r.un then conv.r4 into one conversion to float.
+    unsigned_to_float: HashMap<String, String>,
+    /// Per local: loads, stores and address uses in the whole method.
+    local_loads: HashMap<u16, usize>,
+    local_writes: HashMap<u16, usize>,
+    /// Locals whose only use is `initobj` then one load: the load reads
+    /// `default(T)`.
+    default_locals: HashMap<u16, String>,
+}
+
+#[derive(Clone, Debug)]
+struct ArrayInit {
+    array: ValueId,
+    element: TypeSig,
+    length: usize,
+    creation: String,
+    elements: Vec<String>,
+    uses_locals: bool,
+    /// How many pending values were computed before the array was created.
+    mark: usize,
+}
+
+impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
+    pub fn translate(
+        universe: &'u Universe<'a>,
+        cx: &'c MethodContext,
+        function: &'c Function,
+    ) -> Result<Translated, Unsupported> {
+        let mut uses = vec![0u32; function.values.len()];
+        let mut edge_uses = HashSet::new();
+        for block in &function.blocks {
+            for inst in &block.insts {
+                for arg in &inst.args {
+                    uses[arg.0 as usize] += 1;
+                }
+            }
+            for operand in block.terminator.operands() {
+                uses[operand.0 as usize] += 1;
+            }
+            for edge in block.terminator.edges() {
+                for arg in &edge.args {
+                    uses[arg.0 as usize] += 1;
+                    edge_uses.insert(*arg);
+                }
+            }
+        }
+        let mut written_args = HashSet::new();
+        let mut written_locals = HashSet::new();
+        for inst in function.blocks.iter().flat_map(|b| &b.insts) {
+            match inst.op {
+                Op::StArg(n) | Op::LdArgA(n) => {
+                    written_args.insert(n);
+                }
+                Op::StLoc(n) | Op::LdLocA(n) => {
+                    written_locals.insert(n);
+                }
+                _ => {}
+            }
+        }
+        let stable_args = (0..function.args.len() as u16)
+            .filter(|n| !written_args.contains(n))
+            .collect();
+        let stable_locals = (0..function.locals.len() as u16)
+            .filter(|n| !written_locals.contains(n))
+            .collect();
+        let mut writer = Self {
+            universe,
+            namer: TypeNamer {
+                universe,
+                module: cx.universe_module,
+            },
+            cx,
+            function,
+            uses,
+            edge_uses,
+            temps: HashMap::new(),
+            pending: Vec::new(),
+            lines: Vec::new(),
+            indent: 1,
+            counter: 0,
+            initializer: None,
+            callees: HashMap::new(),
+            end_labels: HashMap::new(),
+            stable_args,
+            stable_locals,
+            deferrable: HashSet::new(),
+            initializers: Vec::new(),
+            current: 0,
+            consumer: HashMap::new(),
+            object_field_address: false,
+            unsigned_to_float: HashMap::new(),
+            local_loads: HashMap::new(),
+            local_writes: HashMap::new(),
+            default_locals: HashMap::new(),
+        };
+        for inst in function.blocks.iter().flat_map(|b| &b.insts) {
+            match inst.op {
+                Op::LdLoc(n) => *writer.local_loads.entry(n).or_default() += 1,
+                Op::StLoc(n) | Op::LdLocA(n) => *writer.local_writes.entry(n).or_default() += 1,
+                _ => {}
+            }
+        }
+        writer.write()?;
+        Ok(Translated {
+            text: writer.lines.join("\n"),
+            initializer: writer.initializer,
+        })
+    }
+
+    fn ty(&self, sig: &TypeSig) -> Result<String, Unsupported> {
+        self.namer.ty(sig, &self.cx.generics)
+    }
+
+    fn line(&mut self, text: impl AsRef<str>) {
+        self.lines
+            .push(format!("{}{}", "    ".repeat(self.indent), text.as_ref()));
+    }
+
+    fn fresh(&mut self, prefix: &str) -> String {
+        self.counter += 1;
+        format!("{prefix}{}", self.counter)
+    }
+
+    fn write(&mut self) -> Result<(), Unsupported> {
+        if self
+            .function
+            .regions
+            .iter()
+            .any(|r| r.kind == RegionKind::Filter)
+        {
+            unsupported!("exception filter");
+        }
+        // Locals.
+        for (index, local) in self.function.locals.iter().enumerate() {
+            let Some(sig) = &local.sig else {
+                unsupported!("local {index} has no type")
+            };
+            if matches!(sig, TypeSig::Pinned(_))
+                || matches!(sig, TypeSig::Modified { ty, .. } if matches!(**ty, TypeSig::Pinned(_)))
+            {
+                unsupported!("pinned local");
+            }
+            let declaration = self.declare(&format!("l{index}"), sig)?;
+            self.line(declaration);
+        }
+        // Stack slots that cross blocks.
+        for block in &self.function.blocks {
+            for (index, param) in block.params.iter().enumerate() {
+                let ty = self.function.value(*param).ty.clone();
+                let sig = self.slot_sig(&ty)?;
+                let name = self.slot_name(block.il_start, index);
+                let declaration = self.declare(&name, &sig)?;
+                self.lines.push(format!("    {declaration}"));
+            }
+        }
+        // `out` parameters need not be written before return in IL.
+        for (index, mode) in self.cx.arg_modes.iter().enumerate() {
+            if *mode == "out" {
+                let name = self.cx.arg_names[index].clone();
+                self.line(format!(
+                    "global::System.Runtime.CompilerServices.Unsafe.SkipInit(out {name});"
+                ));
+            }
+        }
+        self.write_region(None)
+    }
+
+    /// `T name = default;` or, for a managed pointer, a ref local to nothing.
+    fn declare(&self, name: &str, sig: &TypeSig) -> Result<String, Unsupported> {
+        match unmodified(sig) {
+            TypeSig::ByRef(inner) => {
+                let inner = self.ty(inner)?;
+                Ok(format!(
+                    "ref {inner} {name} = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<{inner}>();"
+                ))
+            }
+            other => {
+                // A ref struct local starts with the narrowest scope so that
+                // later assignments from stack-bound values are allowed.
+                let scoped = if self.is_byref_like(other) {
+                    "scoped "
+                } else {
+                    ""
+                };
+                Ok(format!("{scoped}{} {name} = default;", self.ty(other)?))
+            }
+        }
+    }
+
+    /// Whether `sig` is a ref struct (TypedReference, ArgIterator, Span, or a
+    /// type marked IsByRefLike).
+    fn is_byref_like(&self, sig: &TypeSig) -> bool {
+        let token = match unmodified(sig) {
+            TypeSig::Primitive(Primitive::TypedReference) => return true,
+            TypeSig::Type(_, token) => *token,
+            TypeSig::GenericInst(generic, _) => match &**generic {
+                TypeSig::Type(_, token) => *token,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let Ok(id) = self
+            .universe
+            .resolve_type_token(self.cx.universe_module, token)
+        else {
+            return false;
+        };
+        let module = self.universe.module(id.module);
+        let tables = &module.metadata().tables;
+        let parent = Token::new(TableId::TypeDef, id.rid);
+        (1..=tables.row_count(TableId::CustomAttribute)).any(|rid| {
+            let Ok(row) = CustomAttributeRow::read(tables, rid) else {
+                return false;
+            };
+            if row.parent != parent {
+                return false;
+            }
+            let owner = match row.constructor.table_id() {
+                Some(TableId::MemberRef) => MemberRefRow::read(tables, row.constructor.rid())
+                    .ok()
+                    .map(|r| r.class),
+                Some(TableId::MethodDef) => module
+                    .relations
+                    .method_owner
+                    .get(&row.constructor.rid())
+                    .map(|&o| Token::new(TableId::TypeDef, o)),
+                _ => None,
+            };
+            owner
+                .and_then(|owner| self.universe.full_name(id.module, owner))
+                .is_some_and(|(_, names)| names.last() == Some(&b"IsByRefLikeAttribute".as_slice()))
+        })
+    }
+
+    fn slot_sig(&self, ty: &Ty) -> Result<TypeSig, Unsupported> {
+        if let Some(sig) = &ty.sig {
+            return Ok(unmodified(sig).clone());
+        }
+        Ok(match ty.kind {
+            StackKind::I4 => int(),
+            StackKind::I8 => prim(Primitive::I8),
+            StackKind::I => prim(Primitive::IntPtr),
+            StackKind::F => prim(Primitive::R8),
+            StackKind::Ref => prim(Primitive::Object),
+            other => unsupported!("a stack slot of category {other:?} without a type"),
+        })
+    }
+
+    fn slot_name(&self, block_start: u32, index: usize) -> String {
+        format!("s{block_start:x}_{index}")
+    }
+
+    fn label(&self, block: BlockId) -> String {
+        format!("L_{:04x}", self.function.block(block).il_start)
+    }
+
+    fn write_region(&mut self, region: Option<RegionId>) -> Result<(), Unsupported> {
+        enum Item {
+            Block(usize),
+            Try(usize),
+        }
+        let mut items: Vec<(u32, Item)> = Vec::new();
+        for (index, block) in self.function.blocks.iter().enumerate() {
+            if block.region == region {
+                items.push((block.il_start, Item::Block(index)));
+            }
+        }
+        for (index, child) in self.function.regions.iter().enumerate() {
+            if child.parent == region && child.kind == RegionKind::Try {
+                items.push((child.start, Item::Try(index)));
+            }
+        }
+        items.sort_by_key(|(start, item)| (*start, matches!(item, Item::Block(_))));
+        for (_, item) in items {
+            match item {
+                Item::Block(index) => self.write_block(BlockId(index as u32))?,
+                Item::Try(index) => self.write_try(RegionId(index as u32))?,
+            }
+        }
+        Ok(())
+    }
+
+    fn write_try(&mut self, try_region: RegionId) -> Result<(), Unsupported> {
+        let region = self.function.regions[try_region.0 as usize].clone();
+        self.line(format!("L_{:04x}_r{}: ;", region.start, try_region.0));
+        // Clauses are listed innermost first; C# can put several catches and
+        // one finally on a try, so open a new try around them as needed.
+        let handlers: Vec<(RegionId, Region)> = region
+            .clauses
+            .iter()
+            .map(|clause| {
+                self.function
+                    .regions
+                    .iter()
+                    .enumerate()
+                    .find(|(_, r)| {
+                        r.kind != RegionKind::Try
+                            && r.kind != RegionKind::Filter
+                            && r.clauses == [*clause]
+                    })
+                    .map(|(index, r)| (RegionId(index as u32), r.clone()))
+                    .ok_or_else(|| format!("clause {clause} has no handler region"))
+            })
+            .collect::<Result<_, _>>()?;
+        let mut groups: Vec<Vec<(RegionId, Region)>> = vec![Vec::new()];
+        for handler in handlers {
+            let closes = matches!(handler.1.kind, RegionKind::Finally);
+            groups.last_mut().unwrap().push(handler);
+            if closes {
+                groups.push(Vec::new());
+            }
+        }
+        groups.retain(|group| !group.is_empty());
+        for _ in 0..groups.len() {
+            self.line("try");
+            self.line("{");
+            self.indent += 1;
+        }
+        self.write_region(Some(try_region))?;
+        for group in groups {
+            self.indent -= 1;
+            self.line("}");
+            for (handler, region) in group {
+                match region.kind {
+                    RegionKind::Catch => {
+                        let token = region.catch_type.unwrap_or_default();
+                        let mut ty = self.ty(&self.token_sig(token)?)?;
+                        if ty == "object" {
+                            ty = "global::System.Exception".into();
+                        }
+                        let name = format!("e{}", handler.0);
+                        self.line(format!("catch ({ty} {name})"));
+                        self.line("{");
+                        self.indent += 1;
+                        let entry = self.block_at(region.start)?;
+                        let slot = self.slot_name(region.start, 0);
+                        if !self.function.block(entry).params.is_empty() {
+                            self.line(format!("{slot} = {name};"));
+                        }
+                        self.write_region(Some(handler))?;
+                        self.indent -= 1;
+                        self.line("}");
+                    }
+                    RegionKind::Finally | RegionKind::Fault => {
+                        let finally = region.kind == RegionKind::Finally;
+                        self.line(if finally { "finally" } else { "catch" });
+                        self.line("{");
+                        self.indent += 1;
+                        let end = format!("L_end_r{}", handler.0);
+                        self.end_labels.insert(handler.0, end.clone());
+                        self.write_region(Some(handler))?;
+                        self.line(format!("{end}: ;"));
+                        if !finally {
+                            self.line("throw;");
+                        }
+                        self.indent -= 1;
+                        self.line("}");
+                    }
+                    other => unsupported!("handler region {other:?}"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn block_at(&self, offset: u32) -> Result<BlockId, Unsupported> {
+        self.function
+            .blocks
+            .iter()
+            .position(|b| b.il_start == offset)
+            .map(|index| BlockId(index as u32))
+            .ok_or_else(|| format!("no block at IL_{offset:04x}"))
+    }
+
+    fn token_sig(&self, token: Token) -> Result<TypeSig, Unsupported> {
+        match token.table_id() {
+            Some(TableId::TypeSpec) => {
+                let module = self.universe.module(self.cx.universe_module);
+                let row = TypeSpecRow::read(&module.metadata().tables, token.rid())
+                    .map_err(|e| e.to_string())?;
+                let blob = module
+                    .metadata()
+                    .blobs
+                    .get(row.signature.0)
+                    .map_err(|e| e.to_string())?;
+                sig::type_spec(blob).map_err(|e| e.to_string())
+            }
+            Some(TableId::TypeDef | TableId::TypeRef) => {
+                if let Some(primitive) =
+                    crate::names::primitive_named(self.universe, self.cx.universe_module, token)
+                {
+                    return Ok(TypeSig::Primitive(primitive));
+                }
+                let kind = match self
+                    .universe
+                    .resolve_type_token(self.cx.universe_module, token)
+                {
+                    Ok(id) if self.universe.is_value_type(id).unwrap_or(false) => {
+                        TypeKind::ValueType
+                    }
+                    Ok(_) => TypeKind::Class,
+                    Err(_) => TypeKind::Unspecified,
+                };
+                Ok(TypeSig::Type(kind, token))
+            }
+            _ => unsupported!("token {:#010x} is not a type", token.0),
+        }
+    }
+
+    /// The enum underlying primitive of a value type signature, if it is an enum.
+    fn enum_underlying(&self, sig: &TypeSig) -> Option<Primitive> {
+        let TypeSig::Type(_, token) = unmodified(sig) else {
+            return None;
+        };
+        let id = self
+            .universe
+            .resolve_type_token(self.cx.universe_module, *token)
+            .ok()?;
+        match self.universe.enum_underlying(id).ok()?? {
+            TypeSig::Primitive(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    fn is_reference_type(&self, sig: &TypeSig) -> bool {
+        match unmodified(sig) {
+            TypeSig::Primitive(Primitive::String | Primitive::Object) => true,
+            TypeSig::SzArray(_) | TypeSig::Array(..) => true,
+            TypeSig::Type(TypeKind::Class, _) => true,
+            TypeSig::GenericInst(generic, _) => self.is_reference_type(generic),
+            TypeSig::Type(_, token) => self
+                .universe
+                .resolve_type_token(self.cx.universe_module, *token)
+                .is_ok_and(|id| !self.universe.is_value_type(id).unwrap_or(true)),
+            _ => false,
+        }
+    }
+
+    // ----- blocks -----
+
+    fn write_block(&mut self, block_id: BlockId) -> Result<(), Unsupported> {
+        let block = self.function.block(block_id).clone();
+        let label = self.label(block_id);
+        self.line(format!("{label}: ;"));
+        // Block parameters read their stack slot.
+        for (index, param) in block.params.iter().enumerate() {
+            let name = self.slot_name(block.il_start, index);
+            let ty = self.slot_sig(&self.function.value(*param).ty)?;
+            let mut expr = Expr::local(name, Some(ty.clone()));
+            if matches!(ty, TypeSig::ByRef(_)) {
+                expr.byref = true;
+            }
+            self.temps.insert(*param, expr);
+        }
+        self.pending.clear();
+        self.consumer.clear();
+        for (index, inst) in block.insts.iter().enumerate() {
+            for arg in &inst.args {
+                self.consumer.insert(*arg, index);
+            }
+        }
+        for operand in block.terminator.operands() {
+            self.consumer.insert(operand, block.insts.len());
+        }
+        for (index, inst) in block.insts.iter().enumerate() {
+            self.current = index;
+            self.write_inst(inst)?;
+        }
+        self.write_terminator(block_id, &block)
+    }
+
+    /// Collects operands. Values on top of the pending stack are inlined; IL
+    /// consumers always take the top of the evaluation stack, so whatever stays
+    /// pending below was computed earlier and is written before the next
+    /// statement. A pending operand that is not on top is stored together with
+    /// everything below it, unless it is a constant or a stable load.
+    fn operands(&mut self, values: &[ValueId]) -> Result<Vec<Expr>, Unsupported> {
+        let mut inline = vec![false; values.len()];
+        let mut top = self.pending.len();
+        for (index, value) in values.iter().enumerate().rev() {
+            if top > 0 && self.pending[top - 1].0 == *value {
+                inline[index] = true;
+                top -= 1;
+            } else if self
+                .initializers
+                .iter()
+                .any(|i| i.array == *value && i.elements.len() == i.length)
+            {
+                inline[index] = true;
+            } else {
+                break;
+            }
+        }
+        let mut exprs = Vec::with_capacity(values.len());
+        for (index, value) in values.iter().enumerate() {
+            if let Some(expr) = self.take_initializer(*value)? {
+                exprs.push(expr);
+                continue;
+            }
+            match self.pending.iter().position(|(v, _)| v == value) {
+                Some(position) if inline[index] || self.deferrable.contains(value) => {
+                    exprs.push(self.pending.remove(position).1);
+                }
+                Some(position) => {
+                    self.flush_until(position + 1)?;
+                    match self.pending.iter().position(|(v, _)| v == value) {
+                        Some(position) => exprs.push(self.pending.remove(position).1),
+                        None => exprs.push(
+                            self.temps
+                                .get(value)
+                                .cloned()
+                                .ok_or_else(|| format!("value v{} has no expression", value.0))?,
+                        ),
+                    }
+                }
+                None => {
+                    exprs.push(
+                        self.temps
+                            .get(value)
+                            .cloned()
+                            .ok_or_else(|| format!("value v{} has no expression", value.0))?,
+                    );
+                }
+            }
+        }
+        Ok(exprs)
+    }
+
+    /// Materialises the first `count` pending values into temporaries. A
+    /// constant or a load of a slot nothing writes evaluates the same later,
+    /// so it stays pending instead.
+    fn flush_until(&mut self, count: usize) -> Result<(), Unsupported> {
+        let flushed: Vec<(ValueId, Expr)> = self.pending.drain(..count).collect();
+        let mut kept = Vec::new();
+        for (value, expr) in flushed {
+            if self.deferrable.contains(&value) {
+                kept.push((value, expr));
+            } else {
+                self.materialize(value, expr)?;
+            }
+        }
+        kept.append(&mut self.pending);
+        self.pending = kept;
+        Ok(())
+    }
+
+    fn materialize(&mut self, value: ValueId, expr: Expr) -> Result<(), Unsupported> {
+        self.flush_initializers()?;
+        let name = format!("v{}", value.0);
+        if expr.byref {
+            let inner = match &expr.ty {
+                Some(TypeSig::ByRef(inner)) => self.ty(inner)?,
+                Some(other) => self.ty(other)?,
+                None => unsupported!("an address of unknown type"),
+            };
+            self.line(format!("ref {inner} {name} = ref {};", expr.text));
+        } else {
+            let ty = match &expr.ty {
+                Some(sig) => self.ty(sig)?,
+                None => "object".into(),
+            };
+            self.line(format!("{ty} {name} = {};", expr.text));
+        }
+        self.temps.insert(
+            value,
+            Expr {
+                text: name,
+                ty: expr.ty,
+                byref: expr.byref,
+                uses_locals: true,
+            },
+        );
+        Ok(())
+    }
+
+    /// Records a value's expression: inlined later if it has one use in this
+    /// block, written to a temporary now otherwise.
+    fn produce(&mut self, value: ValueId, expr: Expr, inst_op: &Op) -> Result<(), Unsupported> {
+        let uses = self.uses[value.0 as usize];
+        if uses == 0 {
+            let pure = matches!(
+                inst_op,
+                Op::Const(_)
+                    | Op::LdArg(_)
+                    | Op::LdLoc(_)
+                    | Op::LdArgA(_)
+                    | Op::LdLocA(_)
+                    | Op::LdFtn(_)
+                    | Op::SizeOf(_)
+            );
+            if !pure {
+                self.flush_until(self.pending.len())?;
+                self.line(format!("_ = {};", expr.text));
+            }
+            return Ok(());
+        }
+        let stable = match inst_op {
+            Op::Const(_) => true,
+            Op::LdArg(n) => self.stable_args.contains(n) && !expr.byref,
+            Op::LdLoc(n) => self.stable_locals.contains(n) && !expr.byref,
+            _ => false,
+        };
+        // The address of a local, an argument or a static field never changes,
+        // and neither does a load of a slot nothing writes: every use can
+        // repeat the expression instead of sharing a temporary.
+        let alias = matches!(inst_op, Op::LdLocA(_) | Op::LdArgA(_) | Op::LdSFldA(_))
+            || (stable && !matches!(inst_op, Op::Const(Constant::String(_))));
+        if alias && (uses > 1 || self.edge_uses.contains(&value)) {
+            self.temps.insert(value, expr);
+            return Ok(());
+        }
+        if stable && uses == 1 && !self.edge_uses.contains(&value) {
+            self.deferrable.insert(value);
+        }
+        // ldflda on an object, ldelema and unbox check their operands when
+        // they run; C# checks an assignment target only when it stores. Such
+        // an address is inlined only into the instruction right after it.
+        let checks_early = match inst_op {
+            Op::LdElemA(_) | Op::Unbox(_) => true,
+            Op::LdFldA(_) => self.object_field_address,
+            _ => false,
+        };
+        let far = self
+            .consumer
+            .get(&value)
+            .is_none_or(|&consumer| consumer != self.current + 1);
+        let must_store = uses > 1
+            || self.edge_uses.contains(&value)
+            || matches!(inst_op, Op::LocAlloc)
+            || (checks_early && far);
+        if must_store {
+            self.flush_until(self.pending.len())?;
+            self.materialize(value, expr)
+        } else {
+            self.pending.push((value, expr));
+            Ok(())
+        }
+    }
+
+    /// Writes a statement; everything still pending was computed before it.
+    fn statement(&mut self, text: String) -> Result<(), Unsupported> {
+        self.flush_until(self.pending.len())?;
+        self.flush_initializers()?;
+        self.line(text);
+        Ok(())
+    }
+
+    /// Writes arrays still being filled as a creation and element stores.
+    fn flush_initializers(&mut self) -> Result<(), Unsupported> {
+        let initializers = std::mem::take(&mut self.initializers);
+        // Values computed before the first array was created come first.
+        if let Some(first) = initializers.first() {
+            self.flush_until(first.mark.min(self.pending.len()))?;
+        }
+        for init in initializers {
+            let name = format!("v{}", init.array.0);
+            let array_type = self.ty(&TypeSig::SzArray(Box::new(init.element.clone())))?;
+            self.line(format!("{array_type} {name} = {};", init.creation));
+            for (index, element) in init.elements.iter().enumerate() {
+                self.line(format!("{name}[{index}] = {element};"));
+            }
+            self.temps.insert(
+                init.array,
+                Expr {
+                    text: name,
+                    ty: Some(TypeSig::SzArray(Box::new(init.element))),
+                    byref: false,
+                    uses_locals: true,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// The expression of a completed initializer, if `value` is one.
+    fn take_initializer(&mut self, value: ValueId) -> Result<Option<Expr>, Unsupported> {
+        let Some(position) = self.initializers.iter().position(|i| i.array == value) else {
+            return Ok(None);
+        };
+        if self.initializers[position].elements.len() != self.initializers[position].length {
+            self.flush_initializers()?;
+            return Ok(None);
+        }
+        let init = self.initializers.remove(position);
+        let array_type = self.ty(&TypeSig::SzArray(Box::new(init.element.clone())))?;
+        let text = format!("new {array_type} {{ {} }}", init.elements.join(", "));
+        let mut expr = Expr::new(text, Some(TypeSig::SzArray(Box::new(init.element))));
+        expr.uses_locals = init.uses_locals;
+        Ok(Some(expr))
+    }
+
+    // ----- conversions -----
+
+    /// `sig` with a named System primitive (`valuetype System.Boolean`)
+    /// written as the primitive.
+    fn canonical(&self, sig: &TypeSig) -> TypeSig {
+        match unmodified(sig) {
+            TypeSig::Type(_, token) => {
+                match crate::names::primitive_named(self.universe, self.cx.universe_module, *token)
+                {
+                    Some(primitive) => TypeSig::Primitive(primitive),
+                    None => unmodified(sig).clone(),
+                }
+            }
+            other => other.clone(),
+        }
+    }
+
+    /// `expr` as a value of type `target`.
+    fn convert(&self, expr: &Expr, target: &TypeSig) -> Result<String, Unsupported> {
+        let target = &self.canonical(target);
+        let canonical_from = expr.ty.as_ref().map(|t| self.canonical(t));
+        let expr = &Expr {
+            ty: canonical_from,
+            ..expr.clone()
+        };
+        if expr.byref {
+            // Reading through an address gives the variable's value.
+            if let Some(TypeSig::ByRef(inner)) = &expr.ty {
+                let read = Expr {
+                    byref: false,
+                    ty: Some((**inner).clone()),
+                    ..expr.clone()
+                };
+                return self.convert(&read, target);
+            }
+            return Ok(expr.text.clone());
+        }
+        if expr.text.starts_with("__field:")
+            || expr.text.starts_with("__ftn:")
+            || expr.text.starts_with("__vftn:")
+        {
+            unsupported!("a method or field handle outside the patterns C# can express");
+        }
+        if expr.ty.is_none() && expr.text != "null" {
+            // A value of a type this module cannot name, such as a runtime handle.
+            return Ok(expr.text.clone());
+        }
+        let Some(from) = expr.ty.as_ref().map(unmodified) else {
+            // The null literal.
+            return Ok(
+                if matches!(target, TypeSig::Ptr(_) | TypeSig::FnPtr(_))
+                    || self.is_reference_type(target)
+                {
+                    format!("({})null", self.ty(target)?)
+                } else {
+                    "default".into()
+                },
+            );
+        };
+        if from == target {
+            return Ok(expr.text.clone());
+        }
+        let target_text = self.ty(target)?;
+        let is_bool = |s: &TypeSig| matches!(s, TypeSig::Primitive(Primitive::Bool));
+        let numeric = |s: &TypeSig| {
+            matches!(
+                s,
+                TypeSig::Primitive(
+                    Primitive::Char
+                        | Primitive::I1
+                        | Primitive::U1
+                        | Primitive::I2
+                        | Primitive::U2
+                        | Primitive::I4
+                        | Primitive::U4
+                        | Primitive::I8
+                        | Primitive::U8
+                        | Primitive::R4
+                        | Primitive::R8
+                        | Primitive::IntPtr
+                        | Primitive::UIntPtr
+                )
+            ) || self.enum_underlying(s).is_some()
+        };
+        if is_bool(target) {
+            if numeric(from) {
+                return Ok(format!("({} != 0)", paren(&self.cast_numeric(expr, from)?)));
+            }
+            if matches!(from, TypeSig::Ptr(_)) {
+                return Ok(format!("({} != null)", paren(&expr.text)));
+            }
+            return Ok(format!("({} != null)", paren(&expr.text)));
+        }
+        if is_bool(from) {
+            let as_int = format!("({} ? 1 : 0)", paren(&expr.text));
+            return Ok(if matches!(target, TypeSig::Primitive(Primitive::I4)) {
+                as_int
+            } else {
+                format!("unchecked(({target_text})({as_int}))")
+            });
+        }
+        if let TypeSig::Var(_) | TypeSig::MVar(_) = target {
+            return Ok(format!("({target_text})(object)({})", expr.text));
+        }
+        if numeric(target) && matches!(from, TypeSig::Var(_) | TypeSig::MVar(_)) {
+            return Ok(format!("({target_text})(object)({})", expr.text));
+        }
+        if numeric(target) && numeric(from) {
+            // IL conversions never check overflow unless they say so.
+            return Ok(format!("unchecked(({target_text})({}))", expr.text));
+        }
+        Ok(format!("({target_text})({})", expr.text))
+    }
+
+    /// A numeric operand as an integer that `!= 0` accepts.
+    fn cast_numeric(&self, expr: &Expr, from: &TypeSig) -> Result<String, Unsupported> {
+        Ok(match self.enum_underlying(from) {
+            Some(p) => format!("unchecked(({})({}))", TypeNamer::primitive(p), expr.text),
+            None => expr.text.clone(),
+        })
+    }
+
+    /// An operand normalised to the IL stack category `kind`.
+    fn as_kind(&self, expr: &Expr, kind: StackKind) -> Result<String, Unsupported> {
+        let target = match kind {
+            StackKind::I4 => int(),
+            StackKind::I8 => prim(Primitive::I8),
+            StackKind::I => prim(Primitive::IntPtr),
+            StackKind::F => match expr.ty.as_ref().map(unmodified) {
+                Some(TypeSig::Primitive(Primitive::R4)) => prim(Primitive::R4),
+                _ => prim(Primitive::R8),
+            },
+            other => unsupported!("arithmetic on {other:?}"),
+        };
+        if let Some(TypeSig::Ptr(_) | TypeSig::FnPtr(_)) = expr.ty.as_ref().map(unmodified) {
+            return Ok(format!("(nint)({})", expr.text));
+        }
+        self.convert(expr, &target)
+    }
+
+    fn unsigned_of(kind: StackKind) -> Option<&'static str> {
+        match kind {
+            StackKind::I4 => Some("uint"),
+            StackKind::I8 => Some("ulong"),
+            StackKind::I => Some("nuint"),
+            _ => None,
+        }
+    }
+
+    fn signed_of(kind: StackKind) -> &'static str {
+        match kind {
+            StackKind::I4 => "int",
+            StackKind::I8 => "long",
+            StackKind::I => "nint",
+            _ => "double",
+        }
+    }
+
+    fn kind_sig(kind: StackKind) -> TypeSig {
+        match kind {
+            StackKind::I8 => prim(Primitive::I8),
+            StackKind::I => prim(Primitive::IntPtr),
+            StackKind::F => prim(Primitive::R8),
+            _ => int(),
+        }
+    }
+
+    /// The category an operand has on the IL stack.
+    fn kind_of_value(&self, value: ValueId) -> StackKind {
+        self.function.value(value).ty.kind
+    }
+
+    // ----- instructions -----
+
+    fn write_inst(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        if inst.prefixes.unaligned.is_some() || inst.prefixes.no != 0 {
+            unsupported!("unaligned. or no. prefix");
+        }
+        // A stelem filling an open array initializer does not read the array.
+        let filling = matches!(inst.op, Op::StElem(_) | Op::StElemAny(_))
+            && self
+                .initializers
+                .last()
+                .is_some_and(|i| i.array == inst.args[0]);
+        let mut args = if filling {
+            let mut rest = self.operands(&inst.args[1..])?;
+            rest.insert(0, Expr::new("", None));
+            rest
+        } else {
+            self.operands(&inst.args)?
+        };
+        if filling {
+            let init = self.initializers.last().expect("checked");
+            if args[1].text != init.elements.len().to_string() || init.elements.len() >= init.length
+            {
+                self.flush_initializers()?;
+                args[0] = self
+                    .temps
+                    .get(&inst.args[0])
+                    .cloned()
+                    .ok_or("array without a variable")?;
+            }
+        }
+        let result = inst.result;
+        let result_ty = result.map(|r| self.function.value(r).ty.clone());
+        let value_expr: Option<Expr> = match &inst.op {
+            Op::Const(constant) => Some(self.constant(*constant)?),
+            Op::LdArg(index) => Some(self.arg_expr(*index)),
+            Op::LdArgA(index) => {
+                let expr = self.arg_expr(*index);
+                if expr.byref {
+                    unsupported!("address of a by-reference argument");
+                }
+                let ty = expr.ty.clone().map(|t| TypeSig::ByRef(Box::new(t)));
+                Some(Expr { ty, ..expr }.reference())
+            }
+            Op::StArg(index) => {
+                let target = self.arg_expr(*index);
+                let text = if target.byref {
+                    format!("{} = ref {};", target.text, self.address(&args[0])?)
+                } else {
+                    format!(
+                        "{} = {};",
+                        target.text,
+                        self.convert(&args[0], target.ty.as_ref().unwrap_or(&int()))?
+                    )
+                };
+                self.statement(text)?;
+                None
+            }
+            Op::LdLoc(index) if self.default_locals.contains_key(index) => {
+                let text = self.default_locals.remove(index).expect("checked");
+                let ty = self.local_expr(*index)?.ty;
+                Some(Expr::new(text, ty))
+            }
+            Op::LdLoc(index) => Some(self.local_expr(*index)?),
+            Op::LdLocA(index) => {
+                let expr = self.local_expr(*index)?;
+                if expr.byref {
+                    unsupported!("address of a ref local");
+                }
+                let ty = expr.ty.clone().map(|t| TypeSig::ByRef(Box::new(t)));
+                Some(Expr { ty, ..expr }.reference())
+            }
+            Op::StLoc(index) => {
+                let target = self.local_expr(*index)?;
+                let text = if target.byref {
+                    format!("{} = ref {};", target.text, self.address(&args[0])?)
+                } else {
+                    format!(
+                        "{} = {};",
+                        target.text,
+                        self.convert(&args[0], target.ty.as_ref().unwrap_or(&int()))?
+                    )
+                };
+                self.statement(text)?;
+                None
+            }
+            Op::Binary(op) => Some(self.binary(*op, inst, &args)?),
+            Op::Unary(op) => {
+                let kind = self.kind_of_value(inst.args[0]);
+                let operand = self.as_kind(&args[0], kind)?;
+                let symbol = if *op == UnaryOp::Neg { "-" } else { "~" };
+                Some(Expr::new(
+                    format!("unchecked({symbol}{})", paren(&operand)),
+                    Some(Self::kind_sig(kind)),
+                ))
+            }
+            Op::Compare(op) => Some(self.compare(*op, inst, &args)?),
+            Op::Conv {
+                to,
+                overflow,
+                unsigned,
+            } => Some(self.conversion(*to, *overflow, *unsigned, inst, &args[0])?),
+            Op::Call { kind, method } => return self.call(*kind, *method, inst, args, result),
+            Op::CallIndirect { signature } => {
+                let row = StandAloneSigRow::read(self.tables(), signature.rid())
+                    .map_err(|e| e.to_string())?;
+                let blob = self.blobs(row.signature.0)?;
+                let callee = sig::method(blob).map_err(|e| e.to_string())?;
+                if callee.header & header::HAS_THIS != 0 {
+                    unsupported!("calli with an instance signature");
+                }
+                let pointer_type = self
+                    .namer
+                    .ty(&TypeSig::FnPtr(Box::new(callee.clone())), &self.cx.generics)?;
+                let (pointer, call_args) = args.split_last().expect("calli has a pointer");
+                let mut texts = Vec::new();
+                for (arg, param) in call_args.iter().zip(&callee.params) {
+                    texts.push(self.argument(arg, param, "")?);
+                }
+                let text = format!("(({pointer_type})({}))({})", pointer.text, texts.join(", "));
+                if result.is_some() {
+                    Some(Expr::new(text, Some(unmodified(&callee.ret).clone())))
+                } else {
+                    self.statement(format!("{text};"))?;
+                    None
+                }
+            }
+            Op::LdFtn(_) | Op::LdVirtFtn(_) => {
+                // Only as the argument of a delegate constructor.
+                let Some(result) = result else { return Ok(()) };
+                // A newobj taking an object and this pointer constructs a delegate,
+                // even when the delegate type is in an assembly not loaded.
+                let consumed_by_delegate = self.function.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                    i.args.len() == 2
+                        && i.args.last() == Some(&result)
+                        && matches!(i.op, Op::Call { kind: CallKind::NewObj, .. })
+                });
+                if !consumed_by_delegate {
+                    unsupported!("function pointer outside a delegate constructor");
+                }
+                let target = if let Op::LdVirtFtn(_) = inst.op {
+                    Some(args[0].clone())
+                } else {
+                    None
+                };
+                let method = match inst.op {
+                    Op::LdFtn(m) | Op::LdVirtFtn(m) => m,
+                    _ => unreachable!(),
+                };
+                let mut expr = Expr::new(format!("__ftn:{:x}", method.0), None);
+                expr.uses_locals = target.as_ref().is_some_and(|t| t.uses_locals);
+                if let Some(target) = target {
+                    // The receiver of ldvirtftn is the dup of the delegate target.
+                    expr.text = format!("__vftn:{:x}:{}", method.0, target.text);
+                }
+                Some(expr)
+            }
+            Op::LdFld(field) | Op::LdFldA(field) => {
+                self.object_field_address = !args[0].byref;
+                let (name, field_ty, _) = self.field(*field)?;
+                let receiver = self.receiver(&args[0], *field)?;
+                let expr = Expr {
+                    text: format!("{receiver}.{name}"),
+                    ty: Some(field_ty.clone()),
+                    byref: false,
+                    uses_locals: args[0].uses_locals,
+                };
+                Some(if matches!(inst.op, Op::LdFldA(_)) {
+                    Expr {
+                        ty: Some(TypeSig::ByRef(Box::new(field_ty))),
+                        ..expr
+                    }
+                    .reference()
+                } else {
+                    expr
+                })
+            }
+            Op::StFld(field) => {
+                let (name, field_ty, _) = self.field(*field)?;
+                let receiver = self.receiver(&args[0], *field)?;
+                let value = self.convert(&args[1], &field_ty)?;
+                self.statement(format!("{receiver}.{name} = {value};"))?;
+                None
+            }
+            Op::LdSFld(field) | Op::LdSFldA(field) => {
+                let (name, field_ty, owner) = self.field(*field)?;
+                let text = format!("{owner}.{name}");
+                Some(if matches!(inst.op, Op::LdSFldA(_)) {
+                    if self.is_rva_field(*field) {
+                        unsupported!("address of a field with initial data");
+                    }
+                    Expr::new(text, Some(TypeSig::ByRef(Box::new(field_ty)))).reference()
+                } else {
+                    Expr::new(text, Some(field_ty))
+                })
+            }
+            Op::StSFld(field) => {
+                let (name, field_ty, owner) = self.field(*field)?;
+                let value = self.convert(&args[0], &field_ty)?;
+                self.statement(format!("{owner}.{name} = {value};"))?;
+                None
+            }
+            Op::LdInd(memory) => {
+                let ty = self.mem_sig(*memory, &args[0]);
+                Some(self.deref(&args[0], &ty)?)
+            }
+            Op::StInd(memory) => {
+                let ty = self.mem_sig(*memory, &args[0]);
+                let target = self.deref(&args[0], &ty)?;
+                let value = self.convert(&args[1], &ty)?;
+                self.statement(format!("{} = {value};", target.text))?;
+                None
+            }
+            Op::LdObj(token) => {
+                let ty = self.token_sig(*token)?;
+                Some(self.deref(&args[0], &ty)?)
+            }
+            Op::StObj(token) => {
+                let ty = self.token_sig(*token)?;
+                let target = self.deref(&args[0], &ty)?;
+                let value = self.convert(&args[1], &ty)?;
+                self.statement(format!("{} = {value};", target.text))?;
+                None
+            }
+            Op::CpObj(token) => {
+                let ty = self.token_sig(*token)?;
+                let target = self.deref(&args[0], &ty)?;
+                let source = self.deref(&args[1], &ty)?;
+                self.statement(format!("{} = {};", target.text, source.text))?;
+                None
+            }
+            Op::InitObj(token) if self.default_temporary(inst).is_some() => {
+                let local = self.default_temporary(inst).expect("checked");
+                let ty = self.token_sig(*token)?;
+                let text = format!("default({})", self.ty(&ty)?);
+                self.default_locals.insert(local, text);
+                None
+            }
+            Op::InitObj(token) => {
+                let ty = self.token_sig(*token)?;
+                let target = self.deref(&args[0], &ty)?;
+                let text = format!("{} = default({});", target.text, self.ty(&ty)?);
+                self.statement(text)?;
+                None
+            }
+            Op::NewArr(token) => {
+                let element = self.token_sig(*token)?;
+                let length = self.index(&args[0])?;
+                let constant_length = match self
+                    .function
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .find(|i| i.result == Some(inst.args[0]))
+                {
+                    Some(Inst {
+                        op: Op::Const(Constant::I4(n)),
+                        ..
+                    }) if *n >= 0 && *n <= 4096 => Some(*n as usize),
+                    _ => None,
+                };
+                if let (Some(n), Some(result)) = (constant_length, result) {
+                    let creation = self.new_array(&element, &length)?;
+                    if n > 0
+                        && self.uses[result.0 as usize] == n as u32 + 1
+                        && !self.edge_uses.contains(&result)
+                    {
+                        let mark = self.pending.len();
+                        self.initializers.push(ArrayInit {
+                            mark,
+                            array: result,
+                            element,
+                            length: n,
+                            creation,
+                            elements: Vec::new(),
+                            uses_locals: args[0].uses_locals,
+                        });
+                        return Ok(());
+                    }
+                }
+                Some(Expr::new(
+                    self.new_array(&element, &length)?,
+                    Some(TypeSig::SzArray(Box::new(element))),
+                ))
+            }
+            Op::LdLen => Some(Expr::new(
+                format!("{}.Length", paren(&args[0].text)),
+                Some(int()),
+            )),
+            Op::LdElem(_) | Op::LdElemAny(_) | Op::LdElemA(_) => {
+                let element = match &inst.op {
+                    Op::LdElemAny(token) | Op::LdElemA(token) => self.token_sig(*token)?,
+                    Op::LdElem(memory) => self.element_sig(*memory, &args[0]),
+                    _ => unreachable!(),
+                };
+                let array = self.array_operand(&args[0], &element)?;
+                let text = format!("{array}[{}]", self.index(&args[1])?);
+                let mut expr = Expr::new(text, Some(element.clone()));
+                expr.uses_locals = args[0].uses_locals || args[1].uses_locals;
+                Some(if matches!(inst.op, Op::LdElemA(_)) {
+                    Expr {
+                        ty: Some(TypeSig::ByRef(Box::new(element))),
+                        ..expr
+                    }
+                    .reference()
+                } else {
+                    expr
+                })
+            }
+            Op::StElem(_) | Op::StElemAny(_)
+                if self.initializers.last().is_some_and(|i| {
+                    i.array == inst.args[0]
+                        && args[1].text == i.elements.len().to_string()
+                        && i.elements.len() < i.length
+                }) =>
+            {
+                let element = self.initializers.last().expect("checked").element.clone();
+                let value = self.convert(&args[2], &element)?;
+                let init = self.initializers.last_mut().expect("checked");
+                init.uses_locals |= args[2].uses_locals;
+                init.elements.push(value);
+                None
+            }
+            Op::StElem(_) | Op::StElemAny(_) => {
+                let element = match &inst.op {
+                    Op::StElemAny(token) => self.token_sig(*token)?,
+                    Op::StElem(memory) => self.element_sig(*memory, &args[0]),
+                    _ => unreachable!(),
+                };
+                let array = self.array_operand(&args[0], &element)?;
+                let index = self.index(&args[1])?;
+                let value = self.convert(&args[2], &element)?;
+                self.statement(format!("{array}[{index}] = {value};"))?;
+                None
+            }
+            Op::Box(token) => {
+                let ty = self.token_sig(*token)?;
+                let value = self.convert(&args[0], &ty)?;
+                Some(Expr::new(
+                    format!("(object)({value})"),
+                    Some(prim(Primitive::Object)),
+                ))
+            }
+            Op::UnboxAny(token) | Op::CastClass(token) => {
+                let ty = self.token_sig(*token)?;
+                let text = format!("({})({})", self.ty(&ty)?, self.as_object(&args[0])?);
+                Some(Expr::new(text, Some(ty)))
+            }
+            Op::Unbox(token) => {
+                let ty = self.token_sig(*token)?;
+                let text = format!(
+                    "global::System.Runtime.CompilerServices.Unsafe.Unbox<{}>({})",
+                    self.ty(&ty)?,
+                    self.as_object(&args[0])?
+                );
+                Some(Expr::new(text, Some(TypeSig::ByRef(Box::new(ty)))).reference())
+            }
+            Op::IsInst(token) => {
+                let ty = self.token_sig(*token)?;
+                let name = self.fresh("t");
+                let object = self.as_object(&args[0])?;
+                let nullable = matches!(&ty, TypeSig::GenericInst(generic, _)
+                    if matches!(**generic, TypeSig::Type(_, t) if self.universe.full_name(self.cx.universe_module, t).is_some_and(|(ns, n)| ns == b"System" && n == [b"Nullable`1".as_slice()])));
+                let reference = self.is_reference_type(&ty) || nullable;
+                let text = if reference {
+                    format!("({object} as {})", self.ty(&ty)?)
+                } else {
+                    format!(
+                        "({object} is {} {name} ? (object){name} : null)",
+                        self.ty(&ty)?
+                    )
+                };
+                Some(Expr::new(
+                    text,
+                    Some(if reference {
+                        ty
+                    } else {
+                        prim(Primitive::Object)
+                    }),
+                ))
+            }
+            Op::LdToken(token) => match token.table_id() {
+                Some(TableId::TypeDef | TableId::TypeRef | TableId::TypeSpec) => {
+                    let ty = match token.table_id() {
+                        Some(TableId::TypeDef | TableId::TypeRef) => self
+                            .namer
+                            .open_generic(*token)
+                            .unwrap_or(self.ty(&self.token_sig(*token)?)?),
+                        _ => self.ty(&self.token_sig(*token)?)?,
+                    };
+                    Some(Expr::new(format!("typeof({ty}).TypeHandle"), None))
+                }
+                _ => {
+                    // Only as RuntimeHelpers.InitializeArray's field argument.
+                    Some(Expr::new(format!("__field:{:x}", token.0), None))
+                }
+            },
+            Op::SizeOf(token) => {
+                let ty = self.ty(&self.token_sig(*token)?)?;
+                Some(Expr::new(format!("sizeof({ty})"), Some(int())))
+            }
+            Op::LocAlloc => {
+                let size = self.convert(&args[0], &int())?;
+                Some(Expr::new(
+                    format!("stackalloc byte[{size}]"),
+                    Some(TypeSig::Ptr(Box::new(prim(Primitive::U1)))),
+                ))
+            }
+            Op::MkRefAny(token) => {
+                let ty = self.token_sig(*token)?;
+                let target = self.deref(&args[0], &ty)?;
+                Some(Expr::new(
+                    format!("__makeref({})", target.text),
+                    Some(prim(Primitive::TypedReference)),
+                ))
+            }
+            Op::RefAnyVal(token) => {
+                let ty = self.token_sig(*token)?;
+                let text = format!("__refvalue({}, {})", args[0].text, self.ty(&ty)?);
+                Some(Expr::new(text, Some(TypeSig::ByRef(Box::new(ty)))).reference())
+            }
+            Op::RefAnyType => Some(Expr::new(
+                format!("__reftype({}).TypeHandle", args[0].text),
+                None,
+            )),
+            Op::CkFinite => {
+                let name = self.fresh("f");
+                let text = format!(
+                    "({} is var {name} && global::System.Double.IsFinite({name}) ? {name} : throw new global::System.ArithmeticException())",
+                    args[0].text
+                );
+                Some(Expr::new(text, args[0].ty.clone()))
+            }
+            Op::ArgList => Some(Expr::new("__arglist", None)),
+            Op::CpBlk | Op::InitBlk => {
+                let pointer = |expr: &Expr| -> Result<String, Unsupported> {
+                    if expr.byref {
+                        unsupported!("cpblk or initblk on a managed pointer");
+                    }
+                    Ok(format!("(void*)({})", expr.text))
+                };
+                let size = format!("(uint)({})", args[2].text);
+                let text = if matches!(inst.op, Op::CpBlk) {
+                    format!(
+                        "global::System.Runtime.CompilerServices.Unsafe.CopyBlock({}, {}, {size});",
+                        pointer(&args[0])?,
+                        pointer(&args[1])?
+                    )
+                } else {
+                    format!(
+                        "global::System.Runtime.CompilerServices.Unsafe.InitBlock({}, (byte)({}), {size});",
+                        pointer(&args[0])?,
+                        args[1].text
+                    )
+                };
+                self.statement(text)?;
+                None
+            }
+            Op::Break => {
+                self.statement("global::System.Diagnostics.Debugger.Break();".into())?;
+                None
+            }
+        };
+        if let (Some(result), Some(mut expr)) = (result, value_expr) {
+            expr.uses_locals |= args.iter().any(|a| a.uses_locals);
+            let _ = result_ty;
+            self.produce(result, expr, &inst.op)?;
+        }
+        Ok(())
+    }
+
+    /// For `initobj` on the address of a local that is written only here and
+    /// read once, right after: that local.
+    fn default_temporary(&self, inst: &Inst) -> Option<u16> {
+        let address = inst.args.first()?;
+        let (block, index) = match self.function.value(*address).def {
+            ValueDef::Inst { block, index } => (block, index),
+            ValueDef::Param { .. } => return None,
+        };
+        let Op::LdLocA(local) = self.function.block(block).insts.get(index as usize)?.op else {
+            return None;
+        };
+        let insts = &self.function.block(block).insts;
+        let next = insts.get(self.current + 1)?;
+        let alone =
+            self.local_writes.get(&local) == Some(&1) && self.local_loads.get(&local) == Some(&1);
+        (alone && next.op == Op::LdLoc(local)).then_some(local)
+    }
+
+    fn tables(&self) -> &Tables<'a> {
+        &self
+            .universe
+            .module(self.cx.universe_module)
+            .metadata()
+            .tables
+    }
+
+    fn blobs(&self, index: u32) -> Result<&'a [u8], Unsupported> {
+        self.universe
+            .module(self.cx.universe_module)
+            .metadata()
+            .blobs
+            .get(index)
+            .map_err(|e| e.to_string())
+    }
+
+    fn constant(&self, constant: Constant) -> Result<Expr, Unsupported> {
+        Ok(match constant {
+            Constant::I4(value) => Expr::new(
+                if value == i32::MIN {
+                    "(-2147483647 - 1)".into()
+                } else if value < 0 {
+                    format!("({value})")
+                } else {
+                    value.to_string()
+                },
+                Some(int()),
+            ),
+            Constant::I8(value) => Expr::new(
+                if value == i64::MIN {
+                    "(-9223372036854775807L - 1L)".into()
+                } else if value < 0 {
+                    format!("({value}L)")
+                } else {
+                    format!("{value}L")
+                },
+                Some(prim(Primitive::I8)),
+            ),
+            Constant::R4(bits) => Expr::new(
+                float_literal(
+                    f64::from(f32::from_bits(bits)),
+                    f32::from_bits(bits).is_nan(),
+                    true,
+                    bits as u64,
+                ),
+                Some(prim(Primitive::R4)),
+            ),
+            Constant::R8(bits) => Expr::new(
+                float_literal(
+                    f64::from_bits(bits),
+                    f64::from_bits(bits).is_nan(),
+                    false,
+                    bits,
+                ),
+                Some(prim(Primitive::R8)),
+            ),
+            Constant::Null => Expr::new("null", None),
+            Constant::String(token) => {
+                let units = self
+                    .universe
+                    .module(self.cx.universe_module)
+                    .metadata()
+                    .user_strings
+                    .get(token.rid())
+                    .map_err(|e| e.to_string())?;
+                Expr::new(string_literal(&units), Some(prim(Primitive::String)))
+            }
+        })
+    }
+
+    fn arg_expr(&self, index: u16) -> Expr {
+        let index = usize::from(index);
+        let name = self
+            .cx
+            .arg_names
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| format!("arg{index}"));
+        let sig = self.cx.arg_sigs.get(index).cloned();
+        match sig.as_ref().map(unmodified) {
+            Some(TypeSig::ByRef(inner)) => {
+                Expr::new(name, Some(TypeSig::ByRef(inner.clone()))).reference()
+            }
+            _ => Expr::new(name, sig),
+        }
+    }
+
+    fn local_expr(&self, index: u16) -> Result<Expr, Unsupported> {
+        let local = self
+            .function
+            .locals
+            .get(usize::from(index))
+            .ok_or("local out of range")?;
+        let sig = local.sig.as_ref().map(|s| unmodified(s).clone());
+        let name = format!("l{index}");
+        Ok(match &sig {
+            Some(TypeSig::ByRef(_)) => Expr::local(name, sig).reference(),
+            _ => Expr::local(name, sig),
+        })
+    }
+
+    /// The variable an address expression points at, for `ref` and `= ref`.
+    fn address(&self, expr: &Expr) -> Result<String, Unsupported> {
+        if expr.byref {
+            Ok(expr.text.clone())
+        } else {
+            unsupported!("a pointer used as a managed reference")
+        }
+    }
+
+    /// The variable `address` points at, as an lvalue of type `ty`.
+    fn deref(&self, address: &Expr, ty: &TypeSig) -> Result<Expr, Unsupported> {
+        if address.byref {
+            return Ok(Expr {
+                ty: Some(ty.clone()),
+                byref: false,
+                ..address.clone()
+            });
+        }
+        let pointee = self.ty(ty)?;
+        Ok(Expr {
+            text: format!("(*({pointee}*)({}))", address.text),
+            ty: Some(ty.clone()),
+            byref: false,
+            uses_locals: address.uses_locals,
+        })
+    }
+
+    fn mem_sig(&self, memory: MemType, address: &Expr) -> TypeSig {
+        // The variable's own type: stind.i1 also writes bools and sbyte enums.
+        if let Some(TypeSig::ByRef(inner) | TypeSig::Ptr(inner)) =
+            address.ty.as_ref().map(unmodified)
+        {
+            let inner = self.canonical(inner);
+            let width = |s: &TypeSig| -> Option<u8> {
+                let p = match s {
+                    TypeSig::Primitive(p) => *p,
+                    other => self.enum_underlying(other)?,
+                };
+                Some(match p {
+                    Primitive::Bool | Primitive::I1 | Primitive::U1 => 1,
+                    Primitive::Char | Primitive::I2 | Primitive::U2 => 2,
+                    Primitive::I4 | Primitive::U4 | Primitive::R4 => 4,
+                    Primitive::I8 | Primitive::U8 | Primitive::R8 => 8,
+                    Primitive::IntPtr | Primitive::UIntPtr => 0,
+                    _ => return None,
+                })
+            };
+            let wanted = match memory {
+                MemType::I1 | MemType::U1 => Some(1),
+                MemType::I2 | MemType::U2 => Some(2),
+                MemType::I4 | MemType::U4 | MemType::R4 => Some(4),
+                MemType::I8 | MemType::R8 => Some(8),
+                MemType::I => Some(0),
+                MemType::Ref => None,
+            };
+            if memory != MemType::Ref && width(&inner).is_some() && width(&inner) == wanted {
+                return inner;
+            }
+        }
+        match memory {
+            MemType::I1 => prim(Primitive::I1),
+            MemType::U1 => prim(Primitive::U1),
+            MemType::I2 => prim(Primitive::I2),
+            MemType::U2 => prim(Primitive::U2),
+            MemType::I4 => prim(Primitive::I4),
+            MemType::U4 => prim(Primitive::U4),
+            MemType::I8 => prim(Primitive::I8),
+            MemType::I => prim(Primitive::IntPtr),
+            MemType::R4 => prim(Primitive::R4),
+            MemType::R8 => prim(Primitive::R8),
+            MemType::Ref => match address.ty.as_ref().map(unmodified) {
+                Some(TypeSig::ByRef(inner) | TypeSig::Ptr(inner)) => (**inner).clone(),
+                _ => prim(Primitive::Object),
+            },
+        }
+    }
+
+    fn element_sig(&self, memory: MemType, array: &Expr) -> TypeSig {
+        match (memory, array.ty.as_ref().map(unmodified)) {
+            // The array's own element type: stelem.i2 also writes char arrays.
+            (_, Some(TypeSig::SzArray(element))) => (**element).clone(),
+            (MemType::Ref, _) => prim(Primitive::Object),
+            _ => self.mem_sig(memory, array),
+        }
+    }
+
+    /// The array operand cast to an array of `element` when its type is not known.
+    fn array_operand(&self, array: &Expr, element: &TypeSig) -> Result<String, Unsupported> {
+        match array.ty.as_ref().map(unmodified) {
+            Some(TypeSig::SzArray(_)) => Ok(paren(&array.text)),
+            _ => Ok(format!(
+                "(({})({}))",
+                self.ty(&TypeSig::SzArray(Box::new(element.clone())))?,
+                array.text
+            )),
+        }
+    }
+
+    fn index(&self, expr: &Expr) -> Result<String, Unsupported> {
+        match expr.ty.as_ref().map(unmodified) {
+            Some(TypeSig::Primitive(
+                Primitive::I4
+                | Primitive::I8
+                | Primitive::IntPtr
+                | Primitive::U4
+                | Primitive::U8
+                | Primitive::UIntPtr,
+            )) => Ok(expr.text.clone()),
+            _ => self.convert(expr, &int()),
+        }
+    }
+
+    fn new_array(&self, element: &TypeSig, length: &str) -> Result<String, Unsupported> {
+        // `new T[n]` where T may itself be an array: the size goes in the
+        // first rank specifier, before the element type's own ranks.
+        let element_text = self.ty(element)?;
+        let split = element_text.find('[').filter(|_| {
+            matches!(
+                unmodified(element),
+                TypeSig::SzArray(_) | TypeSig::Array(..)
+            )
+        });
+        Ok(match split {
+            Some(at) => format!(
+                "new {}[{length}]{}",
+                &element_text[..at],
+                &element_text[at..]
+            ),
+            None => format!("new {element_text}[{length}]"),
+        })
+    }
+
+    /// An operand for a reference comparison, never the bare `null` of a
+    /// typed context.
+    fn object_text(&self, expr: &Expr) -> String {
+        expr.text.clone()
+    }
+
+    fn as_object(&self, expr: &Expr) -> Result<String, Unsupported> {
+        match expr.ty.as_ref().map(unmodified) {
+            Some(sig) if self.is_reference_type(sig) => Ok(paren(&expr.text)),
+            None => Ok("(object)null".into()),
+            _ => Ok(format!("(object)({})", expr.text)),
+        }
+    }
+
+    /// The receiver of an instance field access.
+    fn receiver(&self, object: &Expr, field: Token) -> Result<String, Unsupported> {
+        if object.byref {
+            return Ok(object.text.clone());
+        }
+        if let Some(TypeSig::Ptr(inner)) = object.ty.as_ref().map(unmodified) {
+            return Ok(format!("(*({}*)({}))", self.ty(inner)?, object.text));
+        }
+        let owner = self.field_owner_sig(field)?;
+        let field_name = self
+            .field(field)
+            .map(|(name, _, _)| name)
+            .unwrap_or_default();
+        match object.ty.as_ref().map(unmodified) {
+            Some(sig) if *sig == owner => Ok(paren(&object.text)),
+            // A field of a base class read through `this`: `base.` reaches it
+            // even when this class declares a field of the same name.
+            _ if object.text == "this" && self.is_reference_type(&owner) => {
+                let own =
+                    self.self_type_sig(Token::new(TableId::TypeDef, self.cx.declaring.rid))?;
+                if own == owner || self.derives_from(&own, &owner, &field_name) {
+                    Ok("this".into())
+                } else {
+                    Ok("base".into())
+                }
+            }
+            Some(sig) if self.derives_from(sig, &owner, &field_name) => Ok(paren(&object.text)),
+            _ => {
+                if !self.is_reference_type(&owner) {
+                    // A value type passed by value: read the copy.
+                    return Ok(format!("(({})({}))", self.ty(&owner)?, object.text));
+                }
+                Ok(format!("(({})({}))", self.ty(&owner)?, object.text))
+            }
+        }
+    }
+
+    fn field_owner_sig(&self, field: Token) -> Result<TypeSig, Unsupported> {
+        match field.table_id() {
+            Some(TableId::Field) => {
+                let owner = self
+                    .universe
+                    .module(self.cx.universe_module)
+                    .relations
+                    .field_owner
+                    .get(&field.rid())
+                    .copied()
+                    .ok_or("field without owner")?;
+                self.self_type_sig(Token::new(TableId::TypeDef, owner))
+            }
+            Some(TableId::MemberRef) => {
+                let row =
+                    MemberRefRow::read(self.tables(), field.rid()).map_err(|e| e.to_string())?;
+                self.token_sig(row.class)
+            }
+            _ => unsupported!("field token {:#010x}", field.0),
+        }
+    }
+
+    /// A TypeDef as seen from inside itself: generic over its own parameters.
+    fn self_type_sig(&self, token: Token) -> Result<TypeSig, Unsupported> {
+        let base = self.token_sig(token)?;
+        let count = self
+            .universe
+            .module(self.cx.universe_module)
+            .relations
+            .generic_params
+            .get(&token)
+            .map_or(0, Vec::len);
+        Ok(if count > 0 {
+            TypeSig::GenericInst(
+                Box::new(base),
+                (0..count as u32).map(TypeSig::Var).collect(),
+            )
+        } else {
+            base
+        })
+    }
+
+    /// A field's C# name, type and declaring type text.
+    fn field(&self, token: Token) -> Result<(String, TypeSig, String), Unsupported> {
+        let module = self.universe.module(self.cx.universe_module);
+        let strings = &module.metadata().strings;
+        match token.table_id() {
+            Some(TableId::Field) => {
+                let row = FieldRow::read(self.tables(), token.rid()).map_err(|e| e.to_string())?;
+                let name =
+                    crate::decl::field_name(self.universe, self.cx.universe_module, token.rid());
+                let ty = sig::field(self.blobs(row.signature.0)?).map_err(|e| e.to_string())?;
+                let owner = self.ty(&self.field_owner_sig(token)?)?;
+                let _ = strings;
+                Ok((name, unmodified(&ty).clone(), owner))
+            }
+            Some(TableId::MemberRef) => {
+                let row =
+                    MemberRefRow::read(self.tables(), token.rid()).map_err(|e| e.to_string())?;
+                let ty = sig::field(self.blobs(row.signature.0)?).map_err(|e| e.to_string())?;
+                let parent = self.token_sig(row.class)?;
+                let class_args = match &parent {
+                    TypeSig::GenericInst(_, args) => args.clone(),
+                    _ => Vec::new(),
+                };
+                let ty = subst(unmodified(&ty), &class_args, &[]);
+                // A field defined in this universe may have been renamed.
+                let name = match self
+                    .universe
+                    .resolve_member_ref(self.cx.universe_module, token.rid())
+                {
+                    Ok(MemberTarget::Member(MemberDef::Field(field))) => {
+                        crate::decl::field_name(self.universe, field.module, field.rid)
+                    }
+                    _ => ident(&strings.get(row.name.0).map_err(|e| e.to_string())?),
+                };
+                Ok((name, ty, self.ty(&parent)?))
+            }
+            _ => unsupported!("field token {:#010x}", token.0),
+        }
+    }
+
+    fn is_rva_field(&self, token: Token) -> bool {
+        let target = match token.table_id() {
+            Some(TableId::Field) => Some((self.cx.universe_module, token.rid())),
+            Some(TableId::MemberRef) => match self
+                .universe
+                .resolve_member_ref(self.cx.universe_module, token.rid())
+            {
+                Ok(MemberTarget::Member(MemberDef::Field(field))) => {
+                    Some((field.module, field.rid))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        target.is_some_and(|(module, rid)| {
+            self.universe
+                .module(module)
+                .relations
+                .field_rva
+                .contains_key(&rid)
+        })
+    }
+
+    // ----- arithmetic -----
+
+    fn binary(&mut self, op: BinaryOp, inst: &Inst, args: &[Expr]) -> Result<Expr, Unsupported> {
+        let left_kind = self.kind_of_value(inst.args[0]);
+        let right_kind = self.kind_of_value(inst.args[1]);
+        let result_kind = self
+            .function
+            .value(inst.result.expect("binary result"))
+            .ty
+            .kind;
+        if matches!(result_kind, StackKind::ByRef)
+            || matches!(left_kind, StackKind::ByRef)
+            || matches!(right_kind, StackKind::ByRef)
+        {
+            unsupported!("arithmetic on managed pointers");
+        }
+        let kind = match result_kind {
+            StackKind::I4 | StackKind::I8 | StackKind::I | StackKind::F => result_kind,
+            _ => unsupported!("arithmetic producing {result_kind:?}"),
+        };
+        use BinaryOp::*;
+        if matches!(op, Shl | Shr | ShrUn) {
+            let value = self.as_kind(&args[0], kind)?;
+            let amount = self.convert(&args[1], &int())?;
+            let text = match op {
+                Shl => format!("unchecked({} << {})", paren(&value), paren(&amount)),
+                Shr => format!("({} >> {})", paren(&value), paren(&amount)),
+                _ => {
+                    let unsigned = Self::unsigned_of(kind).ok_or("shr.un on floating point")?;
+                    format!(
+                        "unchecked(({})(unchecked(({unsigned})({value})) >> {}))",
+                        Self::signed_of(kind),
+                        paren(&amount)
+                    )
+                }
+            };
+            return Ok(Expr::new(text, Some(Self::kind_sig(kind))));
+        }
+        let float_r4 = kind == StackKind::F
+            && args.iter().all(|a| {
+                matches!(
+                    a.ty.as_ref().map(unmodified),
+                    Some(TypeSig::Primitive(Primitive::R4))
+                )
+            });
+        let operand = |this: &Self, expr: &Expr| -> Result<String, Unsupported> {
+            if kind == StackKind::F {
+                return this.convert(
+                    expr,
+                    &if float_r4 {
+                        prim(Primitive::R4)
+                    } else {
+                        prim(Primitive::R8)
+                    },
+                );
+            }
+            this.as_kind(expr, kind)
+        };
+        let left = operand(self, &args[0])?;
+        let right = operand(self, &args[1])?;
+        let symbol = match op {
+            Add | AddOvf | AddOvfUn => "+",
+            Sub | SubOvf | SubOvfUn => "-",
+            Mul | MulOvf | MulOvfUn => "*",
+            Div | DivUn => "/",
+            Rem | RemUn => "%",
+            And => "&",
+            Or => "|",
+            Xor => "^",
+            _ => unreachable!(),
+        };
+        let unsigned = matches!(op, DivUn | RemUn | AddOvfUn | SubOvfUn | MulOvfUn);
+        let checked = matches!(
+            op,
+            AddOvf | AddOvfUn | SubOvf | SubOvfUn | MulOvf | MulOvfUn
+        );
+        let text = if unsigned {
+            let unsigned_type =
+                Self::unsigned_of(kind).ok_or("unsigned arithmetic on floating point")?;
+            let core = format!(
+                "unchecked(({unsigned_type})({left})) {symbol} unchecked(({unsigned_type})({right}))"
+            );
+            let core = if checked {
+                format!("checked({core})")
+            } else {
+                format!("({core})")
+            };
+            format!("unchecked(({})({core}))", Self::signed_of(kind))
+        } else {
+            let core = format!("{} {symbol} {}", paren(&left), paren(&right));
+            if checked {
+                format!("checked({core})")
+            } else {
+                format!("unchecked({core})")
+            }
+        };
+        let sig = if kind == StackKind::F && float_r4 {
+            prim(Primitive::R4)
+        } else {
+            Self::kind_sig(kind)
+        };
+        Ok(Expr::new(text, Some(sig)))
+    }
+
+    fn compare_text(
+        &self,
+        condition: Condition,
+        left_value: ValueId,
+        right_value: ValueId,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<String, Unsupported> {
+        let left_kind = self.kind_of_value(left_value);
+        let right_kind = self.kind_of_value(right_value);
+        let references = |k: StackKind| {
+            matches!(
+                k,
+                StackKind::Ref | StackKind::ByRef | StackKind::Unknown | StackKind::Value
+            )
+        };
+        if references(left_kind) || references(right_kind) {
+            let operator = match condition {
+                Condition::Eq => "==",
+                Condition::NeUn | Condition::GtUn => "!=",
+                _ => unsupported!("ordering comparison of references"),
+            };
+            if left.byref || right.byref {
+                unsupported!("comparison of managed pointers");
+            }
+            return Ok(format!(
+                "((object)({}) {operator} (object)({}))",
+                self.object_text(left),
+                self.object_text(right)
+            ));
+        }
+        let kind = if left_kind == StackKind::F || right_kind == StackKind::F {
+            StackKind::F
+        } else if left_kind == StackKind::I8 || right_kind == StackKind::I8 {
+            StackKind::I8
+        } else if left_kind == StackKind::I || right_kind == StackKind::I {
+            StackKind::I
+        } else {
+            StackKind::I4
+        };
+        let float = kind == StackKind::F;
+        let operand = |expr: &Expr| -> Result<String, Unsupported> {
+            if float {
+                return self.convert(
+                    expr,
+                    &match expr.ty.as_ref().map(unmodified) {
+                        Some(TypeSig::Primitive(Primitive::R4)) => prim(Primitive::R4),
+                        _ => prim(Primitive::R8),
+                    },
+                );
+            }
+            self.as_kind(expr, kind)
+        };
+        let (l, r) = (operand(left)?, operand(right)?);
+        let unsigned = matches!(
+            condition,
+            Condition::NeUn | Condition::GeUn | Condition::GtUn | Condition::LeUn | Condition::LtUn
+        );
+        let (l, r) = if unsigned && !float {
+            let u = Self::unsigned_of(kind).expect("integer");
+            (
+                format!("unchecked(({u})({l}))"),
+                format!("unchecked(({u})({r}))"),
+            )
+        } else {
+            (paren(&l), paren(&r))
+        };
+        Ok(match condition {
+            Condition::Eq => format!("({l} == {r})"),
+            Condition::NeUn => format!("({l} != {r})"),
+            // For floating point, the .un forms are also true when unordered.
+            Condition::Ge => format!("({l} >= {r})"),
+            Condition::Gt => format!("({l} > {r})"),
+            Condition::Le => format!("({l} <= {r})"),
+            Condition::Lt => format!("({l} < {r})"),
+            Condition::GeUn if float => format!("!({l} < {r})"),
+            Condition::GtUn if float => format!("!({l} <= {r})"),
+            Condition::LeUn if float => format!("!({l} > {r})"),
+            Condition::LtUn if float => format!("!({l} >= {r})"),
+            Condition::GeUn => format!("({l} >= {r})"),
+            Condition::GtUn => format!("({l} > {r})"),
+            Condition::LeUn => format!("({l} <= {r})"),
+            Condition::LtUn => format!("({l} < {r})"),
+            Condition::True | Condition::False => unreachable!(),
+        })
+    }
+
+    fn compare(&mut self, op: CompareOp, inst: &Inst, args: &[Expr]) -> Result<Expr, Unsupported> {
+        let condition = match op {
+            CompareOp::Eq => Condition::Eq,
+            CompareOp::Gt => Condition::Gt,
+            CompareOp::GtUn => Condition::GtUn,
+            CompareOp::Lt => Condition::Lt,
+            CompareOp::LtUn => Condition::LtUn,
+        };
+        let text = self.compare_text(condition, inst.args[0], inst.args[1], &args[0], &args[1])?;
+        Ok(Expr::new(text, Some(prim(Primitive::Bool))))
+    }
+
+    fn conversion(
+        &mut self,
+        to: ConvTarget,
+        overflow: bool,
+        unsigned: bool,
+        inst: &Inst,
+        operand: &Expr,
+    ) -> Result<Expr, Unsupported> {
+        let kind = self.kind_of_value(inst.args[0]);
+        let (target, primitive) = match to {
+            ConvTarget::I1 => ("sbyte", Primitive::I1),
+            ConvTarget::I2 => ("short", Primitive::I2),
+            ConvTarget::I4 => ("int", Primitive::I4),
+            ConvTarget::I8 => ("long", Primitive::I8),
+            ConvTarget::U1 => ("byte", Primitive::U1),
+            ConvTarget::U2 => ("ushort", Primitive::U2),
+            ConvTarget::U4 => ("uint", Primitive::U4),
+            ConvTarget::U8 => ("ulong", Primitive::U8),
+            ConvTarget::I => ("nint", Primitive::IntPtr),
+            ConvTarget::U => ("nuint", Primitive::UIntPtr),
+            ConvTarget::R4 => ("float", Primitive::R4),
+            ConvTarget::R8 | ConvTarget::RUn => ("double", Primitive::R8),
+        };
+        let source = if matches!(kind, StackKind::Ref) || operand.byref {
+            unsupported!("conversion of a reference");
+        } else if kind == StackKind::F {
+            self.convert(
+                operand,
+                &match operand.ty.as_ref().map(unmodified) {
+                    Some(TypeSig::Primitive(Primitive::R4)) => prim(Primitive::R4),
+                    _ => prim(Primitive::R8),
+                },
+            )?
+        } else {
+            self.as_kind(
+                operand,
+                if matches!(kind, StackKind::I4 | StackKind::I8 | StackKind::I) {
+                    kind
+                } else {
+                    StackKind::I4
+                },
+            )?
+        };
+        // conv.u8 and conv.u zero-extend a narrower integer, as the .un
+        // forms treat their source as unsigned.
+        let widening_unsigned = matches!(to, ConvTarget::U8 | ConvTarget::U)
+            && kind == StackKind::I4
+            || to == ConvTarget::U8 && kind == StackKind::I;
+        let source = if (unsigned || widening_unsigned) && kind != StackKind::F {
+            format!(
+                "unchecked(({})({source}))",
+                Self::unsigned_of(kind).unwrap_or("uint")
+            )
+        } else {
+            paren(&source)
+        };
+        if to == ConvTarget::R4
+            && let Some(unsigned) = self.unsigned_to_float.get(&operand.text)
+        {
+            return Ok(Expr::new(
+                format!("unchecked((float){unsigned})"),
+                Some(prim(Primitive::R4)),
+            ));
+        }
+        let text = if overflow {
+            format!("checked(({target}){source})")
+        } else {
+            format!("unchecked(({target}){source})")
+        };
+        if to == ConvTarget::RUn {
+            self.unsigned_to_float.insert(text.clone(), source.clone());
+        }
+        Ok(Expr::new(text, Some(prim(primitive))))
+    }
+
+    // ----- calls -----
+
+    fn callee(&mut self, token: Token) -> Callee {
+        if let Some(callee) = self.callees.get(&token) {
+            return callee.clone();
+        }
+        let callee = self.compute_callee(token).unwrap_or_default();
+        self.callees.insert(token, callee.clone());
+        callee
+    }
+
+    fn resolve_method(&self, token: Token) -> Option<MethodDefId> {
+        match token.table_id()? {
+            TableId::MethodDef => Some(MethodDefId {
+                module: self.cx.universe_module,
+                rid: token.rid(),
+            }),
+            TableId::MemberRef => match self
+                .universe
+                .resolve_member_ref(self.cx.universe_module, token.rid())
+                .ok()?
+            {
+                MemberTarget::Member(MemberDef::Method(method)) => Some(method),
+                _ => None,
+            },
+            TableId::MethodSpec => {
+                let row = MethodSpecRow::read(self.tables(), token.rid()).ok()?;
+                self.resolve_method(row.method)
+            }
+            _ => None,
+        }
+    }
+
+    fn compute_callee(&self, token: Token) -> Option<Callee> {
+        let id = self.resolve_method(token)?;
+        let module = self.universe.module(id.module);
+        let tables = &module.metadata().tables;
+        let row = MethodDefRow::read(tables, id.rid).ok()?;
+        let signature = sig::method(module.metadata().blobs.get(row.signature.0).ok()?).ok()?;
+        let mut callee = Callee {
+            is_virtual: row.flags & 0x40 != 0,
+            ..Callee::default()
+        };
+        callee.modes = crate::decl::param_modes(self.universe, id, &signature);
+        let name = module.metadata().strings.get(row.name.0).ok()?;
+        let special = row.flags & 0x800 != 0;
+        if special {
+            let method_token = Token::new(TableId::MethodDef, id.rid);
+            for (association, rows) in &module.relations.semantics {
+                for &semantics_rid in rows {
+                    let semantics = MethodSemanticsRow::read(tables, semantics_rid).ok()?;
+                    if semantics.method != method_token.rid() {
+                        continue;
+                    }
+                    match association.table_id()? {
+                        TableId::Property => {
+                            let property = PropertyRow::read(tables, association.rid()).ok()?;
+                            let property_name =
+                                module.metadata().strings.get(property.name.0).ok()?;
+                            let getter = semantics.semantics & 0x2 != 0;
+                            let index_count = signature.params.len() - usize::from(!getter);
+                            if semantics.semantics & 0x3 != 0 {
+                                callee.property = Some((property_name, getter, index_count));
+                            }
+                        }
+                        TableId::Event => {
+                            let event = EventRow::read(tables, association.rid()).ok()?;
+                            let event_name = module.metadata().strings.get(event.name.0).ok()?;
+                            if semantics.semantics & 0x18 != 0 {
+                                callee.event = Some((event_name, semantics.semantics & 0x8 != 0));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            callee.operator = operator_symbol(&name);
+        }
+        if let Some((interface, interface_name)) = crate::decl::explicit_target(self.universe, id)
+            && let Ok(text) = (TypeNamer {
+                universe: self.universe,
+                module: id.module,
+            })
+            .ty(&interface, &self.cx.generics)
+        {
+            callee.explicit = Some((text, ident(&interface_name)));
+        }
+        if name == ".ctor" {
+            let owner = module.relations.method_owner.get(&id.rid)?;
+            let owner_row = TypeDefRow::read(tables, *owner).ok()?;
+            let base = owner_row.extends;
+            callee.is_delegate_ctor = !base.is_null()
+                && self
+                    .universe
+                    .full_name(id.module, base)
+                    .is_some_and(|(ns, names)| {
+                        ns == b"System" && names == [b"MulticastDelegate".as_slice()]
+                    });
+        }
+        Some(callee)
+    }
+
+    /// The method's C# name, declaring type text and substituted signature.
+    fn method_ref(&self, token: Token) -> Result<MethodRef, Unsupported> {
+        let module = self.universe.module(self.cx.universe_module);
+        let strings = &module.metadata().strings;
+        match token.table_id() {
+            Some(TableId::MethodDef) => {
+                let row =
+                    MethodDefRow::read(self.tables(), token.rid()).map_err(|e| e.to_string())?;
+                let signature =
+                    sig::method(self.blobs(row.signature.0)?).map_err(|e| e.to_string())?;
+                let owner = module
+                    .relations
+                    .method_owner
+                    .get(&token.rid())
+                    .copied()
+                    .ok_or("method without owner")?;
+                let owner_sig = self.self_type_sig(Token::new(TableId::TypeDef, owner))?;
+                let name =
+                    crate::decl::method_name(self.universe, self.cx.universe_module, token.rid());
+                Ok((
+                    name,
+                    Some(self.ty(&owner_sig)?),
+                    signature,
+                    Vec::new(),
+                    Some(owner_sig),
+                ))
+            }
+            Some(TableId::MemberRef) => {
+                let row =
+                    MemberRefRow::read(self.tables(), token.rid()).map_err(|e| e.to_string())?;
+                let signature =
+                    sig::method(self.blobs(row.signature.0)?).map_err(|e| e.to_string())?;
+                let raw = strings.get(row.name.0).map_err(|e| e.to_string())?;
+                let name = match self.resolve_method(token) {
+                    Some(id) => crate::decl::method_name(self.universe, id.module, id.rid),
+                    None if raw == ".ctor" || raw == ".cctor" => raw.clone(),
+                    None => ident(&raw),
+                };
+                let (owner, owner_sig, class_args) = match row.class.table_id() {
+                    Some(TableId::TypeDef | TableId::TypeRef | TableId::TypeSpec) => {
+                        let owner = self.token_sig(row.class)?;
+                        let args = match &owner {
+                            TypeSig::GenericInst(_, args) => args.clone(),
+                            _ => Vec::new(),
+                        };
+                        (Some(self.ty(&owner)?), Some(owner), args)
+                    }
+                    Some(TableId::MethodDef) => {
+                        let (name, owner, _, _, owner_sig) = self.method_ref(row.class)?;
+                        let _ = name;
+                        (owner, owner_sig, Vec::new())
+                    }
+                    _ => unsupported!("method reference parent {:#010x}", row.class.0),
+                };
+                Ok((
+                    name,
+                    owner,
+                    subst_method(&signature, &class_args, &[]),
+                    Vec::new(),
+                    owner_sig,
+                ))
+            }
+            Some(TableId::MethodSpec) => {
+                let row =
+                    MethodSpecRow::read(self.tables(), token.rid()).map_err(|e| e.to_string())?;
+                let args = sig::method_spec(self.blobs(row.instantiation.0)?)
+                    .map_err(|e| e.to_string())?;
+                let (name, owner, signature, _, owner_sig) = self.method_ref(row.method)?;
+                let arg_texts = args
+                    .iter()
+                    .map(|a| self.ty(a))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((
+                    name,
+                    owner,
+                    subst_method(&signature, &[], &args),
+                    arg_texts,
+                    owner_sig,
+                ))
+            }
+            _ => unsupported!("method token {:#010x}", token.0),
+        }
+    }
+
+    fn argument(&self, arg: &Expr, param: &TypeSig, mode: &str) -> Result<String, Unsupported> {
+        match unmodified(param) {
+            TypeSig::ByRef(_) => {
+                let mode = if mode.is_empty() { "ref" } else { mode };
+                Ok(format!("{mode} {}", self.address(arg)?))
+            }
+            other => self.convert(arg, other),
+        }
+    }
+
+    fn call(
+        &mut self,
+        kind: CallKind,
+        method: Token,
+        inst: &Inst,
+        args: Vec<Expr>,
+        result: Option<ValueId>,
+    ) -> Result<(), Unsupported> {
+        let (name, owner, signature, type_args, owner_sig) = self.method_ref(method)?;
+        let callee = self.callee(method);
+        let has_this = signature.header & header::HAS_THIS != 0
+            && signature.header & header::EXPLICIT_THIS == 0;
+        let vararg = signature.header & header::KIND_MASK == header::VARARG;
+        let owner_text = owner.clone().unwrap_or_default();
+        let generic = if type_args.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", type_args.join(", "))
+        };
+        let uses_locals = args.iter().any(|a| a.uses_locals);
+
+        // Array methods of multi-dimensional arrays.
+        if let Some(TypeSig::Array(element, _)) = owner_sig.as_ref().map(unmodified) {
+            let element = (**element).clone();
+            let mut indices = Vec::new();
+            let index_args = match (kind, name.as_str()) {
+                (CallKind::NewObj, _) => &args[..],
+                (_, "Set") => &args[1..args.len() - 1],
+                _ => &args[1..],
+            };
+            for index in index_args {
+                indices.push(self.index(index)?);
+            }
+            let access = |array: &Expr| format!("{}[{}]", paren(&array.text), indices.join(", "));
+            let expr = match (kind, name.as_str()) {
+                (CallKind::NewObj, _) => {
+                    let element_text = self.ty(&element)?;
+                    Expr::new(
+                        format!("new {element_text}[{}]", indices.join(", ")),
+                        owner_sig.clone(),
+                    )
+                }
+                (_, "Get") => Expr::new(access(&args[0]), Some(element.clone())),
+                (_, "Address") => Expr::new(
+                    access(&args[0]),
+                    Some(TypeSig::ByRef(Box::new(element.clone()))),
+                )
+                .reference(),
+                (_, "Set") => {
+                    let value = self.convert(args.last().unwrap(), &element)?;
+                    return self.statement(format!("{} = {value};", access(&args[0])));
+                }
+                _ => unsupported!("array method {name}"),
+            };
+            if let Some(result) = result {
+                let mut expr = expr;
+                expr.uses_locals = uses_locals;
+                self.produce(result, expr, &inst.op)?;
+            }
+            return Ok(());
+        }
+
+        // Delegate construction from a method pointer.
+        let pointer_argument = args.len() == 2 && (args[1].text.starts_with("__ftn:") || args[1].text.starts_with("__vftn:"));
+        if kind == CallKind::NewObj && (callee.is_delegate_ctor || pointer_argument) {
+            let pointer = &args[1].text;
+            let (target_method, receiver) = if let Some(rest) = pointer.strip_prefix("__vftn:") {
+                let (hex, receiver) = rest.split_once(':').ok_or("bad virtual function pointer")?;
+                (
+                    Token(u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?),
+                    Some(receiver.to_string()),
+                )
+            } else if let Some(hex) = pointer.strip_prefix("__ftn:") {
+                (
+                    Token(u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?),
+                    None,
+                )
+            } else {
+                unsupported!("delegate constructed from a computed pointer");
+            };
+            let (target_name, target_owner, target_sig, target_args, _) =
+                self.method_ref(target_method)?;
+            let generic = if target_args.is_empty() {
+                String::new()
+            } else {
+                format!("<{}>", target_args.join(", "))
+            };
+            let instance = target_sig.header & header::HAS_THIS != 0;
+            let group = if instance {
+                let receiver = receiver.unwrap_or_else(|| args[0].text.clone());
+                let owner = target_owner.ok_or("delegate target without owner")?;
+                format!("(({owner})({receiver})).{target_name}{generic}")
+            } else {
+                format!(
+                    "{}.{target_name}{generic}",
+                    target_owner.ok_or("delegate target without owner")?
+                )
+            };
+            let text = format!("new {owner_text}({group})");
+            let mut expr = Expr::new(text, owner_sig);
+            expr.uses_locals = uses_locals;
+            if let Some(result) = result {
+                self.produce(result, expr, &inst.op)?;
+            }
+            return Ok(());
+        }
+
+        // RuntimeHelpers.InitializeArray(array, field) fills an array from data.
+        if name == "InitializeArray" && owner_text.ends_with("RuntimeHelpers") {
+            return self.initialize_array(&args);
+        }
+        let (receiver, rest) = if has_this && kind != CallKind::NewObj {
+            (Some(&args[0]), &args[1..])
+        } else {
+            (None, &args[..])
+        };
+        let required = signature.required_param_count.min(signature.params.len());
+        let mut texts = Vec::new();
+        for (index, (arg, param)) in rest
+            .iter()
+            .zip(&signature.params)
+            .enumerate()
+            .take(required)
+        {
+            let mode = callee.modes.get(index).copied().unwrap_or("");
+            texts.push(self.argument(arg, param, mode)?);
+        }
+        if vararg {
+            let mut extra = Vec::new();
+            for (arg, param) in rest.iter().zip(&signature.params).skip(required) {
+                extra.push(self.argument(arg, param, "")?);
+            }
+            texts.push(format!("__arglist({})", extra.join(", ")));
+        }
+
+        let ret = unmodified(&signature.ret).clone();
+        let returns = !matches!(ret, TypeSig::Primitive(Primitive::Void));
+
+        // Constructors.
+        if name == ".ctor" || name == "_ctor" {
+            if kind == CallKind::NewObj {
+                let text = format!("new {owner_text}({})", texts.join(", "));
+                let mut expr = Expr::new(text, owner_sig);
+                expr.uses_locals = uses_locals;
+                if let Some(result) = result {
+                    self.produce(result, expr, &inst.op)?;
+                } else {
+                    self.statement(format!("_ = {};", expr.text))?;
+                }
+                return Ok(());
+            }
+            let receiver = receiver.ok_or("constructor call without this")?;
+            let is_this = receiver.text == "this";
+            if is_this && self.cx.is_instance_ctor && !self.cx.is_value_type {
+                if self.initializer.is_some()
+                    || !self.pending.is_empty()
+                    || rest.iter().any(|a| a.uses_locals)
+                {
+                    unsupported!("base constructor call that C# cannot express as an initializer");
+                }
+                let own = Some(self.declaring_type_text()?) == owner;
+                self.initializer = Some(format!(
+                    "{}({})",
+                    if own { "this" } else { "base" },
+                    texts.join(", ")
+                ));
+                return Ok(());
+            }
+            let target = if receiver.byref {
+                receiver.text.clone()
+            } else {
+                unsupported!("constructor call on a pointer")
+            };
+            return self.statement(format!(
+                "{target} = new {owner_text}({});",
+                texts.join(", ")
+            ));
+        }
+
+        // Properties, events and operators.
+        if let Some((property, getter, index_count)) = callee.property.clone() {
+            let member_name = if index_count > 0 {
+                "Item".to_string()
+            } else {
+                ident(&property)
+            };
+            let member_params: Option<usize> = None;
+            let target = match receiver {
+                Some(receiver) => self.call_receiver(
+                    receiver,
+                    owner_sig.as_ref(),
+                    &member_name,
+                    member_params,
+                    inst,
+                )?,
+                None => owner_text.clone(),
+            };
+            let base_access = (kind == CallKind::Call || !callee.is_virtual)
+                && receiver.is_some_and(|r| r.text == "this")
+                && owner.as_deref() != Some(&self.declaring_type_text()?);
+            let target = if base_access {
+                "base".to_string()
+            } else {
+                target
+            };
+            let indexed = index_count > 0;
+            let access = if indexed {
+                let (indices, _) = texts.split_at(index_count);
+                format!("{target}[{}]", indices.join(", "))
+            } else {
+                format!("{target}.{}", ident(&property))
+            };
+            if getter {
+                let mut expr = Expr::new(access, Some(ret.clone()));
+                if matches!(ret, TypeSig::ByRef(_)) {
+                    expr.byref = true;
+                }
+                expr.uses_locals = uses_locals;
+                return match result {
+                    Some(result) => self.produce(result, expr, &inst.op),
+                    None => self.statement(format!("_ = {};", expr.text)),
+                };
+            }
+            let value = texts.last().cloned().ok_or("setter without value")?;
+            return self.statement(format!("{access} = {value};"));
+        }
+        if let Some((event, add)) = callee.event.clone() {
+            let member_name = ident(&event);
+            let member_params: Option<usize> = None;
+            let target = match receiver {
+                Some(receiver) => self.call_receiver(
+                    receiver,
+                    owner_sig.as_ref(),
+                    &member_name,
+                    member_params,
+                    inst,
+                )?,
+                None => owner_text.clone(),
+            };
+            let handler = texts
+                .first()
+                .cloned()
+                .ok_or("event accessor without handler")?;
+            return self.statement(format!(
+                "{target}.{} {} {handler};",
+                ident(&event),
+                if add { "+=" } else { "-=" }
+            ));
+        }
+        if let Some(symbol) = callee.operator {
+            let text = match (symbol, texts.as_slice()) {
+                ("implicit" | "explicit", [operand]) => {
+                    format!("(({})({operand}))", self.ty(&ret)?)
+                }
+                ("true", [operand]) => format!("({operand} ? true : false)"),
+                ("false", [_]) => unsupported!("operator false"),
+                (op, [operand]) => format!("({op}{})", paren(operand)),
+                (op, [left, right]) => format!("({} {op} {})", paren(left), paren(right)),
+                _ => unsupported!("operator with {} operands", texts.len()),
+            };
+            let mut expr = Expr::new(text, Some(ret));
+            expr.uses_locals = uses_locals;
+            return match result {
+                Some(result) => self.produce(result, expr, &inst.op),
+                None => self.statement(format!("_ = {};", expr.text)),
+            };
+        }
+
+        if let Some((interface, interface_name)) = callee.explicit.clone() {
+            let receiver = receiver.ok_or("explicit implementation called without a receiver")?;
+            let target = if receiver.byref {
+                receiver.text.clone()
+            } else {
+                format!("(({interface})({}))", self.as_object(receiver)?)
+            };
+            let text = format!("{target}.{interface_name}{generic}({})", texts.join(", "));
+            if returns {
+                let mut expr = Expr::new(text, Some(ret.clone()));
+                expr.uses_locals = uses_locals;
+                return match result {
+                    Some(result) => self.produce(result, expr, &inst.op),
+                    None => self.statement(format!("{};", expr.text)),
+                };
+            }
+            return self.statement(format!("{text};"));
+        }
+        let member_name = name.clone();
+        let member_params = Some(signature.params.len());
+        let call_text = match receiver {
+            Some(receiver) => {
+                let target = self.call_receiver(
+                    receiver,
+                    owner_sig.as_ref(),
+                    &member_name,
+                    member_params,
+                    inst,
+                )?;
+                // A call on `this` to a base class member: `base.` reaches it
+                // even when this class hides or overrides the name.
+                let base_call = (kind == CallKind::Call || !callee.is_virtual)
+                    && receiver.text == "this"
+                    && owner.as_deref() != Some(&self.declaring_type_text()?)
+                    && !self.cx.is_value_type;
+                if base_call {
+                    format!("base.{name}{generic}({})", texts.join(", "))
+                } else {
+                    format!("{target}.{name}{generic}({})", texts.join(", "))
+                }
+            }
+            None => format!("{owner_text}.{name}{generic}({})", texts.join(", ")),
+        };
+        if returns {
+            let mut expr = Expr::new(call_text, Some(ret.clone()));
+            if matches!(ret, TypeSig::ByRef(_)) {
+                expr.byref = true;
+            }
+            expr.uses_locals = uses_locals;
+            match result {
+                Some(result) => self.produce(result, expr, &inst.op),
+                None => self.statement(format!("{};", expr.text)),
+            }
+        } else {
+            self.statement(format!("{call_text};"))
+        }
+    }
+
+    /// The definition a class type signature names.
+    fn class_definition(&self, sig: &TypeSig) -> Option<TypeDefId> {
+        match unmodified(sig) {
+            TypeSig::Type(_, token) => self
+                .universe
+                .resolve_type_token(self.cx.universe_module, *token)
+                .ok(),
+            TypeSig::GenericInst(generic, _) => self.class_definition(generic),
+            _ => None,
+        }
+    }
+
+    /// Whether `ty` is a class deriving from class `owner` with no type in
+    /// between declaring a member called `name`, so C# member lookup on `ty`
+    /// finds the owner's member without a cast.
+    fn derives_from(&self, ty: &TypeSig, owner: &TypeSig, name: &str) -> bool {
+        self.derives_without_hiding(ty, owner, name, None)
+    }
+
+    /// Like `derives_from`, for a method with `params` parameters: C# hides
+    /// by signature, so only a same-named method with as many parameters that
+    /// is not an override hides it.
+    fn derives_without_hiding(
+        &self,
+        ty: &TypeSig,
+        owner: &TypeSig,
+        name: &str,
+        params: Option<usize>,
+    ) -> bool {
+        let (Some(mut current), Some(target)) =
+            (self.class_definition(ty), self.class_definition(owner))
+        else {
+            return false;
+        };
+        if !self.is_reference_type(owner) || !self.is_reference_type(ty) {
+            return false;
+        }
+        for _ in 0..64 {
+            if current == target {
+                return true;
+            }
+            let module = self.universe.module(current.module);
+            // An override does not hide: lookup still reaches the same slot.
+            let declares = module
+                .metadata()
+                .type_methods(current.rid)
+                .unwrap_or_default()
+                .into_iter()
+                .any(|m| {
+                    MethodDefRow::read(&module.metadata().tables, m).is_ok_and(|r| {
+                        let same_arity = params.is_none_or(|count| {
+                            module
+                                .metadata()
+                                .blobs
+                                .get(r.signature.0)
+                                .ok()
+                                .and_then(|b| sig::method(b).ok())
+                                .is_some_and(|s| s.params.len() == count)
+                        });
+                        crate::decl::method_name(self.universe, current.module, m) == name
+                            && same_arity
+                            && !(r.flags & 0x40 != 0 && r.flags & 0x100 == 0)
+                    })
+                });
+            let metadata = module.metadata();
+            let named = |index: StringIndex| {
+                metadata
+                    .strings
+                    .get(index.0)
+                    .is_ok_and(|n| ident(&n) == name)
+            };
+            let declares = declares
+                || metadata
+                    .type_properties(current.rid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|p| PropertyRow::read(&metadata.tables, p).is_ok_and(|r| named(r.name)))
+                || metadata
+                    .type_events(current.rid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|e| EventRow::read(&metadata.tables, e).is_ok_and(|r| named(r.name)))
+                || metadata
+                    .type_fields(current.rid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|f| FieldRow::read(&metadata.tables, f).is_ok_and(|r| named(r.name)));
+            if declares && current != target {
+                return false;
+            }
+            match self.universe.base_type(current) {
+                Ok(Some(base)) => current = base,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn call_receiver(
+        &self,
+        receiver: &Expr,
+        owner: Option<&TypeSig>,
+        name: &str,
+        params: Option<usize>,
+        inst: &Inst,
+    ) -> Result<String, Unsupported> {
+        if receiver.byref {
+            return Ok(receiver.text.clone());
+        }
+        if inst.prefixes.constrained.is_some() {
+            return Ok(paren(&receiver.text));
+        }
+        let Some(owner) = owner else {
+            return Ok(paren(&receiver.text));
+        };
+        let interface = self.class_definition(owner).is_some_and(|id| {
+            TypeDefRow::read(&self.universe.module(id.module).metadata().tables, id.rid)
+                .is_ok_and(|r| r.flags & 0x20 != 0)
+        });
+        match receiver.ty.as_ref().map(unmodified) {
+            Some(ty) if ty == unmodified(owner) => Ok(paren(&receiver.text)),
+            // An interface member may be implemented explicitly: call it
+            // through the interface.
+            _ if interface => Ok(format!(
+                "(({})({}))",
+                self.ty(owner)?,
+                self.as_object(receiver)?
+            )),
+            _ if receiver.text == "this" => Ok("this".into()),
+            Some(ty) if self.derives_without_hiding(ty, owner, name, params) => {
+                Ok(paren(&receiver.text))
+            }
+            _ => Ok(format!(
+                "(({})({}))",
+                self.ty(owner)?,
+                self.as_object(receiver)?
+            )),
+        }
+    }
+
+    fn declaring_type_text(&self) -> Result<String, Unsupported> {
+        let sig = self.self_type_sig(Token::new(TableId::TypeDef, self.cx.declaring.rid))?;
+        self.ty(&sig)
+    }
+
+    fn initialize_array(&mut self, args: &[Expr]) -> Result<(), Unsupported> {
+        let Some(hex) = args[1].text.strip_prefix("__field:") else {
+            unsupported!("InitializeArray without a field token")
+        };
+        let token = Token(u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?);
+        if token.table_id() != Some(TableId::Field) {
+            unsupported!("InitializeArray from another module's field");
+        }
+        let module = self.universe.module(self.cx.universe_module);
+        let rva_row = module
+            .relations
+            .field_rva
+            .get(&token.rid())
+            .ok_or("InitializeArray field without data")?;
+        let rva = FieldRvaRow::read(&module.metadata().tables, *rva_row)
+            .map_err(|e| e.to_string())?
+            .rva;
+        let field =
+            FieldRow::read(&module.metadata().tables, token.rid()).map_err(|e| e.to_string())?;
+        let field_type = sig::field(
+            module
+                .metadata()
+                .blobs
+                .get(field.signature.0)
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let size = match field_type {
+            TypeSig::Type(_, size_type) => {
+                let id = self
+                    .universe
+                    .resolve_type_token(self.cx.universe_module, size_type)
+                    .map_err(|e| e.to_string())?;
+                let layout = self
+                    .universe
+                    .module(id.module)
+                    .relations
+                    .class_layout
+                    .get(&id.rid)
+                    .ok_or("data field type without size")?;
+                ClassLayoutRow::read(&self.universe.module(id.module).metadata().tables, *layout)
+                    .map_err(|e| e.to_string())?
+                    .class_size
+            }
+            TypeSig::Primitive(p) => match p {
+                Primitive::I8 | Primitive::U8 | Primitive::R8 => 8,
+                Primitive::I4 | Primitive::U4 | Primitive::R4 => 4,
+                Primitive::I2 | Primitive::U2 | Primitive::Char => 2,
+                _ => 1,
+            },
+            _ => unsupported!("InitializeArray data of unexpected type"),
+        };
+        let bytes = module
+            .assembly
+            .pe
+            .slice(rva, size)
+            .map_err(|e| e.to_string())?;
+        let list = bytes
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let array = paren(&args[0].text);
+        self.statement(format!(
+            "global::System.Buffer.BlockCopy(new byte[] {{ {list} }}, 0, {array}, 0, {size});"
+        ))
+    }
+
+    // ----- terminators -----
+
+    fn edge(&mut self, from: BlockId, edge: &Edge) -> Result<Vec<String>, Unsupported> {
+        let target = self.function.block(edge.target).clone();
+        let mut statements = Vec::new();
+        let mut values = Vec::new();
+        for (index, arg) in edge.args.iter().enumerate() {
+            let expr = self
+                .temps
+                .get(arg)
+                .cloned()
+                .ok_or_else(|| format!("edge value v{} has no variable", arg.0))?;
+            let slot = self.slot_name(target.il_start, index);
+            values.push((slot, expr));
+        }
+        // Parallel copy: go through temporaries when a target slot is read.
+        let reads_target = values.iter().any(|(_, expr)| {
+            (0..values.len()).any(|i| expr.text == self.slot_name(target.il_start, i))
+        });
+        if reads_target {
+            let mut temps = Vec::new();
+            for (slot, expr) in &values {
+                let name = format!("{slot}_next");
+                let ty = self.slot_sig(&self.function.value(target.params[temps.len()]).ty)?;
+                if expr.byref {
+                    let inner = match &ty {
+                        TypeSig::ByRef(inner) => self.ty(inner)?,
+                        other => self.ty(other)?,
+                    };
+                    statements.push(format!("ref {inner} {name} = ref {};", expr.text));
+                } else {
+                    statements.push(format!(
+                        "{} {name} = {};",
+                        self.ty(&ty)?,
+                        self.convert(expr, &ty)?
+                    ));
+                }
+                temps.push((slot.clone(), name, expr.byref));
+            }
+            for (slot, name, byref) in temps {
+                statements.push(if byref {
+                    format!("{slot} = ref {name};")
+                } else {
+                    format!("{slot} = {name};")
+                });
+            }
+        } else {
+            for (index, (slot, expr)) in values.iter().enumerate() {
+                let ty = self.slot_sig(&self.function.value(target.params[index]).ty)?;
+                statements.push(if expr.byref {
+                    format!("{slot} = ref {};", expr.text)
+                } else {
+                    format!("{slot} = {};", self.convert(expr, &ty)?)
+                });
+            }
+        }
+        statements.push(format!("goto {};", self.goto_label(from, edge.target)));
+        Ok(statements)
+    }
+
+    /// The label to jump to: the try's outer label when entering a try region
+    /// at its first block from outside it.
+    fn goto_label(&self, from: BlockId, to: BlockId) -> String {
+        let target = self.function.block(to);
+        let source_regions = self.region_chain(self.function.block(from).region);
+        let mut outermost = None;
+        for (index, region) in self.function.regions.iter().enumerate() {
+            if region.kind == RegionKind::Try
+                && region.start == target.il_start
+                && !source_regions.contains(&RegionId(index as u32))
+            {
+                let size = region.end - region.start;
+                if outermost.is_none_or(|(_, best)| size > best) {
+                    outermost = Some((index, size));
+                }
+            }
+        }
+        match outermost {
+            Some((index, _)) => format!("L_{:04x}_r{index}", target.il_start),
+            None => self.label(to),
+        }
+    }
+
+    fn region_chain(&self, mut region: Option<RegionId>) -> Vec<RegionId> {
+        let mut chain = Vec::new();
+        while let Some(id) = region {
+            chain.push(id);
+            region = self.function.regions[id.0 as usize].parent;
+        }
+        chain
+    }
+
+    fn write_terminator(&mut self, block_id: BlockId, block: &Block) -> Result<(), Unsupported> {
+        let operands = block.terminator.operands();
+        let exprs = self.operands(&operands)?;
+        // Values passed on edges were stored when they were produced.
+        self.flush_until(self.pending.len())?;
+        self.flush_initializers()?;
+        match &block.terminator {
+            Terminator::Jump(edge) => {
+                for statement in self.edge(block_id, edge)? {
+                    self.line(statement);
+                }
+            }
+            Terminator::Branch {
+                condition,
+                operands,
+                taken,
+                fallthrough,
+            } => {
+                let test = match condition {
+                    Condition::True | Condition::False => {
+                        let value = &exprs[0];
+                        let kind = self.kind_of_value(operands[0]);
+                        let truth = match kind {
+                            StackKind::Ref | StackKind::Unknown | StackKind::Value => {
+                                format!("(object)({}) != null", value.text)
+                            }
+                            StackKind::ByRef => unsupported!("branch on a managed pointer"),
+                            _ => match value.ty.as_ref().map(unmodified) {
+                                Some(TypeSig::Primitive(Primitive::Bool)) => paren(&value.text),
+                                Some(TypeSig::Ptr(_)) => format!("{} != null", paren(&value.text)),
+                                _ => format!("{} != 0", paren(&self.as_kind(value, kind)?)),
+                            },
+                        };
+                        if *condition == Condition::True {
+                            format!("({truth})")
+                        } else {
+                            format!("!({truth})")
+                        }
+                    }
+                    other => {
+                        self.compare_text(*other, operands[0], operands[1], &exprs[0], &exprs[1])?
+                    }
+                };
+                self.line(format!(
+                    "if {}",
+                    if test.starts_with('(') {
+                        test.clone()
+                    } else {
+                        format!("({test})")
+                    }
+                ));
+                self.line("{");
+                self.indent += 1;
+                for statement in self.edge(block_id, taken)? {
+                    self.line(statement);
+                }
+                self.indent -= 1;
+                self.line("}");
+                for statement in self.edge(block_id, fallthrough)? {
+                    self.line(statement);
+                }
+            }
+            Terminator::Switch {
+                targets, default, ..
+            } => {
+                let value = self.convert(&exprs[0], &int())?;
+                self.line(format!("switch ({value})"));
+                self.line("{");
+                self.indent += 1;
+                for (index, target) in targets.iter().enumerate() {
+                    self.line(format!("case {index}:"));
+                    self.indent += 1;
+                    for statement in self.edge(block_id, target)? {
+                        self.line(statement);
+                    }
+                    self.indent -= 1;
+                }
+                self.indent -= 1;
+                self.line("}");
+                for statement in self.edge(block_id, default)? {
+                    self.line(statement);
+                }
+            }
+            Terminator::Return(value) => match value {
+                Some(_) => {
+                    let ret = self.cx.ret.clone();
+                    let text = if let TypeSig::ByRef(_) = unmodified(&ret) {
+                        format!("return ref {};", self.address(&exprs[0])?)
+                    } else {
+                        format!("return {};", self.convert(&exprs[0], &ret)?)
+                    };
+                    self.line(text);
+                }
+                None => self.line("return;"),
+            },
+            Terminator::Throw(_) => {
+                let value = &exprs[0];
+                let text = match value.ty.as_ref().map(unmodified) {
+                    Some(TypeSig::Primitive(Primitive::Object)) | None => {
+                        format!("throw (global::System.Exception)({});", value.text)
+                    }
+                    _ => format!("throw {};", paren(&value.text)),
+                };
+                self.line(text);
+            }
+            Terminator::Rethrow => self.line("throw;"),
+            Terminator::Leave(target) => {
+                let label = self.goto_label(block_id, *target);
+                self.line(format!("goto {label};"));
+            }
+            Terminator::EndFinally => {
+                let handler = self.region_chain(block.region).into_iter().find(|r| {
+                    matches!(
+                        self.function.regions[r.0 as usize].kind,
+                        RegionKind::Finally | RegionKind::Fault
+                    )
+                });
+                let label = handler
+                    .and_then(|r| self.end_labels.get(&r.0).cloned())
+                    .ok_or("endfinally outside a handler")?;
+                self.line(format!("goto {label};"));
+            }
+            Terminator::EndFilter(_) => unsupported!("exception filter"),
+            Terminator::Jmp(_) => unsupported!("jmp"),
+        }
+        Ok(())
+    }
+}
+
+fn float_literal(value: f64, nan: bool, single: bool, bits: u64) -> String {
+    let (suffix, name) = if single {
+        ("f", "float")
+    } else {
+        ("d", "double")
+    };
+    if nan {
+        // Keep the exact NaN payload.
+        return if single {
+            format!(
+                "global::System.BitConverter.Int32BitsToSingle({})",
+                bits as u32 as i32
+            )
+        } else {
+            format!(
+                "global::System.BitConverter.Int64BitsToDouble({})",
+                bits as i64
+            )
+        };
+    }
+    if value.is_infinite() {
+        return format!(
+            "{name}.{}",
+            if value > 0.0 {
+                "PositiveInfinity"
+            } else {
+                "NegativeInfinity"
+            }
+        );
+    }
+    let text = if single {
+        format!("{:?}", value as f32)
+    } else {
+        format!("{value:?}")
+    };
+    if text.starts_with('-') {
+        format!("({text}{suffix})")
+    } else {
+        format!("{text}{suffix}")
+    }
+}
+
+fn operator_symbol(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "op_Addition" => "+",
+        "op_Subtraction" => "-",
+        "op_Multiply" => "*",
+        "op_Division" => "/",
+        "op_Modulus" => "%",
+        "op_BitwiseAnd" => "&",
+        "op_BitwiseOr" => "|",
+        "op_ExclusiveOr" => "^",
+        "op_LeftShift" => "<<",
+        "op_RightShift" => ">>",
+        "op_Equality" => "==",
+        "op_Inequality" => "!=",
+        "op_LessThan" => "<",
+        "op_GreaterThan" => ">",
+        "op_LessThanOrEqual" => "<=",
+        "op_GreaterThanOrEqual" => ">=",
+        "op_UnaryNegation" => "-",
+        "op_UnaryPlus" => "+",
+        "op_LogicalNot" => "!",
+        "op_OnesComplement" => "~",
+        "op_Increment" => "++",
+        "op_Decrement" => "--",
+        "op_Implicit" => "implicit",
+        "op_Explicit" => "explicit",
+        "op_True" => "true",
+        "op_False" => "false",
+        _ => return None,
+    })
+}
+
+pub fn subst(sig: &TypeSig, class: &[TypeSig], method: &[TypeSig]) -> TypeSig {
+    let go = |inner: &TypeSig| Box::new(subst(inner, class, method));
+    match sig {
+        TypeSig::Var(n) => class.get(*n as usize).cloned().unwrap_or(TypeSig::Var(*n)),
+        TypeSig::MVar(n) => method
+            .get(*n as usize)
+            .cloned()
+            .unwrap_or(TypeSig::MVar(*n)),
+        TypeSig::Primitive(_) | TypeSig::Type(..) => sig.clone(),
+        TypeSig::GenericInst(generic, args) => TypeSig::GenericInst(
+            go(generic),
+            args.iter().map(|a| subst(a, class, method)).collect(),
+        ),
+        TypeSig::Ptr(inner) => TypeSig::Ptr(go(inner)),
+        TypeSig::ByRef(inner) => TypeSig::ByRef(go(inner)),
+        TypeSig::SzArray(inner) => TypeSig::SzArray(go(inner)),
+        TypeSig::Array(inner, shape) => TypeSig::Array(go(inner), shape.clone()),
+        TypeSig::Pinned(inner) => TypeSig::Pinned(go(inner)),
+        TypeSig::Modified {
+            required,
+            modifier,
+            ty,
+        } => TypeSig::Modified {
+            required: *required,
+            modifier: modifier.clone(),
+            ty: go(ty),
+        },
+        TypeSig::FnPtr(signature) => {
+            TypeSig::FnPtr(Box::new(subst_method(signature, class, method)))
+        }
+    }
+}
+
+pub fn subst_method(signature: &MethodSig, class: &[TypeSig], method: &[TypeSig]) -> MethodSig {
+    MethodSig {
+        ret: subst(&signature.ret, class, method),
+        params: signature
+            .params
+            .iter()
+            .map(|p| subst(p, class, method))
+            .collect(),
+        ..signature.clone()
+    }
+}

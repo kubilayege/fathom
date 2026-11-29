@@ -423,7 +423,7 @@ impl<'a> Universe<'a> {
 
     /// The namespace and the chain of names, outermost first, of the type a
     /// TypeDef or TypeRef token names, without resolving it.
-    fn full_name(&self, module: ModuleId, token: Token) -> Option<(&'a [u8], Vec<&'a [u8]>)> {
+    pub fn full_name(&self, module: ModuleId, token: Token) -> Option<(&'a [u8], Vec<&'a [u8]>)> {
         let source = self.module(module);
         let mut names = Vec::new();
         let mut current = token;

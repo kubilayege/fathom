@@ -1,0 +1,8 @@
+[package]
+name = "fathom-csharp"
+version = "0.1.0"
+edition = "2024"
+description = "Turns Fathom's typed IL graphs into C# source."
+
+[dependencies]
+fathom-cil = { path = "../cil" }

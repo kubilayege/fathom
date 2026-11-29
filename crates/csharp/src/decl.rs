@@ -1,0 +1,1801 @@
+//! Type and member declarations of one module.
+
+use crate::body::{BodyWriter, MethodContext};
+use crate::names::{Generics, TypeNamer, ident, split_arity};
+use fathom_cil::Token;
+use fathom_cil::sig::{self, MethodSig, Primitive, TypeKind, TypeSig};
+use fathom_cil::tables::*;
+use fathom_cil::universe::{MethodDefId, ModuleId, TypeDefId};
+use fathom_cil::{Importer, TableId, Universe};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Counts for one translated module.
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub types: usize,
+    pub methods: usize,
+    /// Methods whose body could not be written, by reason.
+    pub unsupported: BTreeMap<String, usize>,
+    pub unsupported_methods: Vec<String>,
+}
+
+impl Stats {
+    pub fn unsupported_count(&self) -> usize {
+        self.unsupported.values().sum()
+    }
+}
+
+fn unmodified(sig: &TypeSig) -> &TypeSig {
+    match sig {
+        TypeSig::Modified { ty, .. } | TypeSig::Pinned(ty) => unmodified(ty),
+        other => other,
+    }
+}
+
+fn string(universe: &Universe, module: ModuleId, index: StringIndex) -> String {
+    universe
+        .module(module)
+        .metadata()
+        .strings
+        .get(index.0)
+        .unwrap_or_default()
+}
+
+/// Names of a type's events and properties, which a field or method may not reuse.
+fn member_names(universe: &Universe, module: ModuleId, type_rid: u32) -> HashSet<String> {
+    let metadata = universe.module(module).metadata();
+    let mut names = HashSet::new();
+    for event in metadata.type_events(type_rid).unwrap_or_default() {
+        if let Ok(row) = EventRow::read(&metadata.tables, event) {
+            names.insert(string(universe, module, row.name));
+        }
+    }
+    for property in metadata.type_properties(type_rid).unwrap_or_default() {
+        if let Ok(row) = PropertyRow::read(&metadata.tables, property) {
+            names.insert(string(universe, module, row.name));
+        }
+    }
+    names
+}
+
+fn type_simple_name(universe: &Universe, module: ModuleId, type_rid: u32) -> String {
+    TypeDefRow::read(&universe.module(module).metadata().tables, type_rid)
+        .map(|row| {
+            split_arity(&string(universe, module, row.name))
+                .0
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// The C# name of a field, renamed when it collides with an event or
+/// property of its type (a field-like event's backing field) or with the type.
+pub fn field_name(universe: &Universe, module: ModuleId, rid: u32) -> String {
+    let metadata = universe.module(module).metadata();
+    let Ok(row) = FieldRow::read(&metadata.tables, rid) else {
+        return format!("field{rid}");
+    };
+    let raw = string(universe, module, row.name);
+    let owner = universe
+        .module(module)
+        .relations
+        .field_owner
+        .get(&rid)
+        .copied()
+        .unwrap_or(0);
+    let name = ident(&raw);
+    if member_names(universe, module, owner).contains(&raw)
+        || type_simple_name(universe, module, owner) == raw
+    {
+        format!("{name}__field")
+    } else {
+        name
+    }
+}
+
+/// The C# name of a method (`.ctor` and `.cctor` stay as they are).
+pub fn method_name(universe: &Universe, module: ModuleId, rid: u32) -> String {
+    let metadata = universe.module(module).metadata();
+    let Ok(row) = MethodDefRow::read(&metadata.tables, rid) else {
+        return format!("method{rid}");
+    };
+    let raw = string(universe, module, row.name);
+    if raw == ".ctor" || raw == ".cctor" {
+        return raw;
+    }
+    let owner = universe
+        .module(module)
+        .relations
+        .method_owner
+        .get(&rid)
+        .copied()
+        .unwrap_or(0);
+    let name = ident(&raw);
+    if type_simple_name(universe, module, owner) == raw {
+        format!("{name}__method")
+    } else {
+        name
+    }
+}
+
+/// `ref`, `out`, `in` or empty for each parameter of method `id`.
+pub fn param_modes(
+    universe: &Universe,
+    id: MethodDefId,
+    signature: &MethodSig,
+) -> Vec<&'static str> {
+    let module = universe.module(id.module);
+    let metadata = module.metadata();
+    let params: HashMap<u16, u16> = metadata
+        .method_params(id.rid)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|rid| ParamRow::read(&metadata.tables, rid).ok())
+        .map(|row| (row.sequence, row.flags))
+        .collect();
+    signature
+        .params
+        .iter()
+        .enumerate()
+        .map(|(index, param)| {
+            let flags = params.get(&(index as u16 + 1)).copied().unwrap_or(0);
+            match param {
+                TypeSig::Modified {
+                    required: true,
+                    modifier,
+                    ty,
+                } if matches!(**ty, TypeSig::ByRef(_)) => {
+                    let name = match **modifier {
+                        TypeSig::Type(_, token) => universe.full_name(id.module, token),
+                        _ => None,
+                    };
+                    if name
+                        .is_some_and(|(_, names)| names.last() == Some(&b"InAttribute".as_slice()))
+                    {
+                        "in"
+                    } else {
+                        "ref"
+                    }
+                }
+                TypeSig::ByRef(_) if flags & 0x2 != 0 && flags & 0x1 == 0 => "out",
+                TypeSig::ByRef(_) => "ref",
+                _ => "",
+            }
+        })
+        .collect()
+}
+
+pub struct ModuleWriter<'u, 'a> {
+    universe: &'u Universe<'a>,
+    module: ModuleId,
+    namer: TypeNamer<'u, 'a>,
+    out: Vec<String>,
+    indent: usize,
+    pub stats: Stats,
+    accessors: HashSet<u32>,
+    nested: HashMap<u32, Vec<u32>>,
+}
+
+impl<'u, 'a> ModuleWriter<'u, 'a> {
+    pub fn new(universe: &'u Universe<'a>, module: ModuleId) -> Self {
+        let loaded = universe.module(module);
+        let tables = &loaded.metadata().tables;
+        let accessors = (1..=tables.row_count(TableId::MethodSemantics))
+            .filter_map(|rid| MethodSemanticsRow::read(tables, rid).ok())
+            .map(|row| row.method)
+            .collect();
+        let mut nested: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (&inner, &outer) in &loaded.relations.enclosing_type {
+            nested.entry(outer).or_default().push(inner);
+        }
+        for list in nested.values_mut() {
+            list.sort_unstable();
+        }
+        Self {
+            universe,
+            module,
+            namer: TypeNamer { universe, module },
+            out: Vec::new(),
+            indent: 0,
+            stats: Stats::default(),
+            accessors,
+            nested,
+        }
+    }
+
+    fn tables(&self) -> &Tables<'a> {
+        &self.universe.module(self.module).metadata().tables
+    }
+
+    fn string(&self, index: StringIndex) -> String {
+        string(self.universe, self.module, index)
+    }
+
+    fn blob(&self, index: BlobIndex) -> &'a [u8] {
+        self.universe
+            .module(self.module)
+            .metadata()
+            .blobs
+            .get(index.0)
+            .unwrap_or_default()
+    }
+
+    fn line(&mut self, text: impl AsRef<str>) {
+        let text = text.as_ref();
+        if text.is_empty() {
+            self.out.push(String::new());
+        } else {
+            self.out
+                .push(format!("{}{text}", "    ".repeat(self.indent)));
+        }
+    }
+
+    /// The whole module as one C# file.
+    pub fn write(mut self) -> (String, Stats) {
+        let tables = self.tables().clone();
+        let relations = &self.universe.module(self.module).relations;
+        let mut by_namespace: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        for rid in 2..=tables.row_count(TableId::TypeDef) {
+            if relations.enclosing_type.contains_key(&rid) {
+                continue;
+            }
+            let Ok(row) = TypeDefRow::read(&tables, rid) else {
+                continue;
+            };
+            by_namespace
+                .entry(self.string(row.namespace))
+                .or_default()
+                .push(rid);
+        }
+        self.line("// Decompiled by Fathom.");
+        self.line("#pragma warning disable");
+        for (namespace, types) in by_namespace {
+            self.line("");
+            let scoped = !namespace.is_empty();
+            if scoped {
+                let name = namespace
+                    .split('.')
+                    .map(ident)
+                    .collect::<Vec<_>>()
+                    .join(".");
+                self.line(format!("namespace {name}"));
+                self.line("{");
+                self.indent += 1;
+            }
+            for rid in types {
+                self.write_type(rid);
+            }
+            if scoped {
+                self.indent -= 1;
+                self.line("}");
+            }
+        }
+        let stats = self.stats.clone();
+        (self.out.join("\n") + "\n", stats)
+    }
+
+    fn generic_names(&self, owner: Token) -> Vec<String> {
+        let relations = &self.universe.module(self.module).relations;
+        let mut names = Vec::new();
+        for (index, &rid) in relations
+            .generic_params
+            .get(&owner)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .enumerate()
+        {
+            let row = GenericParamRow::read(self.tables(), rid);
+            let raw = row.map(|r| self.string(r.name)).unwrap_or_default();
+            let mut name = ident(&raw);
+            if raw.is_empty() || names.contains(&name) {
+                name = format!("T{index}");
+            }
+            names.push(name);
+        }
+        names
+    }
+
+    fn base_is(&self, rid: u32, namespace: &str, name: &str) -> bool {
+        let Ok(row) = TypeDefRow::read(self.tables(), rid) else {
+            return false;
+        };
+        !row.extends.is_null()
+            && self
+                .universe
+                .full_name(self.module, row.extends)
+                .is_some_and(|(ns, names)| {
+                    ns == namespace.as_bytes() && names.len() == 1 && names[0] == name.as_bytes()
+                })
+    }
+
+    fn type_sig(&self, rid: u32) -> TypeSig {
+        let token = Token::new(TableId::TypeDef, rid);
+        let value = self
+            .universe
+            .is_value_type(TypeDefId {
+                module: self.module,
+                rid,
+            })
+            .unwrap_or(false);
+        let base = TypeSig::Type(
+            if value {
+                TypeKind::ValueType
+            } else {
+                TypeKind::Class
+            },
+            token,
+        );
+        let count = self
+            .universe
+            .module(self.module)
+            .relations
+            .generic_params
+            .get(&token)
+            .map_or(0, Vec::len);
+        if count > 0 {
+            TypeSig::GenericInst(
+                Box::new(base),
+                (0..count as u32).map(TypeSig::Var).collect(),
+            )
+        } else {
+            base
+        }
+    }
+
+    fn visibility(flags: u32) -> &'static str {
+        match flags & 7 {
+            1 | 2 => "public",
+            3 => "private",
+            4 => "protected",
+            5 | 0 => "internal",
+            6 => "private protected",
+            _ => "protected internal",
+        }
+    }
+
+    fn member_visibility(flags: u16) -> &'static str {
+        match flags & 7 {
+            1 => "private",
+            2 => "private protected",
+            3 => "internal",
+            4 => "protected",
+            5 => "protected internal",
+            6 => "public",
+            _ => "private",
+        }
+    }
+
+    fn has_attribute(&self, parent: Token, namespace: &str, name: &str) -> bool {
+        let tables = self.tables();
+        (1..=tables.row_count(TableId::CustomAttribute)).any(|rid| {
+            let Ok(row) = CustomAttributeRow::read(tables, rid) else {
+                return false;
+            };
+            if row.parent != parent {
+                return false;
+            }
+            let owner = match row.constructor.table_id() {
+                Some(TableId::MemberRef) => MemberRefRow::read(tables, row.constructor.rid())
+                    .ok()
+                    .map(|r| r.class),
+                Some(TableId::MethodDef) => self
+                    .universe
+                    .module(self.module)
+                    .relations
+                    .method_owner
+                    .get(&row.constructor.rid())
+                    .map(|&o| Token::new(TableId::TypeDef, o)),
+                _ => None,
+            };
+            owner
+                .and_then(|owner| self.universe.full_name(self.module, owner))
+                .is_some_and(|(ns, names)| {
+                    ns == namespace.as_bytes() && names.last() == Some(&name.as_bytes())
+                })
+        })
+    }
+
+    fn constraints(&self, owner: Token, generics: &Generics, own_from: usize) -> Vec<String> {
+        let relations = &self.universe.module(self.module).relations;
+        let mut clauses = Vec::new();
+        let names = if owner.table_id() == Some(TableId::MethodDef) {
+            &generics.method_params
+        } else {
+            &generics.type_params
+        };
+        for (index, &rid) in relations
+            .generic_params
+            .get(&owner)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .enumerate()
+            .skip(own_from)
+        {
+            let Ok(row) = GenericParamRow::read(self.tables(), rid) else {
+                continue;
+            };
+            let mut parts = Vec::new();
+            let gp_token = Token::new(TableId::GenericParam, rid);
+            let unmanaged = self.has_attribute(
+                gp_token,
+                "System.Runtime.CompilerServices",
+                "IsUnmanagedAttribute",
+            );
+            if unmanaged {
+                parts.push("unmanaged".to_string());
+            } else if row.flags & 0x8 != 0 {
+                parts.push("struct".into());
+            } else if row.flags & 0x4 != 0 {
+                parts.push("class".into());
+            }
+            for &constraint in relations
+                .generic_param_constraints
+                .get(&rid)
+                .map_or(&[][..], Vec::as_slice)
+            {
+                let Ok(constraint) = GenericParamConstraintRow::read(self.tables(), constraint)
+                else {
+                    continue;
+                };
+                let Ok(sig) = self.token_type_sig(constraint.constraint) else {
+                    continue;
+                };
+                if let TypeSig::Type(_, token) = unmodified(&sig)
+                    && self
+                        .universe
+                        .full_name(self.module, *token)
+                        .is_some_and(|(ns, names)| {
+                            ns == b"System" && names == [b"ValueType".as_slice()]
+                        })
+                {
+                    continue;
+                }
+                if let Ok(text) = self.namer.ty(&sig, generics) {
+                    parts.push(text);
+                }
+            }
+            if row.flags & 0x10 != 0 && row.flags & 0x8 == 0 {
+                parts.push("new()".into());
+            }
+            if !parts.is_empty() {
+                clauses.push(format!(
+                    "where {} : {}",
+                    names.get(index).cloned().unwrap_or_default(),
+                    parts.join(", ")
+                ));
+            }
+        }
+        clauses
+    }
+
+    fn token_type_sig(&self, token: Token) -> Result<TypeSig, String> {
+        match token.table_id() {
+            Some(TableId::TypeSpec) => {
+                let row =
+                    TypeSpecRow::read(self.tables(), token.rid()).map_err(|e| e.to_string())?;
+                sig::type_spec(self.blob(row.signature)).map_err(|e| e.to_string())
+            }
+            _ => Ok(
+                match crate::names::primitive_named(self.universe, self.module, token) {
+                    Some(primitive) => TypeSig::Primitive(primitive),
+                    None => TypeSig::Type(TypeKind::Unspecified, token),
+                },
+            ),
+        }
+    }
+
+    fn write_type(&mut self, rid: u32) {
+        self.stats.types += 1;
+        let Ok(row) = TypeDefRow::read(self.tables(), rid) else {
+            return;
+        };
+        let token = Token::new(TableId::TypeDef, rid);
+        let raw_name = self.string(row.name);
+        let (base_name, arity) = split_arity(&raw_name);
+        let name = ident(base_name);
+        let all_params = self.generic_names(token);
+        let own_from = all_params.len().saturating_sub(arity);
+        let generics = Generics {
+            type_params: all_params.clone(),
+            method_params: Vec::new(),
+        };
+        let interface = row.flags & 0x20 != 0;
+        let is_enum = self.base_is(rid, "System", "Enum");
+        let is_delegate = self.base_is(rid, "System", "MulticastDelegate");
+        let value_type = self
+            .universe
+            .is_value_type(TypeDefId {
+                module: self.module,
+                rid,
+            })
+            .unwrap_or(false);
+        let visibility = Self::visibility(row.flags);
+        let own_params_text = |variance: bool| -> String {
+            if arity == 0 {
+                return String::new();
+            }
+            let relations = &self.universe.module(self.module).relations;
+            let rows = relations
+                .generic_params
+                .get(&token)
+                .cloned()
+                .unwrap_or_default();
+            let list: Vec<String> = all_params
+                .iter()
+                .enumerate()
+                .skip(own_from)
+                .map(|(index, name)| {
+                    let flags = rows
+                        .get(index)
+                        .and_then(|&r| GenericParamRow::read(self.tables(), r).ok())
+                        .map_or(0, |r| r.flags);
+                    let prefix = if !variance {
+                        ""
+                    } else if flags & 3 == 1 {
+                        "out "
+                    } else if flags & 3 == 2 {
+                        "in "
+                    } else {
+                        ""
+                    };
+                    format!("{prefix}{name}")
+                })
+                .collect();
+            format!("<{}>", list.join(", "))
+        };
+        let (plain_params, variant_params) = (own_params_text(false), own_params_text(true));
+        let own_params = |variance: bool| {
+            if variance {
+                variant_params.clone()
+            } else {
+                plain_params.clone()
+            }
+        };
+        self.line("");
+
+        if is_enum {
+            let underlying = self
+                .universe
+                .enum_underlying(TypeDefId {
+                    module: self.module,
+                    rid,
+                })
+                .ok()
+                .flatten();
+            let underlying_text = underlying
+                .as_ref()
+                .map(|u| self.namer.ty(u, &generics).unwrap_or_else(|_| "int".into()))
+                .unwrap_or_else(|| "int".into());
+            if self.has_attribute(token, "System", "FlagsAttribute") {
+                self.line("[global::System.Flags]");
+            }
+            self.line(format!("{visibility} enum {name} : {underlying_text}"));
+            self.line("{");
+            self.indent += 1;
+            for field in self
+                .universe
+                .module(self.module)
+                .metadata()
+                .type_fields(rid)
+                .unwrap_or_default()
+            {
+                let Ok(field_row) = FieldRow::read(self.tables(), field) else {
+                    continue;
+                };
+                if field_row.flags & 0x40 == 0 {
+                    continue;
+                }
+                let value = self
+                    .constant_of(Token::new(TableId::Field, field))
+                    .unwrap_or_else(|| "0".into());
+                let field_name = field_name(self.universe, self.module, field);
+                self.line(format!(
+                    "{field_name} = unchecked(({underlying_text})({value})),"
+                ));
+            }
+            self.indent -= 1;
+            self.line("}");
+            return;
+        }
+
+        if is_delegate {
+            let invoke = self
+                .universe
+                .module(self.module)
+                .metadata()
+                .type_methods(rid)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|&m| {
+                    MethodDefRow::read(self.tables(), m)
+                        .is_ok_and(|r| self.string(r.name) == "Invoke")
+                });
+            let Some(invoke) = invoke else {
+                self.line(format!("// fathom: delegate {name} without Invoke"));
+                return;
+            };
+            match self.signature(invoke, &generics, false) {
+                Ok((ret, params, _)) => {
+                    let constraints = self.constraints(token, &generics, own_from).join(" ");
+                    self.line(
+                        format!(
+                            "{visibility} unsafe delegate {ret} {name}{}({params}) {constraints};",
+                            own_params(true)
+                        )
+                        .trim_end()
+                        .replace(" ;", ";"),
+                    );
+                }
+                Err(reason) => self.line(format!("// fathom: delegate {name}: {reason}")),
+            }
+            return;
+        }
+
+        // Layout.
+        let layout = row.flags & 0x18;
+        let class_layout = self
+            .universe
+            .module(self.module)
+            .relations
+            .class_layout
+            .get(&rid)
+            .and_then(|&l| ClassLayoutRow::read(self.tables(), l).ok());
+        let explicit = layout == 0x10;
+        if !interface
+            && (explicit
+                || (layout == 0x8 && !value_type)
+                || class_layout.is_some_and(|l| l.packing_size != 0 || l.class_size != 0))
+        {
+            let kind = match layout {
+                0x10 => "Explicit",
+                0x8 => "Sequential",
+                _ => "Auto",
+            };
+            let mut attribute = format!(
+                "[global::System.Runtime.InteropServices.StructLayout(global::System.Runtime.InteropServices.LayoutKind.{kind}"
+            );
+            if let Some(l) = class_layout {
+                if l.packing_size != 0 {
+                    attribute.push_str(&format!(", Pack = {}", l.packing_size));
+                }
+                if l.class_size != 0 {
+                    attribute.push_str(&format!(", Size = {}", l.class_size));
+                }
+            }
+            attribute.push_str(")]");
+            self.line(attribute);
+        }
+
+        let mut modifiers = vec![visibility.to_string()];
+        let kind = if interface {
+            "interface"
+        } else if value_type {
+            if self.has_attribute(
+                token,
+                "System.Runtime.CompilerServices",
+                "IsReadOnlyAttribute",
+            ) {
+                modifiers.push("readonly".into());
+            }
+            if self.has_attribute(
+                token,
+                "System.Runtime.CompilerServices",
+                "IsByRefLikeAttribute",
+            ) {
+                modifiers.push("ref".into());
+            }
+            "struct"
+        } else {
+            match (row.flags & 0x80 != 0, row.flags & 0x100 != 0) {
+                (true, true) => modifiers.push("static".into()),
+                (true, false) => modifiers.push("abstract".into()),
+                (false, true) => modifiers.push("sealed".into()),
+                _ => {}
+            }
+            "class"
+        };
+        modifiers.insert(1, "unsafe".into());
+        let mut bases = Vec::new();
+        if !row.extends.is_null()
+            && !interface
+            && !value_type
+            && let Ok(sig) = self.token_type_sig(row.extends)
+        {
+            let is_object = matches!(&sig, TypeSig::Primitive(Primitive::Object));
+            if !is_object && let Ok(text) = self.namer.ty(&sig, &generics) {
+                bases.push(text);
+            }
+        }
+        for &impl_rid in self
+            .universe
+            .module(self.module)
+            .relations
+            .interface_impls
+            .get(&rid)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+        {
+            if let Ok(implementation) = InterfaceImplRow::read(self.tables(), impl_rid)
+                && let Ok(sig) = self.token_type_sig(implementation.interface)
+                && let Ok(text) = self.namer.ty(&sig, &generics)
+            {
+                bases.push(text);
+            }
+        }
+        let bases = if bases.is_empty() {
+            String::new()
+        } else {
+            format!(" : {}", bases.join(", "))
+        };
+        let constraints = self.constraints(token, &generics, own_from);
+        self.line(format!(
+            "{} {kind} {name}{}{bases}",
+            modifiers.join(" "),
+            own_params(interface)
+        ));
+        for clause in constraints {
+            self.line(format!("    {clause}"));
+        }
+        self.line("{");
+        self.indent += 1;
+
+        let metadata = self.universe.module(self.module).metadata();
+        let readonly_struct = value_type && modifiers.iter().any(|m| m == "readonly");
+        for field in metadata.type_fields(rid).unwrap_or_default() {
+            self.write_field(field, &generics, explicit, readonly_struct);
+        }
+        let properties = metadata.type_properties(rid).unwrap_or_default();
+        let events = metadata.type_events(rid).unwrap_or_default();
+        for method in metadata.type_methods(rid).unwrap_or_default() {
+            if self.accessors.contains(&method) {
+                continue;
+            }
+            self.write_method(method, &generics, &name, interface, value_type);
+        }
+        for property in properties {
+            self.write_property(property, &generics, interface, value_type);
+        }
+        for event in events {
+            self.write_event(event, &generics, interface, value_type);
+        }
+        for nested in self.nested.get(&rid).cloned().unwrap_or_default() {
+            self.write_type(nested);
+        }
+        self.indent -= 1;
+        self.line("}");
+    }
+
+    fn constant_of(&self, parent: Token) -> Option<String> {
+        let relations = &self.universe.module(self.module).relations;
+        let row = ConstantRow::read(self.tables(), *relations.constant.get(&parent)?).ok()?;
+        let blob = self.blob(row.value);
+        let le = |n: usize| -> Option<u64> {
+            let bytes = blob.get(..n)?;
+            let mut value = 0u64;
+            for (i, b) in bytes.iter().enumerate() {
+                value |= u64::from(*b) << (8 * i);
+            }
+            Some(value)
+        };
+        Some(match row.kind {
+            0x02 => {
+                if le(1)? != 0 {
+                    "true".into()
+                } else {
+                    "false".into()
+                }
+            }
+            0x03 => format!("'\\u{:04x}'", le(2)?),
+            0x04 => format!("(sbyte)({})", le(1)? as u8 as i8),
+            0x05 => format!("(byte){}", le(1)?),
+            0x06 => format!("(short)({})", le(2)? as u16 as i16),
+            0x07 => format!("(ushort){}", le(2)?),
+            0x08 => {
+                let v = le(4)? as u32 as i32;
+                if v == i32::MIN {
+                    "(-2147483647 - 1)".into()
+                } else {
+                    format!("({v})")
+                }
+            }
+            0x09 => format!("{}u", le(4)?),
+            0x0a => {
+                let v = le(8)? as i64;
+                if v == i64::MIN {
+                    "(-9223372036854775807L - 1L)".into()
+                } else {
+                    format!("({v}L)")
+                }
+            }
+            0x0b => format!("{}ul", le(8)?),
+            0x0c => {
+                let v = f32::from_bits(le(4)? as u32);
+                if v.is_nan() {
+                    "float.NaN".into()
+                } else if v.is_infinite() {
+                    if v > 0.0 {
+                        "float.PositiveInfinity".into()
+                    } else {
+                        "float.NegativeInfinity".into()
+                    }
+                } else {
+                    format!("({v:?}f)")
+                }
+            }
+            0x0d => {
+                let v = f64::from_bits(le(8)?);
+                if v.is_nan() {
+                    "double.NaN".into()
+                } else if v.is_infinite() {
+                    if v > 0.0 {
+                        "double.PositiveInfinity".into()
+                    } else {
+                        "double.NegativeInfinity".into()
+                    }
+                } else {
+                    format!("({v:?}d)")
+                }
+            }
+            0x0e => {
+                let units: Vec<u16> = blob
+                    .chunks_exact(2)
+                    .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                    .collect();
+                crate::names::string_literal(&units)
+            }
+            0x12 => "null".into(),
+            _ => return None,
+        })
+    }
+
+    fn write_field(
+        &mut self,
+        rid: u32,
+        generics: &Generics,
+        explicit: bool,
+        readonly_struct: bool,
+    ) {
+        let Ok(row) = FieldRow::read(self.tables(), rid) else {
+            return;
+        };
+        // A field with initial data cannot be declared in C#; its users are
+        // rewritten (InitializeArray) or left unsupported (ldsflda).
+        if self
+            .universe
+            .module(self.module)
+            .relations
+            .field_rva
+            .contains_key(&rid)
+        {
+            return;
+        }
+        let token = Token::new(TableId::Field, rid);
+        let Ok(field_sig) = sig::field(self.blob(row.signature)) else {
+            self.line(format!(
+                "// fathom: field {rid} has an unreadable signature"
+            ));
+            return;
+        };
+        let volatile = matches!(&field_sig, TypeSig::Modified { required: true, modifier, .. }
+            if matches!(**modifier, TypeSig::Type(_, t) if self.universe.full_name(self.module, t).is_some_and(|(_, n)| n.last() == Some(&b"IsVolatile".as_slice()))));
+        let ty = match self.namer.ty(unmodified(&field_sig), generics) {
+            Ok(ty) => ty,
+            Err(reason) => {
+                self.line(format!(
+                    "// fathom: field {}: {reason}",
+                    self.string(row.name)
+                ));
+                return;
+            }
+        };
+        let name = field_name(self.universe, self.module, rid);
+        let mut modifiers = vec![Self::member_visibility(row.flags).to_string()];
+        if explicit
+            && let Some(&layout) = self
+                .universe
+                .module(self.module)
+                .relations
+                .field_layout
+                .get(&rid)
+            && let Ok(layout) = FieldLayoutRow::read(self.tables(), layout)
+        {
+            self.line(format!(
+                "[global::System.Runtime.InteropServices.FieldOffset({})]",
+                layout.offset
+            ));
+        }
+        if row.flags & 0x40 != 0 {
+            let value = self.constant_of(token).unwrap_or_else(|| "default".into());
+            let value = if value == "null"
+                || value == "default"
+                || value.starts_with('"')
+                || value == "true"
+                || value == "false"
+            {
+                value
+            } else {
+                format!("unchecked(({ty})({value}))")
+            };
+            self.line(format!(
+                "{} const {ty} {name} = {value};",
+                modifiers.join(" ")
+            ));
+            return;
+        }
+        if row.flags & 0x10 != 0 {
+            modifiers.push("static".into());
+        }
+        // `readonly` is left out: IL may legally write such a field outside a
+        // constructor, and every copy C# would make is already explicit here.
+        // A readonly struct needs it on its instance fields.
+        if readonly_struct && row.flags & 0x10 == 0 {
+            modifiers.push("readonly".into());
+        }
+        if volatile {
+            modifiers.push("volatile".into());
+        }
+        self.line(format!("{} {ty} {name};", modifiers.join(" ")));
+    }
+
+    /// Return type text, parameter list text and the method context.
+    fn signature(
+        &self,
+        rid: u32,
+        type_generics: &Generics,
+        setter: bool,
+    ) -> Result<(String, String, MethodContext), String> {
+        let (ret, params, context) = self.signature_parts(rid, type_generics, setter)?;
+        Ok((ret, params.join(", "), context))
+    }
+
+    /// Like `signature`, with each parameter's text separately.
+    fn signature_parts(
+        &self,
+        rid: u32,
+        type_generics: &Generics,
+        setter: bool,
+    ) -> Result<(String, Vec<String>, MethodContext), String> {
+        let row = MethodDefRow::read(self.tables(), rid).map_err(|e| e.to_string())?;
+        let signature = sig::method(self.blob(row.signature)).map_err(|e| e.to_string())?;
+        let token = Token::new(TableId::MethodDef, rid);
+        let generics = Generics {
+            type_params: type_generics.type_params.clone(),
+            method_params: self.generic_names(token),
+        };
+        let id = MethodDefId {
+            module: self.module,
+            rid,
+        };
+        let modes = param_modes(self.universe, id, &signature);
+        let metadata = self.universe.module(self.module).metadata();
+        let mut names: HashMap<u16, (String, u16)> = HashMap::new();
+        let mut param_rids: HashMap<u16, u32> = HashMap::new();
+        for param in metadata.method_params(rid).unwrap_or_default() {
+            if let Ok(param_row) = ParamRow::read(&metadata.tables, param) {
+                names.insert(
+                    param_row.sequence,
+                    (self.string(param_row.name), param_row.flags),
+                );
+                param_rids.insert(param_row.sequence, param);
+            }
+        }
+        let has_this = row.flags & 0x10 == 0;
+        let owner = self
+            .universe
+            .module(self.module)
+            .relations
+            .method_owner
+            .get(&rid)
+            .copied()
+            .unwrap_or(0);
+        let owner_value = self
+            .universe
+            .is_value_type(TypeDefId {
+                module: self.module,
+                rid: owner,
+            })
+            .unwrap_or(false);
+        let mut arg_names = Vec::new();
+        let mut arg_sigs = Vec::new();
+        let mut arg_modes = Vec::new();
+        if has_this {
+            arg_names.push("this".to_string());
+            let this = self.type_sig(owner);
+            arg_sigs.push(if owner_value {
+                TypeSig::ByRef(Box::new(this))
+            } else {
+                this
+            });
+            arg_modes.push("");
+        }
+        let mut params = Vec::new();
+        let mut used = HashSet::new();
+        for (index, param) in signature.params.iter().enumerate() {
+            let (raw, _flags) = names.get(&(index as u16 + 1)).cloned().unwrap_or_default();
+            let last = index + 1 == signature.params.len();
+            let mut name = if setter && last {
+                "value".to_string()
+            } else if raw.is_empty() {
+                format!("p{index}")
+            } else {
+                ident(&raw)
+            };
+            let generated = name.len() > 1
+                && matches!(name.as_bytes()[0], b'l' | b'v' | b's' | b't' | b'f' | b'e')
+                && name[1..].chars().next().is_some_and(|c| c.is_ascii_digit());
+            if generated || !used.insert(name.clone()) || name == "this" {
+                name = format!("{name}_{index}");
+                used.insert(name.clone());
+            }
+            let mode = modes[index];
+            let mut text = match unmodified(param) {
+                TypeSig::ByRef(inner) => format!(
+                    "{} {} {name}",
+                    if mode.is_empty() { "ref" } else { mode },
+                    self.namer.ty(inner, &generics)?
+                ),
+                other => format!("{} {name}", self.namer.ty(other, &generics)?),
+            };
+            // Callers rely on params arrays and optional values.
+            let flags = names.get(&(index as u16 + 1)).map_or(0, |n| n.1);
+            if let Some(&param_rid) = param_rids.get(&(index as u16 + 1)) {
+                let param_token = Token::new(TableId::Param, param_rid);
+                if last
+                    && self.has_attribute(param_token, "System", "ParamArrayAttribute")
+                    && !setter
+                {
+                    text = format!("params {text}");
+                } else if flags & 0x10 != 0 || flags & 0x1000 != 0 {
+                    let mut attributes =
+                        vec!["global::System.Runtime.InteropServices.Optional".to_string()];
+                    if flags & 0x1000 != 0
+                        && let Some(value) = self.constant_of(param_token)
+                    {
+                        let is_value_type = !matches!(
+                            unmodified(param),
+                            TypeSig::Primitive(Primitive::String | Primitive::Object)
+                        ) && self
+                            .universe
+                            .module(self.module)
+                            .metadata()
+                            .blobs
+                            .get(0)
+                            .is_ok();
+                        let typed = if value == "null"
+                            || value.starts_with('"')
+                            || value == "true"
+                            || value == "false"
+                        {
+                            value
+                        } else {
+                            format!(
+                                "({})({value})",
+                                self.namer
+                                    .ty(unmodified(param), &generics)
+                                    .unwrap_or_else(|_| "object".into())
+                            )
+                        };
+                        if !(typed == "null"
+                            && is_value_type
+                            && !matches!(
+                                unmodified(param),
+                                TypeSig::SzArray(_)
+                                    | TypeSig::Array(..)
+                                    | TypeSig::Type(TypeKind::Class, _)
+                                    | TypeSig::GenericInst(..)
+                            ))
+                        {
+                            attributes.push(format!("global::System.Runtime.InteropServices.DefaultParameterValue({typed})"));
+                        }
+                    }
+                    text = format!("[{}] {text}", attributes.join(", "));
+                }
+            }
+            params.push(text);
+            arg_names.push(name);
+            arg_sigs.push(unmodified(param).clone());
+            arg_modes.push(mode);
+        }
+        if signature.header & sig::header::KIND_MASK == sig::header::VARARG {
+            params.push("__arglist".into());
+        }
+        let ret = match unmodified(&signature.ret) {
+            TypeSig::ByRef(inner) => format!("ref {}", self.namer.ty(inner, &generics)?),
+            other => self.namer.ty(other, &generics)?,
+        };
+        let name = self.string(row.name);
+        let context = MethodContext {
+            universe_module: self.module,
+            method: id,
+            declaring: TypeDefId {
+                module: self.module,
+                rid: owner,
+            },
+            arg_names,
+            arg_sigs,
+            arg_modes,
+            ret: unmodified(&signature.ret).clone(),
+            generics,
+            is_instance_ctor: name == ".ctor",
+            is_value_type: owner_value,
+        };
+        Ok((ret, params, context))
+    }
+
+    /// The body text, or `throw null;` with the reason when unsupported.
+    fn body(&mut self, rid: u32, context: &MethodContext) -> (String, Option<String>) {
+        let importer = Importer::in_universe(self.universe, self.module);
+        let result = importer
+            .import(rid)
+            .map_err(|e| format!("import: {e}"))
+            .and_then(|function| BodyWriter::translate(self.universe, context, &function));
+        self.stats.methods += 1;
+        match result {
+            Ok(translated) => (translated.text, translated.initializer),
+            Err(reason) => {
+                let key = reason
+                    .chars()
+                    .map(|c| if c.is_ascii_digit() { 'N' } else { c })
+                    .collect::<String>();
+                *self.stats.unsupported.entry(key).or_default() += 1;
+                let name = self.string(
+                    MethodDefRow::read(self.tables(), rid)
+                        .map(|r| r.name)
+                        .unwrap_or_default(),
+                );
+                self.stats
+                    .unsupported_methods
+                    .push(format!("{:#010x} {name}: {reason}", 0x0600_0000 | rid));
+                (
+                    format!(
+                        "    throw null; // fathom: unsupported: {}",
+                        reason.replace('\n', " ")
+                    ),
+                    None,
+                )
+            }
+        }
+    }
+
+    fn method_modifiers(&self, rid: u32, interface: bool) -> (Vec<&'static str>, bool) {
+        let Ok(row) = MethodDefRow::read(self.tables(), rid) else {
+            return (Vec::new(), false);
+        };
+        let flags = row.flags;
+        let name = self.string(row.name);
+        if !name.starts_with('.') && self.implements_explicitly(rid) {
+            return (Vec::new(), true);
+        }
+        let mut modifiers = Vec::new();
+        let is_static = flags & 0x10 != 0;
+        let is_virtual = flags & 0x40 != 0;
+        let is_final = flags & 0x20 != 0;
+        let is_abstract = flags & 0x400 != 0;
+        let newslot = flags & 0x100 != 0;
+        if interface {
+            if is_static {
+                modifiers.push("static");
+                if is_abstract {
+                    modifiers.push("abstract");
+                } else if is_virtual {
+                    modifiers.push("virtual");
+                }
+            }
+            return (modifiers, false);
+        }
+        modifiers.push(Self::member_visibility(flags));
+        if is_static {
+            modifiers.push("static");
+        }
+        if is_virtual {
+            let overrides = !newslot && self.base_has_virtual(rid);
+            if overrides {
+                if is_final {
+                    modifiers.push("sealed");
+                }
+                modifiers.push(if is_abstract {
+                    "abstract override"
+                } else {
+                    "override"
+                });
+            } else if is_abstract {
+                modifiers.push("abstract");
+            } else if !is_final {
+                modifiers.push("virtual");
+            }
+        }
+        if flags & 0x2000 != 0 || row.impl_flags & 0x1000 != 0 {
+            modifiers.push("extern");
+        }
+        (modifiers, false)
+    }
+
+    /// Whether a MethodImpl row names `rid` as the body of an interface method
+    /// it does not implement implicitly: it is private, or its name differs.
+    fn implements_explicitly(&self, rid: u32) -> bool {
+        let Ok(row) = MethodDefRow::read(self.tables(), rid) else {
+            return false;
+        };
+        if row.flags & 7 == 6 {
+            return false;
+        }
+        let relations = &self.universe.module(self.module).relations;
+        let Some(owner) = relations.method_owner.get(&rid) else {
+            return false;
+        };
+        relations.method_impls.get(owner).is_some_and(|rows| {
+            rows.iter().any(|&impl_rid| {
+                MethodImplRow::read(self.tables(), impl_rid)
+                    .is_ok_and(|r| r.body == Token::new(TableId::MethodDef, rid))
+            })
+        })
+    }
+
+    /// The name of the interface member an explicit implementation implements.
+    fn implemented_name(&self, rid: u32) -> Option<String> {
+        let relations = &self.universe.module(self.module).relations;
+        let owner = relations.method_owner.get(&rid)?;
+        for &impl_rid in relations.method_impls.get(owner)? {
+            let row = MethodImplRow::read(self.tables(), impl_rid).ok()?;
+            if row.body != Token::new(TableId::MethodDef, rid) {
+                continue;
+            }
+            return match row.declaration.table_id()? {
+                TableId::MemberRef => Some(
+                    self.string(
+                        MemberRefRow::read(self.tables(), row.declaration.rid())
+                            .ok()?
+                            .name,
+                    ),
+                ),
+                TableId::MethodDef => Some(
+                    self.string(
+                        MethodDefRow::read(self.tables(), row.declaration.rid())
+                            .ok()?
+                            .name,
+                    ),
+                ),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// Whether a base class declares a virtual method of the same name and
+    /// parameter count.
+    fn base_has_virtual(&self, rid: u32) -> bool {
+        let Ok(row) = MethodDefRow::read(self.tables(), rid) else {
+            return false;
+        };
+        let name = self.string(row.name);
+        let count = sig::method(self.blob(row.signature)).map_or(0, |s| s.params.len());
+        let owner = self
+            .universe
+            .module(self.module)
+            .relations
+            .method_owner
+            .get(&rid)
+            .copied()
+            .unwrap_or(0);
+        let mut current = self
+            .universe
+            .base_type(TypeDefId {
+                module: self.module,
+                rid: owner,
+            })
+            .ok()
+            .flatten();
+        for _ in 0..64 {
+            let Some(base) = current else { return false };
+            let module = self.universe.module(base.module);
+            for method in module.metadata().type_methods(base.rid).unwrap_or_default() {
+                let Ok(candidate) = MethodDefRow::read(&module.metadata().tables, method) else {
+                    continue;
+                };
+                if candidate.flags & 0x40 == 0
+                    || module
+                        .metadata()
+                        .strings
+                        .get(candidate.name.0)
+                        .ok()
+                        .as_deref()
+                        != Some(name.as_str())
+                {
+                    continue;
+                }
+                let candidate_count = module
+                    .metadata()
+                    .blobs
+                    .get(candidate.signature.0)
+                    .ok()
+                    .and_then(|b| sig::method(b).ok())
+                    .map_or(0, |s| s.params.len());
+                if candidate_count == count {
+                    return true;
+                }
+            }
+            current = self.universe.base_type(base).ok().flatten();
+        }
+        false
+    }
+
+    /// The interface type of an explicit implementation, from MethodImpl.
+    fn explicit_interface(&self, rid: u32, generics: &Generics) -> Option<String> {
+        let relations = &self.universe.module(self.module).relations;
+        let owner = relations.method_owner.get(&rid)?;
+        for &impl_rid in relations.method_impls.get(owner)? {
+            let row = MethodImplRow::read(self.tables(), impl_rid).ok()?;
+            if row.body != Token::new(TableId::MethodDef, rid) {
+                continue;
+            }
+            let parent = match row.declaration.table_id()? {
+                TableId::MemberRef => {
+                    MemberRefRow::read(self.tables(), row.declaration.rid())
+                        .ok()?
+                        .class
+                }
+                TableId::MethodDef => Token::new(
+                    TableId::TypeDef,
+                    *relations.method_owner.get(&row.declaration.rid())?,
+                ),
+                _ => return None,
+            };
+            let sig = self.token_type_sig(parent).ok()?;
+            return self.namer.ty(&sig, generics).ok();
+        }
+        None
+    }
+
+    fn write_method(
+        &mut self,
+        rid: u32,
+        generics: &Generics,
+        type_name: &str,
+        interface: bool,
+        value_type: bool,
+    ) {
+        let Ok(row) = MethodDefRow::read(self.tables(), rid) else {
+            return;
+        };
+        let raw = self.string(row.name);
+        let (ret, params, context) = match self.signature(rid, generics, false) {
+            Ok(parts) => parts,
+            Err(reason) => {
+                self.line(format!("// fathom: method {raw}: {reason}"));
+                return;
+            }
+        };
+        let token = Token::new(TableId::MethodDef, rid);
+        let method_generics = &context.generics;
+        let type_params = if method_generics.method_params.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", method_generics.method_params.join(", "))
+        };
+        let constraints = self.constraints(token, method_generics, 0);
+        let (modifiers, explicit) = self.method_modifiers(rid, interface);
+        let abstract_body = row.flags & 0x400 != 0 || row.rva == 0 && row.flags & 0x2000 == 0;
+        let pinvoke = row.flags & 0x2000 != 0;
+        self.line("");
+        if pinvoke {
+            if let Some(attribute) = self.dll_import(rid) {
+                self.line(attribute);
+            }
+        } else if row.impl_flags & 0x1000 != 0 {
+            self.line("[global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.InternalCall)]");
+        }
+        let header = if raw == ".cctor" {
+            format!("static {type_name}()")
+        } else if raw == ".ctor" {
+            format!("{} {type_name}({params})", modifiers.join(" "))
+        } else if raw == "Finalize"
+            && params.is_empty()
+            && !value_type
+            && !interface
+            && modifiers.contains(&"override")
+        {
+            // C# writes a finalizer as a destructor, which calls the base
+            // finalizer itself.
+            self.line(format!("// fathom: finalizer of {type_name} left out; C# adds the base call a direct translation repeats"));
+            *self
+                .stats
+                .unsupported
+                .entry("finalizer".into())
+                .or_default() += 1;
+            return;
+        } else if row.flags & 0x800 != 0
+            && row.flags & 0x10 != 0
+            && operator_declaration(&raw).is_some()
+        {
+            let symbol = operator_declaration(&raw).expect("checked");
+            match symbol {
+                "implicit" | "explicit" => {
+                    format!("{} {symbol} operator {ret}({params})", modifiers.join(" "))
+                }
+                _ => format!("{} {ret} operator {symbol}({params})", modifiers.join(" ")),
+            }
+        } else if explicit {
+            let Some(interface_type) = self.explicit_interface(rid, generics) else {
+                self.line(format!(
+                    "// fathom: explicit implementation {raw} without MethodImpl"
+                ));
+                return;
+            };
+            let implemented = self.implemented_name(rid).unwrap_or_else(|| raw.clone());
+            let short =
+                ident(split_arity(implemented.rsplit('.').next().unwrap_or(&implemented)).0);
+            format!("{ret} {interface_type}.{short}{type_params}({params})")
+        } else {
+            let name = method_name(self.universe, self.module, rid);
+            format!(
+                "{} {ret} {name}{type_params}({params})",
+                modifiers.join(" ")
+            )
+            .trim_start()
+            .to_string()
+        };
+        let clauses = if constraints.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", constraints.join(" "))
+        };
+        if pinvoke
+            || row.impl_flags & 0x1000 != 0
+            || row.impl_flags & 3 == 3
+            || abstract_body && (interface || row.flags & 0x400 != 0)
+        {
+            self.line(format!("{header}{clauses};"));
+            return;
+        }
+        if row.rva == 0 {
+            self.line(format!(
+                "{header}{clauses} {{ throw null; }} // fathom: no body"
+            ));
+            return;
+        }
+        let (body, initializer) = self.body(rid, &context);
+        let initializer = initializer.map(|i| format!(" : {i}")).unwrap_or_default();
+        self.line(format!("{header}{initializer}{clauses}"));
+        self.line("{");
+        for line in body.lines() {
+            self.line(line);
+        }
+        self.line("}");
+    }
+
+    fn dll_import(&self, rid: u32) -> Option<String> {
+        let relations = &self.universe.module(self.module).relations;
+        let map = ImplMapRow::read(
+            self.tables(),
+            *relations
+                .impl_map
+                .get(&Token::new(TableId::MethodDef, rid))?,
+        )
+        .ok()?;
+        let library = ModuleRefRow::read(self.tables(), map.import_scope)
+            .ok()
+            .map(|m| self.string(m.name))
+            .unwrap_or_default();
+        let entry = self.string(map.import_name);
+        let units: Vec<u16> = library.encode_utf16().collect();
+        let mut attribute = format!(
+            "[global::System.Runtime.InteropServices.DllImport({}",
+            crate::names::string_literal(&units)
+        );
+        let entry_units: Vec<u16> = entry.encode_utf16().collect();
+        attribute.push_str(&format!(
+            ", EntryPoint = {}",
+            crate::names::string_literal(&entry_units)
+        ));
+        let charset = match map.flags & 0x6 {
+            0x2 => Some("Ansi"),
+            0x4 => Some("Unicode"),
+            0x6 => Some("Auto"),
+            _ => None,
+        };
+        if let Some(charset) = charset {
+            attribute.push_str(&format!(
+                ", CharSet = global::System.Runtime.InteropServices.CharSet.{charset}"
+            ));
+        }
+        if map.flags & 0x1 != 0 {
+            attribute.push_str(", ExactSpelling = true");
+        }
+        if map.flags & 0x40 != 0 {
+            attribute.push_str(", SetLastError = true");
+        }
+        let convention = match map.flags & 0x700 {
+            0x200 => Some("Cdecl"),
+            0x300 => Some("StdCall"),
+            0x400 => Some("ThisCall"),
+            0x500 => Some("FastCall"),
+            _ => None,
+        };
+        if let Some(convention) = convention {
+            attribute.push_str(&format!(", CallingConvention = global::System.Runtime.InteropServices.CallingConvention.{convention}"));
+        }
+        attribute.push_str(")]");
+        Some(attribute)
+    }
+
+    fn accessor(&self, association: Token, semantics_mask: u16) -> Option<u32> {
+        let relations = &self.universe.module(self.module).relations;
+        relations
+            .semantics
+            .get(&association)?
+            .iter()
+            .find_map(|&rid| {
+                let row = MethodSemanticsRow::read(self.tables(), rid).ok()?;
+                (row.semantics & semantics_mask != 0).then_some(row.method)
+            })
+    }
+
+    fn write_property(&mut self, rid: u32, generics: &Generics, interface: bool, value_type: bool) {
+        let Ok(row) = PropertyRow::read(self.tables(), rid) else {
+            return;
+        };
+        let token = Token::new(TableId::Property, rid);
+        let raw = self.string(row.name);
+        let getter = self.accessor(token, 0x2);
+        let setter = self.accessor(token, 0x1);
+        let Some(primary) = getter.or(setter) else {
+            return;
+        };
+        let Ok(signature) = sig::property(self.blob(row.signature)) else {
+            return;
+        };
+        let property_type = match unmodified(&signature.ret) {
+            TypeSig::ByRef(inner) => self.namer.ty(inner, generics).map(|t| format!("ref {t}")),
+            other => self.namer.ty(other, generics),
+        };
+        let Ok(property_type) = property_type else {
+            self.line(format!("// fathom: property {raw} has an unwritable type"));
+            return;
+        };
+        let (modifiers, explicit) = self.method_modifiers(primary, interface);
+        let indexer = !signature.params.is_empty();
+        let accessor_generics = Generics {
+            type_params: generics.type_params.clone(),
+            method_params: Vec::new(),
+        };
+        let (_, params, _) = match self.signature_parts(primary, &accessor_generics, false) {
+            Ok(parts) => parts,
+            Err(reason) => {
+                self.line(format!("// fathom: property {raw}: {reason}"));
+                return;
+            }
+        };
+        let index_params = if indexer {
+            let count = signature.params.len();
+            params[..count.min(params.len())].join(", ")
+        } else {
+            String::new()
+        };
+        let name = if explicit {
+            let Some(interface_type) = self.explicit_interface(primary, generics) else {
+                self.line(format!(
+                    "// fathom: explicit property {raw} without MethodImpl"
+                ));
+                return;
+            };
+            let implemented = self
+                .implemented_name(primary)
+                .map(|n| {
+                    n.trim_start_matches("get_")
+                        .trim_start_matches("set_")
+                        .to_string()
+                })
+                .unwrap_or_else(|| raw.clone());
+            if indexer {
+                format!("{interface_type}.this[{index_params}]")
+            } else {
+                format!(
+                    "{interface_type}.{}",
+                    ident(implemented.rsplit('.').next().unwrap_or(&implemented))
+                )
+            }
+        } else if indexer {
+            if raw != "Item" {
+                self.line(format!(
+                    "[global::System.Runtime.CompilerServices.IndexerName({})]",
+                    crate::names::string_literal(&raw.encode_utf16().collect::<Vec<_>>())
+                ));
+            }
+            format!("this[{index_params}]")
+        } else {
+            ident(&raw)
+        };
+        self.line("");
+        self.line(format!("{} {property_type} {name}", modifiers.join(" ")).trim_start());
+        self.line("{");
+        self.indent += 1;
+        let primary_visibility = MethodDefRow::read(self.tables(), primary)
+            .map(|r| r.flags & 7)
+            .unwrap_or(0);
+        for (accessor, keyword, setter_flag) in [(getter, "get", false), (setter, "set", true)] {
+            let Some(accessor) = accessor else { continue };
+            let Ok(accessor_row) = MethodDefRow::read(self.tables(), accessor) else {
+                continue;
+            };
+            let visibility =
+                if accessor_row.flags & 7 != primary_visibility && !interface && !explicit {
+                    format!("{} ", Self::member_visibility(accessor_row.flags))
+                } else {
+                    String::new()
+                };
+            let has_body = accessor_row.rva != 0 && accessor_row.flags & 0x400 == 0;
+            if !has_body {
+                self.line(format!("{visibility}{keyword};"));
+                continue;
+            }
+            match self.signature(accessor, &accessor_generics, setter_flag) {
+                Ok((_, _, context)) => {
+                    let (body, _) = self.body(accessor, &context);
+                    self.line(format!("{visibility}{keyword}"));
+                    self.line("{");
+                    for line in body.lines() {
+                        self.line(line);
+                    }
+                    self.line("}");
+                }
+                Err(reason) => self.line(format!(
+                    "{visibility}{keyword} {{ throw null; }} // fathom: {reason}"
+                )),
+            }
+        }
+        self.indent -= 1;
+        self.line("}");
+        let _ = value_type;
+    }
+
+    fn write_event(&mut self, rid: u32, generics: &Generics, interface: bool, value_type: bool) {
+        let Ok(row) = EventRow::read(self.tables(), rid) else {
+            return;
+        };
+        let token = Token::new(TableId::Event, rid);
+        let raw = self.string(row.name);
+        let adder = self.accessor(token, 0x8);
+        let remover = self.accessor(token, 0x10);
+        let (Some(adder), Some(remover)) = (adder, remover) else {
+            return;
+        };
+        let Ok(event_type) = self
+            .token_type_sig(row.event_type)
+            .and_then(|s| self.namer.ty(&s, generics))
+        else {
+            self.line(format!("// fathom: event {raw} has an unwritable type"));
+            return;
+        };
+        let (modifiers, explicit) = self.method_modifiers(adder, interface);
+        let abstract_event = MethodDefRow::read(self.tables(), adder)
+            .is_ok_and(|r| r.flags & 0x400 != 0 || r.rva == 0);
+        let name = if explicit {
+            let Some(interface_type) = self.explicit_interface(adder, generics) else {
+                return;
+            };
+            let implemented = self
+                .implemented_name(adder)
+                .map(|n| n.trim_start_matches("add_").to_string())
+                .unwrap_or_else(|| raw.clone());
+            format!(
+                "{interface_type}.{}",
+                ident(implemented.rsplit('.').next().unwrap_or(&implemented))
+            )
+        } else {
+            ident(&raw)
+        };
+        self.line("");
+        if abstract_event {
+            self.line(format!("{} event {event_type} {name};", modifiers.join(" ")).trim_start());
+            return;
+        }
+        self.line(format!("{} event {event_type} {name}", modifiers.join(" ")).trim_start());
+        self.line("{");
+        self.indent += 1;
+        let accessor_generics = Generics {
+            type_params: generics.type_params.clone(),
+            method_params: Vec::new(),
+        };
+        for (accessor, keyword) in [(adder, "add"), (remover, "remove")] {
+            match self.signature(accessor, &accessor_generics, true) {
+                Ok((_, _, context)) => {
+                    let (body, _) = self.body(accessor, &context);
+                    self.line(keyword);
+                    self.line("{");
+                    for line in body.lines() {
+                        self.line(line);
+                    }
+                    self.line("}");
+                }
+                Err(reason) => {
+                    self.line(format!("{keyword} {{ throw null; }} // fathom: {reason}"))
+                }
+            }
+        }
+        self.indent -= 1;
+        self.line("}");
+        let _ = value_type;
+    }
+}
+
+/// The C# operator a special method name declares.
+fn operator_declaration(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "op_Addition" => "+",
+        "op_Subtraction" => "-",
+        "op_Multiply" => "*",
+        "op_Division" => "/",
+        "op_Modulus" => "%",
+        "op_BitwiseAnd" => "&",
+        "op_BitwiseOr" => "|",
+        "op_ExclusiveOr" => "^",
+        "op_LeftShift" => "<<",
+        "op_RightShift" => ">>",
+        "op_Equality" => "==",
+        "op_Inequality" => "!=",
+        "op_LessThan" => "<",
+        "op_GreaterThan" => ">",
+        "op_LessThanOrEqual" => "<=",
+        "op_GreaterThanOrEqual" => ">=",
+        "op_UnaryNegation" => "-",
+        "op_UnaryPlus" => "+",
+        "op_LogicalNot" => "!",
+        "op_OnesComplement" => "~",
+        "op_Increment" => "++",
+        "op_Decrement" => "--",
+        "op_True" => "true",
+        "op_False" => "false",
+        "op_Implicit" => "implicit",
+        "op_Explicit" => "explicit",
+        _ => return None,
+    })
+}
+
+/// For a method that implements an interface method explicitly (a MethodImpl
+/// names it, and it is not public), the interface type and member name.
+pub fn explicit_target(universe: &Universe, id: MethodDefId) -> Option<(TypeSig, String)> {
+    let module = universe.module(id.module);
+    let tables = &module.metadata().tables;
+    let row = MethodDefRow::read(tables, id.rid).ok()?;
+    if row.flags & 7 == 6 {
+        return None;
+    }
+    let owner = module.relations.method_owner.get(&id.rid)?;
+    for &impl_rid in module.relations.method_impls.get(owner)? {
+        let implementation = MethodImplRow::read(tables, impl_rid).ok()?;
+        if implementation.body != Token::new(TableId::MethodDef, id.rid) {
+            continue;
+        }
+        let (parent, name) = match implementation.declaration.table_id()? {
+            TableId::MemberRef => {
+                let member = MemberRefRow::read(tables, implementation.declaration.rid()).ok()?;
+                (
+                    member.class,
+                    module.metadata().strings.get(member.name.0).ok()?,
+                )
+            }
+            TableId::MethodDef => {
+                let method = MethodDefRow::read(tables, implementation.declaration.rid()).ok()?;
+                let owner = module
+                    .relations
+                    .method_owner
+                    .get(&implementation.declaration.rid())?;
+                (
+                    Token::new(TableId::TypeDef, *owner),
+                    module.metadata().strings.get(method.name.0).ok()?,
+                )
+            }
+            _ => return None,
+        };
+        let interface = match parent.table_id()? {
+            TableId::TypeSpec => {
+                let spec = TypeSpecRow::read(tables, parent.rid()).ok()?;
+                sig::type_spec(module.metadata().blobs.get(spec.signature.0).ok()?).ok()?
+            }
+            _ => TypeSig::Type(TypeKind::Class, parent),
+        };
+        return Some((interface, name));
+    }
+    None
+}

@@ -1,0 +1,38 @@
+# Behaviour tests for fathom-csharp
+
+The C# backend is tested the way ILSpy tests its decompiler: the decompiled
+code must compile with Roslyn and do what the original did.
+
+- `roundtrip.sh TESTS_DIR WORK_DIR` compiles each `*.cs` program, runs it,
+  decompiles the binary, compiles the C# Fathom wrote, runs that, and compares
+  the two outputs. `OPTIMIZE=-` tests debug builds.
+- `library.sh LIBRARY.dll TEST.cs WORK_DIR` decompiles and recompiles a whole
+  library, then runs one test program against the original and against the
+  recompiled library and compares what they print.
+
+Both need the .NET 10 SDK. `cargo test` only checks snapshots (`../tests`).
+
+## Last run (2026-11-29)
+
+**ILSpy's correctness tests** (`ICSharpCode.Decompiler.Tests/TestCases/Correctness`
+at tag v11.2, MIT; the 33 `.cs` programs that build on .NET 10): 31 of 33 print
+exactly what the original prints, with optimised and with debug builds.
+
+- `Async` prints the same apart from 8 stack-trace lines: the runtime shows an
+  async method under its own name only for compiler-named state machines
+  (`<AwaitFinally>d__10`), and C# cannot declare that name.
+- `ExpressionTrees` needs `methodof`, which C# cannot write; that method stays
+  unsupported until expression trees are rebuilt as lambdas.
+
+**Newtonsoft.Json 13** from the Unity 6000.0 editor: 4,037 method bodies,
+2 unsupported. The 111,746 lines of C# compile with no errors, and
+`library/NewtonsoftJsonTest.cs` (serialisation with settings and converters,
+deserialisation, LINQ to JSON, XML conversion, error messages) prints the same
+45 lines against the recompiled library as against the original.
+
+**Coverage on larger sets** (`cargo run --release -p fathom-csharp --example
+csstats LIST`): method bodies written without an `unsupported` marker are
+98.3% of the .NET 10 shared framework (128,999 bodies) and 98.7% of the Unity
+editor and engine assemblies (498,534). The largest gaps are pinned locals
+(`fixed`), constructor calls through pointers and exception filters. These
+sets are not recompiled; their framework types clash with the real ones.

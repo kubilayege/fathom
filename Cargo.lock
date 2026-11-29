@@ -160,6 +160,13 @@ name = "fathom-cil"
 version = "0.1.0"
 
 [[package]]
+name = "fathom-csharp"
+version = "0.1.0"
+dependencies = [
+ "fathom-cil",
+]
+
+[[package]]
 name = "fathom-readable"
 version = "0.1.0"
 dependencies = [
