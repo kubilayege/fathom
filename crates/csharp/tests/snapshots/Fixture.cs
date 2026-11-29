@@ -21,7 +21,6 @@ namespace Fixture
 
         public NoteAttribute(string text, int level, global::System.Type type, params object[] extra) : base()
         {
-            L_0000: ;
             this.___Text_k__BackingField = text;
             return;
         }
@@ -30,7 +29,6 @@ namespace Fixture
         {
             get
             {
-                L_0000: ;
                 return this.___Text_k__BackingField;
             }
         }
@@ -98,7 +96,6 @@ namespace Fixture
 
         static Square()
         {
-            L_0000: ;
             byte[] v1 = new byte[17];
             global::System.Buffer.BlockCopy(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 }, 0, v1, 0, 17);
             global::Fixture.Square<T>.Table = v1;
@@ -114,53 +111,39 @@ namespace Fixture
             ref U s1a_0 = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<U>();
             global::System.EventHandler s50_0 = default;
             global::System.EventHandler s52_0 = default;
-            L_0000: ;
             l0 = default(U);
             if ((object)((object)(l0)) != null)
             {
                 s1a_0 = ref factor;
-                goto L_001a;
             }
-            s12_0 = ref factor;
-            goto L_0012;
-            L_0012: ;
-            l0 = s12_0;
-            s1a_0 = ref l0;
-            goto L_001a;
-            L_001a: ;
-            if ((s1a_0.CompareTo(default(U))) <= 0)
+            else
             {
-                goto L_0047;
+                s12_0 = ref factor;
+                l0 = s12_0;
+                s1a_0 = ref l0;
             }
-            goto L_0031;
-            L_0031: ;
-            this._side = unchecked(this._side * 2.5d);
-            goto L_0047;
-            L_0047: ;
+            if (!((s1a_0.CompareTo(default(U))) <= 0))
+            {
+                this._side = unchecked(this._side * 2.5d);
+            }
             global::System.EventHandler v18 = this.Changed__field;
             if ((object)(v18) != null)
             {
                 s52_0 = v18;
-                goto L_0052;
+                ((global::System.EventHandler)(s52_0)).Invoke((object)(this), global::System.EventArgs.Empty);
+                return;
             }
             s50_0 = v18;
-            goto L_0050;
-            L_0050: ;
-            return;
-            L_0052: ;
-            ((global::System.EventHandler)(s52_0)).Invoke((object)(this), global::System.EventArgs.Empty);
             return;
         }
 
         void global::System.IDisposable.Dispose()
         {
-            L_0000: ;
             return;
         }
 
         public ref int Cell(int x, int y)
         {
-            L_0000: ;
             return ref this._grid[x, y];
         }
 
@@ -171,75 +154,49 @@ namespace Fixture
             ref string s55_0 = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<string>();
             string s55_1 = default;
             global::System.Runtime.CompilerServices.Unsafe.SkipInit(out label);
-            L_0000: ;
             label = (string)null;
             if (value > 2)
             {
-                goto L_0012;
+                if (value == 7)
+                {
+                    label = "seven";
+                    goto L_0056;
+                }
+                if (value == 1000)
+                {
+                    label = "big";
+                    goto L_0056;
+                }
             }
-            goto L_0007;
-            L_0007: ;
-            if (!(value != 0))
+            else
             {
-                goto L_0020;
+                if (!(value != 0))
+                {
+                    label = "zero";
+                    goto L_0056;
+                }
+                if (unchecked((uint)(unchecked(value - 1))) <= unchecked((uint)(1)))
+                {
+                    label = "small";
+                    goto L_0056;
+                }
             }
-            goto L_000a;
-            L_000a: ;
-            if (unchecked((uint)(unchecked(value - 1))) <= unchecked((uint)(1)))
-            {
-                goto L_0029;
-            }
-            goto L_0010;
-            L_0010: ;
-            goto L_0044;
-            L_0012: ;
-            if (value == 7)
-            {
-                goto L_0032;
-            }
-            goto L_0016;
-            L_0016: ;
-            if (value == 1000)
-            {
-                goto L_003b;
-            }
-            goto L_001e;
-            L_001e: ;
-            goto L_0044;
-            L_0020: ;
-            label = "zero";
-            goto L_0056;
-            L_0029: ;
-            label = "small";
-            goto L_0056;
-            L_0032: ;
-            label = "seven";
-            goto L_0056;
-            L_003b: ;
-            label = "big";
-            goto L_0056;
-            L_0044: ;
             ref string v21 = ref label;
             if (value < 0)
             {
                 s50_0 = ref v21;
-                goto L_0050;
+                string v27 = "negative";
+                s55_0 = ref s50_0;
+                s55_1 = v27;
             }
-            s49_0 = ref v21;
-            goto L_0049;
-            L_0049: ;
-            string v25 = "other";
-            s55_0 = ref s49_0;
-            s55_1 = v25;
-            goto L_0055;
-            L_0050: ;
-            string v27 = "negative";
-            s55_0 = ref s50_0;
-            s55_1 = v27;
-            goto L_0055;
-            L_0055: ;
+            else
+            {
+                s49_0 = ref v21;
+                string v25 = "other";
+                s55_0 = ref s49_0;
+                s55_1 = v25;
+            }
             s55_0 = s55_1;
-            goto L_0056;
             L_0056: ;
             total = unchecked(total + (unchecked(overlay.Whole + (unchecked((unchecked((long)value)) * (unchecked((long)(unchecked((ulong)unchecked((uint)((-1294967296))))))))))));
             return label.get_Length();
@@ -247,38 +204,21 @@ namespace Fixture
 
         public static string Dense(int day)
         {
-            L_0000: ;
             switch (day)
             {
                 case 0:
-                    goto L_0020;
+                    return "sun";
                 case 1:
-                    goto L_0026;
+                    return "mon";
                 case 2:
-                    goto L_002c;
+                    return "tue";
                 case 3:
-                    goto L_0032;
+                    return "wed";
                 case 4:
-                    goto L_0038;
+                    return "thu";
                 case 5:
-                    goto L_003e;
+                    return "fri";
             }
-            goto L_001e;
-            L_001e: ;
-            goto L_0044;
-            L_0020: ;
-            return "sun";
-            L_0026: ;
-            return "mon";
-            L_002c: ;
-            return "tue";
-            L_0032: ;
-            return "wed";
-            L_0038: ;
-            return "thu";
-            L_003e: ;
-            return "fri";
-            L_0044: ;
             return "sat";
         }
 
@@ -289,7 +229,6 @@ namespace Fixture
 
         public static global::System.Collections.Generic.IEnumerable<int> Count(int limit)
         {
-            L_0000: ;
             global::Fixture.Square<T>.___Count_d__25 v1 = new global::Fixture.Square<T>.___Count_d__25((-2));
             v1.____3__limit = limit;
             return (global::System.Collections.Generic.IEnumerable<int>)(v1);
@@ -298,7 +237,6 @@ namespace Fixture
         public static global::System.Threading.Tasks.Task<int> LaterAsync(int x)
         {
             global::Fixture.Square<T>.___LaterAsync_d__26 l0 = default;
-            L_0000: ;
             l0.____t__builder = global::System.Runtime.CompilerServices.AsyncTaskMethodBuilder<int>.Create();
             l0.x = x;
             l0.____1__state = (-1);
@@ -308,7 +246,6 @@ namespace Fixture
 
         public static global::System.Func<int, int> Adder(int bias)
         {
-            L_0000: ;
             global::Fixture.Square<T>.____c__DisplayClass27_0 v0 = new global::Fixture.Square<T>.____c__DisplayClass27_0();
             v0.bias = bias;
             return new global::System.Func<int, int>(((global::Fixture.Square<T>.____c__DisplayClass27_0)(v0)).___Adder_b__0);
@@ -321,31 +258,26 @@ namespace Fixture
 
         public static T2 Make<T1, T2>(T1 a) where T2 : new()
         {
-            L_0000: ;
             return global::System.Activator.CreateInstance<T2>();
         }
 
         public static object Generic()
         {
-            L_0000: ;
             return (object)(global::Fixture.Square<T>.Make<string, global::System.Collections.Generic.List<int>>("x"));
         }
 
         public static float Floats(double d)
         {
-            L_0000: ;
             return unchecked((unchecked((unchecked((float)d)) * 1.5f)) + 3.1415927f);
         }
 
         public static global::System.Decimal Money([global::System.Runtime.InteropServices.Optional, global::System.Runtime.InteropServices.DefaultParameterValue((int)((5)))] int count, [global::System.Runtime.InteropServices.Optional] global::System.Decimal price)
         {
-            L_0000: ;
             return global::System.Decimal.op_Multiply(global::System.Decimal.op_Implicit(count), price);
         }
 
         public Square() : base()
         {
-            L_0000: ;
             this._tag = global::System.Activator.CreateInstance<T>();
             this._grid = new int[3, 4];
             return;
@@ -355,7 +287,6 @@ namespace Fixture
         {
             get
             {
-                L_0000: ;
                 return unchecked(this._side * this._side);
             }
         }
@@ -364,7 +295,6 @@ namespace Fixture
         {
             get
             {
-                L_0000: ;
                 return (-1.0d);
             }
         }
@@ -373,12 +303,10 @@ namespace Fixture
         {
             get
             {
-                L_0000: ;
                 return this._tag;
             }
             set
             {
-                L_0000: ;
                 this._tag = value;
                 return;
             }
@@ -391,42 +319,36 @@ namespace Fixture
                 global::System.EventHandler l0 = default;
                 global::System.EventHandler l1 = default;
                 global::System.EventHandler l2 = default;
-                L_0000: ;
                 l0 = this.Changed__field;
-                goto L_0007;
-                L_0007: ;
-                l1 = l0;
-                l2 = (global::System.EventHandler)((global::System.EventHandler)((global::System.Delegate.Combine((global::System.Delegate)(l1), (global::System.Delegate)(value)))));
-                ref global::System.EventHandler v8 = ref this.Changed__field;
-                l0 = global::System.Threading.Interlocked.CompareExchange<global::System.EventHandler>(ref v8, l2, l1);
-                if ((object)(l0) != (object)(l1))
+                while (true)
                 {
-                    goto L_0007;
+                    l1 = l0;
+                    l2 = (global::System.EventHandler)((global::System.EventHandler)((global::System.Delegate.Combine((global::System.Delegate)(l1), (global::System.Delegate)(value)))));
+                    ref global::System.EventHandler v8 = ref this.Changed__field;
+                    l0 = global::System.Threading.Interlocked.CompareExchange<global::System.EventHandler>(ref v8, l2, l1);
+                    if (!((object)(l0) != (object)(l1)))
+                    {
+                        return;
+                    }
                 }
-                goto L_0028;
-                L_0028: ;
-                return;
             }
             remove
             {
                 global::System.EventHandler l0 = default;
                 global::System.EventHandler l1 = default;
                 global::System.EventHandler l2 = default;
-                L_0000: ;
                 l0 = this.Changed__field;
-                goto L_0007;
-                L_0007: ;
-                l1 = l0;
-                l2 = (global::System.EventHandler)((global::System.EventHandler)((global::System.Delegate.Remove((global::System.Delegate)(l1), (global::System.Delegate)(value)))));
-                ref global::System.EventHandler v8 = ref this.Changed__field;
-                l0 = global::System.Threading.Interlocked.CompareExchange<global::System.EventHandler>(ref v8, l2, l1);
-                if ((object)(l0) != (object)(l1))
+                while (true)
                 {
-                    goto L_0007;
+                    l1 = l0;
+                    l2 = (global::System.EventHandler)((global::System.EventHandler)((global::System.Delegate.Remove((global::System.Delegate)(l1), (global::System.Delegate)(value)))));
+                    ref global::System.EventHandler v8 = ref this.Changed__field;
+                    l0 = global::System.Threading.Interlocked.CompareExchange<global::System.EventHandler>(ref v8, l2, l1);
+                    if (!((object)(l0) != (object)(l1)))
+                    {
+                        return;
+                    }
                 }
-                goto L_0028;
-                L_0028: ;
-                return;
             }
         }
 
@@ -436,13 +358,11 @@ namespace Fixture
 
             public ____c__DisplayClass27_0() : base()
             {
-                L_0000: ;
                 return;
             }
 
             internal int ___Adder_b__0(int n)
             {
-                L_0000: ;
                 return unchecked(n + this.bias);
             }
         }
@@ -458,7 +378,6 @@ namespace Fixture
 
             public ___Count_d__25(int ____1__state) : base()
             {
-                L_0000: ;
                 this.____1__state = ____1__state;
                 this.____l__initialThreadId = global::System.Environment.get_CurrentManagedThreadId();
                 return;
@@ -466,7 +385,6 @@ namespace Fixture
 
             void global::System.IDisposable.Dispose()
             {
-                L_0000: ;
                 this.____1__state = (-2);
                 return;
             }
@@ -475,72 +393,49 @@ namespace Fixture
             {
                 int l0 = default;
                 int l1 = default;
-                L_0000: ;
                 l0 = this.____1__state;
                 if (!(l0 != 0))
                 {
-                    goto L_0010;
+                    this.____1__state = (-1);
+                    this.___i_5__2 = 0;
                 }
-                goto L_000a;
-                L_000a: ;
-                if (l0 == 1)
+                else
                 {
-                    goto L_003c;
+                    if (!(l0 == 1))
+                    {
+                        return false;
+                    }
+                    this.____1__state = (-1);
+                    l1 = this.___i_5__2;
+                    this.___i_5__2 = unchecked(l1 + 1);
                 }
-                goto L_000e;
-                L_000e: ;
-                return (0 != 0);
-                L_0010: ;
-                this.____1__state = (-1);
-                this.___i_5__2 = 0;
-                goto L_0053;
-                L_0020: ;
-                this.____2__current = unchecked(this.___i_5__2 * this.___i_5__2);
-                this.____1__state = 1;
-                return (1 != 0);
-                L_003c: ;
-                this.____1__state = (-1);
-                l1 = this.___i_5__2;
-                this.___i_5__2 = unchecked(l1 + 1);
-                goto L_0053;
-                L_0053: ;
                 if (this.___i_5__2 < this.limit)
                 {
-                    goto L_0020;
+                    this.____2__current = unchecked(this.___i_5__2 * this.___i_5__2);
+                    this.____1__state = 1;
+                    return true;
                 }
-                goto L_0061;
-                L_0061: ;
-                return (0 != 0);
+                return false;
             }
 
             void global::System.Collections.IEnumerator.Reset()
             {
-                L_0000: ;
                 throw (new global::System.NotSupportedException());
             }
 
             global::System.Collections.Generic.IEnumerator<int> global::System.Collections.Generic.IEnumerable<int>.GetEnumerator()
             {
                 global::Fixture.Square<T>.___Count_d__25 l0 = default;
-                L_0000: ;
-                if (unchecked((uint)(this.____1__state)) != unchecked((uint)((-2))))
+                if (!(unchecked((uint)(this.____1__state)) != unchecked((uint)((-2)))))
                 {
-                    goto L_0022;
+                    if (!(unchecked((uint)(this.____l__initialThreadId)) != unchecked((uint)(global::System.Environment.get_CurrentManagedThreadId()))))
+                    {
+                        this.____1__state = 0;
+                        l0 = this;
+                        goto L_0029;
+                    }
                 }
-                goto L_000a;
-                L_000a: ;
-                if (unchecked((uint)(this.____l__initialThreadId)) != unchecked((uint)(global::System.Environment.get_CurrentManagedThreadId())))
-                {
-                    goto L_0022;
-                }
-                goto L_0017;
-                L_0017: ;
-                this.____1__state = 0;
-                l0 = this;
-                goto L_0029;
-                L_0022: ;
                 l0 = new global::Fixture.Square<T>.___Count_d__25(0);
-                goto L_0029;
                 L_0029: ;
                 l0.limit = this.____3__limit;
                 return (global::System.Collections.Generic.IEnumerator<int>)(l0);
@@ -548,7 +443,6 @@ namespace Fixture
 
             global::System.Collections.IEnumerator global::System.Collections.IEnumerable.GetEnumerator()
             {
-                L_0000: ;
                 return (global::System.Collections.IEnumerator)(((global::System.Collections.Generic.IEnumerable<int>)(this)).GetEnumerator());
             }
 
@@ -556,7 +450,6 @@ namespace Fixture
             {
                 get
                 {
-                    L_0000: ;
                     return this.____2__current;
                 }
             }
@@ -565,7 +458,6 @@ namespace Fixture
             {
                 get
                 {
-                    L_0000: ;
                     return (object)(this.____2__current);
                 }
             }
@@ -586,65 +478,50 @@ namespace Fixture
                 global::System.Runtime.CompilerServices.YieldAwaitable l3 = default;
                 global::System.Exception l4 = default;
                 global::System.Exception s6f_0 = default;
-                L_0000: ;
                 l0 = this.____1__state;
-                goto L_0007_r0;
-                L_0007_r0: ;
                 try
                 {
-                    L_0007: ;
                     if (!(l0 != 0))
                     {
-                        goto L_0041;
+                        l2 = this.____u__1;
+                        this.____u__1 = default(global::System.Runtime.CompilerServices.YieldAwaitable.YieldAwaiter);
+                        ref global::Fixture.Square<T>.___LaterAsync_d__26 v20 = ref this;
+                        l0 = (-1);
+                        v20.____1__state = (-1);
                     }
-                    goto L_000a;
-                    L_000a: ;
-                    l3 = global::System.Threading.Tasks.Task.Yield();
-                    l2 = l3.GetAwaiter();
-                    if ((l2.get_IsCompleted()))
+                    else
                     {
-                        goto L_005d;
+                        l3 = global::System.Threading.Tasks.Task.Yield();
+                        l2 = l3.GetAwaiter();
+                        if (!(l2.get_IsCompleted()))
+                        {
+                            ref global::Fixture.Square<T>.___LaterAsync_d__26 v8 = ref this;
+                            l0 = 0;
+                            v8.____1__state = 0;
+                            this.____u__1 = l2;
+                            this.____t__builder.AwaitUnsafeOnCompleted<global::System.Runtime.CompilerServices.YieldAwaitable.YieldAwaiter, global::Fixture.Square<T>.___LaterAsync_d__26>(ref l2, ref this);
+                            goto L_009c;
+                        }
                     }
-                    goto L_0021;
-                    L_0021: ;
-                    ref global::Fixture.Square<T>.___LaterAsync_d__26 v8 = ref this;
-                    l0 = 0;
-                    v8.____1__state = 0;
-                    this.____u__1 = l2;
-                    this.____t__builder.AwaitUnsafeOnCompleted<global::System.Runtime.CompilerServices.YieldAwaitable.YieldAwaiter, global::Fixture.Square<T>.___LaterAsync_d__26>(ref l2, ref this);
-                    goto L_009c;
-                    L_0041: ;
-                    l2 = this.____u__1;
-                    this.____u__1 = default(global::System.Runtime.CompilerServices.YieldAwaitable.YieldAwaiter);
-                    ref global::Fixture.Square<T>.___LaterAsync_d__26 v20 = ref this;
-                    l0 = (-1);
-                    v20.____1__state = (-1);
-                    goto L_005d;
-                    L_005d: ;
                     l2.GetResult();
                     l1 = unchecked(this.x + 1);
-                    goto L_0088;
                 }
                 catch (global::System.Exception e1)
                 {
                     s6f_0 = e1;
-                    L_006f: ;
                     l4 = (global::System.Exception)(s6f_0);
                     this.____1__state = (-2);
                     this.____t__builder.SetException(l4);
                     goto L_009c;
                 }
-                L_0088: ;
                 this.____1__state = (-2);
                 this.____t__builder.SetResult(l1);
-                goto L_009c;
                 L_009c: ;
                 return;
             }
 
             void global::System.Runtime.CompilerServices.IAsyncStateMachine.SetStateMachine(global::System.Runtime.CompilerServices.IAsyncStateMachine stateMachine)
             {
-                L_0000: ;
                 this.____t__builder.SetStateMachine(stateMachine);
                 return;
             }
@@ -658,32 +535,22 @@ namespace Fixture
         {
             global::System.ArgIterator l0 = default;
             int l1 = default;
-            L_0000: ;
             l0 = new global::System.ArgIterator(__arglist);
             l1 = 0;
-            goto L_001d;
-            L_000d: ;
-            l1 = unchecked(l1 + (__refvalue(l0.GetNextArg(), int)));
-            goto L_001d;
-            L_001d: ;
-            if ((l0.GetRemainingCount()) > 0)
+            while ((l0.GetRemainingCount()) > 0)
             {
-                goto L_000d;
+                l1 = unchecked(l1 + (__refvalue(l0.GetNextArg(), int)));
             }
-            goto L_0027;
-            L_0027: ;
             return l1;
         }
 
         public static int CallVarargs()
         {
-            L_0000: ;
             return global::Fixture.Native.Sum(__arglist(1, 2, 3));
         }
 
         public static int Deref(int x)
         {
-            L_0000: ;
             return __refvalue(__makeref(x), int);
         }
 
@@ -699,7 +566,6 @@ namespace Fixture
 
         public Outer() : base()
         {
-            L_0000: ;
             return;
         }
 
@@ -708,7 +574,6 @@ namespace Fixture
 
             public Middle() : base()
             {
-                L_0000: ;
                 return;
             }
 
@@ -718,7 +583,6 @@ namespace Fixture
 
                 public Inner() : base()
                 {
-                    L_0000: ;
                     return;
                 }
             }

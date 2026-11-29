@@ -17,6 +17,8 @@ pub struct Stats {
     /// Methods whose body could not be written, by reason.
     pub unsupported: BTreeMap<String, usize>,
     pub unsupported_methods: Vec<String>,
+    /// Method bodies with at least one region left in the goto form.
+    pub goto_methods: usize,
 }
 
 impl Stats {
@@ -1132,7 +1134,12 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             .and_then(|function| BodyWriter::translate(self.universe, context, &function));
         self.stats.methods += 1;
         match result {
-            Ok(translated) => (translated.text, translated.initializer),
+            Ok(translated) => {
+                if translated.goto_regions > 0 {
+                    self.stats.goto_methods += 1;
+                }
+                (translated.text, translated.initializer)
+            }
             Err(reason) => {
                 let key = reason
                     .chars()

@@ -40,10 +40,11 @@ fn main() {
     let (text, stats) = fathom_csharp::decompile_module(&universe, module);
     std::fs::write(output, text).expect("write output");
     eprintln!(
-        "types {}  method bodies {}  unsupported {}",
+        "types {}  method bodies {}  unsupported {}  left with gotos {}",
         stats.types,
         stats.methods,
-        stats.unsupported_count()
+        stats.unsupported_count(),
+        stats.goto_methods
     );
     for line in &stats.unsupported_methods {
         eprintln!("  {line}");

@@ -30,6 +30,12 @@ exactly what the original prints, with optimised and with debug builds.
 deserialisation, LINQ to JSON, XML conversion, error messages) prints the same
 45 lines against the recompiled library as against the original.
 
+**Structured control flow** (Ramsey's dominator-tree translation, then
+cleanup into `while (c)`, guard clauses and switch `break`s) keeps every result
+above. Bodies with a region left in the goto form because it is irreducible:
+0.33% in .NET 10 and 0.10% in Unity; most are compiler state machines, which
+the async/iterator transforms will rebuild.
+
 **Coverage on larger sets** (`cargo run --release -p fathom-csharp --example
 csstats LIST`): method bodies written without an `unsupported` marker are
 98.3% of the .NET 10 shared framework (128,999 bodies) and 98.7% of the Unity

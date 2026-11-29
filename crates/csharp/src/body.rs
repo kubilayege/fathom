@@ -10,6 +10,7 @@
 //! than approximate.
 
 use crate::names::{Generics, TypeNamer, ident, string_literal};
+use crate::structure::{self, Analysis, Graph, Stmt};
 use fathom_cil::Token;
 use fathom_cil::ir::*;
 use fathom_cil::sig::{self, MethodSig, Primitive, TypeKind, TypeSig, header};
@@ -45,6 +46,8 @@ pub struct MethodContext {
 /// A translated body.
 pub struct Translated {
     pub text: String,
+    /// Regions left in the goto form because their graph is irreducible.
+    pub goto_regions: usize,
     /// `: base(...)` or `: this(...)` for a constructor.
     pub initializer: Option<String>,
 }
@@ -109,6 +112,38 @@ fn paren(text: &str) -> String {
     }
 }
 
+/// How a block ends, with the slot assignments each outgoing edge needs.
+enum Term {
+    Goto(Vec<String>, BlockId),
+    Branch {
+        cond: String,
+        taken: (Vec<String>, BlockId),
+        fall: (Vec<String>, BlockId),
+    },
+    Switch {
+        value: String,
+        cases: Vec<(Vec<String>, BlockId)>,
+        default: (Vec<String>, BlockId),
+    },
+    /// Return, throw, rethrow, or the end of a handler.
+    Lines(Vec<String>),
+}
+
+/// A node of a region's graph: a block of the region, or a try statement
+/// nested directly in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Node {
+    Block(BlockId),
+    Try(RegionId),
+}
+
+/// One region being structured.
+struct RegionCx {
+    region: Option<RegionId>,
+    nodes: Vec<Node>,
+    analysis: Analysis,
+}
+
 /// A method's C# name, declaring type text, substituted signature, explicit
 /// type arguments and declaring type.
 type MethodRef = (
@@ -168,6 +203,7 @@ pub struct BodyWriter<'c, 'u, 'a> {
     /// conv.r.un results by their text, with the unsigned source they convert:
     /// the JIT turns conv.r.un then conv.r4 into one conversion to float.
     unsigned_to_float: HashMap<String, String>,
+    goto_regions: usize,
     /// Per local: loads, stores and address uses in the whole method.
     local_loads: HashMap<u16, usize>,
     local_writes: HashMap<u16, usize>,
@@ -257,6 +293,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             consumer: HashMap::new(),
             object_field_address: false,
             unsigned_to_float: HashMap::new(),
+            goto_regions: 0,
             local_loads: HashMap::new(),
             local_writes: HashMap::new(),
             default_locals: HashMap::new(),
@@ -271,6 +308,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         writer.write()?;
         Ok(Translated {
             text: writer.lines.join("\n"),
+            goto_regions: writer.goto_regions,
             initializer: writer.initializer,
         })
     }
@@ -330,7 +368,362 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 ));
             }
         }
-        self.write_region(None)
+        let mut stmts = self.structure_region(None, BlockId(0))?;
+        structure::simplify(&mut stmts);
+        let mut out = Vec::new();
+        structure::print(&stmts, self.indent, &mut out);
+        self.lines.extend(out);
+        Ok(())
+    }
+
+    // ----- structured control flow -----
+
+    fn try_label(&self, region: RegionId) -> String {
+        format!(
+            "L_{:04x}_r{}",
+            self.function.regions[region.0 as usize].start, region.0
+        )
+    }
+
+    fn node_label(&self, node: Node) -> String {
+        match node {
+            Node::Block(block) => self.label(block),
+            Node::Try(region) => self.try_label(region),
+        }
+    }
+
+    /// The node of `region` a jump to `target` arrives at: the block when it is
+    /// directly in the region, or the try statement nested in the region that
+    /// starts with it.
+    fn node_of(&self, region: Option<RegionId>, target: BlockId) -> Option<Node> {
+        let block = self.function.block(target);
+        if block.region == region {
+            return Some(Node::Block(target));
+        }
+        let mut current = block.region;
+        while let Some(id) = current {
+            let info = &self.function.regions[id.0 as usize];
+            if info.parent == region {
+                return (info.kind == RegionKind::Try && info.start == block.il_start)
+                    .then_some(Node::Try(id));
+            }
+            current = info.parent;
+        }
+        None
+    }
+
+    /// Whether a block is inside try region `root` or one of its handlers.
+    fn in_try_statement(&self, block: &Block, root: RegionId) -> bool {
+        let clauses = &self.function.regions[root.0 as usize].clauses;
+        self.region_chain(block.region).into_iter().any(|id| {
+            let region = &self.function.regions[id.0 as usize];
+            id == root
+                || (region.kind != RegionKind::Try
+                    && region.clauses.iter().all(|c| clauses.contains(c))
+                    && !region.clauses.is_empty()
+                    && region.parent == self.function.regions[root.0 as usize].parent)
+        })
+    }
+
+    fn targets(terminator: &Terminator) -> Vec<BlockId> {
+        terminator.successors()
+    }
+
+    /// Structured statements for the blocks and try statements directly in
+    /// `region`, entered at `entry`. Falls back to labelled blocks and gotos
+    /// when the region's graph is irreducible.
+    fn structure_region(
+        &mut self,
+        region: Option<RegionId>,
+        entry: BlockId,
+    ) -> Result<Vec<Stmt>, Unsupported> {
+        let mut nodes: Vec<Node> = Vec::new();
+        for (index, block) in self.function.blocks.iter().enumerate() {
+            if block.region == region {
+                nodes.push(Node::Block(BlockId(index as u32)));
+            }
+        }
+        for (index, child) in self.function.regions.iter().enumerate() {
+            if child.parent == region && child.kind == RegionKind::Try {
+                nodes.push(Node::Try(RegionId(index as u32)));
+            }
+        }
+        let index_of = |node: Node| nodes.iter().position(|n| *n == node);
+        let mut graph = Graph {
+            successors: vec![Vec::new(); nodes.len()],
+            entry: 0,
+            forced_merge_sources: Default::default(),
+            switch_sources: Default::default(),
+        };
+        for (index, node) in nodes.iter().enumerate() {
+            match node {
+                Node::Block(block) => {
+                    let terminator = &self.function.block(*block).terminator;
+                    for target in Self::targets(terminator) {
+                        if let Some(target) = self.node_of(region, target).and_then(index_of) {
+                            graph.successors[index].push(target);
+                        }
+                    }
+                }
+                Node::Try(root) => {
+                    graph.forced_merge_sources.insert(index);
+                    for block in &self.function.blocks {
+                        if !self.in_try_statement(block, *root) {
+                            continue;
+                        }
+                        for target in Self::targets(&block.terminator) {
+                            if let Some(target) = self.node_of(region, target).and_then(index_of)
+                                && target != index && !graph.successors[index].contains(&target) {
+                                    graph.successors[index].push(target);
+                                }
+                        }
+                    }
+                }
+            }
+        }
+        let Some(entry_index) = self.node_of(region, entry).and_then(index_of) else {
+            unsupported!(
+                "region entry IL_{:04x} is not in the region",
+                self.function.block(entry).il_start
+            )
+        };
+        graph.entry = entry_index;
+        let Some(analysis) = Analysis::new(&graph) else {
+            // Irreducible: keep labelled blocks and gotos for this region.
+            self.goto_regions += 1;
+            let saved_lines = std::mem::take(&mut self.lines);
+            let saved_indent = std::mem::replace(&mut self.indent, 0);
+            let result = self.write_region(region);
+            let lines = std::mem::replace(&mut self.lines, saved_lines);
+            self.indent = saved_indent;
+            result?;
+            return Ok(vec![Stmt::Raw(lines)]);
+        };
+        let cx = RegionCx {
+            region,
+            nodes,
+            analysis,
+        };
+        let mut loops = Vec::new();
+        self.do_tree(&cx, entry_index, &mut loops)
+    }
+
+    fn do_tree(
+        &mut self,
+        cx: &RegionCx,
+        x: usize,
+        loops: &mut Vec<usize>,
+    ) -> Result<Vec<Stmt>, Unsupported> {
+        let mut merges: Vec<usize> = cx.analysis.children[x]
+            .iter()
+            .copied()
+            .filter(|c| cx.analysis.merge.contains(c))
+            .collect();
+        merges.sort_by_key(|&c| cx.analysis.order[c]);
+        let label = self.node_label(cx.nodes[x]);
+        let mut out = vec![Stmt::Label(label.clone())];
+        if cx.analysis.loop_headers.contains(&x) {
+            loops.push(x);
+            let mut body = vec![Stmt::Label(format!("{label}_c"))];
+            let inner = self.node_within(cx, x, &merges, loops);
+            loops.pop();
+            body.extend(inner?);
+            out.push(Stmt::Loop {
+                cond: "true".into(),
+                body,
+            });
+        } else {
+            out.extend(self.node_within(cx, x, &merges, loops)?);
+        }
+        Ok(out)
+    }
+
+    fn node_within(
+        &mut self,
+        cx: &RegionCx,
+        x: usize,
+        merges: &[usize],
+        loops: &mut Vec<usize>,
+    ) -> Result<Vec<Stmt>, Unsupported> {
+        match merges.split_last() {
+            None => self.node_code(cx, x, loops),
+            Some((&last, rest)) => {
+                let mut out = self.node_within(cx, x, rest, loops)?;
+                out.extend(self.do_tree(cx, last, loops)?);
+                Ok(out)
+            }
+        }
+    }
+
+    fn node_code(
+        &mut self,
+        cx: &RegionCx,
+        x: usize,
+        loops: &mut Vec<usize>,
+    ) -> Result<Vec<Stmt>, Unsupported> {
+        let block = match cx.nodes[x] {
+            Node::Try(region) => return self.try_statement(region),
+            Node::Block(block) => block,
+        };
+        let (lines, term) = self.block_code(block)?;
+        let mut out: Vec<Stmt> = lines.into_iter().map(Stmt::Line).collect();
+        match term {
+            Term::Goto(assigns, target) => {
+                out.extend(self.do_branch(cx, x, block, target, assigns, loops)?)
+            }
+            Term::Branch { cond, taken, fall } => {
+                let then = self.do_branch(cx, x, block, taken.1, taken.0, loops)?;
+                let otherwise = self.do_branch(cx, x, block, fall.1, fall.0, loops)?;
+                out.push(Stmt::If {
+                    cond,
+                    then,
+                    otherwise,
+                });
+            }
+            Term::Switch {
+                value,
+                cases,
+                default,
+            } => {
+                let mut sections = Vec::new();
+                for (index, (assigns, target)) in cases.into_iter().enumerate() {
+                    let mut section = self.do_branch(cx, x, block, target, assigns, loops)?;
+                    // A section must not fall through; falling out of it means
+                    // continuing after the switch, which is what `break` does.
+                    if !structure::ends_in_jump(&section) {
+                        section.push(Stmt::Break);
+                    }
+                    sections.push((format!("case {index}:"), section));
+                }
+                out.push(Stmt::Switch {
+                    value,
+                    cases: sections,
+                });
+                out.extend(self.do_branch(cx, x, block, default.1, default.0, loops)?);
+            }
+            Term::Lines(lines) => {
+                for line in lines {
+                    match line
+                        .strip_prefix("goto ")
+                        .and_then(|rest| rest.strip_suffix(';'))
+                    {
+                        Some(label) => out.push(Stmt::Goto(label.to_string())),
+                        None => out.push(Stmt::Line(line)),
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn do_branch(
+        &mut self,
+        cx: &RegionCx,
+        x: usize,
+        from: BlockId,
+        target: BlockId,
+        assigns: Vec<String>,
+        loops: &mut Vec<usize>,
+    ) -> Result<Vec<Stmt>, Unsupported> {
+        let mut out: Vec<Stmt> = assigns.into_iter().map(Stmt::Line).collect();
+        let Some(node) = self.node_of(cx.region, target) else {
+            out.push(Stmt::Goto(self.goto_label(from, target)));
+            return Ok(out);
+        };
+        let t = cx
+            .nodes
+            .iter()
+            .position(|n| *n == node)
+            .expect("node of the region");
+        if cx.analysis.order[t] <= cx.analysis.order[x] {
+            // A back edge: continue the loop it heads.
+            if loops.last() == Some(&t) {
+                out.push(Stmt::Continue);
+            } else {
+                out.push(Stmt::Goto(format!("{}_c", self.node_label(node))));
+            }
+        } else if cx.analysis.merge.contains(&t) {
+            out.push(Stmt::Goto(self.node_label(node)));
+        } else {
+            out.extend(self.do_tree(cx, t, loops)?);
+        }
+        Ok(out)
+    }
+
+    /// A try region and its handlers as nested try statements.
+    fn try_statement(&mut self, try_region: RegionId) -> Result<Vec<Stmt>, Unsupported> {
+        let region = self.function.regions[try_region.0 as usize].clone();
+        let handlers: Vec<(RegionId, Region)> = region
+            .clauses
+            .iter()
+            .map(|clause| {
+                self.function
+                    .regions
+                    .iter()
+                    .enumerate()
+                    .find(|(_, r)| {
+                        r.kind != RegionKind::Try
+                            && r.kind != RegionKind::Filter
+                            && r.clauses == [*clause]
+                    })
+                    .map(|(index, r)| (RegionId(index as u32), r.clone()))
+                    .ok_or_else(|| format!("clause {clause} has no handler region"))
+            })
+            .collect::<Result<_, _>>()?;
+        let mut groups: Vec<Vec<(RegionId, Region)>> = vec![Vec::new()];
+        for handler in handlers {
+            let closes = matches!(handler.1.kind, RegionKind::Finally);
+            groups.last_mut().unwrap().push(handler);
+            if closes {
+                groups.push(Vec::new());
+            }
+        }
+        groups.retain(|group| !group.is_empty());
+        let entry = self.block_at(region.start)?;
+        let mut body = self.structure_region(Some(try_region), entry)?;
+        for group in groups {
+            let mut handler_stmts = Vec::new();
+            for (handler, handler_region) in group {
+                let handler_entry = self.block_at(handler_region.start)?;
+                match handler_region.kind {
+                    RegionKind::Catch => {
+                        let token = handler_region.catch_type.unwrap_or_default();
+                        let mut ty = self.ty(&self.token_sig(token)?)?;
+                        if ty == "object" {
+                            ty = "global::System.Exception".into();
+                        }
+                        let name = format!("e{}", handler.0);
+                        let mut stmts = Vec::new();
+                        if !self.function.block(handler_entry).params.is_empty() {
+                            stmts.push(Stmt::Line(format!(
+                                "{} = {name};",
+                                self.slot_name(handler_region.start, 0)
+                            )));
+                        }
+                        stmts.extend(self.structure_region(Some(handler), handler_entry)?);
+                        handler_stmts.push((format!("catch ({ty} {name})"), stmts));
+                    }
+                    RegionKind::Finally | RegionKind::Fault => {
+                        let finally = handler_region.kind == RegionKind::Finally;
+                        let end = format!("L_end_r{}", handler.0);
+                        self.end_labels.insert(handler.0, end.clone());
+                        let mut stmts = self.structure_region(Some(handler), handler_entry)?;
+                        stmts.push(Stmt::Label(end));
+                        if !finally {
+                            stmts.push(Stmt::Line("throw;".into()));
+                        }
+                        handler_stmts
+                            .push((if finally { "finally" } else { "catch" }.to_string(), stmts));
+                    }
+                    other => unsupported!("handler region {other:?}"),
+                }
+            }
+            body = vec![Stmt::Try {
+                body,
+                handlers: handler_stmts,
+            }];
+        }
+        Ok(body)
     }
 
     /// `T name = default;` or, for a managed pointer, a ref local to nothing.
@@ -606,10 +999,9 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
 
     // ----- blocks -----
 
-    fn write_block(&mut self, block_id: BlockId) -> Result<(), Unsupported> {
+    /// The statements of a block and how it ends.
+    fn block_code(&mut self, block_id: BlockId) -> Result<(Vec<String>, Term), Unsupported> {
         let block = self.function.block(block_id).clone();
-        let label = self.label(block_id);
-        self.line(format!("{label}: ;"));
         // Block parameters read their stack slot.
         for (index, param) in block.params.iter().enumerate() {
             let name = self.slot_name(block.il_start, index);
@@ -630,11 +1022,83 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         for operand in block.terminator.operands() {
             self.consumer.insert(operand, block.insts.len());
         }
-        for (index, inst) in block.insts.iter().enumerate() {
-            self.current = index;
-            self.write_inst(inst)?;
+        let saved_lines = std::mem::take(&mut self.lines);
+        let saved_indent = std::mem::replace(&mut self.indent, 0);
+        let result = (|| {
+            for (index, inst) in block.insts.iter().enumerate() {
+                self.current = index;
+                self.write_inst(inst)?;
+            }
+            self.term(block_id, &block)
+        })();
+        let lines = std::mem::replace(&mut self.lines, saved_lines);
+        self.indent = saved_indent;
+        Ok((lines, result?))
+    }
+
+    /// The goto form of a block, for regions that cannot be structured.
+    fn write_block(&mut self, block_id: BlockId) -> Result<(), Unsupported> {
+        let label = self.label(block_id);
+        self.line(format!("{label}: ;"));
+        let (lines, term) = self.block_code(block_id)?;
+        for line in lines {
+            self.line(line);
         }
-        self.write_terminator(block_id, &block)
+        let goto =
+            |this: &Self, target: BlockId| format!("goto {};", this.goto_label(block_id, target));
+        match term {
+            Term::Goto(assigns, target) => {
+                for line in assigns {
+                    self.line(line);
+                }
+                self.line(goto(self, target));
+            }
+            Term::Branch { cond, taken, fall } => {
+                self.line(format!("if ({cond})"));
+                self.line("{");
+                self.indent += 1;
+                for line in taken.0 {
+                    self.line(line);
+                }
+                self.line(goto(self, taken.1));
+                self.indent -= 1;
+                self.line("}");
+                for line in fall.0 {
+                    self.line(line);
+                }
+                self.line(goto(self, fall.1));
+            }
+            Term::Switch {
+                value,
+                cases,
+                default,
+            } => {
+                self.line(format!("switch ({value})"));
+                self.line("{");
+                self.indent += 1;
+                for (index, (assigns, target)) in cases.into_iter().enumerate() {
+                    self.line(format!("case {index}:"));
+                    self.indent += 1;
+                    for line in assigns {
+                        self.line(line);
+                    }
+                    self.line(goto(self, target));
+                    self.indent -= 1;
+                }
+                self.indent -= 1;
+                self.line("}");
+                for line in default.0 {
+                    self.line(line);
+                }
+                self.line(goto(self, default.1));
+            }
+            Term::Lines(lines) => {
+                for line in lines {
+                    self.line(line);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Collects operands. Values on top of the pending stack are inlined; IL
@@ -942,6 +1406,11 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             ) || self.enum_underlying(s).is_some()
         };
         if is_bool(target) {
+            match expr.text.as_str() {
+                "0" => return Ok("false".into()),
+                "1" => return Ok("true".into()),
+                _ => {}
+            }
             if numeric(from) {
                 return Ok(format!("({} != 0)", paren(&self.cast_numeric(expr, from)?)));
             }
@@ -1161,11 +1630,18 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 let Some(result) = result else { return Ok(()) };
                 // A newobj taking an object and this pointer constructs a delegate,
                 // even when the delegate type is in an assembly not loaded.
-                let consumed_by_delegate = self.function.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                    i.args.len() == 2
-                        && i.args.last() == Some(&result)
-                        && matches!(i.op, Op::Call { kind: CallKind::NewObj, .. })
-                });
+                let consumed_by_delegate =
+                    self.function.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                        i.args.len() == 2
+                            && i.args.last() == Some(&result)
+                            && matches!(
+                                i.op,
+                                Op::Call {
+                                    kind: CallKind::NewObj,
+                                    ..
+                                }
+                            )
+                    });
                 if !consumed_by_delegate {
                     unsupported!("function pointer outside a delegate constructor");
                 }
@@ -2445,7 +2921,8 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         }
 
         // Delegate construction from a method pointer.
-        let pointer_argument = args.len() == 2 && (args[1].text.starts_with("__ftn:") || args[1].text.starts_with("__vftn:"));
+        let pointer_argument = args.len() == 2
+            && (args[1].text.starts_with("__ftn:") || args[1].text.starts_with("__vftn:"));
         if kind == CallKind::NewObj && (callee.is_delegate_ctor || pointer_argument) {
             let pointer = &args[1].text;
             let (target_method, receiver) = if let Some(rest) = pointer.strip_prefix("__vftn:") {
@@ -2923,7 +3400,8 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
 
     // ----- terminators -----
 
-    fn edge(&mut self, from: BlockId, edge: &Edge) -> Result<Vec<String>, Unsupported> {
+    /// The assignments of an edge's values to its target's stack slots.
+    fn edge_assigns(&mut self, edge: &Edge) -> Result<Vec<String>, Unsupported> {
         let target = self.function.block(edge.target).clone();
         let mut statements = Vec::new();
         let mut values = Vec::new();
@@ -2977,7 +3455,6 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 });
             }
         }
-        statements.push(format!("goto {};", self.goto_label(from, edge.target)));
         Ok(statements)
     }
 
@@ -3013,17 +3490,19 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         chain
     }
 
-    fn write_terminator(&mut self, block_id: BlockId, block: &Block) -> Result<(), Unsupported> {
+    fn term(&mut self, block_id: BlockId, block: &Block) -> Result<Term, Unsupported> {
         let operands = block.terminator.operands();
         let exprs = self.operands(&operands)?;
         // Values passed on edges were stored when they were produced.
         self.flush_until(self.pending.len())?;
         self.flush_initializers()?;
-        match &block.terminator {
-            Terminator::Jump(edge) => {
-                for statement in self.edge(block_id, edge)? {
-                    self.line(statement);
-                }
+        let edge = |this: &mut Self, edge: &Edge| -> Result<(Vec<String>, BlockId), Unsupported> {
+            Ok((this.edge_assigns(edge)?, edge.target))
+        };
+        Ok(match &block.terminator {
+            Terminator::Jump(target) => {
+                let (assigns, target) = edge(self, target)?;
+                Term::Goto(assigns, target)
             }
             Terminator::Branch {
                 condition,
@@ -3047,7 +3526,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                             },
                         };
                         if *condition == Condition::True {
-                            format!("({truth})")
+                            truth
                         } else {
                             format!("!({truth})")
                         }
@@ -3056,73 +3535,48 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                         self.compare_text(*other, operands[0], operands[1], &exprs[0], &exprs[1])?
                     }
                 };
-                self.line(format!(
-                    "if {}",
-                    if test.starts_with('(') {
-                        test.clone()
-                    } else {
-                        format!("({test})")
-                    }
-                ));
-                self.line("{");
-                self.indent += 1;
-                for statement in self.edge(block_id, taken)? {
-                    self.line(statement);
-                }
-                self.indent -= 1;
-                self.line("}");
-                for statement in self.edge(block_id, fallthrough)? {
-                    self.line(statement);
+                Term::Branch {
+                    cond: test,
+                    taken: edge(self, taken)?,
+                    fall: edge(self, fallthrough)?,
                 }
             }
             Terminator::Switch {
                 targets, default, ..
             } => {
                 let value = self.convert(&exprs[0], &int())?;
-                self.line(format!("switch ({value})"));
-                self.line("{");
-                self.indent += 1;
-                for (index, target) in targets.iter().enumerate() {
-                    self.line(format!("case {index}:"));
-                    self.indent += 1;
-                    for statement in self.edge(block_id, target)? {
-                        self.line(statement);
-                    }
-                    self.indent -= 1;
+                let mut cases = Vec::new();
+                for target in targets {
+                    cases.push(edge(self, target)?);
                 }
-                self.indent -= 1;
-                self.line("}");
-                for statement in self.edge(block_id, default)? {
-                    self.line(statement);
+                Term::Switch {
+                    value,
+                    cases,
+                    default: edge(self, default)?,
                 }
             }
-            Terminator::Return(value) => match value {
+            Terminator::Return(value) => Term::Lines(vec![match value {
                 Some(_) => {
                     let ret = self.cx.ret.clone();
-                    let text = if let TypeSig::ByRef(_) = unmodified(&ret) {
+                    if let TypeSig::ByRef(_) = unmodified(&ret) {
                         format!("return ref {};", self.address(&exprs[0])?)
                     } else {
                         format!("return {};", self.convert(&exprs[0], &ret)?)
-                    };
-                    self.line(text);
+                    }
                 }
-                None => self.line("return;"),
-            },
+                None => "return;".into(),
+            }]),
             Terminator::Throw(_) => {
                 let value = &exprs[0];
-                let text = match value.ty.as_ref().map(unmodified) {
+                Term::Lines(vec![match value.ty.as_ref().map(unmodified) {
                     Some(TypeSig::Primitive(Primitive::Object)) | None => {
                         format!("throw (global::System.Exception)({});", value.text)
                     }
                     _ => format!("throw {};", paren(&value.text)),
-                };
-                self.line(text);
+                }])
             }
-            Terminator::Rethrow => self.line("throw;"),
-            Terminator::Leave(target) => {
-                let label = self.goto_label(block_id, *target);
-                self.line(format!("goto {label};"));
-            }
+            Terminator::Rethrow => Term::Lines(vec!["throw;".into()]),
+            Terminator::Leave(target) => Term::Goto(Vec::new(), *target),
             Terminator::EndFinally => {
                 let handler = self.region_chain(block.region).into_iter().find(|r| {
                     matches!(
@@ -3133,12 +3587,12 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 let label = handler
                     .and_then(|r| self.end_labels.get(&r.0).cloned())
                     .ok_or("endfinally outside a handler")?;
-                self.line(format!("goto {label};"));
+                let _ = block_id;
+                Term::Lines(vec![format!("goto {label};")])
             }
             Terminator::EndFilter(_) => unsupported!("exception filter"),
             Terminator::Jmp(_) => unsupported!("jmp"),
-        }
-        Ok(())
+        })
     }
 }
 

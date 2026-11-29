@@ -20,12 +20,13 @@ fn main() {
         .collect();
     let universe = Universe::new(&files);
     let started = std::time::Instant::now();
-    let (mut methods, mut types) = (0, 0);
+    let (mut methods, mut types, mut goto_methods) = (0, 0, 0);
     let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
     for (index, (id, module)) in universe.modules().enumerate() {
         let (text, stats) = fathom_csharp::decompile_module(&universe, id);
         methods += stats.methods;
         types += stats.types;
+        goto_methods += stats.goto_methods;
         for (reason, count) in stats.unsupported {
             *reasons.entry(reason).or_default() += count;
         }
@@ -48,6 +49,10 @@ fn main() {
     );
     let mut sorted: Vec<_> = reasons.into_iter().collect();
     sorted.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+    println!(
+        "  bodies with an irreducible region left as gotos: {goto_methods} ({:.2}%)",
+        100.0 * goto_methods as f64 / methods.max(1) as f64
+    );
     for (reason, count) in sorted.iter().take(20) {
         println!(
             "  {count:8}  {}",

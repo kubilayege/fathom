@@ -49,7 +49,7 @@ for source in "$tests"/*.cs; do
   fi
   run "$dir/original.dll" "$dir/expected.txt"
   "$decompile" "$dir/original.dll" "$dir/decompiled.cs" "$ref" 2> "$dir/decompile.log"
-  unsupported=$(head -1 "$dir/decompile.log" | sed 's/.*unsupported //')
+  unsupported=$(head -1 "$dir/decompile.log" | sed 's/.*unsupported \([0-9]*\).*/\1/')
   if ! build "$dir/decompiled.cs" "$dir/decompiled.dll"; then
     errors=$(grep -c "error CS" "$dir/decompiled.dll.log")
     echo "NOBUILD  $name ($errors compile errors, $unsupported unsupported) $(grep -m1 'error CS' "$dir/decompiled.dll.log" | sed 's/.*error //' | cut -c1-110)"
