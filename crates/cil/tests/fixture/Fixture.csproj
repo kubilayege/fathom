@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Builds Fixture.dll, the checked-in test input for fathom-cil. Rebuild with
+       ../../oracle/regenerate-fixture.sh, which also refreshes the expected dump. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <AssemblyVersion>1.2.3.4</AssemblyVersion>
+    <DebugType>none</DebugType>
+    <Optimize>true</Optimize>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <NoWarn>CS0067;CS0169;CS0414;CS0649;CS8500</NoWarn>
+  </PropertyGroup>
+</Project>
