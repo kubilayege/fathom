@@ -51,3 +51,32 @@ Last run (2026-11-29), same corpus as above:
   compiler) run in production, where the JIT would reject a real underflow.
   ILVerify could not load 159 assemblies, which are not compared.
 - 5,000 mutated assemblies import with errors but no panics.
+
+## The universe (`fathom_cil::Universe`)
+
+`cargo run --release -p fathom-cil --example cilresolve LIST OUT` loads every
+assembly in LIST into one universe and prints what each TypeRef and MemberRef
+resolves to, and whether each TypeDef is a value type, its enum underlying type
+and its base type. `ilspy/` prints the same with ILSpy 11.2's type system
+(`ICSharpCode.Decompiler`), using the same rule to pick an assembly by name:
+the highest version among the loaded files. `compare-ilspy.py` compares them.
+
+Last run (2026-11-29) on five self-contained sets: the .NET 10 shared
+framework, Unity 6000.0's Mono 4.5 profile, the Unity editor and engine
+assemblies with the unityjit profile, the unityaot profile IL2CPP builds use,
+and the system Mono 4.5 profile:
+
+- 95,288 TypeRefs, 435,071 MemberRefs and 147,686 TypeDefs: every line agrees.
+  1,238 references are unresolved on both sides because the set lacks the
+  assembly they name.
+- ILSpy maps System.IntPtr to `nint` and invents a minimal core library when
+  none is loaded; the oracle turns both off so it reports metadata definitions.
+- Three ILSpy behaviours beyond ECMA-335 are matched on purpose: a type whose
+  assembly is missing is looked up by name in every loaded module; types that
+  do not resolve compare by full name in signatures; and value types are
+  recognised by the name of their base type, which needs no other assembly.
+
+With the universe, the importer resolves the stack category of types from other
+assemblies: on the same five sets, values of unknown category that are not
+generic parameters drop from about 183,000 to 75, all of types whose assembly
+is missing.

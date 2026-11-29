@@ -1,0 +1,69 @@
+typeref 1 ERR
+typeref 2 ERR
+typeref 3 ERR
+typeref 4 ERR
+typeref 5 ERR
+typeref 6 ERR
+typeref 7 ERR
+typeref 8 ERR
+typeref 9 ERR
+typeref 10 ERR
+typeref 11 ERR
+typeref 12 ERR
+typeref 13 Fixture:0x02000009
+typeref 14 Fixture:0x0200000f
+typeref 15 Fixture:0x02000011
+typeref 16 Fixture:0x02000007
+typeref 17 Fixture:0x02000003
+typeref 18 Fixture:0x02000005
+typeref 19 ERR
+typeref 20 ERR
+typeref 21 ERR
+typeref 22 ERR
+typeref 23 ERR
+typeref 24 ERR
+typeref 25 ERR
+typeref 26 Fixture:0x02000004
+typeref 27 ERR
+typeref 28 ERR
+typeref 29 ERR
+typeref 30 Fixture:0x02000008
+memberref 1 ERR
+memberref 2 ERR
+memberref 3 ERR
+memberref 4 ERR
+memberref 5 ERR
+memberref 6 ERR
+memberref 7 ERR
+memberref 8 ERR
+memberref 9 ERR
+memberref 10 ERR
+memberref 11 ERR
+memberref 12 ERR
+memberref 13 ERR
+memberref 14 ERR
+memberref 15 field Fixture:0x04000024
+memberref 16 method Fixture:0x06000030
+memberref 17 method Fixture:0x0600002f
+memberref 18 field Fixture:0x04000009
+memberref 19 method Fixture:0x06000011
+memberref 20 method Fixture:0x0600000e
+memberref 21 ERR
+memberref 22 method Fixture:0x06000007
+memberref 23 method Fixture:0x06000003
+memberref 24 method Fixture:0x06000009
+memberref 25 method Fixture:0x06000018
+memberref 26 ERR
+memberref 27 ERR
+memberref 28 method Fixture:0x06000013
+memberref 29 field Fixture:0x04000011
+memberref 30 ERR
+memberref 31 ERR
+memberref 32 method Fixture:0x0600001f
+memberref 33 method Fixture:0x0600001e
+memberref 34 method Fixture:0x0600001c
+memberref 35 ERR
+typedef 1 value=0 enum=- base=-
+typedef 2 value=0 enum=- base=Fixture:0x0200000f
+typedef 3 value=0 enum=- base=Fixture:0x02000007
+typedef 4 value=0 enum=- base=ERR

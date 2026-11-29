@@ -1,0 +1,185 @@
+typeref 1 ERR
+typeref 2 ERR
+typeref 3 ERR
+typeref 4 ERR
+typeref 5 ERR
+typeref 6 ERR
+typeref 7 ERR
+typeref 8 ERR
+typeref 9 ERR
+typeref 10 ERR
+typeref 11 ERR
+typeref 12 ERR
+typeref 13 ERR
+typeref 14 ERR
+typeref 15 ERR
+typeref 16 ERR
+typeref 17 ERR
+typeref 18 ERR
+typeref 19 ERR
+typeref 20 ERR
+typeref 21 ERR
+typeref 22 ERR
+typeref 23 ERR
+typeref 24 ERR
+typeref 25 ERR
+typeref 26 ERR
+typeref 27 ERR
+typeref 28 ERR
+typeref 29 ERR
+typeref 30 ERR
+typeref 31 ERR
+typeref 32 ERR
+typeref 33 ERR
+typeref 34 ERR
+typeref 35 ERR
+typeref 36 ERR
+typeref 37 ERR
+typeref 38 ERR
+typeref 39 ERR
+typeref 40 ERR
+typeref 41 ERR
+typeref 42 ERR
+typeref 43 ERR
+typeref 44 ERR
+typeref 45 ERR
+typeref 46 ERR
+typeref 47 ERR
+typeref 48 ERR
+typeref 49 ERR
+typeref 50 ERR
+typeref 51 ERR
+typeref 52 ERR
+typeref 53 ERR
+typeref 54 ERR
+typeref 55 ERR
+typeref 56 ERR
+typeref 57 ERR
+typeref 58 ERR
+typeref 59 ERR
+typeref 60 ERR
+typeref 61 ERR
+typeref 62 ERR
+typeref 63 ERR
+typeref 64 ERR
+typeref 65 ERR
+typeref 66 ERR
+typeref 67 ERR
+typeref 68 ERR
+typeref 69 ERR
+typeref 70 ERR
+typeref 71 ERR
+typeref 72 ERR
+typeref 73 ERR
+memberref 1 ERR
+memberref 2 ERR
+memberref 3 ERR
+memberref 4 ERR
+memberref 5 ERR
+memberref 6 ERR
+memberref 7 ERR
+memberref 8 ERR
+memberref 9 ERR
+memberref 10 ERR
+memberref 11 ERR
+memberref 12 ERR
+memberref 13 ERR
+memberref 14 ERR
+memberref 15 ERR
+memberref 16 ERR
+memberref 17 ERR
+memberref 18 ERR
+memberref 19 ERR
+memberref 20 ERR
+memberref 21 method Fixture:0x06000003
+memberref 22 ERR
+memberref 23 ERR
+memberref 24 ERR
+memberref 25 ERR
+memberref 26 ERR
+memberref 27 ERR
+memberref 28 ERR
+memberref 29 ERR
+memberref 30 ERR
+memberref 31 ERR
+memberref 32 ERR
+memberref 33 ERR
+memberref 34 ERR
+memberref 35 ERR
+memberref 36 ERR
+memberref 37 ERR
+memberref 38 field Fixture:0x04000016
+memberref 39 ERR
+memberref 40 ERR
+memberref 41 ERR
+memberref 42 field Fixture:0x04000012
+memberref 43 field Fixture:0x04000013
+memberref 44 ERR
+memberref 45 field Fixture:0x04000011
+memberref 46 ERR
+memberref 47 ERR
+memberref 48 ERR
+memberref 49 ERR
+memberref 50 field Fixture:0x04000014
+memberref 51 array
+memberref 52 ERR
+memberref 53 ERR
+memberref 54 ERR
+memberref 55 ERR
+memberref 56 method Fixture:0x06000025
+memberref 57 field Fixture:0x0400001e
+memberref 58 ERR
+memberref 59 field Fixture:0x04000021
+memberref 60 field Fixture:0x04000022
+memberref 61 field Fixture:0x04000020
+memberref 62 ERR
+memberref 63 ERR
+memberref 64 method Fixture:0x06000023
+memberref 65 field Fixture:0x04000019
+memberref 66 method Fixture:0x06000024
+memberref 67 ERR
+memberref 68 ERR
+memberref 69 method Fixture:0x06000018
+memberref 70 ERR
+memberref 71 ERR
+memberref 72 array
+memberref 73 ERR
+memberref 74 ERR
+memberref 75 ERR
+memberref 76 ERR
+memberref 77 method Fixture:0x0600001d
+memberref 78 field Fixture:0x0400001a
+memberref 79 ERR
+memberref 80 field Fixture:0x0400001c
+memberref 81 field Fixture:0x0400001f
+memberref 82 field Fixture:0x0400001b
+memberref 83 field Fixture:0x0400001d
+memberref 84 ERR
+memberref 85 method Fixture:0x0600002b
+memberref 86 ERR
+memberref 87 ERR
+memberref 88 ERR
+memberref 89 field Fixture:0x04000023
+memberref 90 ERR
+memberref 91 ERR
+memberref 92 ERR
+memberref 93 ERR
+memberref 94 ERR
+memberref 95 method Fixture:0x0600002f
+typedef 1 value=0 enum=- base=-
+typedef 2 value=0 enum=- base=ERR
+typedef 3 value=1 enum=System.UInt16 base=ERR
+typedef 4 value=0 enum=- base=-
+typedef 5 value=1 enum=- base=ERR
+typedef 6 value=1 enum=- base=ERR
+typedef 7 value=0 enum=- base=ERR
+typedef 8 value=0 enum=- base=ERR
+typedef 9 value=0 enum=- base=ERR
+typedef 10 value=0 enum=- base=ERR
+typedef 11 value=1 enum=- base=ERR
+typedef 12 value=0 enum=- base=ERR
+typedef 13 value=0 enum=- base=ERR
+typedef 14 value=1 enum=- base=ERR
+typedef 15 value=0 enum=- base=ERR
+typedef 16 value=1 enum=- base=ERR
+typedef 17 value=0 enum=- base=Fixture:0x0200000f

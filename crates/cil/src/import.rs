@@ -10,15 +10,18 @@ use crate::ir::*;
 use crate::opcodes::{Instruction, Operand};
 use crate::sig::{self, MethodSig, Primitive, TypeKind, TypeSig};
 use crate::tables::*;
+use crate::universe::{ModuleId, TypeDefId, Universe};
 use crate::{Assembly, ClauseKind, Relations};
 use std::collections::{BTreeSet, HashMap};
 
-/// Imports method bodies of one module. Signatures and types are resolved
-/// within the module; a type defined in another assembly keeps its token and
-/// may get the `Unknown` stack category when its kind matters.
+/// Imports method bodies of one module. Built with [`Importer::in_universe`],
+/// it resolves types defined in other assemblies to learn whether they are
+/// enums, value types or classes; built with [`Importer::new`], such a type
+/// keeps its token and may get the `Unknown` stack category.
 pub struct Importer<'m, 'a> {
     assembly: &'m Assembly<'a>,
     relations: &'m Relations,
+    universe: Option<(&'m Universe<'a>, ModuleId)>,
 }
 
 struct MethodContext {
@@ -41,6 +44,32 @@ impl<'m, 'a> Importer<'m, 'a> {
         Self {
             assembly,
             relations,
+            universe: None,
+        }
+    }
+
+    /// An importer for `module` that resolves types across `universe`.
+    pub fn in_universe(universe: &'m Universe<'a>, module: ModuleId) -> Self {
+        let loaded = universe.module(module);
+        Self {
+            assembly: &loaded.assembly,
+            relations: &loaded.relations,
+            universe: Some((universe, module)),
+        }
+    }
+
+    /// The stack category of a type resolved in the universe.
+    fn kind_of_definition(&self, universe: &Universe<'a>, id: TypeDefId) -> Option<StackKind> {
+        match universe.enum_underlying(id).ok()? {
+            Some(TypeSig::Primitive(primitive)) => {
+                Some(self.kind_of(&TypeSig::Primitive(primitive)))
+            }
+            Some(_) => Some(StackKind::Value),
+            None => Some(if universe.is_value_type(id).ok()? {
+                StackKind::Value
+            } else {
+                StackKind::Ref
+            }),
         }
     }
 
@@ -155,6 +184,14 @@ impl<'m, 'a> Importer<'m, 'a> {
             TypeSig::Var(_) | TypeSig::MVar(_) => StackKind::Unknown,
             TypeSig::Type(kind, token) => match (kind, token.table_id()) {
                 (TypeKind::Class, _) => StackKind::Ref,
+                (_, Some(TableId::TypeDef | TableId::TypeRef))
+                    if let Some(kind) = self.universe.and_then(|(universe, module)| {
+                        let id = universe.resolve_type_token(module, *token).ok()?;
+                        self.kind_of_definition(universe, id)
+                    }) =>
+                {
+                    kind
+                }
                 (_, Some(TableId::TypeDef)) => match self.local_value_type(token.rid()) {
                     Some(Some(underlying)) => self.kind_of(&underlying),
                     Some(None) => StackKind::Value,

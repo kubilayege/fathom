@@ -19,6 +19,7 @@ mod reader;
 mod relations;
 pub mod sig;
 pub mod tables;
+pub mod universe;
 
 pub use body::{ClauseKind, ExceptionClause, MethodBody};
 pub use error::{Error, Result};
@@ -28,6 +29,7 @@ pub use pe::{CliHeader, PeFile};
 pub use reader::Cursor;
 pub use relations::Relations;
 pub use tables::{TableId, Tables, Token};
+pub use universe::{LoadedFile, Universe};
 
 /// A managed PE image: the container, its CLI header and its metadata.
 #[derive(Clone, Debug)]

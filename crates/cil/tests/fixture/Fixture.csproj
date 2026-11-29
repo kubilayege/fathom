@@ -8,6 +8,8 @@
     <Nullable>disable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
     <Deterministic>true</Deterministic>
+    <!-- Keep the git commit out of the binary so rebuilds are identical. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <AssemblyVersion>1.2.3.4</AssemblyVersion>
     <DebugType>none</DebugType>
     <Optimize>true</Optimize>

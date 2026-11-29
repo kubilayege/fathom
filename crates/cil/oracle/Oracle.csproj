@@ -8,5 +8,7 @@
     <Nullable>disable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- ilspy/ and ilverify/ are separate projects. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);ilspy/**;ilverify/**</DefaultItemExcludes>
   </PropertyGroup>
 </Project>

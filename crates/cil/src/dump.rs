@@ -5,8 +5,10 @@
 
 use crate::opcodes::{self, Operand};
 use crate::sig::{self, SigKind};
+use crate::sig::{Primitive, TypeSig};
 use crate::tables::*;
-use crate::{Assembly, Metadata, PeFile, Relations, Result};
+use crate::universe::{MemberDef, MemberTarget, ModuleId, TypeDefId};
+use crate::{Assembly, Metadata, PeFile, Relations, Result, Universe};
 use std::fmt::Write as _;
 
 /// Dumps the assembly in `data`. The first line is `notpe`, `notmanaged` or
@@ -616,4 +618,95 @@ fn dump_body(assembly: &Assembly, rva: u32, out: &mut String) {
         }
         out.push('\n');
     }
+}
+
+fn type_text(universe: &Universe, id: TypeDefId) -> String {
+    format!(
+        "{}:{:#010x}",
+        universe.module(id.module).name,
+        0x0200_0000 | id.rid
+    )
+}
+
+fn underlying_text(universe: &Universe, module: ModuleId, sig: &TypeSig) -> String {
+    let name = match sig {
+        TypeSig::Primitive(primitive) => match primitive {
+            Primitive::Bool => "System.Boolean",
+            Primitive::Char => "System.Char",
+            Primitive::I1 => "System.SByte",
+            Primitive::U1 => "System.Byte",
+            Primitive::I2 => "System.Int16",
+            Primitive::U2 => "System.UInt16",
+            Primitive::I4 => "System.Int32",
+            Primitive::U4 => "System.UInt32",
+            Primitive::I8 => "System.Int64",
+            Primitive::U8 => "System.UInt64",
+            Primitive::R4 => "System.Single",
+            Primitive::R8 => "System.Double",
+            Primitive::IntPtr => "System.IntPtr",
+            Primitive::UIntPtr => "System.UIntPtr",
+            _ => "?",
+        },
+        TypeSig::Type(_, token) => {
+            return universe
+                .resolve_type_token(module, *token)
+                .map_or("ERR".into(), |id| universe.type_name(id).replace('+', "."));
+        }
+        _ => "?",
+    };
+    name.into()
+}
+
+/// What every TypeRef and MemberRef of `module` resolves to, and the value
+/// type, enum and base type of every TypeDef, in the form `oracle/ilspy`
+/// prints with ILSpy's type system.
+pub fn resolved(universe: &Universe, module: ModuleId) -> String {
+    let mut out = String::new();
+    let tables = &universe.module(module).metadata().tables;
+    for rid in 1..=tables.row_count(TableId::TypeRef) {
+        let token = crate::Token::new(TableId::TypeRef, rid);
+        let result = universe
+            .resolve_type_token(module, token)
+            .map_or("ERR".into(), |id| type_text(universe, id));
+        writeln!(out, "typeref {rid} {result}").ok();
+    }
+    for rid in 1..=tables.row_count(TableId::MemberRef) {
+        let result = match universe.resolve_member_ref(module, rid) {
+            Ok(MemberTarget::ArrayMethod) => "array".into(),
+            Ok(MemberTarget::Member(MemberDef::Method(method))) => format!(
+                "method {}:{:#010x}",
+                universe.module(method.module).name,
+                0x0600_0000 | method.rid
+            ),
+            Ok(MemberTarget::Member(MemberDef::Field(field))) => format!(
+                "field {}:{:#010x}",
+                universe.module(field.module).name,
+                0x0400_0000 | field.rid
+            ),
+            Err(_) => "ERR".into(),
+        };
+        writeln!(out, "memberref {rid} {result}").ok();
+    }
+    for rid in 1..=tables.row_count(TableId::TypeDef) {
+        let id = TypeDefId { module, rid };
+        let value = universe
+            .is_value_type(id)
+            .map_or("ERR".into(), |v| u8::from(v).to_string());
+        let underlying = match universe.enum_underlying(id) {
+            Ok(Some(sig)) => underlying_text(universe, module, &sig),
+            Ok(None) => "-".into(),
+            Err(_) => "ERR".into(),
+        };
+        let base = match universe.base_type(id) {
+            Ok(Some(base)) => type_text(universe, base),
+            Ok(None) => "-".into(),
+            Err(_) => "ERR".into(),
+        };
+        writeln!(
+            out,
+            "typedef {rid} value={value} enum={underlying} base={base}"
+        )
+        .ok();
+    }
+    out
 }
