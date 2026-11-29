@@ -1712,7 +1712,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         for (index, param) in block.params.iter().enumerate() {
             let name = self.slot_name(block.il_start, index);
             let ty = self.slot_sig(&self.function.value(*param).ty)?;
-            let mut expr = if self.is_struct_this(*param) {
+            let mut expr = if self.is_this_value(*param) {
                 Expr::new("this", Some(ty.clone()))
             } else {
                 Expr::local(name, Some(ty.clone()))
@@ -4754,8 +4754,8 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let mut values = Vec::new();
         let mut params = Vec::new();
         for (index, arg) in edge.args.iter().enumerate() {
-            // A slot that always holds a struct's `this` reads as `this`.
-            if self.is_struct_this(target.params[index]) {
+            // A slot that always holds `this` reads as `this`.
+            if self.is_this_value(target.params[index]) {
                 continue;
             }
             let expr = self

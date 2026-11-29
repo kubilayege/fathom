@@ -71,7 +71,9 @@ steps, foreach over arrays and strings, compound assignments) and
 `Iterators.cs` (yield return and yield break from instance, static, generic
 and non-generic iterators, enumerated twice) and `AsyncMethods.cs` (await
 with ConfigureAwait, in loops, try/catch/finally and using; generic, ValueTask
-and async void methods) pass too.
+and async void methods) and `Properties.cs` (auto-properties with
+initializers, private setters, get-only ones set in constructors, static and
+struct ones) pass too.
 
 **Coverage on larger sets** (`cargo run --release -p fathom-csharp --example
 csstats LIST`): method bodies written without an `unsupported` marker are

@@ -7,22 +7,15 @@ namespace Fixture
 
     public unsafe sealed class NoteAttribute : global::System.Attribute
     {
-        private string ___Text_k__BackingField;
         public global::Fixture.Kind Named;
 
         public NoteAttribute(string text, int level, global::System.Type type, params object[] extra) : base()
         {
-            this.___Text_k__BackingField = text;
+            this.Text = text;
             return;
         }
 
-        public string Text
-        {
-            get
-            {
-                return this.___Text_k__BackingField;
-            }
-        }
+        public string Text { get; }
     }
 
     [global::System.Flags]

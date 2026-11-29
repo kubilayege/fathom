@@ -283,6 +283,8 @@ pub struct ModuleWriter<'u, 'a> {
     ctor_bodies: HashMap<u32, (String, Option<String>)>,
     /// Field initializers of the type being written, by field name.
     field_initializers: HashMap<String, String>,
+    /// Auto-property candidates of the type being written.
+    auto_properties: Vec<AutoProperty>,
     /// The type being written has async methods, which cannot be in an
     /// unsafe context: its other members are marked unsafe one by one.
     safe_type: bool,
@@ -299,6 +301,26 @@ pub struct ModuleWriter<'u, 'a> {
     /// refers to them once their lambdas are written in place.
     generated: Vec<Generated>,
 }
+
+/// A property whose accessors the compiler generated around a backing
+/// field, written in lines `start..end`, which may be written as
+/// `{ get; set; }` instead.
+struct AutoProperty {
+    start: usize,
+    end: usize,
+    /// The backing field's name as written (`___Name_k__BackingField`).
+    backing: String,
+    name: String,
+    /// The declaration up to the accessors (`public int Name`).
+    head: String,
+    /// `get; set;`, `get; private set;`, `get; init;` or `get;`.
+    accessors: String,
+    has_setter: bool,
+}
+
+/// Stands for a line removed after it was written (line numbers recorded
+/// for other members must stay valid); dropped when the output is joined.
+const REMOVED_LINE: &str = "\u{0}";
 
 /// Lines `start..end` of the output declare a compiler-generated member
 /// that `name` refers to; a type's references also start with `qualified`
@@ -413,6 +435,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             primary: None,
             last_async: false,
             safe_type: false,
+            auto_properties: Vec::new(),
             field_initializers: HashMap::new(),
             closure_fields: Default::default(),
             generated: Vec::new(),
@@ -523,6 +546,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         }
         let stats = self.stats.clone();
         let out = without_unused(std::mem::take(&mut self.out), &self.generated);
+        let out: Vec<String> = out.into_iter().filter(|l| l != REMOVED_LINE).collect();
         (out.join("\n") + "\n", stats)
     }
 
@@ -1061,11 +1085,18 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
 
         let metadata = self.universe.module(self.module).metadata();
         let readonly_struct = value_type && modifiers.iter().any(|m| m == "readonly");
+        let members_start = self.out.len();
+        let saved_autos = std::mem::take(&mut self.auto_properties);
+        let mut field_lines: HashMap<String, usize> = HashMap::new();
         for field in metadata.type_fields(rid).unwrap_or_default() {
             self.write_field(field, &generics, explicit, readonly_struct);
+            if let Some(last) = self.out.len().checked_sub(1) {
+                field_lines.insert(field_name(self.universe, self.module, field), last);
+            }
         }
         let properties = metadata.type_properties(rid).unwrap_or_default();
         let events = metadata.type_events(rid).unwrap_or_default();
+        let mut ctor_spans: Vec<(usize, usize)> = Vec::new();
         for method in metadata.type_methods(rid).unwrap_or_default() {
             if self.accessors.contains(&method)
                 || self.primary.as_ref().is_some_and(|(m, _, _)| *m == method)
@@ -1077,6 +1108,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             let raw = MethodDefRow::read(self.tables(), method)
                 .map(|row| self.string(row.name))
                 .unwrap_or_default();
+            if raw == ".ctor" || raw == ".cctor" {
+                ctor_spans.push((start, self.out.len()));
+            }
             if is_lambda_name(&raw) {
                 self.generated.push(Generated {
                     start,
@@ -1096,13 +1130,126 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         self.field_initializers = saved_initializers;
         self.primary = saved_primary;
         let nested_safe = self.safe_type;
+        let autos = std::mem::replace(&mut self.auto_properties, saved_autos);
+        let mut nested_spans: Vec<(usize, usize)> = Vec::new();
         for nested in self.nested.get(&rid).cloned().unwrap_or_default() {
+            let start = self.out.len();
             self.write_type(nested);
+            nested_spans.push((start, self.out.len()));
             self.safe_type = nested_safe;
         }
         self.safe_type = saved_safe;
+        self.collapse_auto_properties(
+            members_start,
+            autos,
+            &field_lines,
+            &ctor_spans,
+            &nested_spans,
+        );
         self.indent -= 1;
         self.line("}");
+    }
+
+    /// Writes the auto-properties of the type whose members start at line
+    /// `start` as `{ get; set; }`, without their backing fields, where
+    /// nothing needs the field itself: no reference to it is passed by
+    /// `ref`, and a property without a setter is only set in constructors.
+    fn collapse_auto_properties(
+        &mut self,
+        start: usize,
+        autos: Vec<AutoProperty>,
+        field_lines: &HashMap<String, usize>,
+        ctor_spans: &[(usize, usize)],
+        nested_spans: &[(usize, usize)],
+    ) {
+        let end = self.out.len();
+        let own = |line: usize| !nested_spans.iter().any(|(s, e)| (*s..*e).contains(&line));
+        let in_ctor = |line: usize| ctor_spans.iter().any(|(s, e)| (*s..*e).contains(&line));
+        let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '@';
+        for auto in autos {
+            let Some(&field_line) = field_lines.get(&auto.backing) else {
+                continue;
+            };
+            let access = format!(".{}", auto.backing);
+            let mut safe = true;
+            let mut uses = Vec::new();
+            for line in (start..end).filter(|&l| own(l) && l != field_line) {
+                if (auto.start..auto.end).contains(&line) {
+                    continue;
+                }
+                let text = &self.out[line];
+                for (at, _) in text.match_indices(&access) {
+                    let after_at = at + access.len();
+                    if text[after_at..].starts_with(is_word) {
+                        continue;
+                    }
+                    let before = text[..at].trim_end();
+                    let after = text[after_at..].trim_start();
+                    let by_reference = before.ends_with(" ref")
+                        || before.ends_with("(ref")
+                        || before.ends_with(" out")
+                        || before.ends_with("(out")
+                        || before.ends_with(" in")
+                        || before.ends_with('&');
+                    let writes = (after.starts_with('=') && !after.starts_with("=="))
+                        || [
+                            "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "??=",
+                            "++", "--",
+                        ]
+                        .iter()
+                        .any(|op| after.starts_with(op))
+                        || before.ends_with("++")
+                        || before.ends_with("--");
+                    // A get-only property is set only in a constructor,
+                    // through `this` (or its type, when static).
+                    let receiver_ok = before.ends_with("this") || auto.head.contains(" static ");
+                    if by_reference
+                        || writes && !auto.has_setter && (!in_ctor(line) || !receiver_ok)
+                    {
+                        safe = false;
+                    }
+                    uses.push(line);
+                }
+            }
+            if !safe {
+                continue;
+            }
+            // The field's initializer goes on the property.
+            let field = self.out[field_line].clone();
+            let initializer = field
+                .trim_end()
+                .strip_suffix(';')
+                .and_then(|f| f.split_once(" = ").map(|(_, v)| v.to_string()));
+            let indent = &self.out[auto.start + 1]
+                [..self.out[auto.start + 1].len() - self.out[auto.start + 1].trim_start().len()]
+                .to_string();
+            let declaration = match initializer {
+                Some(value) => format!("{indent}{} {{ {} }} = {value};", auto.head, auto.accessors),
+                None => format!("{indent}{} {{ {} }}", auto.head, auto.accessors),
+            };
+            self.out[field_line] = REMOVED_LINE.into();
+            self.out[auto.start + 1] = declaration;
+            for line in auto.start + 2..auto.end {
+                self.out[line] = REMOVED_LINE.into();
+            }
+            let renamed = format!(".{}", auto.name);
+            for line in uses {
+                let text = std::mem::take(&mut self.out[line]);
+                let mut out = String::with_capacity(text.len());
+                let mut last = 0;
+                for (at, _) in text.match_indices(&access) {
+                    let after_at = at + access.len();
+                    if text[after_at..].starts_with(is_word) {
+                        continue;
+                    }
+                    out.push_str(&text[last..at]);
+                    out.push_str(&renamed);
+                    last = after_at;
+                }
+                out.push_str(&text[last..]);
+                self.out[line] = out;
+            }
+        }
     }
 
     /// Translates the instance constructors of class `rid` and settles its
@@ -2766,13 +2913,34 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         } else {
             ident(&raw)
         };
+        let start = self.out.len();
         self.line("");
-        self.line(format!("{} {property_type} {name}", modifiers.join(" ")).trim_start());
+        let head = format!("{} {property_type} {name}", modifiers.join(" "))
+            .trim_start()
+            .to_string();
+        self.line(&head);
         self.line("{");
         self.indent += 1;
         let primary_visibility = MethodDefRow::read(self.tables(), primary)
             .map(|r| r.flags & 7)
             .unwrap_or(0);
+        // Accessors the compiler made around `<Name>k__BackingField`.
+        let generated = |m: Option<u32>| {
+            m.is_none_or(|m| {
+                self.has_attribute(
+                    Token::new(TableId::MethodDef, m),
+                    "System.Runtime.CompilerServices",
+                    "CompilerGeneratedAttribute",
+                )
+            })
+        };
+        let auto = getter.is_some()
+            && generated(getter)
+            && generated(setter)
+            && !indexer
+            && !explicit
+            && !interface;
+        let mut auto_accessors = Vec::new();
         for (accessor, keyword, setter_flag) in [(getter, "get", false), (setter, "set", true)] {
             let Some(accessor) = accessor else { continue };
             let Ok(accessor_row) = MethodDefRow::read(self.tables(), accessor) else {
@@ -2785,6 +2953,38 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     String::new()
                 };
             let has_body = accessor_row.rva != 0 && accessor_row.flags & 0x400 == 0;
+            // An init accessor returns void modified by IsExternalInit. It
+            // is written as such only where it must be (readonly structs):
+            // object initializers that would call it are written as plain
+            // assignments, which only a set accessor allows.
+            let readonly_owner = value_type
+                && self
+                    .universe
+                    .module(self.module)
+                    .relations
+                    .method_owner
+                    .get(&accessor)
+                    .is_some_and(|&owner| {
+                        self.has_attribute(
+                            Token::new(TableId::TypeDef, owner),
+                            "System.Runtime.CompilerServices",
+                            "IsReadOnlyAttribute",
+                        )
+                    });
+            let keyword = if setter_flag
+                && readonly_owner
+                && sig::method(self.blob(accessor_row.signature)).is_ok_and(|m| {
+                    matches!(&m.ret, TypeSig::Modified { required: true, modifier, .. }
+                    if matches!(**modifier, TypeSig::Type(_, t)
+                        if self.universe.full_name(self.module, t).is_some_and(|(_, n)| {
+                            n.last().is_some_and(|l| *l == b"IsExternalInit")
+                        })))
+                }) {
+                "init"
+            } else {
+                keyword
+            };
+            auto_accessors.push(format!("{visibility}{keyword};"));
             if !has_body {
                 self.line(format!("{visibility}{keyword};"));
                 continue;
@@ -2807,6 +3007,17 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         self.indent -= 1;
         self.line("}");
         let _ = value_type;
+        if auto {
+            self.auto_properties.push(AutoProperty {
+                start,
+                end: self.out.len(),
+                backing: ident(&format!("<{raw}>k__BackingField")),
+                name: name.clone(),
+                head,
+                accessors: auto_accessors.join(" "),
+                has_setter: setter.is_some(),
+            });
+        }
     }
 
     fn write_event(&mut self, rid: u32, generics: &Generics, interface: bool, value_type: bool) {
