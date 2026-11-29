@@ -6,6 +6,7 @@
 pub mod body;
 pub mod decl;
 pub mod names;
+pub mod pinned;
 pub mod structure;
 
 pub use decl::Stats;

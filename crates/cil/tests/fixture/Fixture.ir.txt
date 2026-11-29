@@ -383,7 +383,7 @@ function 0x06000017
   args (i:i4*, i:valuetype 0x02000006*, i:void**)
   locals (i:i4*, ref:pinned i4[]) init
   returns i4:i4
-b0 IL_0000..IL_001e
+b0 IL_0000..IL_001c
   v0 = const.i4 1 : i4:i4
   v1 = NewArr(0x01000042) v0 : ref:0x01000042[]
   v2 = const.i4 0 : i4:i4
@@ -398,35 +398,37 @@ b0 IL_0000..IL_001e
   v11 = Binary(Add) v4 v10 : i4
   StElem(I4) v1 v2 v11
   StLoc(1) v1
-  branch False v1 -> b2() else b1()
-b1 IL_001e..IL_0023
-  v12 = LdLoc(1) : ref:pinned i4[]
-  v13 = LdLen v12 : i:u
-  v14 = Conv { to: I4, overflow: false, unsigned: false } v13 : i4:i4
-  branch True v14 -> b3() else b2()
-b2 IL_0023..IL_0028
-  v15 = const.i4 0 : i4:i4
-  v16 = Conv { to: U, overflow: false, unsigned: false } v15 : i:u
-  StLoc(0) v16
-  jump b4()
-b3 IL_0028..IL_0031
-  v17 = LdLoc(1) : ref:pinned i4[]
-  v18 = const.i4 0 : i4:i4
-  v19 = LdElemA(0x01000042) v17 v18 : byref:0x01000042&
-  v20 = Conv { to: U, overflow: false, unsigned: false } v19 : i:u
-  StLoc(0) v20
-  jump b4()
-b4 IL_0031..IL_0040
-  v21 = LdLoc(0) : i:i4*
-  v22 = LdInd(I4) v21 : i4:i4
-  v23 = LdArg(2) : i:void**
-  v24 = SizeOf(0x1b00000f) : i4:u4
-  v25 = Binary(Add) v23 v24 : i
-  v26 = LdInd(I) v25 : i:i
-  v27 = Conv { to: U8, overflow: false, unsigned: false } v26 : i8:u8
-  v28 = Conv { to: I4, overflow: false, unsigned: false } v27 : i4:i4
-  v29 = Binary(Add) v22 v28 : i4
-  return v29
+  jump b1(v1)
+b1 IL_001c..IL_001e (v12: ref:0x01000042[])
+  branch False v12 -> b3() else b2()
+b2 IL_001e..IL_0023
+  v13 = LdLoc(1) : ref:pinned i4[]
+  v14 = LdLen v13 : i:u
+  v15 = Conv { to: I4, overflow: false, unsigned: false } v14 : i4:i4
+  branch True v15 -> b4() else b3()
+b3 IL_0023..IL_0028
+  v16 = const.i4 0 : i4:i4
+  v17 = Conv { to: U, overflow: false, unsigned: false } v16 : i:u
+  StLoc(0) v17
+  jump b5()
+b4 IL_0028..IL_0031
+  v18 = LdLoc(1) : ref:pinned i4[]
+  v19 = const.i4 0 : i4:i4
+  v20 = LdElemA(0x01000042) v18 v19 : byref:0x01000042&
+  v21 = Conv { to: U, overflow: false, unsigned: false } v20 : i:u
+  StLoc(0) v21
+  jump b5()
+b5 IL_0031..IL_0040
+  v22 = LdLoc(0) : i:i4*
+  v23 = LdInd(I4) v22 : i4:i4
+  v24 = LdArg(2) : i:void**
+  v25 = SizeOf(0x1b00000f) : i4:u4
+  v26 = Binary(Add) v24 v25 : i
+  v27 = LdInd(I) v26 : i:i
+  v28 = Conv { to: U8, overflow: false, unsigned: false } v27 : i8:u8
+  v29 = Conv { to: I4, overflow: false, unsigned: false } v28 : i4:i4
+  v30 = Binary(Add) v23 v29 : i4
+  return v30
 function 0x06000018
   args (?:!!0)
   locals ()

@@ -4,6 +4,7 @@
 
 internal unsafe sealed class ___PrivateImplementationDetails_
 {
+    internal static readonly byte[] A9CE213E0C75B432A9E5C166E4F38E661EC95A3370CD111C72688ECB4B503205__data = global::__FathomRuntime.Pin(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 });
 
     [global::System.Runtime.InteropServices.StructLayout(global::System.Runtime.InteropServices.LayoutKind.Explicit, Pack = 1, Size = 17)]
     internal unsafe struct ____StaticArrayInitTypeSize_17
@@ -224,7 +225,55 @@ namespace Fixture
 
         public static string Guard(global::System.Func<int> work)
         {
-            throw null; // fathom: unsupported: exception filter
+            int l0 = default;
+            string l1 = default;
+            object s11_0 = default;
+            global::System.InvalidOperationException s19_0 = default;
+            global::System.InvalidOperationException s1d_0 = default;
+            int s2d_0 = default;
+            object s2f_0 = default;
+            global::System.Exception s38_0 = default;
+            try
+            {
+                try
+                {
+                    l0 = work.Invoke();
+                    l1 = l0.ToString();
+                }
+                catch (global::System.Exception e2) when (__filter1(e2))
+                {
+                    s2f_0 = e2;
+                    l1 = "filtered";
+                }
+                catch (global::System.Exception e3)
+                {
+                    s38_0 = e3;
+                    l1 = "caught";
+                }
+            }
+            finally
+            {
+                global::System.Console.WriteLine("finally");
+            }
+            return l1;
+
+            bool __filter1(object exception)
+            {
+                s11_0 = exception;
+                object v5 = (s11_0 is global::System.InvalidOperationException t1 ? (object)t1 : null);
+                if ((object)(v5) != null)
+                {
+                    s1d_0 = (global::System.InvalidOperationException)(v5);
+                    bool v14 = (unchecked((uint)((((((((global::System.Exception)((object)(s1d_0))).get_Message()).get_Length()) > 3)) ? 1 : 0))) > unchecked((uint)(0)));
+                    s2d_0 = (v14 ? 1 : 0);
+                }
+                else
+                {
+                    s19_0 = (global::System.InvalidOperationException)(v5);
+                    s2d_0 = 0;
+                }
+                return (s2d_0 != 0);
+            }
         }
 
         public static global::System.Collections.Generic.IEnumerable<int> Count(int limit)
@@ -253,7 +302,27 @@ namespace Fixture
 
         public static int Pointers(int* p, global::Fixture.Buffer* b, void** slots)
         {
-            throw null; // fathom: unsupported: pinned local
+            int* l0 = default;
+            int[] l1 = default;
+            int[] s1c_0 = default;
+            int[] v1 = new int[1];
+            v1[0] = unchecked(((*(int*)(p))) + (unchecked((int)(global::System.Runtime.CompilerServices.Unsafe.AddByteOffset<byte>(ref (*(global::Fixture.Buffer*)(b)).Bytes.FixedElementField, unchecked((nint)(3)))))));
+            l1 = v1;
+            s1c_0 = (int[])(v1);
+            fixed (byte* __pin0 = &global::__FathomRuntime.PinTarget(l1))
+            {
+                if ((object)(s1c_0) != null)
+                {
+                    if ((unchecked((int)(unchecked((nint)(l1.Length))))) != 0)
+                    {
+                        l0 = (int*)(unchecked((nuint)(((nint)global::System.Runtime.CompilerServices.Unsafe.AsPointer<int>(ref l1[0])))));
+                        goto L_0031;
+                    }
+                }
+                l0 = (int*)(unchecked((nuint)unchecked((uint)(0))));
+                L_0031: ;
+                return unchecked(((*(int*)(l0))) + (unchecked((int)(unchecked((long)(unchecked((ulong)unchecked((nuint)((*(nint*)(unchecked(((nint)(slots)) + (unchecked((nint)(sizeof(void*))))))))))))))));
+            }
         }
 
         public static T2 Make<T1, T2>(T1 a) where T2 : new()
@@ -587,5 +656,30 @@ namespace Fixture
                 }
             }
         }
+    }
+}
+
+internal static class __FathomRuntime
+{
+    // Keeps field data where a pointer to it stays valid, as data in the image does.
+    internal static byte[] Pin(byte[] data)
+    {
+        global::System.Runtime.InteropServices.GCHandle.Alloc(data, global::System.Runtime.InteropServices.GCHandleType.Pinned);
+        return data;
+    }
+
+    internal sealed class RawData
+    {
+        public byte Data;
+    }
+
+    // The first byte of an object's data: a fixed statement over it pins the object, as a pinned local holding the object does.
+    internal static ref byte PinTarget(object value)
+    {
+        if (value is null)
+        {
+            return ref global::System.Runtime.CompilerServices.Unsafe.NullRef<byte>();
+        }
+        return ref global::System.Runtime.CompilerServices.Unsafe.As<RawData>(value).Data;
     }
 }

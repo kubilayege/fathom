@@ -375,6 +375,9 @@ pub enum RegionKind {
     FilterHandler,
     Finally,
     Fault,
+    /// The blocks a store to a pinned local keeps pinned. The importer never
+    /// creates these; a backend may add them to write `fixed` statements.
+    Pinned,
 }
 
 #[derive(Clone, Debug, PartialEq)]

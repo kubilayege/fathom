@@ -167,6 +167,58 @@ pub fn param_modes(
         .collect()
 }
 
+/// The initial data of field `rid` (a FieldRVA row), sized by its type.
+pub fn rva_data<'a>(
+    universe: &Universe<'a>,
+    module: ModuleId,
+    rid: u32,
+) -> Result<&'a [u8], String> {
+    let loaded = universe.module(module);
+    let tables = &loaded.metadata().tables;
+    let rva_row = loaded
+        .relations
+        .field_rva
+        .get(&rid)
+        .ok_or("field without data")?;
+    let rva = FieldRvaRow::read(tables, *rva_row)
+        .map_err(|e| e.to_string())?
+        .rva;
+    let field = FieldRow::read(tables, rid).map_err(|e| e.to_string())?;
+    let blob = loaded
+        .metadata()
+        .blobs
+        .get(field.signature.0)
+        .map_err(|e| e.to_string())?;
+    let size = match sig::field(blob).map_err(|e| e.to_string())? {
+        TypeSig::Type(_, size_type) => {
+            let id = universe
+                .resolve_type_token(module, size_type)
+                .map_err(|e| e.to_string())?;
+            let layout = universe
+                .module(id.module)
+                .relations
+                .class_layout
+                .get(&id.rid)
+                .ok_or("data field type without size")?;
+            ClassLayoutRow::read(&universe.module(id.module).metadata().tables, *layout)
+                .map_err(|e| e.to_string())?
+                .class_size
+        }
+        TypeSig::Primitive(p) => match p {
+            Primitive::I8 | Primitive::U8 | Primitive::R8 => 8,
+            Primitive::I4 | Primitive::U4 | Primitive::R4 => 4,
+            Primitive::I2 | Primitive::U2 | Primitive::Char => 2,
+            _ => 1,
+        },
+        _ => return Err("field data of unexpected type".into()),
+    };
+    loaded
+        .assembly
+        .pe
+        .slice(rva, size)
+        .map_err(|e| e.to_string())
+}
+
 pub struct ModuleWriter<'u, 'a> {
     universe: &'u Universe<'a>,
     module: ModuleId,
@@ -176,6 +228,8 @@ pub struct ModuleWriter<'u, 'a> {
     pub stats: Stats,
     accessors: HashSet<u32>,
     nested: HashMap<u32, Vec<u32>>,
+    /// Whether a field's data needed the pinning helper.
+    uses_runtime: bool,
 }
 
 impl<'u, 'a> ModuleWriter<'u, 'a> {
@@ -202,6 +256,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             stats: Stats::default(),
             accessors,
             nested,
+            uses_runtime: false,
         }
     }
 
@@ -271,6 +326,33 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 self.indent -= 1;
                 self.line("}");
             }
+        }
+        if self.uses_runtime {
+            self.line("");
+            self.line("internal static class __FathomRuntime");
+            self.line("{");
+            self.line("    // Keeps field data where a pointer to it stays valid, as data in the image does.");
+            self.line("    internal static byte[] Pin(byte[] data)");
+            self.line("    {");
+            self.line("        global::System.Runtime.InteropServices.GCHandle.Alloc(data, global::System.Runtime.InteropServices.GCHandleType.Pinned);");
+            self.line("        return data;");
+            self.line("    }");
+            self.line("");
+            self.line("    internal sealed class RawData");
+            self.line("    {");
+            self.line("        public byte Data;");
+            self.line("    }");
+            self.line("");
+            self.line("    // The first byte of an object's data: a fixed statement over it pins the object, as a pinned local holding the object does.");
+            self.line("    internal static ref byte PinTarget(object value)");
+            self.line("    {");
+            self.line("        if (value is null)");
+            self.line("        {");
+            self.line("            return ref global::System.Runtime.CompilerServices.Unsafe.NullRef<byte>();");
+            self.line("        }");
+            self.line("        return ref global::System.Runtime.CompilerServices.Unsafe.As<RawData>(value).Data;");
+            self.line("    }");
+            self.line("}");
         }
         let stats = self.stats.clone();
         (self.out.join("\n") + "\n", stats)
@@ -861,8 +943,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         let Ok(row) = FieldRow::read(self.tables(), rid) else {
             return;
         };
-        // A field with initial data cannot be declared in C#; its users are
-        // rewritten (InitializeArray) or left unsupported (ldsflda).
+        // A field with initial data cannot be declared in C#. Its bytes go in
+        // a pinned array beside it, which address loads and CreateSpan use.
         if self
             .universe
             .module(self.module)
@@ -870,6 +952,21 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             .field_rva
             .contains_key(&rid)
         {
+            let name = field_name(self.universe, self.module, rid);
+            match rva_data(self.universe, self.module, rid) {
+                Ok(bytes) => {
+                    let list = bytes
+                        .iter()
+                        .map(u8::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.line(format!(
+                        "internal static readonly byte[] {name}__data = global::__FathomRuntime.Pin(new byte[] {{ {list} }});"
+                    ));
+                    self.uses_runtime = true;
+                }
+                Err(reason) => self.line(format!("// fathom: data of field {name}: {reason}")),
+            }
             return;
         }
         let token = Token::new(TableId::Field, rid);
@@ -1135,6 +1232,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         self.stats.methods += 1;
         match result {
             Ok(translated) => {
+                if translated.text.contains("global::__FathomRuntime.") {
+                    self.uses_runtime = true;
+                }
                 if translated.goto_regions > 0 {
                     self.stats.goto_methods += 1;
                 }

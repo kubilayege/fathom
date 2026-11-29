@@ -204,12 +204,16 @@ pub struct BodyWriter<'c, 'u, 'a> {
     /// the JIT turns conv.r.un then conv.r4 into one conversion to float.
     unsigned_to_float: HashMap<String, String>,
     goto_regions: usize,
+    /// Local functions holding exception filters.
+    filter_functions: Vec<Vec<String>>,
     /// Per local: loads, stores and address uses in the whole method.
     local_loads: HashMap<u16, usize>,
     local_writes: HashMap<u16, usize>,
     /// Locals whose only use is `initobj` then one load: the load reads
     /// `default(T)`.
     default_locals: HashMap<u16, String>,
+    /// What each `fixed` region pins.
+    pinned_targets: HashMap<RegionId, crate::pinned::Target>,
 }
 
 #[derive(Clone, Debug)]
@@ -230,6 +234,34 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         cx: &'c MethodContext,
         function: &'c Function,
     ) -> Result<Translated, Unsupported> {
+        let plain = BodyWriter::new(universe, cx, function, HashMap::new());
+        let pins_string = |token: Token| {
+            plain.method_ref(token).is_ok_and(|(name, _, _, _, owner)| {
+                name == "GetPinnableReference"
+                    && matches!(owner, Some(TypeSig::Primitive(Primitive::String)))
+            })
+        };
+        match crate::pinned::add_regions(function, &pins_string)? {
+            Some(pins) => BodyWriter::new(universe, cx, &pins.function, pins.targets).run(),
+            None => plain.run(),
+        }
+    }
+
+    fn run(mut self) -> Result<Translated, Unsupported> {
+        self.write()?;
+        Ok(Translated {
+            text: self.lines.join("\n"),
+            goto_regions: self.goto_regions,
+            initializer: self.initializer,
+        })
+    }
+
+    fn new(
+        universe: &'u Universe<'a>,
+        cx: &'c MethodContext,
+        function: &'c Function,
+        pinned_targets: HashMap<RegionId, crate::pinned::Target>,
+    ) -> Self {
         let mut uses = vec![0u32; function.values.len()];
         let mut edge_uses = HashSet::new();
         for block in &function.blocks {
@@ -294,9 +326,11 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             object_field_address: false,
             unsigned_to_float: HashMap::new(),
             goto_regions: 0,
+            filter_functions: Vec::new(),
             local_loads: HashMap::new(),
             local_writes: HashMap::new(),
             default_locals: HashMap::new(),
+            pinned_targets,
         };
         for inst in function.blocks.iter().flat_map(|b| &b.insts) {
             match inst.op {
@@ -305,12 +339,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 _ => {}
             }
         }
-        writer.write()?;
-        Ok(Translated {
-            text: writer.lines.join("\n"),
-            goto_regions: writer.goto_regions,
-            initializer: writer.initializer,
-        })
+        writer
     }
 
     fn ty(&self, sig: &TypeSig) -> Result<String, Unsupported> {
@@ -328,24 +357,11 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
     }
 
     fn write(&mut self) -> Result<(), Unsupported> {
-        if self
-            .function
-            .regions
-            .iter()
-            .any(|r| r.kind == RegionKind::Filter)
-        {
-            unsupported!("exception filter");
-        }
         // Locals.
         for (index, local) in self.function.locals.iter().enumerate() {
             let Some(sig) = &local.sig else {
                 unsupported!("local {index} has no type")
             };
-            if matches!(sig, TypeSig::Pinned(_))
-                || matches!(sig, TypeSig::Modified { ty, .. } if matches!(**ty, TypeSig::Pinned(_)))
-            {
-                unsupported!("pinned local");
-            }
             let declaration = self.declare(&format!("l{index}"), sig)?;
             self.line(declaration);
         }
@@ -372,6 +388,15 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         structure::simplify(&mut stmts);
         let mut out = Vec::new();
         structure::print(&stmts, self.indent, &mut out);
+        // Exception filters, as local functions the catch clauses call.
+        for function in std::mem::take(&mut self.filter_functions) {
+            out.push(String::new());
+            out.extend(
+                function
+                    .into_iter()
+                    .map(|line| format!("{}{line}", "    ".repeat(self.indent))),
+            );
+        }
         self.lines.extend(out);
         Ok(())
     }
@@ -404,7 +429,8 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         while let Some(id) = current {
             let info = &self.function.regions[id.0 as usize];
             if info.parent == region {
-                return (info.kind == RegionKind::Try && info.start == block.il_start)
+                return (matches!(info.kind, RegionKind::Try | RegionKind::Pinned)
+                    && info.start == block.il_start)
                     .then_some(Node::Try(id));
             }
             current = info.parent;
@@ -444,7 +470,8 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             }
         }
         for (index, child) in self.function.regions.iter().enumerate() {
-            if child.parent == region && child.kind == RegionKind::Try {
+            if child.parent == region && matches!(child.kind, RegionKind::Try | RegionKind::Pinned)
+            {
                 nodes.push(Node::Try(RegionId(index as u32)));
             }
         }
@@ -473,9 +500,11 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                         }
                         for target in Self::targets(&block.terminator) {
                             if let Some(target) = self.node_of(region, target).and_then(index_of)
-                                && target != index && !graph.successors[index].contains(&target) {
-                                    graph.successors[index].push(target);
-                                }
+                                && target != index
+                                && !graph.successors[index].contains(&target)
+                            {
+                                graph.successors[index].push(target);
+                            }
                         }
                     }
                 }
@@ -562,6 +591,11 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         loops: &mut Vec<usize>,
     ) -> Result<Vec<Stmt>, Unsupported> {
         let block = match cx.nodes[x] {
+            Node::Try(region)
+                if self.function.regions[region.0 as usize].kind == RegionKind::Pinned =>
+            {
+                return self.fixed_statement(region);
+            }
             Node::Try(region) => return self.try_statement(region),
             Node::Block(block) => block,
         };
@@ -650,6 +684,106 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         Ok(out)
     }
 
+    /// Writes a filter region as a local function taking the exception and
+    /// returning whether the handler runs; returns its name.
+    fn filter_function(&mut self, filter: RegionId) -> Result<String, Unsupported> {
+        let region = self.function.regions[filter.0 as usize].clone();
+        let entry = self.block_at(region.start)?;
+        let name = format!("__filter{}", filter.0);
+        let mut stmts = Vec::new();
+        if !self.function.block(entry).params.is_empty() {
+            stmts.push(Stmt::Line(format!(
+                "{} = exception;",
+                self.slot_name(region.start, 0)
+            )));
+        }
+        stmts.extend(self.structure_region(Some(filter), entry)?);
+        structure::simplify(&mut stmts);
+        let mut body = Vec::new();
+        structure::print(&stmts, 1, &mut body);
+        // A local function cannot capture references, ref structs or the
+        // `this` of a struct.
+        let mut forbidden: Vec<String> = Vec::new();
+        for (index, sig) in self.cx.arg_sigs.iter().enumerate() {
+            if matches!(unmodified(sig), TypeSig::ByRef(_)) || self.is_byref_like(sig) {
+                forbidden.push(self.cx.arg_names[index].clone());
+            }
+        }
+        for (index, local) in self.function.locals.iter().enumerate() {
+            if local.sig.as_ref().is_some_and(|s| {
+                matches!(unmodified(s), TypeSig::ByRef(_)) || self.is_byref_like(s)
+            }) {
+                forbidden.push(format!("l{index}"));
+            }
+        }
+        let text = body.join("\n");
+        let words: HashSet<&str> = text
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .collect();
+        if let Some(name) = forbidden.iter().find(|n| words.contains(n.as_str())) {
+            unsupported!(
+                "exception filter that reads {name}, which a local function cannot capture"
+            );
+        }
+        if self.cx.is_value_type && words.contains("this") {
+            unsupported!("exception filter in a struct method that reads this");
+        }
+        if words.iter().any(|w| {
+            w.starts_with('v') && w[1..].chars().all(|c| c.is_ascii_digit()) && w.len() > 1
+        }) && text.contains("ref ")
+        {
+            unsupported!("exception filter with a ref temporary");
+        }
+        let mut function = vec![format!("bool {name}(object exception)"), "{".to_string()];
+        function.extend(body);
+        function.push("}".to_string());
+        self.filter_functions.push(function);
+        Ok(name)
+    }
+
+    /// The `fixed` statement head that pins what the local of a pinned
+    /// region refers to.
+    fn fixed_head(&mut self, region: RegionId) -> Result<String, Unsupported> {
+        let local = match self.pinned_targets[&region] {
+            crate::pinned::Target::Local(local) => local,
+            crate::pinned::Target::String { arg, index } => {
+                let name = if arg {
+                    self.arg_expr(index).text
+                } else {
+                    format!("l{index}")
+                };
+                return Ok(format!(
+                    "fixed (byte* __pin{} = &global::__FathomRuntime.PinTarget({name}))",
+                    region.0
+                ));
+            }
+        };
+        let name = format!("l{local}");
+        let slot = &self.function.locals[local as usize];
+        let target = match slot.sig.as_ref().map(unmodified) {
+            Some(TypeSig::ByRef(inner)) => format!(
+                "&global::System.Runtime.CompilerServices.Unsafe.As<{}, byte>(ref {name})",
+                self.ty(inner)?
+            ),
+            _ if slot.kind == StackKind::Ref => {
+                format!("&global::__FathomRuntime.PinTarget({name})")
+            }
+            _ => unsupported!("pinned local {local} of an unexpected type"),
+        };
+        Ok(format!("fixed (byte* __pin{} = {target})", region.0))
+    }
+
+    fn fixed_statement(&mut self, region: RegionId) -> Result<Vec<Stmt>, Unsupported> {
+        let head = self.fixed_head(region)?;
+        let entry = self.block_at(self.function.regions[region.0 as usize].start)?;
+        let body = self.structure_region(Some(region), entry)?;
+        Ok(vec![Stmt::Try {
+            head,
+            body,
+            handlers: Vec::new(),
+        }])
+    }
+
     /// A try region and its handlers as nested try statements.
     fn try_statement(&mut self, try_region: RegionId) -> Result<Vec<Stmt>, Unsupported> {
         let region = self.function.regions[try_region.0 as usize].clone();
@@ -703,6 +837,32 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                         stmts.extend(self.structure_region(Some(handler), handler_entry)?);
                         handler_stmts.push((format!("catch ({ty} {name})"), stmts));
                     }
+                    RegionKind::FilterHandler => {
+                        let clause = handler_region.clauses[0];
+                        let filter = self
+                            .function
+                            .regions
+                            .iter()
+                            .position(|r| r.kind == RegionKind::Filter && r.clauses == [clause])
+                            .map(|index| RegionId(index as u32))
+                            .ok_or("filter handler without a filter")?;
+                        let function = self.filter_function(filter)?;
+                        let name = format!("e{}", handler.0);
+                        let mut stmts = Vec::new();
+                        if !self.function.block(handler_entry).params.is_empty() {
+                            stmts.push(Stmt::Line(format!(
+                                "{} = {name};",
+                                self.slot_name(handler_region.start, 0)
+                            )));
+                        }
+                        stmts.extend(self.structure_region(Some(handler), handler_entry)?);
+                        handler_stmts.push((
+                            format!(
+                                "catch (global::System.Exception {name}) when ({function}({name}))"
+                            ),
+                            stmts,
+                        ));
+                    }
                     RegionKind::Finally | RegionKind::Fault => {
                         let finally = handler_region.kind == RegionKind::Finally;
                         let end = format!("L_end_r{}", handler.0);
@@ -719,6 +879,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 }
             }
             body = vec![Stmt::Try {
+                head: "try".into(),
                 body,
                 handlers: handler_stmts,
             }];
@@ -746,6 +907,35 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 Ok(format!("{scoped}{} {name} = default;", self.ty(other)?))
             }
         }
+    }
+
+    /// Whether a custom attribute whose type is named `name` is on `parent`
+    /// in `module`.
+    fn has_attribute_on(&self, module: ModuleId, parent: Token, name: &str) -> bool {
+        let loaded = self.universe.module(module);
+        let tables = &loaded.metadata().tables;
+        (1..=tables.row_count(TableId::CustomAttribute)).any(|rid| {
+            let Ok(row) = CustomAttributeRow::read(tables, rid) else {
+                return false;
+            };
+            if row.parent != parent {
+                return false;
+            }
+            let owner = match row.constructor.table_id() {
+                Some(TableId::MemberRef) => MemberRefRow::read(tables, row.constructor.rid())
+                    .ok()
+                    .map(|r| r.class),
+                Some(TableId::MethodDef) => loaded
+                    .relations
+                    .method_owner
+                    .get(&row.constructor.rid())
+                    .map(|&o| Token::new(TableId::TypeDef, o)),
+                _ => None,
+            };
+            owner
+                .and_then(|owner| self.universe.full_name(module, owner))
+                .is_some_and(|(_, names)| names.last() == Some(&name.as_bytes()))
+        })
     }
 
     /// Whether `sig` is a ref struct (TypedReference, ArgIterator, Span, or a
@@ -827,7 +1017,8 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             }
         }
         for (index, child) in self.function.regions.iter().enumerate() {
-            if child.parent == region && child.kind == RegionKind::Try {
+            if child.parent == region && matches!(child.kind, RegionKind::Try | RegionKind::Pinned)
+            {
                 items.push((child.start, Item::Try(index)));
             }
         }
@@ -835,6 +1026,18 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         for (_, item) in items {
             match item {
                 Item::Block(index) => self.write_block(BlockId(index as u32))?,
+                Item::Try(index) if self.function.regions[index].kind == RegionKind::Pinned => {
+                    let id = RegionId(index as u32);
+                    let start = self.function.regions[index].start;
+                    self.line(format!("L_{start:04x}_r{index}: ;"));
+                    let head = self.fixed_head(id)?;
+                    self.line(head);
+                    self.line("{");
+                    self.indent += 1;
+                    self.write_region(Some(id))?;
+                    self.indent -= 1;
+                    self.line("}");
+                }
                 Item::Try(index) => self.write_try(RegionId(index as u32))?,
             }
         }
@@ -1346,6 +1549,21 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             ty: canonical_from,
             ..expr.clone()
         };
+        if let Some(TypeSig::ByRef(inner)) = expr.ty.as_ref().map(unmodified)
+            && matches!(
+                target,
+                TypeSig::Ptr(_) | TypeSig::Primitive(Primitive::IntPtr | Primitive::UIntPtr)
+            )
+        {
+            // A managed pointer handed on as an unmanaged one (the IL relies
+            // on the target being pinned or not movable).
+            let inner_text = self.ty(inner)?;
+            return Ok(format!(
+                "(({})global::System.Runtime.CompilerServices.Unsafe.AsPointer<{inner_text}>(ref {}))",
+                self.ty(target)?,
+                expr.text
+            ));
+        }
         if expr.byref {
             // Reading through an address gives the variable's value.
             if let Some(TypeSig::ByRef(inner)) = &expr.ty {
@@ -1501,8 +1719,14 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
     // ----- instructions -----
 
     fn write_inst(&mut self, inst: &Inst) -> Result<(), Unsupported> {
-        if inst.prefixes.unaligned.is_some() || inst.prefixes.no != 0 {
-            unsupported!("unaligned. or no. prefix");
+        // `no.` only allows skipping checks; performing them is also correct.
+        if inst.prefixes.unaligned.is_some()
+            && !matches!(
+                inst.op,
+                Op::LdInd(_) | Op::StInd(_) | Op::LdObj(_) | Op::StObj(_) | Op::CpBlk | Op::InitBlk
+            )
+        {
+            unsupported!("unaligned. prefix on {:?}", inst.op);
         }
         // A stelem filling an open array initializer does not read the array.
         let filling = matches!(inst.op, Op::StElem(_) | Op::StElemAny(_))
@@ -1545,7 +1769,15 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             Op::StArg(index) => {
                 let target = self.arg_expr(*index);
                 let text = if target.byref {
-                    format!("{} = ref {};", target.text, self.address(&args[0])?)
+                    let pointee = match target.ty.as_ref().map(unmodified) {
+                        Some(TypeSig::ByRef(inner)) => Some((**inner).clone()),
+                        _ => None,
+                    };
+                    format!(
+                        "{} = ref {};",
+                        target.text,
+                        self.address_as(&args[0], pointee.as_ref())?
+                    )
                 } else {
                     format!(
                         "{} = {};",
@@ -1573,7 +1805,15 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             Op::StLoc(index) => {
                 let target = self.local_expr(*index)?;
                 let text = if target.byref {
-                    format!("{} = ref {};", target.text, self.address(&args[0])?)
+                    let pointee = match target.ty.as_ref().map(unmodified) {
+                        Some(TypeSig::ByRef(inner)) => Some((**inner).clone()),
+                        _ => None,
+                    };
+                    format!(
+                        "{} = ref {};",
+                        target.text,
+                        self.address_as(&args[0], pointee.as_ref())?
+                    )
                 } else {
                     format!(
                         "{} = {};",
@@ -1643,7 +1883,39 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                             )
                     });
                 if !consumed_by_delegate {
-                    unsupported!("function pointer outside a delegate constructor");
+                    // A function pointer: `&Type.Method` typed by its signature.
+                    let Op::LdFtn(method) = inst.op else {
+                        unsupported!("ldvirtftn outside a delegate constructor");
+                    };
+                    let (name, owner, signature, type_args, _) = self.method_ref(method)?;
+                    if signature.header & header::HAS_THIS != 0 {
+                        unsupported!("function pointer to an instance method");
+                    }
+                    let unmanaged = self.resolve_method(method).is_some_and(|id| {
+                        self.has_attribute_on(
+                            id.module,
+                            Token::new(TableId::MethodDef, id.rid),
+                            "UnmanagedCallersOnlyAttribute",
+                        )
+                    });
+                    let mut pointer_sig = signature.clone();
+                    if unmanaged {
+                        pointer_sig.header = header::UNMANAGED;
+                    }
+                    let pointer_type = self.namer.ty(
+                        &TypeSig::FnPtr(Box::new(pointer_sig.clone())),
+                        &self.cx.generics,
+                    )?;
+                    let generic = if type_args.is_empty() {
+                        String::new()
+                    } else {
+                        format!("<{}>", type_args.join(", "))
+                    };
+                    let owner = owner.ok_or("function pointer target without a declaring type")?;
+                    let text = format!("(({pointer_type})&{owner}.{name}{generic})");
+                    let expr = Expr::new(text, Some(TypeSig::FnPtr(Box::new(pointer_sig))));
+                    self.produce(result, expr, &inst.op)?;
+                    return Ok(());
                 }
                 let target = if let Op::LdVirtFtn(_) = inst.op {
                     Some(args[0].clone())
@@ -1694,7 +1966,19 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 let text = format!("{owner}.{name}");
                 Some(if matches!(inst.op, Op::LdSFldA(_)) {
                     if self.is_rva_field(*field) {
-                        unsupported!("address of a field with initial data");
+                        if field.table_id() != Some(TableId::Field) {
+                            unsupported!("address of another module's field with initial data");
+                        }
+                        // The data lives in a pinned array declared beside the field.
+                        let ty = self.ty(&field_ty)?;
+                        let text = format!(
+                            "global::System.Runtime.CompilerServices.Unsafe.As<byte, {ty}>(ref {owner}.{name}__data[0])"
+                        );
+                        return self.produce(
+                            result.ok_or("ldsflda without result")?,
+                            Expr::new(text, Some(TypeSig::ByRef(Box::new(field_ty)))).reference(),
+                            &inst.op,
+                        );
                     }
                     Expr::new(text, Some(TypeSig::ByRef(Box::new(field_ty)))).reference()
                 } else {
@@ -1707,26 +1991,41 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 self.statement(format!("{owner}.{name} = {value};"))?;
                 None
             }
-            Op::LdInd(memory) => {
-                let ty = self.mem_sig(*memory, &args[0]);
-                Some(self.deref(&args[0], &ty)?)
+            Op::LdInd(_) | Op::LdObj(_) => {
+                let ty = match &inst.op {
+                    Op::LdInd(memory) => self.mem_sig(*memory, &args[0]),
+                    Op::LdObj(token) => self.token_sig(*token)?,
+                    _ => unreachable!(),
+                };
+                if inst.prefixes.unaligned.is_some() {
+                    let text = format!(
+                        "global::System.Runtime.CompilerServices.Unsafe.ReadUnaligned<{}>({})",
+                        self.ty(&ty)?,
+                        self.unaligned_address(&args[0], &ty)?
+                    );
+                    Some(Expr::new(text, Some(ty)))
+                } else {
+                    Some(self.deref(&args[0], &ty)?)
+                }
             }
-            Op::StInd(memory) => {
-                let ty = self.mem_sig(*memory, &args[0]);
-                let target = self.deref(&args[0], &ty)?;
+            Op::StInd(_) | Op::StObj(_) => {
+                let ty = match &inst.op {
+                    Op::StInd(memory) => self.mem_sig(*memory, &args[0]),
+                    Op::StObj(token) => self.token_sig(*token)?,
+                    _ => unreachable!(),
+                };
                 let value = self.convert(&args[1], &ty)?;
-                self.statement(format!("{} = {value};", target.text))?;
-                None
-            }
-            Op::LdObj(token) => {
-                let ty = self.token_sig(*token)?;
-                Some(self.deref(&args[0], &ty)?)
-            }
-            Op::StObj(token) => {
-                let ty = self.token_sig(*token)?;
-                let target = self.deref(&args[0], &ty)?;
-                let value = self.convert(&args[1], &ty)?;
-                self.statement(format!("{} = {value};", target.text))?;
+                if inst.prefixes.unaligned.is_some() {
+                    let text = format!(
+                        "global::System.Runtime.CompilerServices.Unsafe.WriteUnaligned<{}>({}, {value});",
+                        self.ty(&ty)?,
+                        self.unaligned_address(&args[0], &ty)?
+                    );
+                    self.statement(text)?;
+                } else {
+                    let target = self.deref(&args[0], &ty)?;
+                    self.statement(format!("{} = {value};", target.text))?;
+                }
                 None
             }
             Op::CpObj(token) => {
@@ -1940,22 +2239,45 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             }
             Op::ArgList => Some(Expr::new("__arglist", None)),
             Op::CpBlk | Op::InitBlk => {
+                // Unsafe takes two pointers or two byte references.
+                let references = args[0].byref || (matches!(inst.op, Op::CpBlk) && args[1].byref);
                 let pointer = |expr: &Expr| -> Result<String, Unsupported> {
-                    if expr.byref {
-                        unsupported!("cpblk or initblk on a managed pointer");
+                    if !references {
+                        return Ok(format!("(void*)({})", expr.text));
                     }
-                    Ok(format!("(void*)({})", expr.text))
+                    if expr.byref {
+                        let inner = match expr.ty.as_ref().map(unmodified) {
+                            Some(TypeSig::ByRef(inner)) => self.ty(inner)?,
+                            _ => "byte".into(),
+                        };
+                        Ok(format!(
+                            "ref global::System.Runtime.CompilerServices.Unsafe.As<{inner}, byte>(ref {})",
+                            expr.text
+                        ))
+                    } else {
+                        Ok(format!("ref *(byte*)({})", expr.text))
+                    }
                 };
                 let size = format!("(uint)({})", args[2].text);
                 let text = if matches!(inst.op, Op::CpBlk) {
                     format!(
-                        "global::System.Runtime.CompilerServices.Unsafe.CopyBlock({}, {}, {size});",
+                        "global::System.Runtime.CompilerServices.Unsafe.CopyBlock{}({}, {}, {size});",
+                        if inst.prefixes.unaligned.is_some() {
+                            "Unaligned"
+                        } else {
+                            ""
+                        },
                         pointer(&args[0])?,
                         pointer(&args[1])?
                     )
                 } else {
                     format!(
-                        "global::System.Runtime.CompilerServices.Unsafe.InitBlock({}, (byte)({}), {size});",
+                        "global::System.Runtime.CompilerServices.Unsafe.InitBlock{}({}, (byte)({}), {size});",
+                        if inst.prefixes.unaligned.is_some() {
+                            "Unaligned"
+                        } else {
+                            ""
+                        },
                         pointer(&args[0])?,
                         args[1].text
                     )
@@ -2096,13 +2418,36 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         })
     }
 
+    /// The first argument of Unsafe.ReadUnaligned/WriteUnaligned for an address.
+    fn unaligned_address(&self, address: &Expr, ty: &TypeSig) -> Result<String, Unsupported> {
+        if address.byref {
+            Ok(format!(
+                "ref global::System.Runtime.CompilerServices.Unsafe.As<{}, byte>(ref {})",
+                self.ty(ty)?,
+                address.text
+            ))
+        } else {
+            Ok(format!("(void*)({})", address.text))
+        }
+    }
+
     /// The variable an address expression points at, for `ref` and `= ref`.
     fn address(&self, expr: &Expr) -> Result<String, Unsupported> {
+        self.address_as(expr, None)
+    }
+
+    /// Like `address`; an unmanaged pointer becomes the variable it points
+    /// at, of type `pointee` when the pointer's own type does not say.
+    fn address_as(&self, expr: &Expr, pointee: Option<&TypeSig>) -> Result<String, Unsupported> {
         if expr.byref {
-            Ok(expr.text.clone())
-        } else {
-            unsupported!("a pointer used as a managed reference")
+            return Ok(expr.text.clone());
         }
+        let pointee = match (expr.ty.as_ref().map(unmodified), pointee) {
+            (Some(TypeSig::Ptr(inner)), _) => (**inner).clone(),
+            (_, Some(pointee)) => pointee.clone(),
+            _ => unsupported!("a pointer of unknown type used as a managed reference"),
+        };
+        Ok(format!("(*({}*)({}))", self.ty(&pointee)?, expr.text))
     }
 
     /// The variable `address` points at, as an lvalue of type `ty`.
@@ -2398,7 +2743,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             || matches!(left_kind, StackKind::ByRef)
             || matches!(right_kind, StackKind::ByRef)
         {
-            unsupported!("arithmetic on managed pointers");
+            return self.byref_arithmetic(op, left_kind, right_kind, args);
         }
         let kind = match result_kind {
             StackKind::I4 | StackKind::I8 | StackKind::I | StackKind::F => result_kind,
@@ -2488,6 +2833,90 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         Ok(Expr::new(text, Some(sig)))
     }
 
+    /// `other`'s variable as a reference of `like`'s type, for Unsafe calls
+    /// that take two references of one type.
+    fn retype_ref(&self, other: &Expr, like: &Expr) -> Result<String, Unsupported> {
+        let inner = |e: &Expr| match e.ty.as_ref().map(unmodified) {
+            Some(TypeSig::ByRef(inner)) => Some((**inner).clone()),
+            _ => None,
+        };
+        match (inner(other), inner(like)) {
+            (Some(a), Some(b)) if a == b => Ok(other.text.clone()),
+            (Some(a), Some(b)) => Ok(format!(
+                "global::System.Runtime.CompilerServices.Unsafe.As<{}, {}>(ref {})",
+                self.ty(&a)?,
+                self.ty(&b)?,
+                other.text
+            )),
+            _ => unsupported!("managed pointers of unknown type compared"),
+        }
+    }
+
+    /// IL adds and subtracts bytes on managed pointers; Unsafe does the same.
+    fn byref_arithmetic(
+        &self,
+        op: BinaryOp,
+        left_kind: StackKind,
+        right_kind: StackKind,
+        args: &[Expr],
+    ) -> Result<Expr, Unsupported> {
+        let pointee = |expr: &Expr| -> Option<TypeSig> {
+            match expr.ty.as_ref().map(unmodified) {
+                Some(TypeSig::ByRef(inner)) => Some((**inner).clone()),
+                _ => None,
+            }
+        };
+        let unsafe_ = "global::System.Runtime.CompilerServices.Unsafe";
+        match (left_kind, right_kind, op) {
+            (StackKind::ByRef, StackKind::ByRef, BinaryOp::Sub) => {
+                let (Some(a), Some(b)) = (pointee(&args[0]), pointee(&args[1])) else {
+                    unsupported!("difference of managed pointers of unknown type")
+                };
+                let a_text = self.ty(&a)?;
+                let b_ref = if a == b {
+                    args[1].text.clone()
+                } else {
+                    format!(
+                        "{unsafe_}.As<{}, {a_text}>(ref {})",
+                        self.ty(&b)?,
+                        args[1].text
+                    )
+                };
+                Ok(Expr::new(
+                    format!(
+                        "{unsafe_}.ByteOffset<{a_text}>(ref {b_ref}, ref {})",
+                        args[0].text
+                    ),
+                    Some(prim(Primitive::IntPtr)),
+                ))
+            }
+            (StackKind::ByRef, _, BinaryOp::Add | BinaryOp::Sub)
+            | (_, StackKind::ByRef, BinaryOp::Add) => {
+                let (pointer, offset) = if left_kind == StackKind::ByRef {
+                    (&args[0], &args[1])
+                } else {
+                    (&args[1], &args[0])
+                };
+                let Some(inner) = pointee(pointer) else {
+                    unsupported!("arithmetic on a managed pointer of unknown type")
+                };
+                let inner_text = self.ty(&inner)?;
+                let offset = self.as_kind(offset, StackKind::I)?;
+                let function = if op == BinaryOp::Sub {
+                    "SubtractByteOffset"
+                } else {
+                    "AddByteOffset"
+                };
+                let text = format!(
+                    "{unsafe_}.{function}<{inner_text}>(ref {}, {offset})",
+                    pointer.text
+                );
+                Ok(Expr::new(text, Some(TypeSig::ByRef(Box::new(inner)))).reference())
+            }
+            _ => unsupported!("arithmetic {op:?} on managed pointers"),
+        }
+    }
+
     fn compare_text(
         &self,
         condition: Condition,
@@ -2505,13 +2934,55 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             )
         };
         if references(left_kind) || references(right_kind) {
+            if left.byref && right.byref {
+                let same = format!(
+                    "global::System.Runtime.CompilerServices.Unsafe.AreSame(ref {}, ref {})",
+                    left.text,
+                    self.retype_ref(right, left)?
+                );
+                let (l, r) = (&left.text, self.retype_ref(right, left)?);
+                return Ok(match condition {
+                    Condition::Eq => same,
+                    Condition::NeUn => format!("!{same}"),
+                    Condition::Lt | Condition::LtUn => format!(
+                        "global::System.Runtime.CompilerServices.Unsafe.IsAddressLessThan(ref {l}, ref {r})"
+                    ),
+                    Condition::Gt | Condition::GtUn => format!(
+                        "global::System.Runtime.CompilerServices.Unsafe.IsAddressGreaterThan(ref {l}, ref {r})"
+                    ),
+                    Condition::Ge | Condition::GeUn => format!(
+                        "!global::System.Runtime.CompilerServices.Unsafe.IsAddressLessThan(ref {l}, ref {r})"
+                    ),
+                    Condition::Le | Condition::LeUn => format!(
+                        "!global::System.Runtime.CompilerServices.Unsafe.IsAddressGreaterThan(ref {l}, ref {r})"
+                    ),
+                    Condition::True | Condition::False => unreachable!(),
+                });
+            }
             let operator = match condition {
                 Condition::Eq => "==",
                 Condition::NeUn | Condition::GtUn => "!=",
                 _ => unsupported!("ordering comparison of references"),
             };
             if left.byref || right.byref {
-                unsupported!("comparison of managed pointers");
+                // A managed pointer compared with null.
+                let (reference, other) = if left.byref {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                if other.text == "null" || other.text == "0" {
+                    let test = format!(
+                        "global::System.Runtime.CompilerServices.Unsafe.IsNullRef(ref {})",
+                        reference.text
+                    );
+                    return Ok(if operator == "==" {
+                        test
+                    } else {
+                        format!("!{test}")
+                    });
+                }
+                unsupported!("comparison of a managed pointer with a value");
             }
             return Ok(format!(
                 "((object)({}) {operator} (object)({}))",
@@ -2610,8 +3081,22 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             ConvTarget::R4 => ("float", Primitive::R4),
             ConvTarget::R8 | ConvTarget::RUn => ("double", Primitive::R8),
         };
-        let source = if matches!(kind, StackKind::Ref) || operand.byref {
-            unsupported!("conversion of a reference");
+        let source = if operand.byref || kind == StackKind::ByRef {
+            // A managed pointer as an address (the IL relies on it being pinned).
+            let inner = match operand.ty.as_ref().map(unmodified) {
+                Some(TypeSig::ByRef(inner)) => self.ty(inner)?,
+                _ => unsupported!("conversion of a managed pointer of unknown type"),
+            };
+            format!(
+                "((nint)global::System.Runtime.CompilerServices.Unsafe.AsPointer<{inner}>(ref {}))",
+                operand.text
+            )
+        } else if matches!(kind, StackKind::Ref) {
+            // An object reference as the address of the object.
+            format!(
+                "global::System.Runtime.CompilerServices.Unsafe.As<object, nint>(ref global::System.Runtime.CompilerServices.Unsafe.AsRef<object>(in {}))",
+                self.as_object(operand)?
+            )
         } else if kind == StackKind::F {
             self.convert(
                 operand,
@@ -2850,9 +3335,9 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
 
     fn argument(&self, arg: &Expr, param: &TypeSig, mode: &str) -> Result<String, Unsupported> {
         match unmodified(param) {
-            TypeSig::ByRef(_) => {
+            TypeSig::ByRef(inner) => {
                 let mode = if mode.is_empty() { "ref" } else { mode };
-                Ok(format!("{mode} {}", self.address(arg)?))
+                Ok(format!("{mode} {}", self.address_as(arg, Some(inner))?))
             }
             other => self.convert(arg, other),
         }
@@ -2970,6 +3455,29 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         if name == "InitializeArray" && owner_text.ends_with("RuntimeHelpers") {
             return self.initialize_array(&args);
         }
+        // RuntimeHelpers.CreateSpan<T>(field) views a field's data.
+        if name == "CreateSpan" && owner_text.ends_with("RuntimeHelpers") {
+            let Some(hex) = args.first().and_then(|a| a.text.strip_prefix("__field:")) else {
+                unsupported!("CreateSpan without a field token");
+            };
+            let token = Token(u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?);
+            if token.table_id() != Some(TableId::Field) {
+                unsupported!("CreateSpan over another module's field");
+            }
+            let (field_name, _, field_owner) = self.field(token)?;
+            let element = type_args
+                .first()
+                .ok_or("CreateSpan without a type argument")?;
+            let text = format!(
+                "global::System.Runtime.InteropServices.MemoryMarshal.Cast<byte, {element}>(new global::System.ReadOnlySpan<byte>({field_owner}.{field_name}__data))"
+            );
+            let mut expr = Expr::new(text, Some(unmodified(&signature.ret).clone()));
+            expr.uses_locals = false;
+            return match result {
+                Some(result) => self.produce(result, expr, &inst.op),
+                None => Ok(()),
+            };
+        }
         let (receiver, rest) = if has_this && kind != CallKind::NewObj {
             (Some(&args[0]), &args[1..])
         } else {
@@ -3030,7 +3538,20 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             let target = if receiver.byref {
                 receiver.text.clone()
             } else {
-                unsupported!("constructor call on a pointer")
+                // A constructor run on raw memory; on an object it would be a
+                // constructor chain C# can only write as an initializer.
+                let owner = owner_sig
+                    .as_ref()
+                    .ok_or("constructor without a declaring type")?;
+                if self.is_reference_type(owner)
+                    || !matches!(
+                        receiver.ty.as_ref().map(unmodified),
+                        Some(TypeSig::Ptr(_)) | None
+                    ) && self.kind_of_value(inst.args[0]) != StackKind::I
+                {
+                    unsupported!("constructor call on an object that C# cannot express");
+                }
+                self.address_as(receiver, Some(owner))?
             };
             return self.statement(format!(
                 "{target} = new {owner_text}({});",
@@ -3171,6 +3692,17 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             None => format!("{owner_text}.{name}{generic}({})", texts.join(", ")),
         };
         if returns {
+            let mut call_text = call_text;
+            if let TypeSig::Modified { required: true, .. } = &signature.ret
+                && let TypeSig::ByRef(inner) = &ret
+            {
+                // A `ref readonly` return (required modifier InAttribute):
+                // IL may write through it, C# only through AsRef.
+                call_text = format!(
+                    "global::System.Runtime.CompilerServices.Unsafe.AsRef<{}>(in {call_text})",
+                    self.ty(inner)?
+                );
+            }
             let mut expr = Expr::new(call_text, Some(ret.clone()));
             if matches!(ret, TypeSig::ByRef(_)) {
                 expr.byref = true;
@@ -3338,55 +3870,8 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         if token.table_id() != Some(TableId::Field) {
             unsupported!("InitializeArray from another module's field");
         }
-        let module = self.universe.module(self.cx.universe_module);
-        let rva_row = module
-            .relations
-            .field_rva
-            .get(&token.rid())
-            .ok_or("InitializeArray field without data")?;
-        let rva = FieldRvaRow::read(&module.metadata().tables, *rva_row)
-            .map_err(|e| e.to_string())?
-            .rva;
-        let field =
-            FieldRow::read(&module.metadata().tables, token.rid()).map_err(|e| e.to_string())?;
-        let field_type = sig::field(
-            module
-                .metadata()
-                .blobs
-                .get(field.signature.0)
-                .map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        let size = match field_type {
-            TypeSig::Type(_, size_type) => {
-                let id = self
-                    .universe
-                    .resolve_type_token(self.cx.universe_module, size_type)
-                    .map_err(|e| e.to_string())?;
-                let layout = self
-                    .universe
-                    .module(id.module)
-                    .relations
-                    .class_layout
-                    .get(&id.rid)
-                    .ok_or("data field type without size")?;
-                ClassLayoutRow::read(&self.universe.module(id.module).metadata().tables, *layout)
-                    .map_err(|e| e.to_string())?
-                    .class_size
-            }
-            TypeSig::Primitive(p) => match p {
-                Primitive::I8 | Primitive::U8 | Primitive::R8 => 8,
-                Primitive::I4 | Primitive::U4 | Primitive::R4 => 4,
-                Primitive::I2 | Primitive::U2 | Primitive::Char => 2,
-                _ => 1,
-            },
-            _ => unsupported!("InitializeArray data of unexpected type"),
-        };
-        let bytes = module
-            .assembly
-            .pe
-            .slice(rva, size)
-            .map_err(|e| e.to_string())?;
+        let bytes = crate::decl::rva_data(self.universe, self.cx.universe_module, token.rid())?;
+        let size = bytes.len();
         let list = bytes
             .iter()
             .map(|b| b.to_string())
@@ -3465,7 +3950,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let source_regions = self.region_chain(self.function.block(from).region);
         let mut outermost = None;
         for (index, region) in self.function.regions.iter().enumerate() {
-            if region.kind == RegionKind::Try
+            if matches!(region.kind, RegionKind::Try | RegionKind::Pinned)
                 && region.start == target.il_start
                 && !source_regions.contains(&RegionId(index as u32))
             {
@@ -3518,6 +4003,10 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                             StackKind::Ref | StackKind::Unknown | StackKind::Value => {
                                 format!("(object)({}) != null", value.text)
                             }
+                            StackKind::ByRef if value.byref => format!(
+                                "!global::System.Runtime.CompilerServices.Unsafe.IsNullRef(ref {})",
+                                value.text
+                            ),
                             StackKind::ByRef => unsupported!("branch on a managed pointer"),
                             _ => match value.ty.as_ref().map(unmodified) {
                                 Some(TypeSig::Primitive(Primitive::Bool)) => paren(&value.text),
@@ -3590,7 +4079,10 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 let _ = block_id;
                 Term::Lines(vec![format!("goto {label};")])
             }
-            Terminator::EndFilter(_) => unsupported!("exception filter"),
+            Terminator::EndFilter(_) => {
+                let accept = self.convert(&exprs[0], &prim(Primitive::Bool))?;
+                Term::Lines(vec![format!("return {accept};")])
+            }
             Terminator::Jmp(_) => unsupported!("jmp"),
         })
     }

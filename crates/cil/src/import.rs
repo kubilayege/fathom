@@ -376,6 +376,22 @@ impl<'m, 'a> Importer<'m, 'a> {
             if ends_block(instruction) {
                 leaders.extend(next);
             }
+            // A store to a pinned local ends its block, so the region the
+            // pin covers starts at a block boundary.
+            let stored = match (instruction.opcode.value, &instruction.operand) {
+                (code @ 0x0a..=0x0d, _) => Some(code - 0x0a),
+                (0x13 | 0xfe0e, Operand::Var(n)) => Some(*n),
+                _ => None,
+            };
+            if let Some(local) = stored
+                && context
+                    .locals
+                    .get(local as usize)
+                    .and_then(|l| l.sig.as_ref())
+                    .is_some_and(is_pinned)
+            {
+                leaders.extend(next);
+            }
         }
         for clause in &body.clauses {
             let try_end = clause.try_offset.checked_add(clause.try_length);
@@ -1588,6 +1604,15 @@ fn merge_ty(a: &Ty, b: &Ty) -> (Ty, bool) {
         _ => return (Ty::kind(Unknown), true),
     };
     (Ty::kind(kind), false)
+}
+
+/// Whether a local's type is pinned (possibly under custom modifiers).
+pub fn is_pinned(sig: &TypeSig) -> bool {
+    match sig {
+        TypeSig::Pinned(_) => true,
+        TypeSig::Modified { ty, .. } => is_pinned(ty),
+        _ => false,
+    }
 }
 
 fn unmodified(sig: &TypeSig) -> &TypeSig {

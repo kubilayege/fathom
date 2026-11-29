@@ -41,7 +41,10 @@ pub enum Stmt {
         value: String,
         cases: Vec<(String, Vec<Stmt>)>,
     },
+    /// `try` with its handlers, or with none a block under another header
+    /// (`fixed (...)`).
     Try {
+        head: String,
         body: Vec<Stmt>,
         /// The header (`catch (T e)`, `catch`, `finally`) and body of each handler.
         handlers: Vec<(String, Vec<Stmt>)>,
@@ -258,8 +261,12 @@ pub fn print(stmts: &[Stmt], indent: usize, out: &mut Vec<String>) {
                 }
                 out.push(format!("{pad}}}"));
             }
-            Stmt::Try { body, handlers } => {
-                out.push(format!("{pad}try"));
+            Stmt::Try {
+                head,
+                body,
+                handlers,
+            } => {
+                out.push(format!("{pad}{head}"));
                 out.push(format!("{pad}{{"));
                 print(body, indent + 1, out);
                 out.push(format!("{pad}}}"));
@@ -381,7 +388,7 @@ fn drop_fallthrough_jumps(stmts: &mut Vec<Stmt>, next: Next) {
                     drop_fallthrough_jumps(body, Next::Nothing);
                 }
             }
-            Stmt::Try { body, handlers } => {
+            Stmt::Try { body, handlers, .. } => {
                 drop_fallthrough_jumps(body, follow);
                 for (header, body) in handlers {
                     // Leaving a finally normally ends it; a fault handler's
@@ -431,7 +438,7 @@ fn collect_targets(stmts: &[Stmt], used: &mut HashSet<String>) {
             Stmt::Switch { cases, .. } => cases
                 .iter()
                 .for_each(|(_, body)| collect_targets(body, used)),
-            Stmt::Try { body, handlers } => {
+            Stmt::Try { body, handlers, .. } => {
                 collect_targets(body, used);
                 handlers
                     .iter()
@@ -458,7 +465,7 @@ fn remove_unused_labels(stmts: &mut Vec<Stmt>, used: &HashSet<String>) {
             Stmt::Switch { cases, .. } => cases
                 .iter_mut()
                 .for_each(|(_, body)| remove_unused_labels(body, used)),
-            Stmt::Try { body, handlers } => {
+            Stmt::Try { body, handlers, .. } => {
                 remove_unused_labels(body, used);
                 handlers
                     .iter_mut()
@@ -490,7 +497,7 @@ fn contains_break(stmts: &[Stmt]) -> bool {
         Stmt::If {
             then, otherwise, ..
         } => contains_break(then) || contains_break(otherwise),
-        Stmt::Try { body, handlers } => {
+        Stmt::Try { body, handlers, .. } => {
             contains_break(body) || handlers.iter().any(|(_, b)| contains_break(b))
         }
         // A nested loop or switch owns its own breaks.
@@ -520,7 +527,7 @@ fn drop_unreachable(stmts: &mut Vec<Stmt>) {
             Stmt::Switch { cases, .. } => cases
                 .iter_mut()
                 .for_each(|(_, body)| drop_unreachable(body)),
-            Stmt::Try { body, handlers } => {
+            Stmt::Try { body, handlers, .. } => {
                 drop_unreachable(body);
                 handlers
                     .iter_mut()
@@ -534,9 +541,11 @@ fn drop_unreachable(stmts: &mut Vec<Stmt>) {
 
 fn negate(cond: &str) -> String {
     if let Some(inner) = cond.strip_prefix('!')
-        && inner.starts_with('(') && balanced_outer(inner) {
-            return inner.to_string();
-        }
+        && inner.starts_with('(')
+        && balanced_outer(inner)
+    {
+        return inner.to_string();
+    }
     format!("!{}", wrap(cond))
 }
 
@@ -560,7 +569,7 @@ fn tidy_ifs(stmts: &mut [Stmt]) {
         match stmt {
             Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => tidy_ifs(body),
             Stmt::Switch { cases, .. } => cases.iter_mut().for_each(|(_, body)| tidy_ifs(body)),
-            Stmt::Try { body, handlers } => {
+            Stmt::Try { body, handlers, .. } => {
                 tidy_ifs(body);
                 handlers.iter_mut().for_each(|(_, body)| tidy_ifs(body));
             }
@@ -577,7 +586,7 @@ fn has_loop_jump(stmts: &[Stmt]) -> bool {
         Stmt::If {
             then, otherwise, ..
         } => has_loop_jump(then) || has_loop_jump(otherwise),
-        Stmt::Try { body, handlers } => {
+        Stmt::Try { body, handlers, .. } => {
             has_loop_jump(body) || handlers.iter().any(|(_, b)| has_loop_jump(b))
         }
         Stmt::Switch { cases, .. } => cases
@@ -593,7 +602,7 @@ fn has_continue_deep(stmts: &[Stmt]) -> bool {
         Stmt::If {
             then, otherwise, ..
         } => has_continue_deep(then) || has_continue_deep(otherwise),
-        Stmt::Try { body, handlers } => {
+        Stmt::Try { body, handlers, .. } => {
             has_continue_deep(body) || handlers.iter().any(|(_, b)| has_continue_deep(b))
         }
         Stmt::Switch { cases, .. } => cases.iter().any(|(_, b)| has_continue_deep(b)),
@@ -638,7 +647,7 @@ fn hoist_guards(stmts: &mut Vec<Stmt>) {
             }
             Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => hoist_guards(body),
             Stmt::Switch { cases, .. } => cases.iter_mut().for_each(|(_, body)| hoist_guards(body)),
-            Stmt::Try { body, handlers } => {
+            Stmt::Try { body, handlers, .. } => {
                 hoist_guards(body);
                 handlers.iter_mut().for_each(|(_, body)| hoist_guards(body));
             }
@@ -673,7 +682,7 @@ fn recover_switch_breaks(stmts: &mut [Stmt]) {
             Stmt::Switch { cases, .. } => cases
                 .iter_mut()
                 .for_each(|(_, body)| recover_switch_breaks(body)),
-            Stmt::Try { body, handlers } => {
+            Stmt::Try { body, handlers, .. } => {
                 recover_switch_breaks(body);
                 handlers
                     .iter_mut()
@@ -691,47 +700,51 @@ fn recover_loops(stmts: &mut Vec<Stmt>) {
     for index in 0..stmts.len() {
         let after = leading_labels(stmts, index + 1);
         if let Stmt::Loop { cond, body } = &mut stmts[index]
-            && cond == "true" && !after.is_empty() {
-                // Exits to the label after the loop become `break`, unless a
-                // nested loop or switch would capture the break.
-                replace_exits(body, &after);
-                if let Some(Stmt::If {
-                    cond: test,
-                    then,
-                    otherwise,
-                }) = body.first()
-                    && otherwise.is_empty() && then.as_slice() == [Stmt::Break] {
-                        let test = negate(test);
-                        body.remove(0);
-                        *cond = test;
-                    }
+            && cond == "true"
+            && !after.is_empty()
+        {
+            // Exits to the label after the loop become `break`, unless a
+            // nested loop or switch would capture the break.
+            replace_exits(body, &after);
+            if let Some(Stmt::If {
+                cond: test,
+                then,
+                otherwise,
+            }) = body.first()
+                && otherwise.is_empty()
+                && then.as_slice() == [Stmt::Break]
+            {
+                let test = negate(test);
+                body.remove(0);
+                *cond = test;
             }
+        }
         // `while (true) { if (c) { B } rest }` where B always leaves and
         // nothing in the loop breaks out: `while (!c) { rest } B`.
         let mut exit = None;
         if let Stmt::Loop { cond, body } = &mut stmts[index]
             && cond == "true"
-                && let Some(Stmt::If {
-                    cond: test,
-                    then,
-                    otherwise,
-                }) = body.first()
-                {
-                    let rest_breaks = contains_break(&body[1..]);
-                    if otherwise.is_empty()
-                        && ends_in_jump(then)
-                        && !has_loop_jump(then)
-                        && !rest_breaks
-                        && !then.is_empty()
-                    {
-                        let test = negate(test);
-                        let Stmt::If { then, .. } = body.remove(0) else {
-                            unreachable!()
-                        };
-                        *cond = test;
-                        exit = Some(then);
-                    }
-                }
+            && let Some(Stmt::If {
+                cond: test,
+                then,
+                otherwise,
+            }) = body.first()
+        {
+            let rest_breaks = contains_break(&body[1..]);
+            if otherwise.is_empty()
+                && ends_in_jump(then)
+                && !has_loop_jump(then)
+                && !rest_breaks
+                && !then.is_empty()
+            {
+                let test = negate(test);
+                let Stmt::If { then, .. } = body.remove(0) else {
+                    unreachable!()
+                };
+                *cond = test;
+                exit = Some(then);
+            }
+        }
         if let Some(exit) = exit {
             stmts.splice(index + 1..index + 1, exit);
         }
@@ -746,7 +759,7 @@ fn recover_loops(stmts: &mut Vec<Stmt>) {
             Stmt::Switch { cases, .. } => {
                 cases.iter_mut().for_each(|(_, body)| recover_loops(body))
             }
-            Stmt::Try { body, handlers } => {
+            Stmt::Try { body, handlers, .. } => {
                 recover_loops(body);
                 handlers
                     .iter_mut()
@@ -770,7 +783,7 @@ fn replace_exits(stmts: &mut [Stmt], after: &[String]) {
                 replace_exits(otherwise, after);
             }
             // break inside try/catch leaves the loop through finally like goto.
-            Stmt::Try { body, handlers } => {
+            Stmt::Try { body, handlers, .. } => {
                 replace_exits(body, after);
                 for (header, body) in handlers {
                     if header != "finally" {
@@ -790,6 +803,7 @@ mod tests {
     #[test]
     fn prints_balanced_braces() {
         let stmts = vec![Stmt::Try {
+            head: "try".into(),
             body: vec![
                 Stmt::Label("L_000e".into()),
                 Stmt::If {

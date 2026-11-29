@@ -36,9 +36,17 @@ above. Bodies with a region left in the goto form because it is irreducible:
 0.33% in .NET 10 and 0.10% in Unity; most are compiler state machines, which
 the async/iterator transforms will rebuild.
 
+**Fathom's own tests** (`tests/`): `UnsafeAndFilters.cs` (exception
+filters, function pointers, managed pointer arithmetic, unaligned access,
+constant data as spans, `fixed`) and `FixedPatterns.cs` (every shape Roslyn
+gives `fixed`: arrays, strings, spans, fields, nesting, early exits, loops,
+try/finally; a compacting GC runs while pinned and the test checks the target
+did not move) pass with optimised and with debug builds.
+
 **Coverage on larger sets** (`cargo run --release -p fathom-csharp --example
 csstats LIST`): method bodies written without an `unsupported` marker are
-98.3% of the .NET 10 shared framework (128,999 bodies) and 98.7% of the Unity
-editor and engine assemblies (498,534). The largest gaps are pinned locals
-(`fixed`), constructor calls through pointers and exception filters. These
-sets are not recompiled; their framework types clash with the real ones.
+99.64% of the .NET 10 shared framework (128,999 bodies) and 99.92% of the
+Unity editor and engine assemblies (498,534). What is left is mostly
+constructor calls on objects through pointers, ordering comparisons of
+references and a few pinned regions with more than one entry. These sets are
+not recompiled; their framework types clash with the real ones.
