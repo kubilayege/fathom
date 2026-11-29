@@ -10,7 +10,13 @@ mod deep_parameters;
 mod deep_pool;
 mod deep_print;
 mod deep_types;
+mod il2cpp_image;
+mod il2cpp_index;
+mod il2cpp_meta;
 mod inspect;
+mod fathom;
+mod fathom_decompile;
+mod fathom_input;
 
 use std::env;
 use std::fs::File;
@@ -19,28 +25,51 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::ExitCode;
 
-const HELP: &str = "Usage:
-  binary-inspector sections FILE
-  binary-inspector disasm FILE SECTION [--max-bytes N]
-  binary-inspector functions FILE
-  binary-inspector decompile FILE VIRTUAL_ADDRESS
-  binary-inspector decompile-offset FILE FILE_OFFSET NAME [RETURN_TYPE] [--length N] [--il2cpp-metadata FILE]
-  binary-inspector decompile-map FILE METHODS.tsv [--il2cpp-metadata FILE]
+const GAME_HELP: &str = "Usage:
+  PROGRAM decompile INPUT... [-o DIR] [options]
+  PROGRAM info INPUT... [options]
+  PROGRAM methods INPUT... [options]
+  PROGRAM types INPUT... [options]
 
-Read 64-bit little-endian ELF, Mach-O, and PE for AArch64 and x86-64.
+Decompile a Unity IL2CPP game to readable pseudocode, or list what it holds.
+INPUT is an APK (the base plus its arm64 split), a folder or XAPK/APKS bundle of
+them, or libil2cpp.so together with its global-metadata.dat.
+
+decompile writes one listing per type under DIR/code, every method as a row of
+DIR/methods.jsonl and a DIR/summary.json. With --type or --method and no -o it
+prints the selected methods instead. Without options it takes the studio's own
+code: every assembly except the runtime and the engine, minus bundled libraries.
+";
+
+const BINARY_HELP: &str = "
+Binary-level commands:
+  PROGRAM sections FILE
+  PROGRAM disasm FILE SECTION [--max-bytes N]
+  PROGRAM functions FILE
+  PROGRAM decompile FILE VIRTUAL_ADDRESS
+  PROGRAM decompile-offset FILE FILE_OFFSET NAME [RETURN_TYPE] [--length N] [--il2cpp-metadata FILE]
+  PROGRAM decompile-map FILE METHODS.tsv [--il2cpp-metadata FILE]
+
+These read 64-bit little-endian ELF, Mach-O, and PE for AArch64 and x86-64.
 Sections are emitted as JSON and disassembly as JSON Lines.
 Select a Mach-O section by name or by SEGMENT,SECTION.
 For AArch64, N must be a positive multiple of 4.
 Pseudocode and function listings support AArch64 ELF.";
+
+fn help(program: &str) -> String {
+    format!("{GAME_HELP}\n{}\n{BINARY_HELP}", fathom::OPTIONS_HELP).replace("PROGRAM", program)
+}
+
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
-fn main() -> ExitCode {
+/// Run the command line for the binary named `program` and report its exit status.
+pub fn run_cli(program: &'static str) -> ExitCode {
     let mut out = BufWriter::new(io::stdout().lock());
-    match run(&mut out).and_then(|()| out.flush().map_err(Into::into)) {
+    match run(program, &mut out).and_then(|()| out.flush().map_err(Into::into)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if is_broken_pipe(error.as_ref()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("binary-inspector: {error}");
+            eprintln!("{program}: {error}");
             ExitCode::FAILURE
         }
     }
@@ -54,14 +83,45 @@ fn is_broken_pipe(error: &(dyn std::error::Error + 'static)) -> bool {
     kind == Some(io::ErrorKind::BrokenPipe)
 }
 
-fn run(out: &mut impl Write) -> inspect::Result<()> {
-    let mut args = env::args_os().skip(1);
+fn run(program: &'static str, out: &mut impl Write) -> inspect::Result<()> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let command = args.first().and_then(|command| command.to_str());
+    // `decompile FILE ADDRESS` stays the single-function form.
+    let function_form = args.len() == 3
+        && args[2]
+            .to_str()
+            .is_some_and(|address| deep::number(address).is_ok());
+    let game = |action: fn(&fathom::Options, &mut dyn Write) -> inspect::Result<()>,
+                out: &mut dyn Write| {
+        action(&fathom::parse_options(args[1..].iter().cloned())?, out)
+    };
+    match command {
+        Some("--help" | "-h" | "help") if args.len() == 1 => {
+            writeln!(out, "{}", help(program))?;
+            Ok(())
+        }
+        Some("--version" | "-V") if args.len() == 1 => {
+            writeln!(out, "{program} {}", env!("CARGO_PKG_VERSION"))?;
+            Ok(())
+        }
+        Some("decompile") if !function_form => {
+            game(|options, out| fathom_decompile::run(options, out), out)
+        }
+        Some("info") => game(|options, out| fathom::info(options, out), out),
+        Some("methods") => game(|options, out| fathom::methods(options, out), out),
+        Some("types") => game(|options, out| fathom::types(options, out), out),
+        _ => binary_command(program, args.into_iter(), out),
+    }
+}
+
+fn binary_command(
+    program: &str,
+    mut args: impl ExactSizeIterator<Item = std::ffi::OsString>,
+    out: &mut impl Write,
+) -> inspect::Result<()> {
+    let usage = || help(program);
     let command = args.next();
     match command.as_deref().and_then(|command| command.to_str()) {
-        Some("--help" | "-h") if args.len() == 0 => writeln!(out, "{HELP}")?,
-        Some("--version" | "-V") if args.len() == 0 => {
-            writeln!(out, "binary-inspector {}", env!("CARGO_PKG_VERSION"))?;
-        }
         Some("sections") if args.len() == 1 => {
             let input = read_input(Path::new(&args.next().expect("one file argument")))?;
             inspect::Binary::parse(&input)?.write_sections(out)?;
@@ -80,7 +140,7 @@ fn run(out: &mut impl Write) -> inspect::Result<()> {
                         .and_then(|size| size.to_str()?.parse::<NonZeroUsize>().ok())
                         .ok_or("--max-bytes requires a positive integer")?,
                 ),
-                _ => return Err(HELP.into()),
+                _ => return Err(usage().into()),
             };
             let input = read_input(Path::new(&path))?;
             inspect::Binary::parse(&input)?.disassemble(&section, max_bytes, out)?;
@@ -117,9 +177,9 @@ fn run(out: &mut impl Write) -> inspect::Result<()> {
                         length = Some(deep::number(&text_arg(args.next(), "method length")?)?);
                     }
                     Some("--il2cpp-metadata") if metadata.is_none() => {
-                        metadata = Some(args.next().ok_or(HELP)?);
+                        metadata = Some(args.next().ok_or_else(usage)?);
                     }
-                    _ => return Err(HELP.into()),
+                    _ => return Err(usage().into()),
                 }
                 next = args.next();
             }
@@ -141,12 +201,12 @@ fn run(out: &mut impl Write) -> inspect::Result<()> {
             while let Some(flag) = args.next() {
                 match flag.to_str() {
                     Some("--il2cpp-metadata") if metadata.is_none() => {
-                        metadata = Some(args.next().ok_or(HELP)?);
+                        metadata = Some(args.next().ok_or_else(usage)?);
                     }
                     Some("--precomputed") if action == "--decompile-worker" && precomputed.is_none() => {
-                        precomputed = Some(args.next().ok_or(HELP)?);
+                        precomputed = Some(args.next().ok_or_else(usage)?);
                     }
-                    _ => return Err(HELP.into()),
+                    _ => return Err(usage().into()),
                 }
             }
             let binary = Path::new(&path);
@@ -160,7 +220,7 @@ fn run(out: &mut impl Write) -> inspect::Result<()> {
                 deep::decompile_worker(input, map, metadata, precomputed, io::stdin().lock(), out)?;
             }
         }
-        _ => return Err(HELP.into()),
+        _ => return Err(usage().into()),
     }
     Ok(())
 }

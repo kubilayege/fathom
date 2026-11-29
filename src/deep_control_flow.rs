@@ -13,6 +13,7 @@ use crate::deep_flow::{
 use crate::deep_il2cpp_dispatch::ResolvedCall;
 
 const WORD_BYTES: u64 = 4;
+const MAX_UNREACHED_CALLS: usize = 32;
 const MAX_INSTRUCTIONS: usize = 32_768;
 const MAX_BLOCKS: usize = 768;
 const MAX_CALLS: usize = 1024;
@@ -39,6 +40,18 @@ pub(crate) struct ControlFlow {
     limitations: BTreeSet<Limitation>,
     #[serde(skip)]
     reachable_indirect_calls: BTreeSet<u64>,
+    /// Calls to known functions from bytes no path reaches: catch and finally
+    /// handlers, which the pseudocode leaves out.
+    #[serde(rename = "unreachedCalls", skip_serializing_if = "Vec::is_empty")]
+    unreached_calls: Vec<UnreachedCall>,
+}
+
+#[derive(Debug, Serialize)]
+struct UnreachedCall {
+    address: String,
+    target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 impl ControlFlow {
@@ -159,6 +172,7 @@ pub(crate) fn analyze(
         incomplete: false,
         limitations: BTreeSet::new(),
         reachable_indirect_calls: BTreeSet::new(),
+        unreached_calls: Vec::new(),
     };
     let scan_length = length.min(MAX_INSTRUCTIONS as u64 * WORD_BYTES);
     let mut bytes = vec![0u8; scan_length as usize];
@@ -308,6 +322,28 @@ impl ControlFlow {
             }
         }
         self.incomplete = !self.limitations.is_empty();
+        // With every edge resolved, what is left over is not reachable code. A word there
+        // only counts when it is a call to a function the method table or the PLT names.
+        if !self.incomplete {
+            for (index, word) in words.iter().copied().enumerate() {
+                if visited[index].is_some()
+                    || word & 0xfc00_0000 != 0x9400_0000
+                    || self.unreached_calls.len() == MAX_UNREACHED_CALLS
+                {
+                    continue;
+                }
+                let pc = pc_at(index);
+                if let Some(target) = direct_branch_target(word, pc)
+                    && let Some(known) = context.targets.get(&target)
+                {
+                    self.unreached_calls.push(UnreachedCall {
+                        address: hex(pc),
+                        target: hex(target),
+                        name: known.name.as_deref().map(str::to_owned),
+                    });
+                }
+            }
+        }
     }
 
     fn block_exit(
@@ -551,6 +587,7 @@ mod tests {
             incomplete: false,
             limitations: BTreeSet::new(),
             reachable_indirect_calls: BTreeSet::new(),
+            unreached_calls: Vec::new(),
         };
         graph.walk(&bytes, &extent, context, None, dispatch_sites);
         graph
@@ -645,6 +682,39 @@ mod tests {
         assert_eq!(
             graph.limitations,
             BTreeSet::from([Limitation::OutsideBounds])
+        );
+    }
+
+    #[test]
+    fn calls_in_bytes_no_path_reaches_are_listed_apart() {
+        let handler = 0x2000;
+        let targets = BTreeMap::from([(
+            handler,
+            CallTarget {
+                name: Some("__cxa_begin_catch@plt".into()),
+                file_offset: None,
+            },
+        )]);
+        let entries = BTreeSet::from([handler]);
+        let context = AnalysisContext {
+            targets: &targets,
+            known_entries: &entries,
+            executable_ranges: &[],
+            noreturn: &BTreeSet::new(),
+        };
+        // ret ; bl 0x2000 (a landing pad) ; bl 0x3000 (not a known function) ; ret
+        let graph = walk(
+            &[0xd65f_03c0, 0x9400_03ff, 0x9400_07fe, 0xd65f_03c0],
+            &context,
+            &BTreeSet::new(),
+        );
+        assert!(!graph.incomplete);
+        assert!(graph.calls.is_empty());
+        assert_eq!(graph.unreached_calls.len(), 1);
+        assert_eq!(graph.unreached_calls[0].address, "0x1004");
+        assert_eq!(
+            graph.unreached_calls[0].name.as_deref(),
+            Some("__cxa_begin_catch@plt")
         );
     }
 

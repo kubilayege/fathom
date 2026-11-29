@@ -1,13 +1,20 @@
 use ghidra_decompiler::architecture::Architecture;
+use ghidra_decompiler::arena::ArenaId;
 use ghidra_decompiler::block::{BlockKind, FlowBlock};
+use ghidra_decompiler::database::{SymbolId, SymbolKind};
 use ghidra_decompiler::error::Result;
 use ghidra_decompiler::funcdata::Funcdata;
 use ghidra_decompiler::op::PcodeOpBank;
 use ghidra_decompiler::varnode::VarnodeBank;
 
-pub(crate) fn reclaim(function: &mut Funcdata, architecture: &mut Architecture) -> Result<()> {
+pub(crate) fn reclaim(
+    function: &mut Funcdata,
+    architecture: &mut Architecture,
+    first_new: SymbolId,
+) -> Result<()> {
     let translator = architecture.translator()?;
     architecture.clear_analysis(function);
+    drop_inferred_globals(architecture, first_new)?;
 
     // Upstream arenas leave tombstones on clear. Drop the method's transient
     // banks so cached function symbols do not retain every method's peak allocation.
@@ -34,6 +41,34 @@ pub(crate) fn reclaim(function: &mut Funcdata, architecture: &mut Architecture) 
             .alloc(FlowBlock::new_graph_kind(BlockKind::Graph));
     }
     Ok(())
+}
+
+/// A global the decompiler discovers keeps the type its first method gave it, so later
+/// methods would print it differently depending on which ones a worker saw before.
+/// Symbol ids only grow, so the method's own discoveries start at `first_new`.
+fn drop_inferred_globals(architecture: &mut Architecture, first_new: SymbolId) -> Result<()> {
+    let symbols = architecture.symboltab_mut()?;
+    let Some(global) = symbols.get_global_scope() else {
+        return Ok(());
+    };
+    for index in first_new.index()..symbols.symbols.capacity_ids() {
+        let id = SymbolId::from_index(index);
+        let inferred = symbols.symbols.try_get(id).is_some_and(|symbol| {
+            symbol.scope == global
+                && matches!(symbol.kind, SymbolKind::Base)
+                && !symbol.is_type_locked()
+                && !symbol.is_name_locked()
+        });
+        if inferred {
+            symbols.scope_remove_symbol(global, id);
+        }
+    }
+    Ok(())
+}
+
+/// The id the next discovered symbol will take. Pass it to `reclaim` after the method.
+pub(crate) fn symbol_mark(architecture: &mut Architecture) -> Result<SymbolId> {
+    Ok(architecture.symboltab_mut()?.symbols.next_id())
 }
 
 #[cfg(test)]
@@ -74,7 +109,8 @@ mod tests {
                     .localoverride
                     .insert_flow_override(&override_address, "callreturn")?;
 
-                reclaim(function, architecture)?;
+                let first_new = symbol_mark(architecture)?;
+                reclaim(function, architecture, first_new)?;
 
                 assert_eq!(function.blocks.capacity_ids(), 2);
                 assert_eq!(function.localmap, local_scope);

@@ -27,10 +27,6 @@ pub(crate) fn recognize_helpers(
     helpers
 }
 
-pub(crate) fn is_noreturn_helper(name: &str) -> bool {
-    name.starts_with("il2cpp_codegen_raise_")
-}
-
 fn identify(
     file: &object::File<'_>,
     address: u64,

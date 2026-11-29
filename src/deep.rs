@@ -24,8 +24,8 @@ use crate::inspect::Result;
 
 const MAX_SYMBOLS: usize = 20_000;
 const MAX_NAME_BYTES: usize = 512;
-const MAX_MAP_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_MAP_ROWS: usize = 250_000;
+const MAX_MAP_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_MAP_ROWS: usize = 1_000_000;
 const MAX_CODE_BYTES: usize = 512 * 1024;
 const MAX_INSTRUCTIONS: u32 = 32_768;
 const DECOMPILER_PANIC: &str = "Internal decompiler error while processing the method range";
@@ -300,18 +300,16 @@ pub fn decompile_offset(
             if length == 0 || elf.address_at(offset, length) != Some(address) {
                 return Err("The method length must cover aligned, file-backed ARM64 code".into());
             }
-            let known_entries = call_targets
+            let mut known_entries: BTreeSet<u64> = call_targets
                 .as_ref()
                 .expect("bounded method call targets")
                 .keys()
                 .copied()
                 .collect();
-            let mut terminal_entries = crate::deep_elf::terminal_import_stubs(&elf.file);
-            for (&addr, helper_name) in &helpers {
-                if crate::deep_il2cpp_helpers::is_noreturn_helper(helper_name) {
-                    terminal_entries.insert(addr);
-                }
+            if let Some(slice) = method_slice {
+                scan_call_targets_in_slice(slice, address, &mut known_entries);
             }
+            let terminal_entries = crate::deep_elf::terminal_import_stubs(&elf.file);
             Ok((
                 length,
                 known_entries,
@@ -418,7 +416,7 @@ fn read_method_table(path: &Path) -> Result<String> {
     }
     map_file.take(MAX_MAP_BYTES + 1).read_to_string(&mut map)?;
     if map.len() as u64 > MAX_MAP_BYTES {
-        return Err("The method map exceeds 32 MiB".into());
+        return Err("The method map exceeds 128 MiB".into());
     }
     Ok(map)
 }
@@ -429,6 +427,9 @@ struct Precomputed {
     helpers: BTreeMap<u64, String>,
     dispatch: BTreeMap<usize, DispatchResolution>,
     noreturn: BTreeSet<u64>,
+    /// Addresses some method calls with `bl`. Each is a function start even when
+    /// nothing names it, so a plain branch to one is a tail call, not a local jump.
+    call_entries: BTreeSet<u64>,
 }
 
 struct TempFileGuard(std::path::PathBuf);
@@ -445,7 +446,7 @@ fn write_precomputed(data: &Precomputed) -> Result<TempFileGuard> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let path = std::env::temp_dir().join(format!(
-        ".strata-precomputed-{}-{nonce}.json",
+        ".fathom-precomputed-{}-{nonce}.json",
         std::process::id()
     ));
     let mut options = std::fs::OpenOptions::new();
@@ -461,6 +462,18 @@ fn write_precomputed(data: &Precomputed) -> Result<TempFileGuard> {
     serde_json::to_writer(&mut writer, data)?;
     writer.flush()?;
     Ok(guard)
+}
+
+fn scan_call_targets_in_slice(slice: &[u8], start: u64, targets: &mut BTreeSet<u64>) {
+    for (index, chunk) in slice.chunks_exact(4).enumerate() {
+        let word = u32::from_le_bytes(chunk.try_into().expect("word"));
+        if word & 0xfc00_0000 == 0x9400_0000
+            && let Some(target) =
+                crate::deep_flow::direct_branch_target(word, start + index as u64 * 4)
+        {
+            targets.insert(target);
+        }
+    }
 }
 
 fn scan_direct_targets_in_slice(slice: &[u8], start: u64) -> BTreeSet<u64> {
@@ -523,15 +536,28 @@ fn compute_batch_facts(
     };
 
     let executable_ranges = elf.executable_ranges();
-    let mut terminal_entries = crate::deep_elf::terminal_import_stubs(&elf.file);
-    for (&addr, name) in &helpers {
-        if crate::deep_il2cpp_helpers::is_noreturn_helper(name) {
-            terminal_entries.insert(addr);
+    // Shared runtime helpers have no row in the method table, yet every method that
+    // calls one with `bl` proves where it starts.
+    let mut call_entries = BTreeSet::new();
+    for method in methods {
+        if let Some(address) = method.address
+            && let Some(start) = usize::try_from(method.offset).ok()
+            && let Some(end) = method
+                .offset
+                .checked_add(method.length)
+                .and_then(|end| usize::try_from(end).ok())
+            && let Some(slice) = input.get(start..end)
+        {
+            scan_call_targets_in_slice(slice, address, &mut call_entries);
         }
     }
+    call_entries.retain(|&address| crate::deep_flow::executable_address(&executable_ranges, address));
+    // A helper's name never makes it terminal. Each one has to reach a verified import.
+    let terminal_entries = crate::deep_elf::terminal_import_stubs(&elf.file);
     let mut known_entries = known_method_addrs;
     known_entries.extend(plt_stubs.keys().copied());
     known_entries.extend(helpers.keys().copied());
+    known_entries.extend(call_entries.iter().copied());
     for (addr, _) in elf.symbols() {
         known_entries.insert(addr);
     }
@@ -567,6 +593,7 @@ fn compute_batch_facts(
         helpers,
         dispatch,
         noreturn,
+        call_entries,
     })
 }
 
@@ -634,6 +661,7 @@ pub fn decompile_worker(
         helpers,
         dispatch,
         noreturn,
+        call_entries,
     } = if let Some(precomputed_path) = precomputed_path {
         let file = File::open(precomputed_path)?;
         serde_json::from_reader(std::io::BufReader::new(file))?
@@ -641,7 +669,8 @@ pub fn decompile_worker(
         compute_batch_facts(&elf, &input, &methods, &targets, metadata)?
     };
     let call_targets = call_targets(&elf, &methods, &plt_stubs, &helpers);
-    let known_entries: BTreeSet<_> = call_targets.keys().copied().collect();
+    let mut known_entries: BTreeSet<_> = call_targets.keys().copied().collect();
+    known_entries.extend(call_entries);
     let executable_ranges = elf.executable_ranges();
     drop(elf);
     let mut program = named_program(input, &methods, &plt_stubs, &helpers)?;
@@ -851,7 +880,7 @@ fn parse_methods<'a>(map: &'a str, elf: &Elf<'_>) -> Result<Vec<Method<'a>>> {
             continue;
         }
         if methods.len() == MAX_MAP_ROWS {
-            return Err("The method map exceeds 250,000 entries".into());
+            return Err("The method map exceeds 1,000,000 entries".into());
         }
         let bad_row = || {
             format!(
@@ -905,6 +934,9 @@ fn program(input: Vec<u8>) -> Result<Program> {
     let architecture = program.architecture();
     architecture.max_instructions = MAX_INSTRUCTIONS;
     architecture.flowoptions |= ERROR_BADDATA | ERROR_UNIMPLEMENTED;
+    // Ghidra's own front end turns this on: a load from a read-only section is the
+    // constant stored there, so `fRam…` reads as `0.9`.
+    architecture.readonlypropagate = true;
     Ok(program)
 }
 
@@ -989,6 +1021,7 @@ fn decompile_named(
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         architecture.with_function(symbol, |function, architecture| {
+            let first_new = crate::deep_memory::symbol_mark(architecture)?;
             architecture.clear_analysis(function);
             let code = (|| {
                 if function.has_no_code() {
@@ -1021,7 +1054,7 @@ fn decompile_named(
                     bounds.map(|b| b.length).or(anchor_length),
                 )
             })();
-            let reclaimed = crate::deep_memory::reclaim(function, architecture);
+            let reclaimed = crate::deep_memory::reclaim(function, architecture, first_new);
             code.and_then(|text| reclaimed.map(|()| text))
         })
     }));

@@ -1,1 +1,5 @@
 /target/
+/.sift/
+/bench/agents/results/
+.DS_Store
+__pycache__/
