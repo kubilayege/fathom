@@ -95,12 +95,9 @@ namespace Fixture
 
         public void Scale<U>(U factor) where U : global::System.IComparable<U>
         {
-            U l0 = default;
             ref U s12_0 = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<U>();
             ref U s1a_0 = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<U>();
-            global::System.EventHandler s50_0 = default;
-            global::System.EventHandler s52_0 = default;
-            l0 = default(U);
+            U l0 = default(U);
             if ((object)((object)(l0)) != null)
             {
                 s1a_0 = ref factor;
@@ -118,11 +115,11 @@ namespace Fixture
             global::System.EventHandler v18 = this.Changed__field;
             if ((object)(v18) != null)
             {
-                s52_0 = v18;
+                global::System.EventHandler s52_0 = v18;
                 ((global::System.EventHandler)(s52_0)).Invoke((object)(this), global::System.EventArgs.Empty);
                 return;
             }
-            s50_0 = v18;
+            global::System.EventHandler s50_0 = v18;
             return;
         }
 
@@ -213,29 +210,26 @@ namespace Fixture
 
         public static string Guard(global::System.Func<int> work)
         {
-            int l0 = default;
             string l1 = default;
             object s11_0 = default;
             global::System.InvalidOperationException s19_0 = default;
             global::System.InvalidOperationException s1d_0 = default;
             int s2d_0 = default;
-            object s2f_0 = default;
-            global::System.Exception s38_0 = default;
             try
             {
                 try
                 {
-                    l0 = work.Invoke();
+                    int l0 = work.Invoke();
                     l1 = l0.ToString();
                 }
                 catch (global::System.Exception e2) when (__filter1(e2))
                 {
-                    s2f_0 = e2;
+                    object s2f_0 = e2;
                     l1 = "filtered";
                 }
                 catch (global::System.Exception e3)
                 {
-                    s38_0 = e3;
+                    global::System.Exception s38_0 = e3;
                     l1 = "caught";
                 }
             }
@@ -289,12 +283,10 @@ namespace Fixture
         public static int Pointers(int* p, global::Fixture.Buffer* b, void** slots)
         {
             int* l0 = default;
-            int[] l1 = default;
-            int[] s1c_0 = default;
             int[] v1 = new int[1];
             v1[0] = unchecked(((*(int*)(p))) + (unchecked((int)(global::System.Runtime.CompilerServices.Unsafe.AddByteOffset<byte>(ref (*(global::Fixture.Buffer*)(b)).Bytes.FixedElementField, unchecked((nint)(3)))))));
-            l1 = v1;
-            s1c_0 = (int[])(v1);
+            int[] l1 = v1;
+            int[] s1c_0 = (int[])(v1);
             fixed (byte* __pin0 = &global::__FathomRuntime.PinTarget(l1))
             {
                 if ((object)(s1c_0) != null)
@@ -369,14 +361,11 @@ namespace Fixture
         {
             add
             {
-                global::System.EventHandler l0 = default;
-                global::System.EventHandler l1 = default;
-                global::System.EventHandler l2 = default;
-                l0 = this.Changed__field;
+                global::System.EventHandler l0 = this.Changed__field;
                 while (true)
                 {
-                    l1 = l0;
-                    l2 = (global::System.EventHandler)((global::System.EventHandler)((global::System.Delegate.Combine((global::System.Delegate)(l1), (global::System.Delegate)(value)))));
+                    global::System.EventHandler l1 = l0;
+                    global::System.EventHandler l2 = (global::System.EventHandler)((global::System.EventHandler)((global::System.Delegate.Combine((global::System.Delegate)(l1), (global::System.Delegate)(value)))));
                     ref global::System.EventHandler v8 = ref this.Changed__field;
                     l0 = global::System.Threading.Interlocked.CompareExchange<global::System.EventHandler>(ref v8, l2, l1);
                     if (!((object)(l0) != (object)(l1)))
@@ -387,14 +376,11 @@ namespace Fixture
             }
             remove
             {
-                global::System.EventHandler l0 = default;
-                global::System.EventHandler l1 = default;
-                global::System.EventHandler l2 = default;
-                l0 = this.Changed__field;
+                global::System.EventHandler l0 = this.Changed__field;
                 while (true)
                 {
-                    l1 = l0;
-                    l2 = (global::System.EventHandler)((global::System.EventHandler)((global::System.Delegate.Remove((global::System.Delegate)(l1), (global::System.Delegate)(value)))));
+                    global::System.EventHandler l1 = l0;
+                    global::System.EventHandler l2 = (global::System.EventHandler)((global::System.EventHandler)((global::System.Delegate.Remove((global::System.Delegate)(l1), (global::System.Delegate)(value)))));
                     ref global::System.EventHandler v8 = ref this.Changed__field;
                     l0 = global::System.Threading.Interlocked.CompareExchange<global::System.EventHandler>(ref v8, l2, l1);
                     if (!((object)(l0) != (object)(l1)))
@@ -429,9 +415,7 @@ namespace Fixture
 
             bool global::System.Collections.IEnumerator.MoveNext()
             {
-                int l0 = default;
-                int l1 = default;
-                l0 = this.____1__state;
+                int l0 = this.____1__state;
                 if (!(l0 != 0))
                 {
                     this.____1__state = (-1);
@@ -444,7 +428,7 @@ namespace Fixture
                         return false;
                     }
                     this.____1__state = (-1);
-                    l1 = this.___i_5__2;
+                    int l1 = this.___i_5__2;
                     this.___i_5__2 = unchecked(l1 + 1);
                 }
                 if (this.___i_5__2 < this.limit)
@@ -510,13 +494,9 @@ namespace Fixture
 
             void global::System.Runtime.CompilerServices.IAsyncStateMachine.MoveNext()
             {
-                int l0 = default;
                 int l1 = default;
                 global::System.Runtime.CompilerServices.YieldAwaitable.YieldAwaiter l2 = default;
-                global::System.Runtime.CompilerServices.YieldAwaitable l3 = default;
-                global::System.Exception l4 = default;
-                global::System.Exception s6f_0 = default;
-                l0 = this.____1__state;
+                int l0 = this.____1__state;
                 try
                 {
                     if (!(l0 != 0))
@@ -529,7 +509,7 @@ namespace Fixture
                     }
                     else
                     {
-                        l3 = global::System.Threading.Tasks.Task.Yield();
+                        global::System.Runtime.CompilerServices.YieldAwaitable l3 = global::System.Threading.Tasks.Task.Yield();
                         l2 = l3.GetAwaiter();
                         if (!(l2.get_IsCompleted()))
                         {
@@ -546,8 +526,8 @@ namespace Fixture
                 }
                 catch (global::System.Exception e1)
                 {
-                    s6f_0 = e1;
-                    l4 = (global::System.Exception)(s6f_0);
+                    global::System.Exception s6f_0 = e1;
+                    global::System.Exception l4 = (global::System.Exception)(s6f_0);
                     this.____1__state = (-2);
                     this.____t__builder.SetException(l4);
                     goto L_009c;
@@ -571,10 +551,8 @@ namespace Fixture
 
         public static int Sum(__arglist)
         {
-            global::System.ArgIterator l0 = default;
-            int l1 = default;
-            l0 = new global::System.ArgIterator(__arglist);
-            l1 = 0;
+            global::System.ArgIterator l0 = new global::System.ArgIterator(__arglist);
+            int l1 = 0;
             while ((l0.GetRemainingCount()) > 0)
             {
                 l1 = unchecked(l1 + (__refvalue(l0.GetNextArg(), int)));

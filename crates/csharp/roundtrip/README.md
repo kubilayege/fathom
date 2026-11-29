@@ -55,10 +55,13 @@ optimised and with debug builds. Captured variables come out as plain locals
 and parameters; closure classes and lambda methods nothing refers to any more
 are left out of the output (Newtonsoft.Json keeps 7 of its 78 closure
 classes, where a closure flows through a conditional expression).
+`Finalizers.cs` (destructors, early returns out of them) and `OutGuard.cs`
+(`out` variables declared where they are first passed, parameters named
+`throwInst` and `returnValue`) pass too.
 
 **Coverage on larger sets** (`cargo run --release -p fathom-csharp --example
 csstats LIST`): method bodies written without an `unsupported` marker are
-99.83% of the .NET 10 shared framework (128,999 bodies) and 99.95% of the
+99.84% of the .NET 10 shared framework (128,999 bodies) and 99.95% of the
 Unity editor and engine assemblies (498,534). What is left is mostly ordering
 comparisons of references, stack slots of a value type the importer could
 not name, a few pinned regions with more than one entry and constructor

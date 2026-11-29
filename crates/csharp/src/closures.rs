@@ -321,6 +321,52 @@ fn inline_one(
     Some(out.join("\n"))
 }
 
+/// `T x = default;` followed (past other such declarations) by `x = E;`
+/// at the same indentation, with `E` not reading `x`, as `T x = E;`.
+pub fn merge_declarations(text: &str) -> String {
+    let mut lines: Vec<Option<String>> = text.lines().map(|l| Some(l.to_string())).collect();
+    for i in 0..lines.len() {
+        let Some(line) = lines[i].clone() else {
+            continue;
+        };
+        let indent = &line[..line.len() - line.trim_start().len()];
+        let Some((ty, name)) = line
+            .trim()
+            .strip_suffix(" = default;")
+            .and_then(|d| d.rsplit_once(' '))
+        else {
+            continue;
+        };
+        if ty.starts_with("ref ") || !name.bytes().all(is_word) {
+            continue;
+        }
+        let mut j = i + 1;
+        while j < lines.len()
+            && lines[j].as_ref().is_some_and(|l| {
+                // Another declaration without a value, at the same level.
+                l.starts_with(indent)
+                    && !l[indent.len()..].starts_with(char::is_whitespace)
+                    && l.trim()
+                        .strip_suffix(" = default;")
+                        .is_some_and(|d| d.contains(' ') && !d.contains('='))
+            })
+        {
+            j += 1;
+        }
+        let Some(Some(next)) = lines.get(j) else {
+            continue;
+        };
+        let prefix = format!("{indent}{name} = ");
+        if next.starts_with(&prefix)
+            && crate::ctor::occurrences(next, name).len() == 1
+        {
+            lines[j] = Some(format!("{indent}{ty} {}", &next[indent.len()..]));
+            lines[i] = None;
+        }
+    }
+    lines.into_iter().flatten().collect::<Vec<_>>().join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +411,17 @@ mod tests {
         let text = "    C l0 = new C();\n    l0.x = 1;\n    M(l0);";
         let all = fields("C", &[("x", "int")]);
         assert_eq!(inline(text, &all, &[], &HashSet::new()), text);
+    }
+
+    #[test]
+    fn declarations_take_their_first_value() {
+        let text = "    int a = default;\n    int b = default;\n    a = 1;\n    b = a;\n    a = a + 1;";
+        assert_eq!(
+            merge_declarations(text),
+            "    int b = default;\n    int a = 1;\n    b = a;\n    a = a + 1;"
+        );
+        let text = "    int a = default;\n    a = a + 1;";
+        assert_eq!(merge_declarations(text), text);
     }
 
     #[test]

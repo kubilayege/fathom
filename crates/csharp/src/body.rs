@@ -117,21 +117,68 @@ fn paren(text: &str) -> String {
     }
 }
 
-/// Finds the statement starting with `prefix` (`l3 = `); when every one of
-/// the variable's `total` mentions follows it in its block, makes it a
-/// declaration of type `ty`.
+/// Where `name` can be declared in `text` as an `out` variable: its first
+/// mention is an `out` argument the expression always evaluates.
+fn out_declaration(text: &str, name: &str) -> Option<usize> {
+    let at = *crate::ctor::occurrences(text, name).first()?;
+    let before = &text[..at];
+    let argument = before
+        .strip_suffix("out ")
+        .is_some_and(|b| !b.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+    let conditional = ["&&", "||", "?", "=>"].iter().any(|op| before.contains(op));
+    // `out l0.field` passes a field, not the variable.
+    let whole = !text[at + name.len()..].starts_with(['.', '[']);
+    (argument && whole && !conditional).then_some(at)
+}
+
+/// Finds the statement starting with `prefix` (`l3 = `), or the first one
+/// passing the variable as an always evaluated `out` argument; when every
+/// one of the variable's `total` mentions follows it in its block, makes it
+/// a declaration of type `ty`.
 fn declare_at(stmts: &mut [Stmt], prefix: &str, ty: &str, total: usize) -> bool {
     let name = prefix.trim_end_matches(" = ");
     for k in 0..stmts.len() {
-        if let Stmt::Line(line) = &stmts[k]
-            && line.trim_start().starts_with(prefix)
-        {
+        let header = match &stmts[k] {
+            Stmt::Line(line) => Some(line.as_str()),
+            Stmt::If { cond, .. } => Some(cond.as_str()),
+            _ => None,
+        };
+        let assignment = matches!(&stmts[k], Stmt::Line(line) if line.trim_start().starts_with(prefix));
+        let out = header.and_then(|h| out_declaration(h, name));
+        if assignment || out.is_some() {
+            // The value cannot read the variable it initializes.
+            if assignment
+                && let Stmt::Line(line) = &stmts[k]
+                && crate::ctor::occurrences(line, name).len() != 1
+            {
+                return false;
+            }
             let mut rest = Vec::new();
             structure::print(&stmts[k..], 0, &mut rest);
             if crate::ctor::occurrences(&rest.join("\n"), name).len() != total {
                 return false;
             }
-            stmts[k] = Stmt::Line(format!("{ty} {}", line.trim_start()));
+            // A goto to a label in the scope would pass the declaration.
+            // Labels elsewhere cannot: C# jumps only out of blocks, and one
+            // before the declaration makes a backward jump run it again.
+            let label = |l: &String| {
+                let t = l.trim();
+                t.strip_suffix(':').is_some_and(|w| {
+                    w != "default"
+                        && !w.is_empty()
+                        && w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+            };
+            if rest.iter().any(label) {
+                return false;
+            }
+            match (&mut stmts[k], out) {
+                (Stmt::Line(line), None) => *line = format!("{ty} {}", line.trim_start()),
+                (Stmt::Line(text) | Stmt::If { cond: text, .. }, Some(at)) => {
+                    text.insert_str(at, &format!("{ty} "));
+                }
+                _ => unreachable!("a line or an if"),
+            }
             return true;
         }
         let found = match &mut stmts[k] {
@@ -466,6 +513,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             let declaration = format!(" {name} = default;");
             self.lines.retain(|line| !line.ends_with(&declaration));
         }
+        self.declare_in_place(&mut stmts);
         let mut out = Vec::new();
         structure::print(&stmts, self.indent, &mut out);
         // Exception filters, as local functions the catch clauses call.
@@ -565,6 +613,35 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             }
         }
         Ok(())
+    }
+
+    /// Declares each local and stack slot at its first assignment when
+    /// that assignment comes before every other mention in its block, as
+    /// C# scopes it, and no label in that scope lets a jump pass it.
+    fn declare_in_place(&mut self, stmts: &mut [Stmt]) {
+        let mut all = Vec::new();
+        structure::print(stmts, 0, &mut all);
+        let text = all.join("\n");
+        let mut kept = Vec::with_capacity(self.lines.len());
+        for line in std::mem::take(&mut self.lines) {
+            let declaration = line
+                .trim()
+                .strip_suffix(" = default;")
+                .and_then(|d| d.rsplit_once(' '))
+                .filter(|(ty, name)| {
+                    !ty.starts_with("ref ")
+                        && !name.is_empty()
+                        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                });
+            if let Some((ty, name)) = declaration {
+                let total = crate::ctor::occurrences(&text, name).len();
+                if total > 0 && declare_at(stmts, &format!("{name} = "), ty, total) {
+                    continue;
+                }
+            }
+            kept.push(line);
+        }
+        self.lines = kept;
     }
 
     /// Whether a field is a compiler's cache for a lambda's delegate

@@ -1433,15 +1433,24 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                                     .unwrap_or_else(|_| "object".into())
                             )
                         };
+                        // `null` cannot be given for a value type, a
+                        // nullable one included; `Optional` alone means
+                        // its default.
+                        let value_generic = matches!(
+                            unmodified(param),
+                            TypeSig::GenericInst(base, _)
+                                if matches!(**base, TypeSig::Type(TypeKind::ValueType, _))
+                        );
                         if !(typed == "null"
-                            && is_value_type
-                            && !matches!(
-                                unmodified(param),
-                                TypeSig::SzArray(_)
-                                    | TypeSig::Array(..)
-                                    | TypeSig::Type(TypeKind::Class, _)
-                                    | TypeSig::GenericInst(..)
-                            ))
+                            && (value_generic
+                                || is_value_type
+                                    && !matches!(
+                                        unmodified(param),
+                                        TypeSig::SzArray(_)
+                                            | TypeSig::Array(..)
+                                            | TypeSig::Type(TypeKind::Class, _)
+                                            | TypeSig::GenericInst(..)
+                                    )))
                         {
                             attributes.push(format!("global::System.Runtime.InteropServices.DefaultParameterValue({typed})"));
                         }
@@ -1499,12 +1508,12 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     .collect();
                 let reserved: HashSet<String> = params.iter().cloned().collect();
                 translated.text = self.expand_lambdas(&translated.text, 0, &reserved);
-                translated.text = crate::closures::inline(
+                translated.text = crate::closures::merge_declarations(&crate::closures::inline(
                     &translated.text,
                     &self.closure_fields,
                     &params,
                     &HashSet::new(),
-                );
+                ));
                 translated.initializer = translated
                     .initializer
                     .map(|i| self.expand_lambdas(&i, 0, &reserved));
@@ -1705,7 +1714,12 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         if context.arg_names.first().is_some_and(|n| n == "this") {
             body = crate::lambda::substitute_this(&body, receiver);
         }
-        let body = crate::closures::inline(&body, &self.closure_fields, &param_names, &reserved);
+        let body = crate::closures::merge_declarations(&crate::closures::inline(
+            &body,
+            &self.closure_fields,
+            &param_names,
+            &reserved,
+        ));
         let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
         if let [only] = lines.as_slice()
             && let Some(value) = only
@@ -1768,7 +1782,23 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             }
             return (modifiers, false);
         }
-        modifiers.push(Self::member_visibility(flags));
+        // Methods the compiler generated (local functions, lambdas) on a
+        // user type are only called from it and its nested types, and may
+        // take its private closure structs, which a more visible method
+        // could not. On a generated type they are called from outside it.
+        let owner_generated = self
+            .universe
+            .module(self.module)
+            .relations
+            .method_owner
+            .get(&rid)
+            .and_then(|&owner| TypeDefRow::read(self.tables(), owner).ok())
+            .is_some_and(|row| self.string(row.name).starts_with('<'));
+        if name.starts_with('<') && !owner_generated {
+            modifiers.push("private");
+        } else {
+            modifiers.push(Self::member_visibility(flags));
+        }
         if is_static {
             modifiers.push("static");
         }
@@ -1975,18 +2005,36 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             format!("{} {type_name}({params})", modifiers.join(" "))
         } else if raw == "Finalize"
             && params.is_empty()
+            && ret == "void"
             && !value_type
             && !interface
-            && modifiers.contains(&"override")
+            && row.flags & 0x40 != 0
+            && row.flags & 0x100 == 0
+            && row.rva != 0
         {
-            // C# writes a finalizer as a destructor, which calls the base
-            // finalizer itself.
-            self.line(format!("// fathom: finalizer of {type_name} left out; C# adds the base call a direct translation repeats"));
-            *self
-                .stats
-                .unsupported
-                .entry("finalizer".into())
-                .or_default() += 1;
+            // C# writes a finalizer as a destructor, which adds the
+            // try/finally calling the base finalizer itself.
+            let (body, _, _) = self.body(rid, &context);
+            match destructor_body(&body) {
+                Some(body) => {
+                    self.line(format!("~{type_name}()"));
+                    self.line("{");
+                    for line in body.lines() {
+                        self.line(line);
+                    }
+                    self.line("}");
+                }
+                None => {
+                    self.line(format!(
+                        "// fathom: finalizer of {type_name} left out: it does not end by calling the base finalizer"
+                    ));
+                    *self
+                        .stats
+                        .unsupported
+                        .entry("finalizer".into())
+                        .or_default() += 1;
+                }
+            }
             return;
         } else if row.flags & 0x800 != 0
             && row.flags & 0x10 != 0
@@ -2318,6 +2366,71 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
 }
 
 /// The C# operator a special method name declares.
+/// A finalizer's body without the base finalizer call a destructor adds:
+/// the `try { ... } finally { base.Finalize(); }` C# compilers write, or a
+/// last statement calling it (Visual Basic), which a destructor then makes
+/// run also when the body throws.
+fn destructor_body(body: &str) -> Option<String> {
+    let mut lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
+    // The end of the body, and labels there that jumps out of the try
+    // target, stay after it.
+    let mut trailer = Vec::new();
+    while let Some(last) = lines.last() {
+        let t = last.trim();
+        if t == "return;" || t.ends_with(": ;") {
+            trailer.insert(0, *last);
+            lines.pop();
+        } else {
+            break;
+        }
+    }
+    let is_base_call = |t: &str| {
+        t == "base.Finalize();" || t.starts_with("((") && t.ends_with(")(this)).Finalize();")
+    };
+    let indent_of = |l: &str| l.len() - l.trim_start().len();
+    let top = indent_of(lines.first()?);
+    let tail = ["}", "finally", "{", "base.Finalize();", "}"];
+    let mut out: Vec<String> = Vec::new();
+    let end = lines.len().checked_sub(tail.len());
+    let start = lines
+        .iter()
+        .position(|l| l.trim() == "try" && indent_of(l) == top);
+    let wrapped = match (start, end) {
+        (Some(start), Some(end)) if start + 2 <= end => {
+            let deeper = top + 4;
+            lines[end..].iter().zip(tail).all(|(line, expected)| {
+                let t = line.trim();
+                if expected == "base.Finalize();" {
+                    indent_of(line) == top + 4 && is_base_call(t)
+                } else {
+                    indent_of(line) == top && t == expected
+                }
+            }) && lines[start + 1].trim() == "{"
+                && indent_of(lines[start + 1]) == top
+                && lines[start + 2..end].iter().all(|l| indent_of(l) >= deeper)
+        }
+        _ => false,
+    };
+    if wrapped {
+        let (start, end) = (start?, end?);
+        out.extend(lines[..start].iter().map(|l| l.to_string()));
+        for line in &lines[start + 2..end] {
+            out.push(line.strip_prefix("    ").unwrap_or(line).to_string());
+        }
+    } else {
+        let (last, rest) = lines.split_last()?;
+        if indent_of(last) != top || !is_base_call(last.trim()) {
+            return None;
+        }
+        out.extend(rest.iter().map(|l| l.to_string()));
+    }
+    // A trailing `return;` alone adds nothing.
+    if trailer.len() > 1 || trailer.first().is_some_and(|l| l.trim() != "return;") {
+        out.extend(trailer.iter().map(|l| l.to_string()));
+    }
+    Some(out.join("\n"))
+}
+
 fn operator_declaration(name: &str) -> Option<&'static str> {
     Some(match name {
         "op_Addition" => "+",

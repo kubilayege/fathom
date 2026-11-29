@@ -489,8 +489,12 @@ pub fn ends_in_jump(stmts: &[Stmt]) -> bool {
     match stmts.last() {
         Some(Stmt::Goto(_) | Stmt::Continue | Stmt::Break) => true,
         Some(Stmt::Line(text)) => {
+            // The keyword, not a variable named `returned` or `throwInst`.
             let text = text.trim_start();
-            text.starts_with("return") || text.starts_with("throw") || text.starts_with("goto ")
+            ["return", "throw", "goto"].iter().any(|keyword| {
+                text.strip_prefix(keyword)
+                    .is_some_and(|rest| rest.starts_with([' ', ';', '(']))
+            })
         }
         Some(Stmt::If {
             then, otherwise, ..
