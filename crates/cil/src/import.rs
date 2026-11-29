@@ -87,6 +87,49 @@ impl<'m, 'a> Importer<'m, 'a> {
             && strings.bytes(name.0).ok() == Some(expected.1.as_bytes())
     }
 
+    /// The primitive a TypeDef or TypeRef token of a top-level `System` type
+    /// stands for.
+    fn primitive_named(&self, token: Token) -> Option<Primitive> {
+        let (name, namespace) = match token.table_id() {
+            Some(TableId::TypeRef) => {
+                let row = TypeRefRow::read(self.tables(), token.rid()).ok()?;
+                if row.resolution_scope.table_id() == Some(TableId::TypeRef) {
+                    return None;
+                }
+                (row.name, row.namespace)
+            }
+            Some(TableId::TypeDef) => {
+                if self.relations.enclosing_type.contains_key(&token.rid()) {
+                    return None;
+                }
+                let row = TypeDefRow::read(self.tables(), token.rid()).ok()?;
+                (row.name, row.namespace)
+            }
+            _ => return None,
+        };
+        let strings = &self.assembly.metadata.strings;
+        if strings.bytes(namespace.0).ok()? != b"System" {
+            return None;
+        }
+        Some(match strings.bytes(name.0).ok()? {
+            b"Boolean" => Primitive::Bool,
+            b"Char" => Primitive::Char,
+            b"SByte" => Primitive::I1,
+            b"Byte" => Primitive::U1,
+            b"Int16" => Primitive::I2,
+            b"UInt16" => Primitive::U2,
+            b"Int32" => Primitive::I4,
+            b"UInt32" => Primitive::U4,
+            b"Int64" => Primitive::I8,
+            b"UInt64" => Primitive::U8,
+            b"Single" => Primitive::R4,
+            b"Double" => Primitive::R8,
+            b"IntPtr" => Primitive::IntPtr,
+            b"UIntPtr" => Primitive::UIntPtr,
+            _ => return None,
+        })
+    }
+
     /// Whether `token` (TypeDef or TypeRef) names `namespace.name`.
     fn token_names(&self, token: Token, expected: (&str, &str)) -> bool {
         match token.table_id() {
@@ -182,6 +225,11 @@ impl<'m, 'a> Importer<'m, 'a> {
                 other => other,
             },
             TypeSig::Var(_) | TypeSig::MVar(_) => StackKind::Unknown,
+            // `System.Int32` named by a token (unbox.any, box, ldobj)
+            // is the primitive.
+            TypeSig::Type(_, token) if let Some(primitive) = self.primitive_named(*token) => {
+                self.kind_of(&TypeSig::Primitive(primitive))
+            }
             TypeSig::Type(kind, token) => match (kind, token.table_id()) {
                 (TypeKind::Class, _) => StackKind::Ref,
                 (_, Some(TableId::TypeDef | TableId::TypeRef))

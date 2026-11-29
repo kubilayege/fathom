@@ -90,6 +90,43 @@ public struct Point
     public override string ToString() => X + "," + Y;
 }
 
+// A guard on the last argument of a `this(...)` call: the `this` the IL
+// copies first is not what the guard can wrap.
+public class Options
+{
+    public readonly int Value;
+    public Options(string main, object resolver, Base settings)
+        : this(main, resolver, Level(settings ?? throw new ArgumentNullException(nameof(settings))))
+    {
+    }
+    public Options(string main, object resolver, int level) { Value = level + main.Length; }
+    static int Level(Base b) => b.Text.Length * 10;
+}
+
+// A local function capturing a constructor parameter: its struct closure
+// gets the parameter before the base constructor call.
+public class Lookup : Base
+{
+    public readonly System.Collections.Generic.List<int> Entries = new System.Collections.Generic.List<int>();
+    public Lookup(int[] items, int filter = 2) : base("lookup")
+    {
+        foreach (var item in items)
+            Add(item);
+        void Add(int item)
+        {
+            if (item % filter == 0)
+                Entries.Add(item);
+        }
+    }
+}
+
+// A collection initializer whose Add returns a value.
+public class Names : Base
+{
+    public readonly System.Collections.Generic.HashSet<string> Known = new System.Collections.Generic.HashSet<string> { string.Empty, "x" };
+    public Names() : base("names") { }
+}
+
 public static class Program
 {
     public static int Main()
@@ -106,6 +143,10 @@ public static class Program
         Console.WriteLine(new Initialized(4));
         Console.WriteLine(new Initialized(5));
         Console.WriteLine(new Point(3) + " " + new Point("abcd") + " " + new Point(1, 2));
+        Console.WriteLine(new Options("ab", null, new Derived("xyz")).Value);
+        Console.WriteLine(string.Join(",", new Lookup(new[] { 1, 2, 3, 4, 6 }).Entries) + " " + new Lookup(new[] { 3, 9, 4 }, 3).Entries.Count);
+        Console.WriteLine(new Names().Known.Count);
+        try { new Options("ab", null, (Base)null); } catch (ArgumentNullException e) { Console.WriteLine("threw " + e.ParamName); }
         return 0;
     }
 }

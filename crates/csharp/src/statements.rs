@@ -139,6 +139,12 @@ fn disposes(handler: &[Stmt], name: &str) -> Dispose {
         line(stmt).is_some_and(|l| {
             l == format!("{target}.Dispose();")
                 || l == format!("((global::System.IDisposable)({target})).Dispose();")
+                // A struct implementing Dispose explicitly, called in place.
+                || l.strip_prefix("__constrained").is_some_and(|rest| {
+                    rest.split_once('(').is_some_and(|(n, args)| {
+                        n.bytes().all(|b| b.is_ascii_digit()) && args == format!("ref {target});")
+                    })
+                })
         })
     };
     let null_test = |cond: &str, target: &str| {

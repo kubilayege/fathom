@@ -26,6 +26,9 @@ pub struct Lifted {
     pub out_locals: Vec<String>,
     /// Statements moved from before the base call to the start of the body.
     pub deferred: Vec<String>,
+    /// Some field values read the constructor's parameters: only a
+    /// primary constructor can write them as field initializers.
+    pub fields_read_parameters: bool,
 }
 
 /// What the method's variables are called, to tell them apart in text.
@@ -243,6 +246,12 @@ fn flow(stmts: &[Stmt]) -> Result<Flow, String> {
                     items.push(Item::Field(field.to_string(), right.to_string()));
                     continue;
                 }
+                // A call whose result is dropped (`_ = set.Add(x);`).
+                if left == "_" {
+                    let call = right.strip_suffix(';').unwrap_or(right);
+                    items.push(Item::Effect(None, call.to_string()));
+                    continue;
+                }
                 if left.starts_with("ref ") || right.starts_with("ref ") {
                     return Err(format!(
                         "statement before the base constructor call: {line}"
@@ -436,6 +445,7 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
         name
     };
     let is_this = |values: &[(String, String)], name: &str| resolve(values, name) == "this";
+    let mut struct_closure: Vec<(String, String)> = Vec::new();
     for item in flow.items {
         match item {
             Item::Field(name, value) => {
@@ -586,6 +596,21 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
                         continue;
                     }
                 }
+                // A struct closure (for local functions) gets a parameter:
+                // nothing before the base call sees the closure, so the
+                // store can wait, and reads of it are the parameter.
+                if let Some((target, member)) = left.split_once('.')
+                    && is_ident(member)
+                    && names
+                        .locals
+                        .get(target)
+                        .is_some_and(|ty| ty.contains("DisplayClass"))
+                    && bound(&values, target).is_none()
+                    && names.args.contains(&right)
+                {
+                    struct_closure.push((left.clone(), right.clone()));
+                    continue;
+                }
                 return Err(format!(
                     "statement before the base constructor call: {left} = {right};"
                 ));
@@ -653,6 +678,26 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
             replace(&mut initializer);
         }
     }
+    for (access, value) in &struct_closure {
+        let target = access.split('.').next().unwrap_or(access);
+        let replace = |text: &mut String| {
+            for at in occurrences(text, target).into_iter().rev() {
+                let end = at + access.len();
+                if text[at..].starts_with(access.as_str())
+                    && !text[end..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                {
+                    *text = replace_at(text, at, access.len(), value);
+                }
+            }
+        };
+        for (_, e) in values.iter_mut() {
+            replace(e);
+        }
+        for (_, v) in fields.iter_mut() {
+            replace(v);
+        }
+        replace(&mut initializer);
+    }
     let mut containers: Vec<String> = Vec::new();
     for (name, expr) in values.iter_mut() {
         let list = members
@@ -673,6 +718,24 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
     // A guard throws before what follows it is computed: it wraps the next
     // value, or the whole argument list.
     for (before, cond, value) in guards.into_iter().rev() {
+        // Values nothing reads and that do nothing (`this` copied into a
+        // stack slot) are dropped later: the guard goes on the next one.
+        let referenced = |index: usize| {
+            let name = &values[index].0;
+            !occurrences(&initializer, name).is_empty()
+                || fields.iter().any(|(_, v)| !occurrences(v, name).is_empty())
+                || values
+                    .iter()
+                    .enumerate()
+                    .any(|(i, (_, e))| i != index && !occurrences(e, name).is_empty())
+        };
+        let mut before_used = before;
+        while before_used < values.len()
+            && is_pure(&values[before_used].1)
+            && !referenced(before_used)
+        {
+            before_used += 1;
+        }
         // `x ?? throw e`: the guard tests the value just computed.
         if before > 0
             && let Some(tested) = null_test(&cond)
@@ -680,7 +743,7 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
         {
             let expr = &mut values[before - 1].1;
             *expr = format!("{} ?? throw {value}", wrap(expr));
-        } else if let Some((_, expr)) = values.get_mut(before) {
+        } else if let Some((_, expr)) = values.get_mut(before_used) {
             *expr = format!("{} ? throw {value} : {}", wrap(&cond), wrap(expr));
         } else {
             let Some(open) = initializer.find('(') else {
@@ -750,7 +813,10 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
         .map(|(_, value)| format!("{value}{SEPARATOR}"))
         .collect::<String>()
         + &initializer;
-    let mut deferred: Vec<String> = Vec::new();
+    let mut deferred: Vec<String> = struct_closure
+        .iter()
+        .map(|(access, value)| format!("{access} = {value};"))
+        .collect();
     // Each placed value with the span of text it occupies.
     let mut order: Vec<(usize, usize, usize)> = Vec::new();
     for (index, (name, expr)) in values.iter().enumerate().rev() {
@@ -874,17 +940,20 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
             "{name} is not known before the base constructor call"
         ));
     }
+    let mut fields_read_parameters = false;
     for (name, value) in &fields {
         let mentions = |n: &str| !occurrences(value, n).is_empty();
         if mentions("this")
             || mentions("base")
-            || names.args.iter().any(|a| mentions(a))
             || names.locals.keys().any(|l| mentions(l))
             || !words(value).is_empty()
         {
             return Err(format!(
                 "field {name} is initialized from something only the constructor has"
             ));
+        }
+        if names.args.iter().any(|a| mentions(a)) {
+            fields_read_parameters = true;
         }
     }
     for statement in &deferred {
@@ -897,6 +966,7 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
         fields,
         out_locals,
         deferred,
+        fields_read_parameters,
     })
 }
 

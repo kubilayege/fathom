@@ -30,6 +30,13 @@ exactly what the original prints, with optimised and with debug builds.
 deserialisation, LINQ to JSON, XML conversion, error messages) prints the same
 45 lines against the recompiled library as against the original.
 
+**ICSharpCode.Decompiler 11.2** (ILSpy's engine, NuGet, netstandard2.0): 15,590
+method bodies, 4 unsupported. The 266,671 lines of C# compile with no errors, and
+`library/ILSpyTest.cs` has the recompiled decompiler decompile its own test
+program in full (lambdas, iterators, async, switch expressions) and 60
+System.Linq types (as line counts and hashes): 128 lines, the same as the
+original decompiler prints.
+
 **Structured control flow** (Ramsey's dominator-tree translation, then
 cleanup into `while (c)`, guard clauses and switch `break`s, then `foreach`,
 `using` and `lock` where the compiler's try/finally shapes are found) keeps
@@ -55,15 +62,18 @@ optimised and with debug builds. Captured variables come out as plain locals
 and parameters; closure classes and lambda methods nothing refers to any more
 are left out of the output (Newtonsoft.Json keeps 7 of its 78 closure
 classes, where a closure flows through a conditional expression).
-`Finalizers.cs` (destructors, early returns out of them) and `OutGuard.cs`
+`Finalizers.cs` (destructors, early returns out of them), `OutGuard.cs`
 (`out` variables declared where they are first passed, parameters named
-`throwInst` and `returnValue`) pass too.
+`throwInst` and `returnValue`), `ExplicitStructCalls.cs` (struct enumerators
+with an explicit `Dispose`, explicit interface methods called in place) and
+`PrimaryConstructors.cs` (parameters that initialize fields before the base
+constructor runs) pass too.
 
 **Coverage on larger sets** (`cargo run --release -p fathom-csharp --example
 csstats LIST`): method bodies written without an `unsupported` marker are
-99.84% of the .NET 10 shared framework (128,999 bodies) and 99.95% of the
-Unity editor and engine assemblies (498,534). What is left is mostly ordering
-comparisons of references, stack slots of a value type the importer could
-not name, a few pinned regions with more than one entry and constructor
+99.92% of the .NET 10 shared framework (129,000 bodies) and 99.96% of the
+Unity editor and engine assemblies (498,534). What is left is mostly stack
+slots of a value type the importer could not name, a few pinned regions with
+more than one entry, exception filters that read `this`, and constructor
 prologues that do work C# cannot place before a base call. These sets are
 not recompiled; their framework types clash with the real ones.

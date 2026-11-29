@@ -226,7 +226,10 @@ pub fn rva_data<'a>(
 fn captures_safely(text: &str, receiver: &str) -> bool {
     // `<>c.<>9`, the one instance of the class holding lambdas that
     // capture nothing, possibly cast to its own type.
-    if receiver.is_empty() || receiver == "this" || receiver.trim_end_matches(')').ends_with(".____9") {
+    if receiver.is_empty()
+        || receiver == "this"
+        || receiver.trim_end_matches(')').ends_with(".____9")
+    {
         return true;
     }
     if receiver.contains('.') {
@@ -280,6 +283,9 @@ pub struct ModuleWriter<'u, 'a> {
     ctor_bodies: HashMap<u32, (String, Option<String>)>,
     /// Field initializers of the type being written, by field name.
     field_initializers: HashMap<String, String>,
+    /// The primary constructor of the type being written: its method, its
+    /// parameter list and its base constructor arguments (`(a, b)`).
+    primary: Option<(u32, String, String)>,
     /// Fields of closure classes the method being written and its lambdas
     /// use.
     closure_fields: crate::closures::Fields,
@@ -367,7 +373,9 @@ fn without_unused(out: Vec<String>, generated: &[Generated]) -> Vec<String> {
         .collect()
 }
 
-type BodyResult = (String, Option<String>, Vec<(String, String)>);
+/// A body's text, its constructor initializer, its field initializers and
+/// whether those read the constructor's parameters.
+type BodyResult = (String, Option<String>, Vec<(String, String)>, bool);
 
 impl<'u, 'a> ModuleWriter<'u, 'a> {
     pub fn new(universe: &'u Universe<'a>, module: ModuleId) -> Self {
@@ -395,6 +403,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             nested,
             uses_runtime: false,
             ctor_bodies: HashMap::new(),
+            primary: None,
             field_initializers: HashMap::new(),
             closure_fields: Default::default(),
             generated: Vec::new(),
@@ -957,6 +966,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         };
         modifiers.insert(1, "unsafe".into());
         let mut bases = Vec::new();
+        let mut has_base_class = false;
+        let mut base_class_len = 0;
         if !row.extends.is_null()
             && !interface
             && !value_type
@@ -964,6 +975,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         {
             let is_object = matches!(&sig, TypeSig::Primitive(Primitive::Object));
             if !is_object && let Ok(text) = self.namer.ty(&sig, &generics) {
+                has_base_class = true;
+                base_class_len = text.len();
                 bases.push(text);
             }
         }
@@ -989,9 +1002,30 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         } else {
             format!(" : {}", bases.join(", "))
         };
+        let saved_bodies = std::mem::take(&mut self.ctor_bodies);
+        let saved_initializers = std::mem::take(&mut self.field_initializers);
+        let saved_primary = self.primary.take();
+        if !interface && !value_type {
+            self.translate_constructors(rid, &generics);
+        }
+        // A primary constructor's parameters go after the name and its
+        // base constructor arguments after the base type.
+        let (primary_params, bases) = match &self.primary {
+            Some((_, params, base_args)) => {
+                let bases = match (bases.strip_prefix(" : "), base_args.as_str()) {
+                    (Some(list), args) if !args.is_empty() && has_base_class => {
+                        let (base, rest) = list.split_at(base_class_len);
+                        format!(" : {base}{args}{rest}")
+                    }
+                    _ => bases,
+                };
+                (format!("({params})"), bases)
+            }
+            None => (String::new(), bases),
+        };
         let constraints = self.constraints(token, &generics, own_from);
         self.line(format!(
-            "{} {kind} {name}{}{bases}",
+            "{} {kind} {name}{}{primary_params}{bases}",
             modifiers.join(" "),
             own_params(interface)
         ));
@@ -1003,18 +1037,15 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
 
         let metadata = self.universe.module(self.module).metadata();
         let readonly_struct = value_type && modifiers.iter().any(|m| m == "readonly");
-        let saved_bodies = std::mem::take(&mut self.ctor_bodies);
-        let saved_initializers = std::mem::take(&mut self.field_initializers);
-        if !interface && !value_type {
-            self.translate_constructors(rid, &generics);
-        }
         for field in metadata.type_fields(rid).unwrap_or_default() {
             self.write_field(field, &generics, explicit, readonly_struct);
         }
         let properties = metadata.type_properties(rid).unwrap_or_default();
         let events = metadata.type_events(rid).unwrap_or_default();
         for method in metadata.type_methods(rid).unwrap_or_default() {
-            if self.accessors.contains(&method) {
+            if self.accessors.contains(&method)
+                || self.primary.as_ref().is_some_and(|(m, _, _)| *m == method)
+            {
                 continue;
             }
             let start = self.out.len();
@@ -1039,6 +1070,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         }
         self.ctor_bodies = saved_bodies;
         self.field_initializers = saved_initializers;
+        self.primary = saved_primary;
         for nested in self.nested.get(&rid).cloned().unwrap_or_default() {
             self.write_type(nested);
         }
@@ -1074,6 +1106,56 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             .map(|f| field_name(self.universe, self.module, f))
             .collect();
         let calls_base = |r: &BodyResult| r.1.as_deref().is_some_and(|i| i.starts_with("base("));
+        // Fields set from the parameters before the base call: a primary
+        // constructor, when it is the one constructor calling the base, its
+        // body is empty, and every other one calls another of this type.
+        let reading: Vec<usize> = (0..results.len()).filter(|&i| results[i].1.3).collect();
+        if !reading.is_empty() {
+            let empty = |text: &str| {
+                text.lines()
+                    .all(|l| l.trim().is_empty() || l.trim() == "return;")
+            };
+            let primary = match reading.as_slice() {
+                [only] => {
+                    let (method, result) = &results[*only];
+                    let others_chain = results.iter().all(|(m, r)| {
+                        m == method || r.1.as_deref().is_some_and(|i| i.starts_with("this("))
+                    });
+                    (calls_base(result) && empty(&result.0) && others_chain).then_some(*method)
+                }
+                _ => None,
+            };
+            if let Some(method) = primary
+                && let Ok((_, params, _)) = self.signature(method, generics, false)
+            {
+                let (_, (_, initializer, fields, _)) =
+                    results.iter().find(|(m, _)| *m == method).expect("found");
+                let base_args = initializer
+                    .as_deref()
+                    .and_then(|i| i.strip_prefix("base"))
+                    .filter(|a| *a != "()")
+                    .unwrap_or("")
+                    .to_string();
+                self.field_initializers = fields.iter().cloned().collect();
+                self.primary = Some((method, params, base_args));
+                for (m, (text, initializer, _, _)) in results {
+                    if m != method {
+                        self.ctor_bodies.insert(m, (text, initializer));
+                    }
+                }
+                return;
+            }
+            for &index in &reading {
+                let method = results[index].0;
+                results[index].1 = {
+                    let (text, initializer) = self.unsupported_body(
+                        method,
+                        "fields set from the parameters before the base constructor call, which no primary constructor can write",
+                    );
+                    (text, initializer, Vec::new(), false)
+                };
+            }
+        }
         let lists: Vec<&Vec<(String, String)>> = results
             .iter()
             .filter(|(_, r)| calls_base(r))
@@ -1092,7 +1174,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         if agreed && let Some(first) = lists.first() {
             self.field_initializers = first.iter().cloned().collect();
         }
-        for (method, (text, initializer, fields)) in results {
+        for (method, (text, initializer, fields, _)) in results {
             let body = if !agreed && !fields.is_empty() {
                 self.unsupported_body(
                     method,
@@ -1381,7 +1463,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             let generated = name.len() > 1
                 && matches!(name.as_bytes()[0], b'l' | b'v' | b's' | b't' | b'f' | b'e')
                 && name[1..].chars().next().is_some_and(|c| c.is_ascii_digit());
-            if generated || !used.insert(name.clone()) || name == "this" {
+            // `_` would turn the body's discards (`_ = x;`) into
+            // assignments to the parameter.
+            if generated || !used.insert(name.clone()) || name == "this" || name == "_" {
                 name = format!("{name}_{index}");
                 used.insert(name.clone());
             }
@@ -1531,11 +1615,12 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     translated.text,
                     translated.initializer,
                     translated.field_initializers,
+                    translated.fields_read_parameters,
                 )
             }
             Err(reason) => {
                 let (text, initializer) = self.unsupported_body(rid, &reason);
-                (text, initializer, Vec::new())
+                (text, initializer, Vec::new(), false)
             }
         }
     }
@@ -2014,7 +2099,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         {
             // C# writes a finalizer as a destructor, which adds the
             // try/finally calling the base finalizer itself.
-            let (body, _, _) = self.body(rid, &context);
+            let (body, _, _, _) = self.body(rid, &context);
             match destructor_body(&body) {
                 Some(body) => {
                     self.line(format!("~{type_name}()"));
@@ -2089,7 +2174,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         let (body, initializer) = match self.ctor_bodies.remove(&rid) {
             Some(translated) => translated,
             None => {
-                let (body, initializer, _) = self.body(rid, &context);
+                let (body, initializer, _, _) = self.body(rid, &context);
                 (body, initializer)
             }
         };
@@ -2277,7 +2362,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             }
             match self.signature(accessor, &accessor_generics, setter_flag) {
                 Ok((_, _, context)) => {
-                    let (body, _, _) = self.body(accessor, &context);
+                    let (body, _, _, _) = self.body(accessor, &context);
                     self.line(format!("{visibility}{keyword}"));
                     self.line("{");
                     for line in body.lines() {
@@ -2346,7 +2431,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         for (accessor, keyword) in [(adder, "add"), (remover, "remove")] {
             match self.signature(accessor, &accessor_generics, true) {
                 Ok((_, _, context)) => {
-                    let (body, _, _) = self.body(accessor, &context);
+                    let (body, _, _, _) = self.body(accessor, &context);
                     self.line(keyword);
                     self.line("{");
                     for line in body.lines() {

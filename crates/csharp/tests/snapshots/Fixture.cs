@@ -503,9 +503,8 @@ namespace Fixture
                     {
                         l2 = this.____u__1;
                         this.____u__1 = default(global::System.Runtime.CompilerServices.YieldAwaitable.YieldAwaiter);
-                        ref global::Fixture.Square<T>.___LaterAsync_d__26 v20 = ref this;
                         l0 = (-1);
-                        v20.____1__state = (-1);
+                        this.____1__state = (-1);
                     }
                     else
                     {
@@ -513,9 +512,8 @@ namespace Fixture
                         l2 = l3.GetAwaiter();
                         if (!(l2.get_IsCompleted()))
                         {
-                            ref global::Fixture.Square<T>.___LaterAsync_d__26 v8 = ref this;
                             l0 = 0;
-                            v8.____1__state = 0;
+                            this.____1__state = 0;
                             this.____u__1 = l2;
                             this.____t__builder.AwaitUnsafeOnCompleted<global::System.Runtime.CompilerServices.YieldAwaitable.YieldAwaiter, global::Fixture.Square<T>.___LaterAsync_d__26>(ref l2, ref this);
                             goto L_009c;

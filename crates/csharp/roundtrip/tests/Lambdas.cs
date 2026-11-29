@@ -14,6 +14,21 @@ public class Counter
     public int Count => count;
 }
 
+// A delegate over a base class method: bound without virtual dispatch.
+public class Animal
+{
+    public virtual string Speak() => "...";
+}
+
+public class Dog : Animal
+{
+    public override string Speak()
+    {
+        Func<string> inherited = base.Speak;
+        return "woof/" + inherited();
+    }
+}
+
 public static class Program
 {
     static int Apply(Func<int, int> f, int x) => f(x);
@@ -82,6 +97,7 @@ public static class Program
         Console.WriteLine(Curried(3)(4)(5));
         Console.WriteLine(ParameterModified(1)());
         Console.WriteLine(Levels(10));
+        Console.WriteLine(new Dog().Speak());
         Console.WriteLine(Generic(new[] { 1, 2, 3, 2 }, 2));
         var counter = new Counter();
         var inc = counter.Incrementer();

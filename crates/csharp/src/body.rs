@@ -55,6 +55,8 @@ pub struct Translated {
     pub field_initializers: Vec<(String, String)>,
     /// Fields of closure classes the body reads or writes, by class.
     pub closure_fields: crate::closures::Fields,
+    /// The field initializers read the constructor's parameters.
+    pub fields_read_parameters: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -131,6 +133,33 @@ fn out_declaration(text: &str, name: &str) -> Option<usize> {
     (argument && whole && !conditional).then_some(at)
 }
 
+/// Which blocks run: those the entry or a handler's first block reaches.
+fn reachable_blocks(function: &Function) -> Vec<bool> {
+    let mut reached = vec![false; function.blocks.len()];
+    let mut work = vec![0usize];
+    for region in &function.regions {
+        if region.kind != RegionKind::Try
+            && region.kind != RegionKind::Pinned
+            && let Some(first) = function
+                .blocks
+                .iter()
+                .position(|b| b.il_start == region.start)
+        {
+            work.push(first);
+        }
+    }
+    while let Some(index) = work.pop() {
+        if index >= reached.len() || reached[index] {
+            continue;
+        }
+        reached[index] = true;
+        for successor in function.blocks[index].terminator.successors() {
+            work.push(successor.0 as usize);
+        }
+    }
+    reached
+}
+
 /// Finds the statement starting with `prefix` (`l3 = `), or the first one
 /// passing the variable as an always evaluated `out` argument; when every
 /// one of the variable's `total` mentions follows it in its block, makes it
@@ -143,7 +172,8 @@ fn declare_at(stmts: &mut [Stmt], prefix: &str, ty: &str, total: usize) -> bool 
             Stmt::If { cond, .. } => Some(cond.as_str()),
             _ => None,
         };
-        let assignment = matches!(&stmts[k], Stmt::Line(line) if line.trim_start().starts_with(prefix));
+        let assignment =
+            matches!(&stmts[k], Stmt::Line(line) if line.trim_start().starts_with(prefix));
         let out = header.and_then(|h| out_declaration(h, name));
         if assignment || out.is_some() {
             // The value cannot read the variable it initializes.
@@ -311,6 +341,9 @@ pub struct BodyWriter<'c, 'u, 'a> {
     /// Own fields a constructor sets before its base constructor call.
     field_initializers: Vec<(String, String)>,
     closure_fields: std::cell::RefCell<crate::closures::Fields>,
+    fields_read_parameters: bool,
+    /// Blocks the entry or a handler reaches.
+    reachable: Vec<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -358,6 +391,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             initializer: self.initializer,
             field_initializers: self.field_initializers,
             closure_fields: self.closure_fields.into_inner(),
+            fields_read_parameters: self.fields_read_parameters,
         })
     }
 
@@ -438,6 +472,8 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             pinned_targets,
             field_initializers: Vec::new(),
             closure_fields: Default::default(),
+            fields_read_parameters: false,
+            reachable: reachable_blocks(function),
         };
         for inst in function.blocks.iter().flat_map(|b| &b.insts) {
             match inst.op {
@@ -486,9 +522,17 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         for (index, mode) in self.cx.arg_modes.iter().enumerate() {
             if *mode == "out" {
                 let name = self.cx.arg_names[index].clone();
-                self.line(format!(
-                    "global::System.Runtime.CompilerServices.Unsafe.SkipInit(out {name});"
-                ));
+                // A pointer cannot be a type argument; giving it a value
+                // reads the same where the IL wrote it first.
+                let pointer = matches!(
+                    self.cx.arg_sigs.get(index).map(unmodified),
+                    Some(TypeSig::ByRef(inner)) if matches!(unmodified(inner), TypeSig::Ptr(_) | TypeSig::FnPtr(_))
+                );
+                self.line(if pointer {
+                    format!("{name} = default;")
+                } else {
+                    format!("global::System.Runtime.CompilerServices.Unsafe.SkipInit(out {name});")
+                });
             }
         }
         let mut stmts = self.structure_region(None, BlockId(0))?;
@@ -517,7 +561,17 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let mut out = Vec::new();
         structure::print(&stmts, self.indent, &mut out);
         // Exception filters, as local functions the catch clauses call.
+        let printed = out.join("\n");
         for function in std::mem::take(&mut self.filter_functions) {
+            // A helper whose call went into a recovered statement.
+            if let Some(name) = function.first().and_then(|h| {
+                h.split_whitespace()
+                    .find(|w| w.starts_with("__constrained"))
+                    .and_then(|w| w.split('<').next())
+            }) && crate::ctor::occurrences(&printed, name).is_empty()
+            {
+                continue;
+            }
             out.push(String::new());
             out.extend(
                 function
@@ -540,6 +594,13 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         });
         self.lines.extend(out);
         Ok(())
+    }
+
+    /// Whether a value is always the `this` reference of a struct method,
+    /// which C# can only write as `this`: copied into a `ref` variable, the
+    /// struct's readonly fields could not be set through it.
+    fn is_struct_this(&self, value: ValueId) -> bool {
+        self.cx.is_value_type && self.is_this_value(value)
     }
 
     /// Whether a value is always the method's `this`: a load of an unwritten
@@ -566,12 +627,23 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     }
                 }
                 ValueDef::Param { block, index } => {
-                    for pred in &self.function.blocks {
+                    // Only edges that can run: a block nothing reaches any
+                    // more (its code moved) passes nothing. A handler's
+                    // entry gets its exception from no edge at all.
+                    let mut reached = false;
+                    for (from, pred) in self.function.blocks.iter().enumerate() {
+                        if !self.reachable[from] {
+                            continue;
+                        }
                         for edge in pred.terminator.edges() {
                             if edge.target == block {
                                 work.push(edge.args[index as usize]);
+                                reached = true;
                             }
                         }
+                    }
+                    if !reached {
+                        return false;
                     }
                 }
             }
@@ -705,6 +777,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         }
         self.initializer = Some(lifted.initializer);
         self.field_initializers = lifted.fields;
+        self.fields_read_parameters = lifted.fields_read_parameters;
         Ok(())
     }
 
@@ -1516,7 +1589,11 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         for (index, param) in block.params.iter().enumerate() {
             let name = self.slot_name(block.il_start, index);
             let ty = self.slot_sig(&self.function.value(*param).ty)?;
-            let mut expr = Expr::local(name, Some(ty.clone()));
+            let mut expr = if self.is_struct_this(*param) {
+                Expr::new("this", Some(ty.clone()))
+            } else {
+                Expr::local(name, Some(ty.clone()))
+            };
             if matches!(ty, TypeSig::ByRef(_)) {
                 expr.byref = true;
             }
@@ -1738,7 +1815,10 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         }
         let stable = match inst_op {
             Op::Const(_) => true,
-            Op::LdArg(n) => self.stable_args.contains(n) && !expr.byref,
+            // A struct's `this` is a reference that never changes.
+            Op::LdArg(n) => {
+                self.stable_args.contains(n) && (!expr.byref || self.is_struct_this(value))
+            }
             Op::LdLoc(n) => self.stable_locals.contains(n) && !expr.byref,
             _ => false,
         };
@@ -2806,6 +2886,10 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             if memory != MemType::Ref && width(&inner).is_some() && width(&inner) == wanted {
                 return inner;
             }
+            // stind.i/ldind.i also move pointers.
+            if memory == MemType::I && matches!(inner, TypeSig::Ptr(_) | TypeSig::FnPtr(_)) {
+                return inner;
+            }
         }
         match memory {
             MemType::I1 => prim(Primitive::I1),
@@ -2899,10 +2983,24 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         if object.byref {
             return Ok(object.text.clone());
         }
-        if let Some(TypeSig::Ptr(inner)) = object.ty.as_ref().map(unmodified) {
-            return Ok(format!("(*({}*)({}))", self.ty(inner)?, object.text));
-        }
         let owner = self.field_owner_sig(field)?;
+        if let Some(TypeSig::Ptr(inner)) = object.ty.as_ref().map(unmodified) {
+            // Through a pointer to another type, as the field's own type.
+            let pointee = if **inner != owner && !self.is_reference_type(&owner) {
+                &owner
+            } else {
+                &**inner
+            };
+            return Ok(format!("(*({}*)({}))", self.ty(pointee)?, object.text));
+        }
+        // A struct's field read through an address held as a number.
+        if matches!(
+            object.ty.as_ref().map(unmodified),
+            Some(TypeSig::Primitive(Primitive::IntPtr | Primitive::UIntPtr))
+        ) && !self.is_reference_type(&owner)
+        {
+            return Ok(format!("(*({}*)({}))", self.ty(&owner)?, object.text));
+        }
         let field_name = self
             .field(field)
             .map(|(name, _, _)| name)
@@ -3421,8 +3519,10 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         } else if matches!(kind, StackKind::Ref) {
             // An object reference as the address of the object.
             format!(
-                "global::System.Runtime.CompilerServices.Unsafe.As<object, nint>(ref global::System.Runtime.CompilerServices.Unsafe.AsRef<object>(in {}))",
-                self.as_object(operand)?
+                // Passed by value (no `in`): the argument need not be a
+                // variable of type object.
+                "global::System.Runtime.CompilerServices.Unsafe.As<object, nint>(ref global::System.Runtime.CompilerServices.Unsafe.AsRef<object>((object)({})))",
+                operand.text
             )
         } else if kind == StackKind::F {
             self.convert(
@@ -3762,7 +3862,60 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             let group = if instance {
                 let receiver = receiver.unwrap_or_else(|| args[0].text.clone());
                 let owner = target_owner.ok_or("delegate target without owner")?;
-                format!("(({owner})({receiver})).{target_name}{generic}")
+                // ldftn (not ldvirtftn) of a base class method on `this`:
+                // `base.M` binds without virtual dispatch, as it does.
+                let base_method = pointer.starts_with("__ftn:")
+                    && (receiver == "this" || self.is_this_value(inst.args[0]))
+                    && !self.cx.is_value_type
+                    && owner != self.declaring_type_text()?;
+                if base_method {
+                    format!("base.{target_name}{generic}")
+                } else {
+                    format!("(({owner})({receiver})).{target_name}{generic}")
+                }
+            } else if args[0].ty.is_some() && !args[0].text.ends_with("null") {
+                // A static method closed over its first argument: C# writes
+                // it as an extension method group on that argument, typed as
+                // the parameter so the receiver's own members do not hide it.
+                let first = target_sig
+                    .params
+                    .first()
+                    .ok_or("closed delegate over a method without parameters")?;
+                let first_text = self.ty(unmodified(first))?;
+                if self.declares_member(first, &target_name) {
+                    // The parameter's type has a member of that name, which
+                    // hides the extension: bind the argument in a helper.
+                    let owner = target_owner
+                        .clone()
+                        .ok_or("delegate target without owner")?;
+                    let helper = self.fresh("__bind");
+                    let mut params = Vec::new();
+                    let mut names = vec!["first".to_string()];
+                    for (index, param) in target_sig.params.iter().enumerate().skip(1) {
+                        if matches!(unmodified(param), TypeSig::ByRef(_)) {
+                            unsupported!("closed delegate over a method with ref parameters");
+                        }
+                        params.push(format!("{} a{index}", self.ty(unmodified(param))?));
+                        names.push(format!("a{index}"));
+                    }
+                    self.filter_functions.push(vec![
+                        format!("static {owner_text} {helper}({first_text} first)"),
+                        "{".into(),
+                        format!(
+                            "    return new {owner_text}(({}) => {owner}.{target_name}{generic}({}));",
+                            params.join(", "),
+                            names.join(", ")
+                        ),
+                        "}".into(),
+                    ]);
+                    let mut expr = Expr::new(format!("{helper}({})", args[0].text), owner_sig);
+                    expr.uses_locals = uses_locals;
+                    if let Some(result) = result {
+                        self.produce(result, expr, &inst.op)?;
+                    }
+                    return Ok(());
+                }
+                format!("(({first_text})({})).{target_name}{generic}", args[0].text)
             } else {
                 format!(
                     "{}.{target_name}{generic}",
@@ -4011,6 +4164,60 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             }
             return self.statement(format!("{text};"));
         }
+        // An interface method a struct implements explicitly, called on the
+        // struct in place: C# reaches it without boxing only through a
+        // type parameter constrained to the interface.
+        if let Some(constrained) = inst.prefixes.constrained
+            && type_args.is_empty()
+            && !vararg
+            && let Some(receiver) = receiver
+            && receiver.byref
+            && let Some(owner) = owner_sig.as_ref()
+            && self.is_interface(owner)
+            && self.implements_explicitly(constrained, &name)
+            && !signature
+                .params
+                .iter()
+                .any(|p| matches!(unmodified(p), TypeSig::ByRef(_)))
+        {
+            let helper = self.fresh("__constrained");
+            let mut params = vec!["ref __T self".to_string()];
+            let mut names = Vec::new();
+            for (index, param) in signature.params.iter().enumerate() {
+                params.push(format!("{} a{index}", self.ty(unmodified(param))?));
+                names.push(format!("a{index}"));
+            }
+            let ret_text = if returns {
+                self.ty(&ret)?
+            } else {
+                "void".into()
+            };
+            self.filter_functions.push(vec![
+                format!(
+                    "static {ret_text} {helper}<__T>({}) where __T : {owner_text}",
+                    params.join(", ")
+                ),
+                "{".into(),
+                format!(
+                    "    {}self.{name}({});",
+                    if returns { "return " } else { "" },
+                    names.join(", ")
+                ),
+                "}".into(),
+            ]);
+            let mut arguments = vec![format!("ref {}", receiver.text)];
+            arguments.extend(texts.iter().cloned());
+            let text = format!("{helper}({})", arguments.join(", "));
+            if returns {
+                let mut expr = Expr::new(text, Some(ret.clone()));
+                expr.uses_locals = true;
+                return match result {
+                    Some(result) => self.produce(result, expr, &inst.op),
+                    None => self.statement(format!("{};", expr.text)),
+                };
+            }
+            return self.statement(format!("{text};"));
+        }
         let member_name = name.clone();
         let member_params = Some(signature.params.len());
         let call_text = match receiver {
@@ -4060,6 +4267,66 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         } else {
             self.statement(format!("{call_text};"))
         }
+    }
+
+    /// Whether the type a signature names declares a method, property or
+    /// field called `name`.
+    fn declares_member(&self, sig: &TypeSig, name: &str) -> bool {
+        let Some(id) = self.class_definition(sig) else {
+            return false;
+        };
+        let metadata = self.universe.module(id.module).metadata();
+        let named = |index: StringIndex| metadata.strings.get(index.0).is_ok_and(|n| n == name);
+        metadata
+            .type_methods(id.rid)
+            .unwrap_or_default()
+            .into_iter()
+            .any(|m| MethodDefRow::read(&metadata.tables, m).is_ok_and(|r| named(r.name)))
+            || metadata
+                .type_properties(id.rid)
+                .unwrap_or_default()
+                .into_iter()
+                .any(|p| PropertyRow::read(&metadata.tables, p).is_ok_and(|r| named(r.name)))
+            || metadata
+                .type_fields(id.rid)
+                .unwrap_or_default()
+                .into_iter()
+                .any(|f| FieldRow::read(&metadata.tables, f).is_ok_and(|r| named(r.name)))
+    }
+
+    /// Whether a type signature names an interface.
+    fn is_interface(&self, sig: &TypeSig) -> bool {
+        self.class_definition(sig).is_some_and(|id| {
+            TypeDefRow::read(&self.universe.module(id.module).metadata().tables, id.rid)
+                .is_ok_and(|r| r.flags & 0x20 != 0)
+        })
+    }
+
+    /// Whether the value type `token` names has no public method `name`:
+    /// it implements the interface method of that name explicitly.
+    fn implements_explicitly(&self, token: Token, name: &str) -> bool {
+        let Ok(sig) = self.token_sig(token) else {
+            return false;
+        };
+        if self.is_reference_type(&sig) {
+            return false;
+        }
+        let Some(id) = self.class_definition(&sig) else {
+            return false;
+        };
+        let module = self.universe.module(id.module);
+        let metadata = module.metadata();
+        !metadata
+            .type_methods(id.rid)
+            .unwrap_or_default()
+            .into_iter()
+            .any(|m| {
+                MethodDefRow::read(&metadata.tables, m).is_ok_and(|r| {
+                    r.flags & 7 == 6
+                        && r.flags & 0x10 == 0
+                        && metadata.strings.get(r.name.0).is_ok_and(|n| n == name)
+                })
+            })
     }
 
     /// The definition a class type signature names.
@@ -4177,6 +4444,13 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let Some(owner) = owner else {
             return Ok(paren(&receiver.text));
         };
+        // A struct method called through a pointer runs on the struct the
+        // pointer points at.
+        if matches!(receiver.ty.as_ref().map(unmodified), Some(TypeSig::Ptr(_)))
+            && !self.is_reference_type(owner)
+        {
+            return Ok(format!("(*({}*)({}))", self.ty(owner)?, receiver.text));
+        }
         let interface = self.class_definition(owner).is_some_and(|id| {
             TypeDefRow::read(&self.universe.module(id.module).metadata().tables, id.rid)
                 .is_ok_and(|r| r.flags & 0x20 != 0)
@@ -4317,7 +4591,12 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let target = self.function.block(edge.target).clone();
         let mut statements = Vec::new();
         let mut values = Vec::new();
+        let mut params = Vec::new();
         for (index, arg) in edge.args.iter().enumerate() {
+            // A slot that always holds a struct's `this` reads as `this`.
+            if self.is_struct_this(target.params[index]) {
+                continue;
+            }
             let expr = self
                 .temps
                 .get(arg)
@@ -4325,6 +4604,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 .ok_or_else(|| format!("edge value v{} has no variable", arg.0))?;
             let slot = self.slot_name(target.il_start, index);
             values.push((slot, expr));
+            params.push(target.params[index]);
         }
         // Parallel copy: go through temporaries when a target slot is read.
         let reads_target = values.iter().any(|(_, expr)| {
@@ -4334,7 +4614,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             let mut temps = Vec::new();
             for (slot, expr) in &values {
                 let name = format!("{slot}_next");
-                let ty = self.slot_sig(&self.function.value(target.params[temps.len()]).ty)?;
+                let ty = self.slot_sig(&self.function.value(params[temps.len()]).ty)?;
                 if expr.byref {
                     let inner = match &ty {
                         TypeSig::ByRef(inner) => self.ty(inner)?,
@@ -4359,7 +4639,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             }
         } else {
             for (index, (slot, expr)) in values.iter().enumerate() {
-                let ty = self.slot_sig(&self.function.value(target.params[index]).ty)?;
+                let ty = self.slot_sig(&self.function.value(params[index]).ty)?;
                 statements.push(if expr.byref {
                     format!("{slot} = ref {};", expr.text)
                 } else {

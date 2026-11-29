@@ -177,7 +177,9 @@ pub fn inline(
     }
     candidates.reverse();
     for (variable, owner) in candidates {
-        if let Some(rewritten) = inline_one(&text, &variable, &owner, &fields[&owner], params, reserved) {
+        if let Some(rewritten) =
+            inline_one(&text, &variable, &owner, &fields[&owner], params, reserved)
+        {
             text = rewritten;
         }
     }
@@ -357,9 +359,7 @@ pub fn merge_declarations(text: &str) -> String {
             continue;
         };
         let prefix = format!("{indent}{name} = ");
-        if next.starts_with(&prefix)
-            && crate::ctor::occurrences(next, name).len() == 1
-        {
+        if next.starts_with(&prefix) && crate::ctor::occurrences(next, name).len() == 1 {
             lines[j] = Some(format!("{indent}{ty} {}", &next[indent.len()..]));
             lines[i] = None;
         }
@@ -383,7 +383,9 @@ mod tests {
     fn closure_classes_by_name() {
         assert!(is_closure_class("global::A<T>.____c__DisplayClass1_0"));
         assert!(is_closure_class("global::A.____c__DisplayClass1_0<T>"));
-        assert!(!is_closure_class("global::A<global::B.____c__DisplayClass1_0>"));
+        assert!(!is_closure_class(
+            "global::A<global::B.____c__DisplayClass1_0>"
+        ));
     }
 
     #[test]
@@ -415,7 +417,8 @@ mod tests {
 
     #[test]
     fn declarations_take_their_first_value() {
-        let text = "    int a = default;\n    int b = default;\n    a = 1;\n    b = a;\n    a = a + 1;";
+        let text =
+            "    int a = default;\n    int b = default;\n    a = 1;\n    b = a;\n    a = a + 1;";
         assert_eq!(
             merge_declarations(text),
             "    int b = default;\n    int a = 1;\n    b = a;\n    a = a + 1;"
