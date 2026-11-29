@@ -176,7 +176,7 @@ fn wrap(text: &str) -> String {
 
 /// `left = right;` split at its assignment (the first ` = ` outside
 /// literals and brackets).
-fn assignment(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn assignment(line: &str) -> Option<(&str, &str)> {
     let body = line.strip_suffix(';')?;
     let bytes = body.as_bytes();
     let mut depth = 0i32;
@@ -554,10 +554,7 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
                 }
                 // `x = w + 1` where `w = x` was read just before: `x++`.
                 {
-                    let inner = right
-                        .strip_prefix("unchecked(")
-                        .and_then(|e| e.strip_suffix(')'))
-                        .unwrap_or(&right);
+                    let inner = without_wrapper(&right);
                     let step = inner
                         .strip_suffix(" + 1")
                         .map(|w| (w, "++"))
@@ -567,17 +564,14 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
                         && let Some(at) = bound(&values, read)
                         && values[at].1 == left
                     {
-                        values[at].1 = format!("unchecked({left}{step})");
+                        values[at].1 = format!("{left}{step}");
                         continue;
                     }
                 }
                 // `x = w` where `w = x + 1` was just computed: `++x`.
                 if let Some(at) = bound(&values, &right) {
                     let expr = &values[at].1;
-                    let inner = expr
-                        .strip_prefix("unchecked(")
-                        .and_then(|e| e.strip_suffix(')'))
-                        .unwrap_or(expr);
+                    let inner = without_wrapper(expr);
                     let step = if inner == format!("{left} + 1") {
                         Some("++")
                     } else if inner == format!("{left} - 1") {
@@ -586,7 +580,7 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
                         None
                     };
                     if let Some(step) = step {
-                        values[at].1 = format!("unchecked({step}{left})");
+                        values[at].1 = format!("{step}{left}");
                         continue;
                     }
                     // Storing a value that is used later: an assignment
@@ -1013,6 +1007,16 @@ fn null_test(cond: &str) -> Option<&str> {
     is_ident(left).then_some(left)
 }
 
+/// `text` without an `unchecked(...)` or `(...)` around all of it.
+fn without_wrapper(text: &str) -> &str {
+    let inner = text.strip_prefix("unchecked").unwrap_or(text);
+    if inner.starts_with('(') && balanced(inner) {
+        &inner[1..inner.len() - 1]
+    } else {
+        text
+    }
+}
+
 /// Whether the `(` at the start of `text` closes at its end.
 fn balanced(text: &str) -> bool {
     let mut depth = 0;
@@ -1106,7 +1110,7 @@ fn flatten_guard(stmts: &mut Vec<Stmt>) -> bool {
 }
 
 /// The first comma of `args` outside brackets and literals.
-fn top_level_comma(args: &str) -> Option<usize> {
+pub(crate) fn top_level_comma(args: &str) -> Option<usize> {
     let mut depth = 0i32;
     let bytes = args.as_bytes();
     let mut i = 0;

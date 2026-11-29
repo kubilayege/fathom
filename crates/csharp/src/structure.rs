@@ -216,8 +216,11 @@ pub fn print(stmts: &[Stmt], indent: usize, out: &mut Vec<String>) {
     let pad = "    ".repeat(indent);
     for stmt in stmts {
         match stmt {
-            Stmt::Line(text) => out.push(format!("{pad}{text}")),
-            Stmt::Raw(lines) => out.extend(lines.iter().map(|line| format!("{pad}{line}"))),
+            Stmt::Line(text) => out.push(format!("{pad}{}", tidy(text))),
+            Stmt::Raw(lines) => out.extend(lines.iter().map(|line| {
+                let indent = &line[..line.len() - line.trim_start().len()];
+                format!("{pad}{indent}{}", tidy(line.trim_start()))
+            })),
             Stmt::Label(label) => out.push(format!("{pad}{label}: ;")),
             Stmt::Goto(label) => out.push(format!("{pad}goto {label};")),
             Stmt::Continue => out.push(format!("{pad}continue;")),
@@ -291,11 +294,115 @@ pub fn print(stmts: &[Stmt], indent: usize, out: &mut Vec<String>) {
 }
 
 fn wrap(cond: &str) -> String {
-    if cond.starts_with('(') && balanced_outer(cond) {
-        cond.to_string()
-    } else {
-        format!("({cond})")
+    format!("({})", strip_parens(cond))
+}
+
+/// Whether `text` is one parenthesized expression: its first `(` closes at
+/// its end (string and character literals skipped).
+pub fn wrapped(text: &str) -> bool {
+    if !text.starts_with('(') || !text.ends_with(')') {
+        return false;
     }
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                let verbatim = i > 0 && bytes[i - 1] == b'@';
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' && !verbatim {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 && i != bytes.len() - 1 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    depth == 0
+}
+
+/// `text` without the parentheses around all of it, unless they make a
+/// tuple.
+pub fn strip_parens(text: &str) -> &str {
+    let mut text = text.trim();
+    while wrapped(text) {
+        let inner = &text[1..text.len() - 1];
+        if crate::ctor::top_level_comma(inner).is_some() {
+            break;
+        }
+        text = inner.trim();
+    }
+    text
+}
+
+/// A statement without parentheses around the whole value it returns,
+/// throws or assigns, where any expression may stand.
+pub fn tidy(line: &str) -> String {
+    for keyword in ["return ", "throw "] {
+        if let Some(value) = line.strip_prefix(keyword).and_then(|r| r.strip_suffix(';')) {
+            return format!("{keyword}{};", strip_parens(value));
+        }
+    }
+    if !line.contains("\"")
+        && !line.contains('\'')
+        && let Some((left, right)) = crate::ctor::assignment(line)
+    {
+        let right = strip_parens(right);
+        if let Some(compound) = compound_assignment(left, right) {
+            return compound;
+        }
+        return format!("{left} = {right};");
+    }
+    line.to_string()
+}
+
+/// `x = x + 1;` as `x++;`, `x = x op e;` as `x op= e;`, for a variable `x`
+/// (a name or a path of names) and an operand `e` the operator would not
+/// split differently.
+fn compound_assignment(left: &str, right: &str) -> Option<String> {
+    let variable = !left.is_empty()
+        && left.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'@')
+        });
+    if !variable {
+        return None;
+    }
+    let rest = right.strip_prefix(left)?;
+    for op in ["<<", ">>", "+", "-", "*", "/", "%", "&", "|", "^"] {
+        let Some(operand) = rest.strip_prefix(&format!(" {op} ")) else {
+            continue;
+        };
+        if operand == "1" && (op == "+" || op == "-") {
+            return Some(format!("{left}{op}{op};"));
+        }
+        // The operand must be one term: a name, literal, call or
+        // parenthesized expression, not `a - b` (x - a - b is not x -= a - b).
+        let atom = wrapped(operand)
+            || operand
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'@')
+            || (operand.ends_with(')') && !operand.contains(' ') && !operand.starts_with('('));
+        if atom && !operand.is_empty() {
+            return Some(format!("{left} {op}= {operand};"));
+        }
+        return None;
+    }
+    None
 }
 
 /// Whether the first `(` of `text` closes at its last character.
@@ -337,6 +444,7 @@ pub fn simplify(stmts: &mut Vec<Stmt>) {
         remove_unused_labels(stmts, &used);
         hoist_guards(stmts);
         recover_switch_breaks(stmts);
+        loop_top_continues(stmts);
         recover_loops(stmts);
         tidy_ifs(stmts);
         drop_unreachable(stmts);
@@ -552,6 +660,52 @@ fn drop_unreachable(stmts: &mut Vec<Stmt>) {
     }
 }
 
+/// A condition as an operand of `&&`: parenthesized when it holds an
+/// operator that binds less tightly.
+fn and_operand(cond: &str) -> String {
+    let cond = strip_parens(cond);
+    let bytes = cond.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    let mut loose = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'|' if depth == 0 && bytes.get(i + 1) == Some(&b'|') => loose = true,
+            b'?' | b'=' if depth == 0 => {
+                // `?.` and comparisons bind tighter; `?:`, `??`, `=`, `=>`
+                // do not.
+                let next = bytes.get(i + 1).copied();
+                let prev = if i > 0 { bytes[i - 1] } else { b' ' };
+                let comparison = bytes[i] == b'='
+                    && (next == Some(b'=') || matches!(prev, b'=' | b'!' | b'<' | b'>'));
+                let member = bytes[i] == b'?' && matches!(next, Some(b'.') | Some(b'['));
+                if !comparison && !member {
+                    loose = true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if loose {
+        format!("({cond})")
+    } else {
+        cond.to_string()
+    }
+}
+
 pub fn negate(cond: &str) -> String {
     if let Some(inner) = cond.strip_prefix('!')
         && inner.starts_with('(')
@@ -563,7 +717,9 @@ pub fn negate(cond: &str) -> String {
 }
 
 /// `if (c) {} else { X }` becomes `if (!c) { X }`; empty ifs with no side
-/// effect in their condition stay (the condition may have one).
+/// effect in their condition stay (the condition may have one). An `if`
+/// whose only statement is another `if`, neither with an else, tests both
+/// with `&&`.
 fn tidy_ifs(stmts: &mut [Stmt]) {
     for stmt in stmts.iter_mut() {
         if let Stmt::If {
@@ -577,6 +733,19 @@ fn tidy_ifs(stmts: &mut [Stmt]) {
             if then.is_empty() && !otherwise.is_empty() {
                 *cond = negate(cond);
                 std::mem::swap(then, otherwise);
+            }
+            if otherwise.is_empty()
+                && let [
+                    Stmt::If {
+                        cond: inner,
+                        then: inner_then,
+                        otherwise: inner_otherwise,
+                    },
+                ] = then.as_slice()
+                && inner_otherwise.is_empty()
+            {
+                *cond = format!("{} && {}", and_operand(cond), and_operand(inner));
+                *then = inner_then.clone();
             }
         }
         match stmt {
@@ -758,6 +927,40 @@ fn recover_loops(stmts: &mut Vec<Stmt>) {
                 exit = Some(then);
             }
         }
+        // `while (true) { if (c) { B; continue; } R }` where R leaves the
+        // loop and holds no other jump of it: `while (c) { B } R`.
+        if let Stmt::Loop { cond, body } = &mut stmts[index]
+            && cond == "true"
+            && let [
+                Stmt::If {
+                    cond: test,
+                    then,
+                    otherwise,
+                },
+                rest @ ..,
+            ] = body.as_slice()
+            && otherwise.is_empty()
+            && then.last() == Some(&Stmt::Continue)
+            && !rest.is_empty()
+            && ends_in_jump(rest)
+            && !has_loop_jump(&rest[..rest.len() - 1])
+            && !matches!(rest.last(), Some(Stmt::Continue))
+        {
+            let test = test.clone();
+            let mut then = then.clone();
+            then.pop();
+            let mut rest = rest.to_vec();
+            if rest.last() == Some(&Stmt::Break) {
+                rest.pop();
+            }
+            // A last statement that is itself a jump of the loop (an `if`
+            // ending in break) is not moved out.
+            if !has_loop_jump(&rest) {
+                *cond = test;
+                *body = then;
+                exit = Some(rest);
+            }
+        }
         if let Some(exit) = exit {
             stmts.splice(index + 1..index + 1, exit);
         }
@@ -777,6 +980,67 @@ fn recover_loops(stmts: &mut Vec<Stmt>) {
                 handlers
                     .iter_mut()
                     .for_each(|(_, body)| recover_loops(body));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// In a loop whose body starts with label L, `goto L` is `continue`, except
+/// inside nested loops, where it would continue those.
+fn loop_top_continues(stmts: &mut [Stmt]) {
+    fn replace(stmts: &mut [Stmt], label: &str) {
+        for stmt in stmts.iter_mut() {
+            match stmt {
+                Stmt::Goto(target) if target == label => *stmt = Stmt::Continue,
+                Stmt::If {
+                    then, otherwise, ..
+                } => {
+                    replace(then, label);
+                    replace(otherwise, label);
+                }
+                Stmt::Switch { cases, .. } => {
+                    cases.iter_mut().for_each(|(_, body)| replace(body, label))
+                }
+                Stmt::Try { body, handlers, .. } => {
+                    replace(body, label);
+                    for (header, body) in handlers {
+                        // Leaving a finally by a jump is not C#.
+                        if header != "finally" {
+                            replace(body, label);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            Stmt::Loop { cond, body } => {
+                if cond == "true"
+                    && let Some(Stmt::Label(label)) = body.first()
+                {
+                    let label = label.clone();
+                    replace(&mut body[1..], &label);
+                }
+                loop_top_continues(body);
+            }
+            Stmt::DoWhile { body, .. } => loop_top_continues(body),
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                loop_top_continues(then);
+                loop_top_continues(otherwise);
+            }
+            Stmt::Switch { cases, .. } => cases
+                .iter_mut()
+                .for_each(|(_, body)| loop_top_continues(body)),
+            Stmt::Try { body, handlers, .. } => {
+                loop_top_continues(body);
+                handlers
+                    .iter_mut()
+                    .for_each(|(_, body)| loop_top_continues(body));
             }
             _ => {}
         }

@@ -112,7 +112,7 @@ fn paren(text: &str) -> String {
     let simple = text
         .chars()
         .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == ':' || c == '@');
-    if simple {
+    if simple || structure::wrapped(text) {
         text.to_string()
     } else {
         format!("({text})")
@@ -131,6 +131,49 @@ fn out_declaration(text: &str, name: &str) -> Option<usize> {
     // `out l0.field` passes a field, not the variable.
     let whole = !text[at + name.len()..].starts_with(['.', '[']);
     (argument && whole && !conditional).then_some(at)
+}
+
+/// `number` as a literal of primitive type `ty` (keeping the type: `1u`,
+/// `((byte)1)`), when the type holds it.
+fn typed_literal(ty: &str, number: i128) -> Option<String> {
+    let (low, high): (i128, i128) = match ty {
+        "sbyte" => (i8::MIN.into(), i8::MAX.into()),
+        "byte" => (0, u8::MAX.into()),
+        "short" => (i16::MIN.into(), i16::MAX.into()),
+        "ushort" => (0, u16::MAX.into()),
+        "char" => (0, u16::MAX.into()),
+        "int" => (i32::MIN.into(), i32::MAX.into()),
+        "uint" => (0, u32::MAX.into()),
+        "long" => (i64::MIN.into(), i64::MAX.into()),
+        "ulong" => (0, u64::MAX.into()),
+        "nint" => (i32::MIN.into(), i32::MAX.into()),
+        "nuint" => (0, u32::MAX.into()),
+        _ => return None,
+    };
+    if !(low..=high).contains(&number) {
+        return None;
+    }
+    let text = match ty {
+        "int" => format!("{number}"),
+        "uint" => format!("{number}u"),
+        "long" => format!("{number}L"),
+        "ulong" => format!("{number}UL"),
+        _ => {
+            return Some(format!(
+                "(({ty}){})",
+                if number < 0 {
+                    format!("({number})")
+                } else {
+                    number.to_string()
+                }
+            ));
+        }
+    };
+    Some(if number < 0 {
+        format!("({text})")
+    } else {
+        text
+    })
 }
 
 /// Which blocks run: those the entry or a handler's first block reaches.
@@ -492,6 +535,80 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
     fn line(&mut self, text: impl AsRef<str>) {
         self.lines
             .push(format!("{}{}", "    ".repeat(self.indent), text.as_ref()));
+    }
+
+    /// `unchecked(text)` where the default context would not do: C#
+    /// checks overflow in constant expressions even in unchecked code, so
+    /// only an expression of constants keeps it; any other is written
+    /// plainly, which the default unchecked context runs the same.
+    fn unchecked(&self, text: String) -> String {
+        if !self.is_constant_text(&text) {
+            return paren(&text);
+        }
+        // `(T)(literal)`: a literal T holds needs no unchecked, and an enum
+        // holds any small non-negative one.
+        if let Some(rest) = text.strip_prefix('(')
+            && let Some((ty, literal)) = rest.split_once(')')
+            && !ty.contains('(')
+        {
+            let literal = literal.trim_start_matches('(').trim_end_matches(')');
+            if let Ok(number) = literal.parse::<i128>() {
+                if let Some(typed) = typed_literal(ty, number) {
+                    return typed;
+                }
+                if ty.starts_with("global::") && (0..=127).contains(&number) {
+                    return format!("(({ty}){number})");
+                }
+            }
+        }
+        format!("unchecked({text})")
+    }
+
+    /// Whether `text` might be a constant expression: it reads no
+    /// variable, parameter or `this`, indexes nothing and calls nothing.
+    fn is_constant_text(&self, text: &str) -> bool {
+        let mut constant = true;
+        crate::lambda::identifiers(text, |_, word| {
+            if word == "this"
+                || word == "base"
+                || crate::lambda::is_generated(word)
+                || self.cx.arg_names.iter().any(|a| a == word)
+            {
+                constant = false;
+            }
+        });
+        if !constant {
+            return false;
+        }
+        let bytes = text.as_bytes();
+        let mut in_literal = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            match in_literal {
+                Some(quote) => {
+                    if b == quote && bytes[i - 1] != b'\\' {
+                        in_literal = None;
+                    }
+                }
+                None if b == b'"' || b == b'\'' => in_literal = Some(b),
+                None if b == b'[' => return false,
+                None if b == b'(' && i > 0 => {
+                    let start = text[..i]
+                        .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .map_or(0, |p| p + 1);
+                    let word = &text[start..i];
+                    if !word.is_empty()
+                        && !matches!(
+                            word,
+                            "unchecked" | "checked" | "sizeof" | "default" | "typeof" | "nameof"
+                        )
+                    {
+                        return false;
+                    }
+                }
+                None => {}
+            }
+        }
+        true
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
@@ -2029,7 +2146,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             return Ok(if matches!(target, TypeSig::Primitive(Primitive::I4)) {
                 as_int
             } else {
-                format!("unchecked(({target_text})({as_int}))")
+                self.unchecked(format!("({target_text})({as_int})"))
             });
         }
         if let TypeSig::Var(_) | TypeSig::MVar(_) = target {
@@ -2040,7 +2157,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         }
         if numeric(target) && numeric(from) {
             // IL conversions never check overflow unless they say so.
-            return Ok(format!("unchecked(({target_text})({}))", expr.text));
+            return Ok(self.unchecked(format!("({target_text})({})", expr.text)));
         }
         Ok(format!("({target_text})({})", expr.text))
     }
@@ -2048,7 +2165,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
     /// A numeric operand as an integer that `!= 0` accepts.
     fn cast_numeric(&self, expr: &Expr, from: &TypeSig) -> Result<String, Unsupported> {
         Ok(match self.enum_underlying(from) {
-            Some(p) => format!("unchecked(({})({}))", TypeNamer::primitive(p), expr.text),
+            Some(p) => self.unchecked(format!("({})({})", TypeNamer::primitive(p), expr.text)),
             None => expr.text.clone(),
         })
     }
@@ -2217,7 +2334,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 let operand = self.as_kind(&args[0], kind)?;
                 let symbol = if *op == UnaryOp::Neg { "-" } else { "~" };
                 Some(Expr::new(
-                    format!("unchecked({symbol}{})", paren(&operand)),
+                    self.unchecked(format!("{symbol}{}", paren(&operand))),
                     Some(Self::kind_sig(kind)),
                 ))
             }
@@ -3179,15 +3296,16 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             let value = self.as_kind(&args[0], kind)?;
             let amount = self.convert(&args[1], &int())?;
             let text = match op {
-                Shl => format!("unchecked({} << {})", paren(&value), paren(&amount)),
+                Shl => self.unchecked(format!("{} << {}", paren(&value), paren(&amount))),
                 Shr => format!("({} >> {})", paren(&value), paren(&amount)),
                 _ => {
                     let unsigned = Self::unsigned_of(kind).ok_or("shr.un on floating point")?;
-                    format!(
-                        "unchecked(({})(unchecked(({unsigned})({value})) >> {}))",
+                    let shifted = self.unchecked(format!("({unsigned})({value})"));
+                    self.unchecked(format!(
+                        "({})({shifted} >> {})",
                         Self::signed_of(kind),
                         paren(&amount)
-                    )
+                    ))
                 }
             };
             return Ok(Expr::new(text, Some(Self::kind_sig(kind))));
@@ -3234,20 +3352,22 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             let unsigned_type =
                 Self::unsigned_of(kind).ok_or("unsigned arithmetic on floating point")?;
             let core = format!(
-                "unchecked(({unsigned_type})({left})) {symbol} unchecked(({unsigned_type})({right}))"
+                "{} {symbol} {}",
+                self.unchecked(format!("({unsigned_type})({left})")),
+                self.unchecked(format!("({unsigned_type})({right})"))
             );
             let core = if checked {
                 format!("checked({core})")
             } else {
                 format!("({core})")
             };
-            format!("unchecked(({})({core}))", Self::signed_of(kind))
+            self.unchecked(format!("({})({core})", Self::signed_of(kind)))
         } else {
             let core = format!("{} {symbol} {}", paren(&left), paren(&right));
             if checked {
                 format!("checked({core})")
             } else {
-                format!("unchecked({core})")
+                self.unchecked(core)
             }
         };
         let sig = if kind == StackKind::F && float_r4 {
@@ -3445,8 +3565,8 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let (l, r) = if unsigned && !float {
             let u = Self::unsigned_of(kind).expect("integer");
             (
-                format!("unchecked(({u})({l}))"),
-                format!("unchecked(({u})({r}))"),
+                self.unchecked(format!("({u})({l})")),
+                self.unchecked(format!("({u})({r})")),
             )
         } else {
             (paren(&l), paren(&r))
@@ -3506,6 +3626,17 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             ConvTarget::R4 => ("float", Primitive::R4),
             ConvTarget::R8 | ConvTarget::RUn => ("double", Primitive::R8),
         };
+        // A value already of the target type (an array's length read as
+        // a native int and converted back): nothing to convert.
+        // Integers only: a conversion to double marks where `(float)` of
+        // an unsigned value rounds twice.
+        if !overflow
+            && !matches!(to, ConvTarget::RUn | ConvTarget::R4 | ConvTarget::R8)
+            && !operand.byref
+            && operand.ty.as_ref().map(unmodified) == Some(&prim(primitive))
+        {
+            return Ok(operand.clone());
+        }
         let source = if operand.byref || kind == StackKind::ByRef {
             // A managed pointer as an address (the IL relies on it being pinned).
             let inner = match operand.ty.as_ref().map(unmodified) {
@@ -3548,10 +3679,10 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             && kind == StackKind::I4
             || to == ConvTarget::U8 && kind == StackKind::I;
         let source = if (unsigned || widening_unsigned) && kind != StackKind::F {
-            format!(
-                "unchecked(({})({source}))",
+            self.unchecked(format!(
+                "({})({source})",
                 Self::unsigned_of(kind).unwrap_or("uint")
-            )
+            ))
         } else {
             paren(&source)
         };
@@ -3559,14 +3690,14 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             && let Some(unsigned) = self.unsigned_to_float.get(&operand.text)
         {
             return Ok(Expr::new(
-                format!("unchecked((float){unsigned})"),
+                self.unchecked(format!("(float){unsigned}")),
                 Some(prim(Primitive::R4)),
             ));
         }
         let text = if overflow {
             format!("checked(({target}){source})")
         } else {
-            format!("unchecked(({target}){source})")
+            self.unchecked(format!("({target}){source}"))
         };
         if to == ConvTarget::RUn {
             self.unsigned_to_float.insert(text.clone(), source.clone());

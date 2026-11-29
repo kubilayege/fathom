@@ -860,7 +860,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     .unwrap_or_else(|| "0".into());
                 let field_name = field_name(self.universe, self.module, field);
                 self.line(format!(
-                    "{field_name} = unchecked(({underlying_text})({value})),"
+                    "{field_name} = {},",
+                    constant_as(&underlying_text, &value)
                 ));
             }
             self.indent -= 1;
@@ -1351,7 +1352,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             {
                 value
             } else {
-                format!("unchecked(({ty})({value}))")
+                constant_as(&ty, &value)
             };
             self.line(format!(
                 "{} const {ty} {name} = {value};",
@@ -2514,6 +2515,39 @@ fn destructor_body(body: &str) -> Option<String> {
         out.extend(trailer.iter().map(|l| l.to_string()));
     }
     Some(out.join("\n"))
+}
+
+/// A constant written for a declaration of type `ty`: the literal alone
+/// when it is an integer the type holds, a cast otherwise.
+fn constant_as(ty: &str, value: &str) -> String {
+    let literal = value.trim_start_matches('(').trim_end_matches(')');
+    let digits = literal.trim_end_matches(['u', 'U', 'l', 'L']);
+    let range: Option<(i128, i128)> = match ty {
+        "sbyte" => Some((i8::MIN.into(), i8::MAX.into())),
+        "byte" => Some((0, u8::MAX.into())),
+        "short" => Some((i16::MIN.into(), i16::MAX.into())),
+        "ushort" => Some((0, u16::MAX.into())),
+        "int" => Some((i32::MIN.into(), i32::MAX.into())),
+        "uint" => Some((0, u32::MAX.into())),
+        "long" => Some((i64::MIN.into(), i64::MAX.into())),
+        "ulong" => Some((0, u64::MAX.into())),
+        _ => None,
+    };
+    if let Some((low, high)) = range
+        && let Ok(number) = digits.parse::<i128>()
+        && (low..=high).contains(&number)
+    {
+        // A suffix the type needs (`ulong` above long's range) stays.
+        let suffix = match ty {
+            "uint" if number > i32::MAX.into() => "u",
+            "long" if number > i32::MAX.into() || number < i32::MIN.into() => "L",
+            "ulong" if number > i64::MAX.into() => "UL",
+            "ulong" if number > u32::MAX.into() => "L",
+            _ => "",
+        };
+        return format!("{number}{suffix}");
+    }
+    format!("unchecked(({ty})({value}))")
 }
 
 fn operator_declaration(name: &str) -> Option<&'static str> {

@@ -34,6 +34,8 @@ fn walk(stmts: &mut Vec<Stmt>, cx: &Context, whole: &str, declared: &mut Vec<Str
         if let Some((replacement, consumed, names)) = foreach(&stmts[index..], cx, whole)
             .or_else(|| lock(&stmts[index..], whole))
             .or_else(|| using(&stmts[index..], whole))
+            .or_else(|| foreach_indexed(&stmts[index..], cx, whole))
+            .or_else(|| for_loop(&stmts[index..], cx, whole))
         {
             stmts.splice(index..index + consumed, [replacement]);
             declared.extend(names);
@@ -111,6 +113,11 @@ fn assigns(stmts: &[Stmt], name: &str) -> bool {
         let after = text[at + name.len()..].trim_start();
         let before = text[..at].trim_end();
         (after.starts_with('=') && !after.starts_with("=="))
+            || [
+                "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "??=",
+            ]
+            .iter()
+            .any(|op| after.starts_with(op))
             || after.starts_with("++")
             || after.starts_with("--")
             || before.ends_with("ref")
@@ -285,6 +292,124 @@ fn foreach(stmts: &[Stmt], cx: &Context, whole: &str) -> Option<Found> {
         },
         2,
         vec![enumerator.to_string()],
+    ))
+}
+
+/// Whether `stmts` hold a `continue` of their own loop (not of a loop
+/// nested in them).
+fn continues(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Continue => true,
+        Stmt::If {
+            then, otherwise, ..
+        } => continues(then) || continues(otherwise),
+        Stmt::Switch { cases, .. } => cases.iter().any(|(_, b)| continues(b)),
+        Stmt::Try { body, handlers, .. } => {
+            continues(body) || handlers.iter().any(|(_, b)| continues(b))
+        }
+        Stmt::Raw(lines) => lines.iter().any(|l| l.trim() == "continue;"),
+        _ => false,
+    })
+}
+
+/// The increment a loop body ends with, as a for statement writes it
+/// (`i++`, `i += 2`), when it only changes `counter`.
+fn increment(stmt: &Stmt, counter: &str) -> Option<String> {
+    let text = structure::tidy(line(stmt)?);
+    let text = text.strip_suffix(';')?;
+    let rest = text.strip_prefix(counter)?;
+    let changes = rest == "++"
+        || rest == "--"
+        || [" += ", " -= ", " = "]
+            .iter()
+            .any(|op| rest.starts_with(op));
+    (changes && !text.contains(';')).then(|| text.to_string())
+}
+
+/// `a = X; i = 0; while (i < a.Length) { v = a[i]; ...; i++; }`: an array
+/// or a string walked in order, as `foreach (T v in X) { ... }` compiles.
+fn foreach_indexed(stmts: &[Stmt], cx: &Context, whole: &str) -> Option<Found> {
+    let [hold, start, Stmt::Loop { cond, body }, ..] = stmts else {
+        return None;
+    };
+    let (array, collection) = assignment_to(hold)?;
+    let (counter, zero) = assignment_to(start)?;
+    if zero != "0" || array == counter {
+        return None;
+    }
+    if structure::strip_parens(cond) != format!("{counter} < {array}.Length") {
+        return None;
+    }
+    let [first, middle @ .., last] = body.as_slice() else {
+        return None;
+    };
+    if increment(last, counter).as_deref() != Some(&format!("{counter}++")) || continues(middle) {
+        return None;
+    }
+    let (variable, value) = assignment_to(first)?;
+    let ty = cx.local_types.get(variable)?;
+    if structure::strip_parens(value) != format!("{array}[{counter}]") {
+        return None;
+    }
+    // The compiler's array and counter appear nowhere else, and the
+    // variable only in the loop, never set again.
+    if occurrences(whole, array).len() != count(&stmts[..3], array)
+        || occurrences(whole, counter).len() != count(&stmts[..3], counter)
+        || count(middle, array) != 0
+        || count(middle, counter) != 0
+        || occurrences(whole, variable).len() != count(body, variable)
+        || assigns(middle, variable)
+    {
+        return None;
+    }
+    Some((
+        Stmt::Try {
+            head: format!("foreach ({ty} {variable} in {collection})"),
+            body: middle.to_vec(),
+            handlers: Vec::new(),
+        },
+        3,
+        vec![variable.to_string(), array.to_string(), counter.to_string()],
+    ))
+}
+
+/// `i = X; while (c) { ...; i++; }` as `for (int i = X; c; i++) { ... }`,
+/// when the body has no `continue` of its own (which would skip the
+/// increment in the while form).
+fn for_loop(stmts: &[Stmt], cx: &Context, whole: &str) -> Option<Found> {
+    let [start, Stmt::Loop { cond, body }, ..] = stmts else {
+        return None;
+    };
+    if cond == "true" {
+        return None;
+    }
+    let (counter, value) = assignment_to(start)?;
+    if occurrences(cond, counter).is_empty() || !occurrences(value, counter).is_empty() {
+        return None;
+    }
+    let [middle @ .., last] = body.as_slice() else {
+        return None;
+    };
+    let step = increment(last, counter)?;
+    if continues(middle) {
+        return None;
+    }
+    let own = occurrences(whole, counter).len() == count(&stmts[..2], counter);
+    let (init, declared) = match cx.local_types.get(counter) {
+        Some(ty) if own => (
+            format!("{ty} {counter} = {value}"),
+            vec![counter.to_string()],
+        ),
+        _ => (format!("{counter} = {value}"), Vec::new()),
+    };
+    Some((
+        Stmt::Try {
+            head: format!("for ({init}; {}; {step})", structure::strip_parens(cond)),
+            body: middle.to_vec(),
+            handlers: Vec::new(),
+        },
+        2,
+        declared,
     ))
 }
 
