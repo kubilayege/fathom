@@ -90,15 +90,14 @@ namespace Fixture
         public const long Big = unchecked((long)((-9000000000L)));
         public static byte[] Table;
         private double _side;
-        private T _tag;
-        private int[,] _grid;
+        private T _tag = global::System.Activator.CreateInstance<T>();
+        private int[,] _grid = new int[3, 4];
         private global::System.Collections.Generic.List<global::System.Collections.Generic.KeyValuePair<string, T[]>>[] _jagged;
         private global::System.EventHandler Changed__field;
 
         static Square()
         {
-            byte[] v1 = new byte[17];
-            global::System.Buffer.BlockCopy(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 }, 0, v1, 0, 17);
+            byte[] v1 = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 };
             global::Fixture.Square<T>.Table = v1;
             global::System.Console.WriteLine("cctor");
             return;
@@ -107,7 +106,6 @@ namespace Fixture
         public void Scale<U>(U factor) where U : global::System.IComparable<U>
         {
             U l0 = default;
-            U l1 = default;
             ref U s12_0 = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<U>();
             ref U s1a_0 = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<U>();
             global::System.EventHandler s50_0 = default;
@@ -347,8 +345,6 @@ namespace Fixture
 
         public Square() : base()
         {
-            this._tag = global::System.Activator.CreateInstance<T>();
-            this._grid = new int[3, 4];
             return;
         }
 

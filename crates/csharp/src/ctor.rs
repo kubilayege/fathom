@@ -1,0 +1,1068 @@
+//! Constructor initializers.
+//!
+//! IL runs a constructor's prologue (field initializers, then the base or
+//! chained constructor's arguments, with whatever control flow `??`, `?:`
+//! and throw expressions need) before calling the base constructor. C# says
+//! the same with field declarations' initializers and one `: base(...)` or
+//! `: this(...)` expression. The body writer marks the call with a line
+//! starting with `MARKER`; once the body is structured, `lift` turns the
+//! statements before the marker into that expression and the field
+//! initializers, or refuses when they do something C# cannot put there.
+
+use crate::structure::Stmt;
+use std::collections::HashMap;
+
+/// Starts the line standing for the base or chained constructor call; the
+/// rest is `base(...)` or `this(...)`.
+pub const MARKER: &str = "__fathom_initializer ";
+
+pub struct Lifted {
+    /// `base(...)` or `this(...)`.
+    pub initializer: String,
+    /// Own fields the prologue stores, in order, with their values.
+    pub fields: Vec<(String, String)>,
+    /// Locals the initializer declares as `out` variables, so the body
+    /// must not declare them again.
+    pub out_locals: Vec<String>,
+    /// Statements moved from before the base call to the start of the body.
+    pub deferred: Vec<String>,
+}
+
+/// What the method's variables are called, to tell them apart in text.
+pub struct Names<'a> {
+    pub args: &'a [String],
+    /// Locals by name, with their declared type.
+    pub locals: &'a HashMap<String, String>,
+}
+
+#[derive(Debug)]
+enum Item {
+    Bind(String, String),
+    Field(String, String),
+    /// `if (cond) throw value;`
+    Guard(String, String),
+    /// Any other assignment (`left = right;`), or with no left side a call
+    /// statement.
+    Effect(Option<String>, String),
+}
+
+/// What a run of prologue statements does: the items in order, and the
+/// value it throws if it ends by throwing.
+struct Flow {
+    items: Vec<Item>,
+    throws: Option<String>,
+}
+
+fn is_ident(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '@')
+        && chars.all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// A slot (`s1e_0`) or temporary (`v12`) the body writer made up.
+fn is_made_up(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    if let Some(rest) = name.strip_prefix('v') {
+        return digits(rest);
+    }
+    if let Some(rest) = name.strip_prefix('s')
+        && let Some((offset, index)) = rest.split_once('_')
+    {
+        return !offset.is_empty()
+            && offset.chars().all(|c| c.is_ascii_hexdigit())
+            && digits(index);
+    }
+    false
+}
+
+/// Byte ranges of `name` as a whole identifier in `text`, outside string
+/// and character literals.
+pub(crate) fn occurrences(text: &str, name: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'@';
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            b if word(b) => {
+                let start = i;
+                while i < bytes.len() && word(bytes[i]) {
+                    i += 1;
+                }
+                // A member access (`x.name`) is not the variable.
+                let member = start > 0 && bytes[start - 1] == b'.';
+                if &text[start..i] == name && !member {
+                    found.push(start);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    found
+}
+
+fn replace_at(text: &str, at: usize, len: usize, with: &str) -> String {
+    format!("{}{with}{}", &text[..at], &text[at + len..])
+}
+
+/// Whether evaluating `text` twice is the same as once: no calls, object
+/// creation, assignments or increments.
+fn is_pure(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if text.contains("new ")
+        || text.contains("++")
+        || text.contains("--")
+        || text.contains("stackalloc")
+        || text.contains("throw")
+    {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'('
+            && i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'_'
+                || bytes[i - 1] == b'>')
+        {
+            // `name(` is a call; `unchecked(` and casts are not.
+            let start = text[..i]
+                .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .map_or(0, |p| p + 1);
+            if !matches!(
+                &text[start..i],
+                "unchecked" | "checked" | "default" | "typeof" | "sizeof"
+            ) {
+                return false;
+            }
+        }
+        if b == b'=' {
+            let prev = if i > 0 { bytes[i - 1] } else { b' ' };
+            let next = bytes.get(i + 1).copied().unwrap_or(b' ');
+            if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' && next != b'>' {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn wrap(text: &str) -> String {
+    if is_ident(text)
+        || (text.starts_with('(') && text.ends_with(')') && balanced(text))
+        || text.parse::<f64>().is_ok()
+        || (text.starts_with('"') && text.ends_with('"'))
+    {
+        text.to_string()
+    } else {
+        format!("({text})")
+    }
+}
+
+/// `left = right;` split at its assignment (the first ` = ` outside
+/// literals and brackets).
+fn assignment(line: &str) -> Option<(&str, &str)> {
+    let body = line.strip_suffix(';')?;
+    let bytes = body.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0
+                && i > 0
+                && bytes[i - 1] == b' '
+                && bytes.get(i + 1) == Some(&b' ')
+                && !matches!(
+                    bytes.get(i.wrapping_sub(2)),
+                    Some(b'=' | b'!' | b'<' | b'>')
+                ) =>
+            {
+                return Some((&body[..i - 1], &body[i + 2..]));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn flow(stmts: &[Stmt]) -> Result<Flow, String> {
+    let mut items = Vec::new();
+    for stmt in stmts {
+        match stmt {
+            Stmt::Label(_) => {}
+            Stmt::Line(line) => {
+                let line = line.trim();
+                if let Some(value) = line
+                    .strip_prefix("throw ")
+                    .and_then(|l| l.strip_suffix(';'))
+                {
+                    return Ok(Flow {
+                        items,
+                        throws: Some(value.to_string()),
+                    });
+                }
+                let Some((left, right)) = assignment(line) else {
+                    if let Some(call) = line.strip_suffix(';')
+                        && call.ends_with(')')
+                    {
+                        items.push(Item::Effect(None, call.to_string()));
+                        continue;
+                    }
+                    return Err(format!(
+                        "statement before the base constructor call: {line}"
+                    ));
+                };
+                if let Some(field) = left.strip_prefix("this.")
+                    && is_ident(field)
+                {
+                    items.push(Item::Field(field.to_string(), right.to_string()));
+                    continue;
+                }
+                if left.starts_with("ref ") || right.starts_with("ref ") {
+                    return Err(format!(
+                        "statement before the base constructor call: {line}"
+                    ));
+                }
+                let name = left.rsplit(' ').next().unwrap_or(left);
+                if (left.contains(' ') || is_ident(left)) && is_ident(name) {
+                    items.push(Item::Bind(name.to_string(), right.to_string()));
+                } else {
+                    items.push(Item::Effect(Some(left.to_string()), right.to_string()));
+                }
+            }
+            Stmt::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                let then = branch(flow(then)?)?;
+                let otherwise = branch(flow(otherwise)?)?;
+                match (then, otherwise) {
+                    (Branch::Throws(_), Branch::Throws(_)) => {
+                        return Err("both branches before the base constructor call throw".into());
+                    }
+                    (Branch::Throws(value), Branch::Binds(binds)) => {
+                        items.push(Item::Guard(cond.clone(), value));
+                        items.extend(binds.into_iter().map(|(n, e)| Item::Bind(n, e)));
+                    }
+                    (Branch::Binds(binds), Branch::Throws(value)) => {
+                        items.push(Item::Guard(crate::structure::negate(cond), value));
+                        items.extend(binds.into_iter().map(|(n, e)| Item::Bind(n, e)));
+                    }
+                    (Branch::Binds(a), Branch::Binds(b)) => {
+                        let mut names: Vec<&String> = Vec::new();
+                        for (name, _) in a.iter().chain(&b) {
+                            if !names.contains(&name) {
+                                names.push(name);
+                            }
+                        }
+                        let value = |binds: &[(String, String)], name: &String| {
+                            binds
+                                .iter()
+                                .find(|(n, _)| n == name)
+                                .map_or_else(|| name.clone(), |(_, e)| e.clone())
+                        };
+                        // A name both branches give the same pure value
+                        // does not depend on the condition.
+                        let (same, differ): (Vec<&String>, Vec<&String>) = names
+                            .into_iter()
+                            .partition(|n| value(&a, n) == value(&b, n) && is_pure(&value(&a, n)));
+                        if differ.len() > 1 && !is_pure(cond) {
+                            return Err(
+                                "condition before the base constructor call picks several values"
+                                    .into(),
+                            );
+                        }
+                        for name in same {
+                            items.push(Item::Bind(name.clone(), value(&a, name)));
+                        }
+                        if differ.is_empty() && !is_pure(cond) {
+                            return Err(
+                                "condition before the base constructor call picks nothing".into()
+                            );
+                        }
+                        for name in differ {
+                            items.push(Item::Bind(
+                                name.clone(),
+                                format!(
+                                    "{} ? {} : {}",
+                                    wrap(cond),
+                                    wrap(&value(&a, name)),
+                                    wrap(&value(&b, name))
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => return Err("control flow before the base constructor call".into()),
+        }
+    }
+    Ok(Flow {
+        items,
+        throws: None,
+    })
+}
+
+enum Branch {
+    Throws(String),
+    /// The values the branch leaves, its own temporaries folded in.
+    Binds(Vec<(String, String)>),
+}
+
+/// A branch's items as values: temporaries used once by a later value of
+/// the branch are folded into it; guards are not allowed inside a branch.
+fn branch(flow: Flow) -> Result<Branch, String> {
+    let mut binds: Vec<(String, String)> = Vec::new();
+    for item in flow.items {
+        match item {
+            Item::Bind(name, mut expr) => {
+                let mut index = 0;
+                while index < binds.len() {
+                    let (earlier, earlier_expr) = &binds[index];
+                    let at = occurrences(&expr, earlier);
+                    if at.len() == 1 && is_made_up(earlier) {
+                        expr = replace_at(&expr, at[0], earlier.len(), &wrap(earlier_expr));
+                        binds.remove(index);
+                    } else {
+                        index += 1;
+                    }
+                }
+                binds.retain(|(n, _)| *n != name);
+                binds.push((name, expr));
+            }
+            // `x = v` storing a value the branch goes on to use: an
+            // assignment expression (`a ?? (cache = new F(...))`).
+            Item::Effect(Some(left), right)
+                if is_made_up(&right) && binds.iter().any(|(n, _)| *n == right) =>
+            {
+                let bind = binds
+                    .iter_mut()
+                    .find(|(n, _)| *n == right)
+                    .expect("checked");
+                bind.1 = format!("{left} = {}", bind.1);
+            }
+            _ => {
+                return Err(
+                    "field store or throw inside a condition before the base constructor call"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(match flow.throws {
+        // Slot copies on the way to a throw are dead.
+        Some(value) if binds.iter().all(|(_, e)| is_pure(e)) => Branch::Throws(value),
+        Some(_) => {
+            return Err("branch before the base constructor call computes and throws".into());
+        }
+        None => Branch::Binds(binds),
+    })
+}
+
+/// Turns the statements before the marker into the initializer and field
+/// initializers, removing them and the marker from `stmts`.
+pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
+    while flatten_guard(stmts) {}
+    let Some(position) = stmts
+        .iter()
+        .position(|s| matches!(s, Stmt::Line(l) if l.trim_start().starts_with(MARKER)))
+    else {
+        return Err("base constructor call inside control flow".into());
+    };
+    let prologue: Vec<Stmt> = stmts.drain(..=position).collect();
+    let (marker, prologue) = prologue.split_last().expect("holds the marker");
+    let Stmt::Line(marker) = marker else {
+        unreachable!("found as a line")
+    };
+    let mut initializer = marker
+        .trim_start()
+        .strip_prefix(MARKER)
+        .and_then(|m| m.strip_suffix(';'))
+        .ok_or("malformed initializer marker")?
+        .to_string();
+    let flow = flow(prologue)?;
+    if flow.throws.is_some() {
+        return Err("constructor that throws before calling the base constructor".into());
+    }
+
+    // Field stores come first, as C# runs field initializers first.
+    let mut fields = Vec::new();
+    let mut values: Vec<(String, String)> = Vec::new();
+    let mut guards: Vec<(usize, String, String)> = Vec::new();
+    // Objects and arrays being filled after their creation, by name: they
+    // become object, collection and array initializers.
+    let mut renames = 0;
+    let mut members: HashMap<String, Vec<String>> = HashMap::new();
+    let mut adds: HashMap<String, Vec<String>> = HashMap::new();
+    let mut elements: HashMap<String, Vec<String>> = HashMap::new();
+    let bound = |values: &[(String, String)], name: &str| -> Option<usize> {
+        values.iter().rposition(|(n, _)| n == name)
+    };
+    // What a name stands for through copies (`v2 = l0`).
+    let resolve = |values: &[(String, String)], name: &str| -> String {
+        let mut name = name.to_string();
+        for _ in 0..values.len() + 1 {
+            match bound(values, &name) {
+                Some(index) if is_ident(&values[index].1) => name = values[index].1.clone(),
+                _ => break,
+            }
+        }
+        name
+    };
+    let is_this = |values: &[(String, String)], name: &str| resolve(values, name) == "this";
+    for item in flow.items {
+        match item {
+            Item::Field(name, value) => {
+                if !guards.is_empty() {
+                    return Err(
+                        "field initializer after a check before the base constructor call".into(),
+                    );
+                }
+                fields.push((name, value));
+            }
+            Item::Bind(name, mut value) => {
+                // A variable set again: the earlier value gets its own name.
+                if bound(&values, &name).is_some() {
+                    renames += 1;
+                    let fresh = format!("{name}__{renames}");
+                    let rename = |text: &mut String| {
+                        for at in occurrences(text, &name).into_iter().rev() {
+                            *text = replace_at(text, at, name.len(), &fresh);
+                        }
+                    };
+                    for (n, e) in values.iter_mut() {
+                        if *n == name {
+                            *n = fresh.clone();
+                        }
+                        rename(e);
+                    }
+                    for (_, v) in fields.iter_mut() {
+                        rename(v);
+                    }
+                    for list in members
+                        .values_mut()
+                        .chain(adds.values_mut())
+                        .chain(elements.values_mut())
+                    {
+                        list.iter_mut().for_each(rename);
+                    }
+                    for (_, c, v) in guards.iter_mut() {
+                        rename(c);
+                        rename(v);
+                    }
+                    for map in [&mut members, &mut adds, &mut elements] {
+                        if let Some(list) = map.remove(&name) {
+                            map.insert(fresh.clone(), list);
+                        }
+                    }
+                    rename(&mut value);
+                }
+                values.push((name, value));
+            }
+            Item::Guard(cond, value) => guards.push((values.len(), cond, value)),
+            Item::Effect(Some(left), right) => {
+                // `x.member = value` on this, or on an object just created.
+                if let Some((target, member)) = left.rsplit_once('.')
+                    && is_ident(member)
+                    && is_ident(target)
+                {
+                    if is_this(&values, target) {
+                        if !guards.is_empty() {
+                            return Err(
+                                "field initializer after a check before the base constructor call"
+                                    .into(),
+                            );
+                        }
+                        fields.push((member.to_string(), right));
+                        continue;
+                    }
+                    let target = resolve(&values, target);
+                    if bound(&values, &target).is_some_and(|i| is_creation(&values[i].1))
+                        && !adds.contains_key(&target)
+                    {
+                        members
+                            .entry(target)
+                            .or_default()
+                            .push(format!("{member} = {right}"));
+                        continue;
+                    }
+                }
+                // `x[key] = value` on an object just created: an index
+                // initializer.
+                if let Some((target, index)) =
+                    left.strip_suffix(']').and_then(|l| l.split_once('['))
+                    && is_ident(target)
+                    && let target = resolve(&values, target)
+                    && bound(&values, &target).is_some_and(|i| is_creation(&values[i].1))
+                    && !adds.contains_key(&target)
+                {
+                    members
+                        .entry(target)
+                        .or_default()
+                        .push(format!("[{index}] = {right}"));
+                    continue;
+                }
+                // `array[i] = value` filling a new array in order.
+                if let Some((target, index)) =
+                    left.strip_suffix(']').and_then(|l| l.split_once('['))
+                    && is_made_up(target)
+                    && let Some(at) = bound(&values, target)
+                    && let Some(length) = array_length(&values[at].1)
+                    && let Ok(index) = index.parse::<usize>()
+                {
+                    let list = elements.entry(target.to_string()).or_default();
+                    if index == list.len() && index < length {
+                        list.push(right);
+                        continue;
+                    }
+                }
+                // `x = w + 1` where `w = x` was read just before: `x++`.
+                {
+                    let inner = right
+                        .strip_prefix("unchecked(")
+                        .and_then(|e| e.strip_suffix(')'))
+                        .unwrap_or(&right);
+                    let step = inner
+                        .strip_suffix(" + 1")
+                        .map(|w| (w, "++"))
+                        .or_else(|| inner.strip_suffix(" - 1").map(|w| (w, "--")));
+                    if let Some((read, step)) = step
+                        && is_made_up(read)
+                        && let Some(at) = bound(&values, read)
+                        && values[at].1 == left
+                    {
+                        values[at].1 = format!("unchecked({left}{step})");
+                        continue;
+                    }
+                }
+                // `x = w` where `w = x + 1` was just computed: `++x`.
+                if let Some(at) = bound(&values, &right) {
+                    let expr = &values[at].1;
+                    let inner = expr
+                        .strip_prefix("unchecked(")
+                        .and_then(|e| e.strip_suffix(')'))
+                        .unwrap_or(expr);
+                    let step = if inner == format!("{left} + 1") {
+                        Some("++")
+                    } else if inner == format!("{left} - 1") {
+                        Some("--")
+                    } else {
+                        None
+                    };
+                    if let Some(step) = step {
+                        values[at].1 = format!("unchecked({step}{left})");
+                        continue;
+                    }
+                    // Storing a value that is used later: an assignment
+                    // expression where it is used.
+                    if is_made_up(&right) {
+                        values[at].1 = format!("{left} = {}", values[at].1);
+                        continue;
+                    }
+                }
+                return Err(format!(
+                    "statement before the base constructor call: {left} = {right};"
+                ));
+            }
+            Item::Effect(None, call) => {
+                // `list.Add(x)` filling a new collection.
+                if let Some((target, rest)) = call.split_once(".Add(")
+                    && is_ident(target)
+                    && let target = resolve(&values, target)
+                    && bound(&values, &target).is_some_and(|i| is_creation(&values[i].1))
+                    && !members.contains_key(&target)
+                {
+                    let args = &rest[..rest.len() - 1];
+                    let element = if top_level_comma(args).is_some() {
+                        format!("{{ {args} }}")
+                    } else {
+                        args.to_string()
+                    };
+                    adds.entry(target).or_default().push(element);
+                    continue;
+                }
+                return Err(format!(
+                    "statement before the base constructor call: {call};"
+                ));
+            }
+        }
+    }
+    // A closure's display class gets the constructor's parameters before
+    // the base call, and the initializer reads them back from it (`seed`
+    // as `l0.seed`): read the parameters instead, so the display class
+    // can be made in the body.
+    for (name, list) in &members {
+        let creation = bound(&values, name)
+            .map(|i| values[i].1.clone())
+            .unwrap_or_default();
+        if !names.locals.contains_key(name) || !creation.contains("DisplayClass") {
+            continue;
+        }
+        for member in list {
+            let Some((field, value)) = member.split_once(" = ") else {
+                continue;
+            };
+            if !names.args.iter().any(|a| a == value) {
+                continue;
+            }
+            let access = format!("{name}.{field}");
+            let replace = |text: &mut String| {
+                for at in occurrences(text, name).into_iter().rev() {
+                    let end = at + access.len();
+                    if text[at..].starts_with(&access)
+                        && !text[end..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                    {
+                        *text = replace_at(text, at, access.len(), value);
+                    }
+                }
+            };
+            for (n, e) in values.iter_mut() {
+                if n != name {
+                    replace(e);
+                }
+            }
+            for (_, v) in fields.iter_mut() {
+                replace(v);
+            }
+            replace(&mut initializer);
+        }
+    }
+    let mut containers: Vec<String> = Vec::new();
+    for (name, expr) in values.iter_mut() {
+        let list = members
+            .remove(name.as_str())
+            .or_else(|| adds.remove(name.as_str()));
+        if let Some(list) = list {
+            *expr = format!("{expr} {{ {} }}", list.join(", "));
+            containers.push(name.clone());
+        } else if let Some(list) = elements.remove(name.as_str()) {
+            if array_length(expr) != Some(list.len()) {
+                return Err("array partly filled before the base constructor call".into());
+            }
+            let open = expr.rfind('[').ok_or("array creation expected")?;
+            *expr = format!("{}[] {{ {} }}", &expr[..open], list.join(", "));
+            containers.push(name.clone());
+        }
+    }
+    // A guard throws before what follows it is computed: it wraps the next
+    // value, or the whole argument list.
+    for (before, cond, value) in guards.into_iter().rev() {
+        // `x ?? throw e`: the guard tests the value just computed.
+        if before > 0
+            && let Some(tested) = null_test(&cond)
+            && values[before - 1].0 == tested
+        {
+            let expr = &mut values[before - 1].1;
+            *expr = format!("{} ?? throw {value}", wrap(expr));
+        } else if let Some((_, expr)) = values.get_mut(before) {
+            *expr = format!("{} ? throw {value} : {}", wrap(&cond), wrap(expr));
+        } else {
+            let Some(open) = initializer.find('(') else {
+                return Err("malformed initializer".into());
+            };
+            if initializer[open + 1..].starts_with(')') {
+                return Err("guard before a base constructor call without arguments".into());
+            }
+            // Wrap the first argument.
+            let args = &initializer[open + 1..initializer.len() - 1];
+            let first_end = top_level_comma(args).unwrap_or(args.len());
+            let first = &args[..first_end];
+            initializer = format!(
+                "{}({} ? throw {value} : {}{})",
+                &initializer[..open],
+                wrap(&cond),
+                wrap(first),
+                &args[first_end..]
+            );
+        }
+    }
+
+    // What fills a container was made after it and goes inside it, when
+    // nothing else uses it; inner containers first.
+    let mut removed = vec![false; values.len()];
+    for index in (0..values.len()).rev() {
+        if !containers.contains(&values[index].0) {
+            continue;
+        }
+        for later in index + 1..values.len() {
+            if removed[later] {
+                continue;
+            }
+            let name = values[later].0.clone();
+            if !is_made_up(&name) {
+                continue;
+            }
+            let at = occurrences(&values[index].1, &name);
+            let elsewhere = values
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != index && !removed[*i])
+                .map(|(_, (_, e))| occurrences(e, &name).len())
+                .sum::<usize>()
+                + occurrences(&initializer, &name).len()
+                + fields
+                    .iter()
+                    .map(|(_, v)| occurrences(v, &name).len())
+                    .sum::<usize>();
+            if at.len() == 1 && elsewhere == 0 {
+                let replacement = wrap(&values[later].1);
+                values[index].1 = replace_at(&values[index].1, at[0], name.len(), &replacement);
+                removed[later] = true;
+            }
+        }
+    }
+    let mut keep = removed.iter().map(|r| !r);
+    values.retain(|_| keep.next().unwrap_or(true));
+
+    // Values used once go in place; a value used in its own guard (`??`)
+    // or several times stays only if evaluating it again changes nothing.
+    // Field values and then the initializer, as one text so values computed
+    // for them are placed and ordered alike.
+    const SEPARATOR: &str = "\u{1}";
+    let mut text = fields
+        .iter()
+        .map(|(_, value)| format!("{value}{SEPARATOR}"))
+        .collect::<String>()
+        + &initializer;
+    let mut deferred: Vec<String> = Vec::new();
+    // Each placed value with the span of text it occupies.
+    let mut order: Vec<(usize, usize, usize)> = Vec::new();
+    for (index, (name, expr)) in values.iter().enumerate().rev() {
+        let at = occurrences(&text, name);
+        if at.is_empty() {
+            if is_pure(expr) {
+                continue;
+            }
+            // A closure's display class made early for the body's lambdas:
+            // nothing before the base call sees it, so it can wait.
+            if names.locals.contains_key(name)
+                && expr.starts_with("new ")
+                && expr.contains("DisplayClass")
+                && expr
+                    .split(" { ")
+                    .next()
+                    .is_some_and(|creation| creation.ends_with("()"))
+            {
+                deferred.push(format!("{name} = {expr};"));
+                continue;
+            }
+            return Err(format!(
+                "a value computed before the base constructor call is not used: {name}"
+            ));
+        }
+        if at.len() > 1 && !is_pure(expr) {
+            return Err("a value computed before the base constructor call is used twice".into());
+        }
+        let replacement = wrap(expr);
+        for &position in at.iter().rev() {
+            text = replace_at(&text, position, name.len(), &replacement);
+            let shift = |p: &mut usize| {
+                *p = (*p as isize + replacement.len() as isize - name.len() as isize) as usize;
+            };
+            for entry in order.iter_mut() {
+                if entry.1 > position {
+                    shift(&mut entry.1);
+                }
+                if entry.2 > position {
+                    shift(&mut entry.2);
+                }
+            }
+            order.push((index, position, position + replacement.len()));
+        }
+    }
+    // Side effects keep their order. A value's own work happens when its
+    // text ends (after the values inside it), so earlier values must end
+    // no later than later ones.
+    // Containers filled by initializers exist before their contents run.
+    order.sort_by_key(|&(index, start, end)| {
+        (
+            if containers.contains(&values[index].0) {
+                start
+            } else {
+                end
+            },
+            index,
+        )
+    });
+    let mut last = 0;
+    for (index, _, _) in order {
+        if index < last && !is_pure(&values[index].1) {
+            return Err(
+                "values before the base constructor call would run in another order".into(),
+            );
+        }
+        last = last.max(index);
+    }
+
+    let mut parts: Vec<String> = text.split(SEPARATOR).map(str::to_string).collect();
+    let mut text = parts.pop().expect("the initializer");
+    for ((_, value), part) in fields.iter_mut().zip(parts) {
+        *value = part;
+    }
+    // Locals given their value here must not be read by the body, which
+    // runs after the base constructor.
+    let mut rest = Vec::new();
+    crate::structure::print(stmts, 0, &mut rest);
+    let rest = rest.join("\n");
+    for (name, _) in &values {
+        let moved = deferred
+            .iter()
+            .any(|d| d.starts_with(&format!("{name} = ")));
+        if names.locals.contains_key(name) && !moved && !occurrences(&rest, name).is_empty() {
+            return Err(format!(
+                "local {name} is set before the base constructor call and read after it"
+            ));
+        }
+    }
+
+    // What the expression may still mention: arguments, and locals the
+    // initializer itself declares as `out` variables.
+    let mut out_locals = Vec::new();
+    for name in names.locals.keys() {
+        let at = occurrences(&text, name);
+        if at.is_empty() {
+            continue;
+        }
+        let first = at[0];
+        if !text[..first].ends_with("out ") {
+            return Err(format!(
+                "local {name} read before the base constructor call"
+            ));
+        }
+        let ty = &names.locals[name];
+        text = replace_at(&text, first, name.len(), &format!("{ty} {name}"));
+        out_locals.push(name.clone());
+    }
+    let words = |t: &str| -> Vec<String> {
+        t.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|w| is_made_up(w))
+            .map(str::to_string)
+            .collect()
+    };
+    if let Some(name) = words(&text).first() {
+        return Err(format!(
+            "{name} is not known before the base constructor call"
+        ));
+    }
+    for (name, value) in &fields {
+        let mentions = |n: &str| !occurrences(value, n).is_empty();
+        if mentions("this")
+            || mentions("base")
+            || names.args.iter().any(|a| mentions(a))
+            || names.locals.keys().any(|l| mentions(l))
+            || !words(value).is_empty()
+        {
+            return Err(format!(
+                "field {name} is initialized from something only the constructor has"
+            ));
+        }
+    }
+    for statement in &deferred {
+        if !words(statement).is_empty() {
+            return Err("a closure made before the base constructor call uses a temporary".into());
+        }
+    }
+    Ok(Lifted {
+        initializer: text,
+        fields,
+        out_locals,
+        deferred,
+    })
+}
+
+/// `new X(...)`: an object creation an initializer can follow.
+fn is_creation(expr: &str) -> bool {
+    expr.starts_with("new ") && expr.ends_with(')') && !expr.contains('{')
+}
+
+/// The length of `new T[n]`.
+fn array_length(expr: &str) -> Option<usize> {
+    let rest = expr.strip_prefix("new ")?.strip_suffix(']')?;
+    let open = rest.rfind('[')?;
+    rest[open + 1..].parse().ok()
+}
+
+/// The variable a condition tests for null: `x == null`, `(object)(x) ==
+/// null`, or their negated `!=` forms.
+fn null_test(cond: &str) -> Option<&str> {
+    let mut cond = cond.trim();
+    let mut negated = false;
+    loop {
+        if let Some(inner) = cond.strip_prefix('!') {
+            negated = !negated;
+            cond = inner;
+        } else if cond.starts_with('(') && cond.ends_with(')') && balanced(cond) {
+            cond = &cond[1..cond.len() - 1];
+        } else {
+            break;
+        }
+    }
+    let (left, equal) = if let Some(left) = cond.strip_suffix(" == null") {
+        (left, true)
+    } else {
+        (cond.strip_suffix(" != null")?, false)
+    };
+    if equal == negated {
+        return None;
+    }
+    let left = left.strip_prefix("(object)").unwrap_or(left);
+    let left = left
+        .strip_prefix('(')
+        .and_then(|l| l.strip_suffix(')'))
+        .unwrap_or(left);
+    is_ident(left).then_some(left)
+}
+
+/// Whether the `(` at the start of `text` closes at its end.
+fn balanced(text: &str) -> bool {
+    let mut depth = 0;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 && i != text.len() - 1 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn has_marker(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Line(l) => l.trim_start().starts_with(MARKER),
+        Stmt::If {
+            then, otherwise, ..
+        } => has_marker(then) || has_marker(otherwise),
+        _ => false,
+    })
+}
+
+/// Assignments ending in a throw.
+fn only_throws(stmts: &[Stmt]) -> bool {
+    match stmts.split_last() {
+        Some((Stmt::Line(last), rest)) => {
+            last.trim_start().starts_with("throw ")
+                && rest.iter().all(|s| match s {
+                    Stmt::Line(l) => assignment(l.trim()).is_some(),
+                    Stmt::Label(_) => true,
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+/// `if (c) { ...marker... } else { throw e; }` becomes `if (!c) { throw e; }`
+/// followed by the other branch, bringing the marker to the top level.
+fn flatten_guard(stmts: &mut Vec<Stmt>) -> bool {
+    for index in 0..stmts.len() {
+        let Stmt::If {
+            cond,
+            then,
+            otherwise,
+        } = &stmts[index]
+        else {
+            continue;
+        };
+        // `if (c) { ...marker...; return; } ...; throw e;`
+        if has_marker(then)
+            && otherwise.is_empty()
+            && crate::structure::ends_in_jump(then)
+            && only_throws(&stmts[index + 1..])
+        {
+            let following: Vec<Stmt> = stmts.drain(index + 1..).collect();
+            let Stmt::If { otherwise, .. } = &mut stmts[index] else {
+                unreachable!("matched above")
+            };
+            *otherwise = following;
+            return true;
+        }
+        let (guard, rest) = if has_marker(then) && only_throws(otherwise) {
+            (crate::structure::negate(cond), then.clone())
+        } else if has_marker(otherwise) && only_throws(then) {
+            (cond.clone(), otherwise.clone())
+        } else {
+            continue;
+        };
+        let throw = if has_marker(then) {
+            otherwise.clone()
+        } else {
+            then.clone()
+        };
+        let mut replacement = vec![Stmt::If {
+            cond: guard,
+            then: throw,
+            otherwise: Vec::new(),
+        }];
+        replacement.extend(rest);
+        stmts.splice(index..=index, replacement);
+        return true;
+    }
+    false
+}
+
+/// The first comma of `args` outside brackets and literals.
+fn top_level_comma(args: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let bytes = args.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            // Type arguments (`List<int, T>`), not comparisons (` < `).
+            b'<' if i > 0 && bytes[i - 1] != b' ' => depth += 1,
+            b'>' if i > 0
+                && bytes[i - 1] != b' '
+                && bytes[i - 1] != b'='
+                && bytes[i - 1] != b'-' =>
+            {
+                depth -= 1
+            }
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b',' if depth == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}

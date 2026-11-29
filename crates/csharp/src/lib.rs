@@ -4,6 +4,7 @@
 //! readable structure (if/else, loops, expression recovery) builds on it.
 
 pub mod body;
+pub mod ctor;
 pub mod decl;
 pub mod names;
 pub mod pinned;

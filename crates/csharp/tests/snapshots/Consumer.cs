@@ -6,7 +6,7 @@ namespace Consumer
 
     public unsafe class Deeper : global::Fixture.Outer.Middle<int>
     {
-        protected global::Fixture.Outer.Middle<int>.Inner Deep;
+        protected global::Fixture.Outer.Middle<int>.Inner Deep = new global::Fixture.Outer.Middle<int>.Inner();
 
         public int Size()
         {
@@ -15,14 +15,13 @@ namespace Consumer
 
         public Deeper() : base()
         {
-            this.Deep = new global::Fixture.Outer.Middle<int>.Inner();
             return;
         }
     }
 
     public unsafe class Uses : global::Fixture.Square<global::Consumer.Uses>
     {
-        public global::Fixture.Kind Role;
+        public global::Fixture.Kind Role = unchecked((global::Fixture.Kind)(2));
         public global::Fixture.Overlay Layout;
 
         public int Promote(global::Fixture.Kind extra)
@@ -84,7 +83,6 @@ namespace Consumer
 
         public Uses() : base()
         {
-            this.Role = unchecked((global::Fixture.Kind)(2));
             return;
         }
 

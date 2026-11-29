@@ -50,6 +50,9 @@ pub struct Translated {
     pub goto_regions: usize,
     /// `: base(...)` or `: this(...)` for a constructor.
     pub initializer: Option<String>,
+    /// Own fields set before the base constructor call, with their values:
+    /// field initializers in C#.
+    pub field_initializers: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +217,8 @@ pub struct BodyWriter<'c, 'u, 'a> {
     default_locals: HashMap<u16, String>,
     /// What each `fixed` region pins.
     pinned_targets: HashMap<RegionId, crate::pinned::Target>,
+    /// Own fields a constructor sets before its base constructor call.
+    field_initializers: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -253,6 +258,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             text: self.lines.join("\n"),
             goto_regions: self.goto_regions,
             initializer: self.initializer,
+            field_initializers: self.field_initializers,
         })
     }
 
@@ -331,6 +337,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             local_writes: HashMap::new(),
             default_locals: HashMap::new(),
             pinned_targets,
+            field_initializers: Vec::new(),
         };
         for inst in function.blocks.iter().flat_map(|b| &b.insts) {
             match inst.op {
@@ -386,6 +393,9 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         }
         let mut stmts = self.structure_region(None, BlockId(0))?;
         structure::simplify(&mut stmts);
+        if self.initializer.is_some() {
+            self.lift_initializer(&mut stmts)?;
+        }
         let mut out = Vec::new();
         structure::print(&stmts, self.indent, &mut out);
         // Exception filters, as local functions the catch clauses call.
@@ -397,7 +407,92 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     .map(|line| format!("{}{line}", "    ".repeat(self.indent))),
             );
         }
+        // Declarations nothing reads or writes any more (slots and locals
+        // whose code moved into an initializer or was never there).
+        let used = out.join("\n");
+        self.lines.retain(|line| {
+            let Some((left, _)) = line.split_once(" = ") else {
+                return true;
+            };
+            let name = left.rsplit(' ').next().unwrap_or(left);
+            let declaration = line.trim_end().ends_with("= default;")
+                || line.trim_end().ends_with("NullRef<")
+                || line.contains("Unsafe.NullRef<");
+            !declaration || !crate::ctor::occurrences(&used, name).is_empty()
+        });
         self.lines.extend(out);
+        Ok(())
+    }
+
+    /// Whether a value is always the method's `this`: a load of an unwritten
+    /// argument 0, possibly passed along through stack slots.
+    fn is_this_value(&self, value: ValueId) -> bool {
+        if self.cx.arg_names.first().map(String::as_str) != Some("this")
+            || !self.stable_args.contains(&0)
+        {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let mut work = vec![value];
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            match self.function.value(v).def {
+                ValueDef::Inst { block, index } => {
+                    if !matches!(
+                        self.function.block(block).insts[index as usize].op,
+                        Op::LdArg(0)
+                    ) {
+                        return false;
+                    }
+                }
+                ValueDef::Param { block, index } => {
+                    for pred in &self.function.blocks {
+                        for edge in pred.terminator.edges() {
+                            if edge.target == block {
+                                work.push(edge.args[index as usize]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Moves the constructor's prologue into its initializer and field
+    /// initializers.
+    fn lift_initializer(&mut self, stmts: &mut Vec<Stmt>) -> Result<(), Unsupported> {
+        let mut locals = HashMap::new();
+        for (index, local) in self.function.locals.iter().enumerate() {
+            if let Some(sig) = &local.sig
+                && !matches!(unmodified(sig), TypeSig::ByRef(_))
+            {
+                locals.insert(format!("l{index}"), self.ty(sig)?);
+            }
+        }
+        let names = crate::ctor::Names {
+            args: &self.cx.arg_names,
+            locals: &locals,
+        };
+        let lifted = crate::ctor::lift(stmts, &names)?;
+        if lifted.initializer.starts_with("this(") && !lifted.fields.is_empty() {
+            unsupported!(
+                "constructor that sets fields before calling another constructor of its type"
+            );
+        }
+        // The initializer declares its `out` locals.
+        for name in &lifted.out_locals {
+            let prefix = format!(" {name} = ");
+            self.lines
+                .retain(|line| !line.contains(&prefix) || !line.trim_end().ends_with("= default;"));
+        }
+        for (index, statement) in lifted.deferred.into_iter().enumerate() {
+            stmts.insert(index, Stmt::Line(statement));
+        }
+        self.initializer = Some(lifted.initializer);
+        self.field_initializers = lifted.fields;
         Ok(())
     }
 
@@ -3519,20 +3614,20 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 return Ok(());
             }
             let receiver = receiver.ok_or("constructor call without this")?;
-            let is_this = receiver.text == "this";
+            let is_this = receiver.text == "this" || self.is_this_value(inst.args[0]);
             if is_this && self.cx.is_instance_ctor && !self.cx.is_value_type {
-                if self.initializer.is_some()
-                    || !self.pending.is_empty()
-                    || rest.iter().any(|a| a.uses_locals)
-                {
+                if self.initializer.is_some() {
                     unsupported!("base constructor call that C# cannot express as an initializer");
                 }
                 let own = Some(self.declaring_type_text()?) == owner;
-                self.initializer = Some(format!(
+                let call = format!(
                     "{}({})",
                     if own { "this" } else { "base" },
                     texts.join(", ")
-                ));
+                );
+                // Placed once the body is structured; see `ctor::lift`.
+                self.statement(format!("{}{call};", crate::ctor::MARKER))?;
+                self.initializer = Some(call);
                 return Ok(());
             }
             let target = if receiver.byref {
@@ -3871,6 +3966,28 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             unsupported!("InitializeArray from another module's field");
         }
         let bytes = crate::decl::rva_data(self.universe, self.cx.universe_module, token.rid())?;
+        // The array was just created into a temporary: give the creation
+        // its elements instead (`new int[] { 1, 2 }`).
+        if let Some(TypeSig::SzArray(element)) = args[0].ty.as_ref().map(unmodified)
+            && let Some(elements) = self.decode_elements(element, bytes)
+        {
+            let element_text = self.ty(element)?;
+            let suffix = format!(
+                " {} = new {element_text}[{}];",
+                args[0].text,
+                elements.len()
+            );
+            if let Some(line) = self.lines.iter_mut().rev().find(|l| l.ends_with(&suffix)) {
+                let keep = line.len() - suffix.len();
+                *line = format!(
+                    "{} {} = new {element_text}[] {{ {} }};",
+                    &line[..keep],
+                    args[0].text,
+                    elements.join(", ")
+                );
+                return Ok(());
+            }
+        }
         let size = bytes.len();
         let list = bytes
             .iter()
@@ -3881,6 +3998,66 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         self.statement(format!(
             "global::System.Buffer.BlockCopy(new byte[] {{ {list} }}, 0, {array}, 0, {size});"
         ))
+    }
+
+    /// The elements of a primitive array stored as little-endian `bytes`.
+    fn decode_elements(&self, element: &TypeSig, bytes: &[u8]) -> Option<Vec<String>> {
+        let primitive = match unmodified(element) {
+            TypeSig::Primitive(p) => *p,
+            other => self.enum_underlying(other)?,
+        };
+        let enum_text = match unmodified(element) {
+            TypeSig::Primitive(_) => None,
+            other => Some(self.ty(other).ok()?),
+        };
+        let size = match primitive {
+            Primitive::Bool | Primitive::I1 | Primitive::U1 => 1,
+            Primitive::Char | Primitive::I2 | Primitive::U2 => 2,
+            Primitive::I4 | Primitive::U4 | Primitive::R4 => 4,
+            Primitive::I8 | Primitive::U8 | Primitive::R8 => 8,
+            _ => return None,
+        };
+        if !bytes.len().is_multiple_of(size) || bytes.len() / size > 4096 {
+            return None;
+        }
+        let mut out = Vec::new();
+        for chunk in bytes.chunks(size) {
+            let mut raw = [0u8; 8];
+            raw[..size].copy_from_slice(chunk);
+            let bits = u64::from_le_bytes(raw);
+            let text = match primitive {
+                Primitive::Bool => (if bits != 0 { "true" } else { "false" }).to_string(),
+                Primitive::I1 => format!("{}", bits as u8 as i8),
+                Primitive::U1 => format!("{}", bits as u8),
+                Primitive::Char => format!("'\\u{:04x}'", bits as u16),
+                Primitive::I2 => format!("{}", bits as u16 as i16),
+                Primitive::U2 => format!("{}", bits as u16),
+                Primitive::I4 => match bits as u32 as i32 {
+                    i32::MIN => "(-2147483647 - 1)".to_string(),
+                    v => format!("{v}"),
+                },
+                Primitive::U4 => format!("{}u", bits as u32),
+                Primitive::I8 => match bits as i64 {
+                    i64::MIN => "(-9223372036854775807L - 1L)".to_string(),
+                    v => format!("{v}L"),
+                },
+                Primitive::U8 => format!("{bits}UL"),
+                Primitive::R4 => {
+                    let value = f32::from_bits(bits as u32);
+                    float_literal(f64::from(value), value.is_nan(), true, bits)
+                }
+                Primitive::R8 => {
+                    let value = f64::from_bits(bits);
+                    float_literal(value, value.is_nan(), false, bits)
+                }
+                _ => return None,
+            };
+            out.push(match &enum_text {
+                Some(name) => format!("({name})({text})"),
+                None => text,
+            });
+        }
+        Some(out)
     }
 
     // ----- terminators -----

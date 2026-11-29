@@ -230,7 +230,14 @@ pub struct ModuleWriter<'u, 'a> {
     nested: HashMap<u32, Vec<u32>>,
     /// Whether a field's data needed the pinning helper.
     uses_runtime: bool,
+    /// Constructor bodies of the type being written, translated before its
+    /// fields so their field initializers can go on the declarations.
+    ctor_bodies: HashMap<u32, (String, Option<String>)>,
+    /// Field initializers of the type being written, by field name.
+    field_initializers: HashMap<String, String>,
 }
+
+type BodyResult = (String, Option<String>, Vec<(String, String)>);
 
 impl<'u, 'a> ModuleWriter<'u, 'a> {
     pub fn new(universe: &'u Universe<'a>, module: ModuleId) -> Self {
@@ -257,6 +264,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             accessors,
             nested,
             uses_runtime: false,
+            ctor_bodies: HashMap::new(),
+            field_initializers: HashMap::new(),
         }
     }
 
@@ -826,6 +835,11 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
 
         let metadata = self.universe.module(self.module).metadata();
         let readonly_struct = value_type && modifiers.iter().any(|m| m == "readonly");
+        let saved_bodies = std::mem::take(&mut self.ctor_bodies);
+        let saved_initializers = std::mem::take(&mut self.field_initializers);
+        if !interface && !value_type {
+            self.translate_constructors(rid, &generics);
+        }
         for field in metadata.type_fields(rid).unwrap_or_default() {
             self.write_field(field, &generics, explicit, readonly_struct);
         }
@@ -843,11 +857,72 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         for event in events {
             self.write_event(event, &generics, interface, value_type);
         }
+        self.ctor_bodies = saved_bodies;
+        self.field_initializers = saved_initializers;
         for nested in self.nested.get(&rid).cloned().unwrap_or_default() {
             self.write_type(nested);
         }
         self.indent -= 1;
         self.line("}");
+    }
+
+    /// Translates the instance constructors of class `rid` and settles its
+    /// field initializers: the fields every constructor calling a base
+    /// constructor sets first, in the same order and to the same values, as
+    /// C# runs field initializers. Constructors that disagree cannot be
+    /// written and are left unsupported.
+    fn translate_constructors(&mut self, rid: u32, generics: &Generics) {
+        let metadata = self.universe.module(self.module).metadata();
+        let mut results: Vec<(u32, BodyResult)> = Vec::new();
+        for method in metadata.type_methods(rid).unwrap_or_default() {
+            let Ok(row) = MethodDefRow::read(self.tables(), method) else {
+                continue;
+            };
+            if self.string(row.name) != ".ctor" || row.rva == 0 || row.flags & 0x10 != 0 {
+                continue;
+            }
+            let Ok((_, _, context)) = self.signature(method, generics, false) else {
+                continue;
+            };
+            let result = self.body(method, &context);
+            results.push((method, result));
+        }
+        let field_order: Vec<String> = metadata
+            .type_fields(rid)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| field_name(self.universe, self.module, f))
+            .collect();
+        let calls_base = |r: &BodyResult| r.1.as_deref().is_some_and(|i| i.starts_with("base("));
+        let lists: Vec<&Vec<(String, String)>> = results
+            .iter()
+            .filter(|(_, r)| calls_base(r))
+            .map(|(_, r)| &r.2)
+            .collect();
+        let in_order = |list: &Vec<(String, String)>| {
+            let positions: Option<Vec<usize>> = list
+                .iter()
+                .map(|(name, _)| field_order.iter().position(|f| f == name))
+                .collect();
+            positions.is_some_and(|p| p.windows(2).all(|w| w[0] < w[1]))
+        };
+        let agreed = lists
+            .first()
+            .is_none_or(|first| lists.iter().all(|l| l == first) && in_order(first));
+        if agreed && let Some(first) = lists.first() {
+            self.field_initializers = first.iter().cloned().collect();
+        }
+        for (method, (text, initializer, fields)) in results {
+            let body = if !agreed && !fields.is_empty() {
+                self.unsupported_body(
+                    method,
+                    "constructors that set fields differently before the base constructor call",
+                )
+            } else {
+                (text, initializer)
+            };
+            self.ctor_bodies.insert(method, body);
+        }
     }
 
     fn constant_of(&self, parent: Token) -> Option<String> {
@@ -1034,7 +1109,10 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         if volatile {
             modifiers.push("volatile".into());
         }
-        self.line(format!("{} {ty} {name};", modifiers.join(" ")));
+        match self.field_initializers.get(&name) {
+            Some(value) => self.line(format!("{} {ty} {name} = {value};", modifiers.join(" "))),
+            None => self.line(format!("{} {ty} {name};", modifiers.join(" "))),
+        }
     }
 
     /// Return type text, parameter list text and the method context.
@@ -1223,7 +1301,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
     }
 
     /// The body text, or `throw null;` with the reason when unsupported.
-    fn body(&mut self, rid: u32, context: &MethodContext) -> (String, Option<String>) {
+    fn body(&mut self, rid: u32, context: &MethodContext) -> BodyResult {
         let importer = Importer::in_universe(self.universe, self.module);
         let result = importer
             .import(rid)
@@ -1238,31 +1316,114 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 if translated.goto_regions > 0 {
                     self.stats.goto_methods += 1;
                 }
-                (translated.text, translated.initializer)
-            }
-            Err(reason) => {
-                let key = reason
-                    .chars()
-                    .map(|c| if c.is_ascii_digit() { 'N' } else { c })
-                    .collect::<String>();
-                *self.stats.unsupported.entry(key).or_default() += 1;
-                let name = self.string(
-                    MethodDefRow::read(self.tables(), rid)
-                        .map(|r| r.name)
-                        .unwrap_or_default(),
-                );
-                self.stats
-                    .unsupported_methods
-                    .push(format!("{:#010x} {name}: {reason}", 0x0600_0000 | rid));
                 (
-                    format!(
-                        "    throw null; // fathom: unsupported: {}",
-                        reason.replace('\n', " ")
-                    ),
-                    None,
+                    translated.text,
+                    translated.initializer,
+                    translated.field_initializers,
                 )
             }
+            Err(reason) => {
+                let (text, initializer) = self.unsupported_body(rid, &reason);
+                (text, initializer, Vec::new())
+            }
         }
+    }
+
+    /// `base(default, ...)` for a constructor whose body is unsupported,
+    /// when the base class has no parameterless constructor: the arguments
+    /// go to the visible base constructor with the fewest parameters, typed
+    /// when another one has as many.
+    fn fallback_initializer(&self, method: u32) -> Option<String> {
+        let relations = &self.universe.module(self.module).relations;
+        let owner = *relations.method_owner.get(&method)?;
+        let row = TypeDefRow::read(self.tables(), owner).ok()?;
+        if row.extends.is_null() {
+            return None;
+        }
+        let base = self
+            .universe
+            .resolve_type_token(self.module, row.extends)
+            .ok()?;
+        let base_module = self.universe.module(base.module);
+        let tables = &base_module.metadata().tables;
+        let blob = |index: BlobIndex| {
+            base_module
+                .metadata()
+                .blobs
+                .get(index.0)
+                .unwrap_or_default()
+        };
+        let mut ctors: Vec<MethodSig> = Vec::new();
+        for ctor in base_module
+            .metadata()
+            .type_methods(base.rid)
+            .unwrap_or_default()
+        {
+            let Ok(ctor_row) = MethodDefRow::read(tables, ctor) else {
+                continue;
+            };
+            let name = string(self.universe, base.module, ctor_row.name);
+            let access = ctor_row.flags & 7;
+            let visible = match access {
+                1 => false,
+                2 | 3 => base.module == self.module,
+                _ => true,
+            };
+            if name != ".ctor" || ctor_row.flags & 0x10 != 0 || !visible {
+                continue;
+            }
+            let Ok(signature) = sig::method(blob(ctor_row.signature)) else {
+                continue;
+            };
+            ctors.push(signature);
+        }
+        if ctors.iter().any(|c| c.params.is_empty()) {
+            return None;
+        }
+        let fewest = ctors.iter().min_by_key(|c| c.params.len())?;
+        let count = fewest.params.len();
+        let ambiguous = ctors.iter().filter(|c| c.params.len() == count).count() > 1;
+        let namer = TypeNamer {
+            universe: self.universe,
+            module: base.module,
+        };
+        let mut args = Vec::new();
+        for param in &fewest.params {
+            let generic = format!("{param:?}").contains("Var(");
+            if matches!(param, TypeSig::ByRef(_)) || (ambiguous && generic) {
+                return None;
+            }
+            args.push(if ambiguous {
+                format!("default({})", namer.ty(param, &Generics::default()).ok()?)
+            } else {
+                "default".to_string()
+            });
+        }
+        Some(format!("base({})", args.join(", ")))
+    }
+
+    /// Records why a body is unsupported; its text and initializer.
+    fn unsupported_body(&mut self, rid: u32, reason: &str) -> (String, Option<String>) {
+        let key = reason
+            .chars()
+            .map(|c| if c.is_ascii_digit() { 'N' } else { c })
+            .collect::<String>();
+        *self.stats.unsupported.entry(key).or_default() += 1;
+        let name = self.string(
+            MethodDefRow::read(self.tables(), rid)
+                .map(|r| r.name)
+                .unwrap_or_default(),
+        );
+        self.stats
+            .unsupported_methods
+            .push(format!("{:#010x} {name}: {reason}", 0x0600_0000 | rid));
+        (
+            format!(
+                "    throw null; // fathom: unsupported: {}",
+                reason.replace('\n', " ")
+            ),
+            None,
+        )
     }
 
     fn method_modifiers(&self, rid: u32, interface: bool) -> (Vec<&'static str>, bool) {
@@ -1561,7 +1722,21 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             ));
             return;
         }
-        let (body, initializer) = self.body(rid, &context);
+        let (body, initializer) = match self.ctor_bodies.remove(&rid) {
+            Some(translated) => translated,
+            None => {
+                let (body, initializer, _) = self.body(rid, &context);
+                (body, initializer)
+            }
+        };
+        // An unsupported constructor still has to name a base constructor
+        // when the base has no parameterless one.
+        let initializer = match initializer {
+            None if raw == ".ctor" && !value_type && row.flags & 0x10 == 0 => {
+                self.fallback_initializer(rid)
+            }
+            other => other,
+        };
         let initializer = initializer.map(|i| format!(" : {i}")).unwrap_or_default();
         self.line(format!("{header}{initializer}{clauses}"));
         self.line("{");
@@ -1738,7 +1913,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             }
             match self.signature(accessor, &accessor_generics, setter_flag) {
                 Ok((_, _, context)) => {
-                    let (body, _) = self.body(accessor, &context);
+                    let (body, _, _) = self.body(accessor, &context);
                     self.line(format!("{visibility}{keyword}"));
                     self.line("{");
                     for line in body.lines() {
@@ -1807,7 +1982,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         for (accessor, keyword) in [(adder, "add"), (remover, "remove")] {
             match self.signature(accessor, &accessor_generics, true) {
                 Ok((_, _, context)) => {
-                    let (body, _) = self.body(accessor, &context);
+                    let (body, _, _) = self.body(accessor, &context);
                     self.line(keyword);
                     self.line("{");
                     for line in body.lines() {

@@ -539,7 +539,7 @@ fn drop_unreachable(stmts: &mut Vec<Stmt>) {
     }
 }
 
-fn negate(cond: &str) -> String {
+pub fn negate(cond: &str) -> String {
     if let Some(inner) = cond.strip_prefix('!')
         && inner.starts_with('(')
         && balanced_outer(inner)
