@@ -38,28 +38,17 @@ namespace Consumer
             double l3 = default;
             global::Consumer.Uses l4 = default;
             int l5 = default;
-            global::Consumer.Uses s2c_0 = default;
-            global::System.EventHandler s2c_1 = default;
             global::Consumer.Uses s43_0 = default;
             object s43_1 = default;
             l0 = unchecked((long)0);
             l1 = global::Fixture.Square<global::Consumer.Uses>.Classify(3, ref l0, out l2, ref target.Layout);
             target.Scale<double>(2.0d);
-            global::System.EventHandler v11 = global::Consumer.Uses.____c.____9__3_0;
-            if ((object)(v11) != null)
-            {
-                s43_0 = target;
-                s43_1 = (object)(v11);
-            }
-            else
-            {
-                s2c_0 = target;
-                s2c_1 = v11;
-                global::System.EventHandler v16 = new global::System.EventHandler(((global::Consumer.Uses.____c)(global::Consumer.Uses.____c.____9)).___Run_b__3_0);
-                global::Consumer.Uses.____c.____9__3_0 = (global::System.EventHandler)(v16);
-                s43_0 = s2c_0;
-                s43_1 = (object)(v16);
-            }
+            global::System.EventHandler v16 = new global::System.EventHandler((object sender, global::System.EventArgs args) =>
+        {
+            return;
+        });
+            s43_0 = target;
+            s43_1 = (object)(v16);
             s43_0.Changed += (global::System.EventHandler)(s43_1);
             l3 = unchecked((((global::Fixture.IShape<double>)(target)).Area) + target.Area);
             l4 = global::Fixture.Square<global::Consumer.Uses>.Make<string, global::Consumer.Uses>("x");

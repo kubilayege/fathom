@@ -45,11 +45,15 @@ did not move) and `Constructors.cs` (field initializers that run before a
 base constructor which calls a virtual method, initializer arguments with
 `??`, `?:`, throw and switch expressions, `out` variables, object,
 collection, index and array initializers, `x++` on static fields, closures
-over constructor parameters) pass with optimised and with debug builds.
+over constructor parameters) and `Lambdas.cs` (static lambdas behind
+cached delegates, closures over locals and parameters, per-iteration
+captures in loops, captures changed after the lambda is made, nested and
+curried lambdas, `this` captures, generic closures, recursive lambdas) pass
+with optimised and with debug builds.
 
 **Coverage on larger sets** (`cargo run --release -p fathom-csharp --example
 csstats LIST`): method bodies written without an `unsupported` marker are
-99.84% of the .NET 10 shared framework (128,999 bodies) and 99.95% of the
+99.83% of the .NET 10 shared framework (128,999 bodies) and 99.95% of the
 Unity editor and engine assemblies (498,534). What is left is mostly ordering
 comparisons of references, stack slots of a value type the importer could
 not name, a few pinned regions with more than one entry and constructor

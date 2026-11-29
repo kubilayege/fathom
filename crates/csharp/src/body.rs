@@ -115,6 +115,48 @@ fn paren(text: &str) -> String {
     }
 }
 
+/// Finds the statement starting with `prefix` (`l3 = `); when every one of
+/// the variable's `total` mentions follows it in its block, makes it a
+/// declaration of type `ty`.
+fn declare_at(stmts: &mut [Stmt], prefix: &str, ty: &str, total: usize) -> bool {
+    let name = prefix.trim_end_matches(" = ");
+    for k in 0..stmts.len() {
+        if let Stmt::Line(line) = &stmts[k]
+            && line.trim_start().starts_with(prefix)
+        {
+            let mut rest = Vec::new();
+            structure::print(&stmts[k..], 0, &mut rest);
+            if crate::ctor::occurrences(&rest.join("\n"), name).len() != total {
+                return false;
+            }
+            stmts[k] = Stmt::Line(format!("{ty} {}", line.trim_start()));
+            return true;
+        }
+        let found = match &mut stmts[k] {
+            Stmt::If {
+                then, otherwise, ..
+            } => declare_at(then, prefix, ty, total) || declare_at(otherwise, prefix, ty, total),
+            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => {
+                declare_at(body, prefix, ty, total)
+            }
+            Stmt::Switch { cases, .. } => cases
+                .iter_mut()
+                .any(|(_, b)| declare_at(b, prefix, ty, total)),
+            Stmt::Try { body, handlers, .. } => {
+                declare_at(body, prefix, ty, total)
+                    || handlers
+                        .iter_mut()
+                        .any(|(_, b)| declare_at(b, prefix, ty, total))
+            }
+            _ => false,
+        };
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
 /// How a block ends, with the slot assignments each outgoing edge needs.
 enum Term {
     Goto(Vec<String>, BlockId),
@@ -246,8 +288,14 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     && matches!(owner, Some(TypeSig::Primitive(Primitive::String)))
             })
         };
+        let is_cache = |token: Token| plain.is_delegate_cache(token);
+        let uncached = crate::delegates::uncache(function, &is_cache);
+        let function = uncached.as_ref().unwrap_or(function);
         match crate::pinned::add_regions(function, &pins_string)? {
             Some(pins) => BodyWriter::new(universe, cx, &pins.function, pins.targets).run(),
+            None if uncached.is_some() => {
+                BodyWriter::new(universe, cx, function, HashMap::new()).run()
+            }
             None => plain.run(),
         }
     }
@@ -396,6 +444,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         if self.initializer.is_some() {
             self.lift_initializer(&mut stmts)?;
         }
+        self.declare_closures_in_place(&mut stmts)?;
         let mut out = Vec::new();
         structure::print(&stmts, self.indent, &mut out);
         // Exception filters, as local functions the catch clauses call.
@@ -459,6 +508,71 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             }
         }
         true
+    }
+
+    /// A closure object (display class instance) made once per run of a
+    /// block — a loop body — must be a new variable each time for lambdas
+    /// to capture the right one: its local is declared where it is
+    /// assigned, when it is assigned once and only used after that in the
+    /// same block.
+    fn declare_closures_in_place(&mut self, stmts: &mut [Stmt]) -> Result<(), Unsupported> {
+        for (index, local) in self.function.locals.iter().enumerate() {
+            let Some(sig) = &local.sig else { continue };
+            let ty = self.ty(sig)?;
+            if !ty.contains("DisplayClass") {
+                continue;
+            }
+            let n = index as u16;
+            let written = self
+                .function
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| matches!(i.op, Op::StLoc(m) | Op::LdLocA(m) if m == n))
+                .count();
+            if written != 1 {
+                continue;
+            }
+            let name = format!("l{index}");
+            let mut all = Vec::new();
+            structure::print(stmts, 0, &mut all);
+            let total = crate::ctor::occurrences(&all.join("\n"), &name).len();
+            let prefix = format!("{name} = ");
+            if declare_at(stmts, &prefix, &ty, total) {
+                let declaration = format!(" {name} = default;");
+                self.lines.retain(|line| !line.ends_with(&declaration));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a field is a compiler's cache for a lambda's delegate
+    /// (`<>9__0_0`, or `CS$<>9__CachedAnonymousMethodDelegate1`).
+    fn is_delegate_cache(&self, token: Token) -> bool {
+        let module = self.universe.module(self.cx.universe_module);
+        let metadata = module.metadata();
+        let name = match token.table_id() {
+            Some(TableId::Field) => FieldRow::read(&metadata.tables, token.rid())
+                .ok()
+                .and_then(|row| metadata.strings.get(row.name.0).ok()),
+            Some(TableId::MemberRef) => MemberRefRow::read(&metadata.tables, token.rid())
+                .ok()
+                .and_then(|row| metadata.strings.get(row.name.0).ok()),
+            _ => None,
+        };
+        name.is_some_and(|n| {
+            n.starts_with("<>9__") || n.starts_with("CS$<>9__CachedAnonymousMethodDelegate")
+        })
+    }
+
+    /// Whether a method of this module is a lambda or anonymous method body
+    /// the compiler generated (`<Outer>b__N_M`).
+    fn is_lambda_method(&self, rid: u32) -> bool {
+        let module = self.universe.module(self.cx.universe_module);
+        MethodDefRow::read(&module.metadata().tables, rid)
+            .ok()
+            .and_then(|row| module.metadata().strings.get(row.name.0).ok())
+            .is_some_and(|name| name.starts_with('<') && name.contains(">b__"))
     }
 
     /// Moves the constructor's prologue into its initializer and field
@@ -3537,7 +3651,25 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     target_owner.ok_or("delegate target without owner")?
                 )
             };
-            let text = format!("new {owner_text}({group})");
+            let mut text = format!("new {owner_text}({group})");
+            // A compiler-generated method (`<Main>b__0_0`) is a lambda: mark
+            // the creation so the declaration writer can put the lambda here.
+            if matches!(
+                target_method.table_id(),
+                Some(TableId::MethodDef | TableId::MemberRef)
+            ) && target_args.is_empty()
+                && !pointer.starts_with("__vftn:")
+                && let Some(definition) = self.resolve_method(target_method)
+                && definition.module == self.cx.universe_module
+                && self.is_lambda_method(definition.rid)
+            {
+                let receiver = if instance {
+                    args[0].text.clone()
+                } else {
+                    String::new()
+                };
+                text = crate::lambda::marker(definition.rid, &receiver, &owner_text, &text);
+            }
             let mut expr = Expr::new(text, owner_sig);
             expr.uses_locals = uses_locals;
             if let Some(result) = result {

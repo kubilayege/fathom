@@ -96,15 +96,18 @@ impl Analysis {
                 postorder.push(node);
             }
         }
-        if postorder.len() != n {
-            return None;
-        }
+        // Nodes the entry does not reach are left out: nothing jumps to
+        // them, and they are not written.
         let rpo: Vec<usize> = postorder.into_iter().rev().collect();
         for (index, &node) in rpo.iter().enumerate() {
             order[node] = index;
         }
+        let reached = |node: usize| order[node] != usize::MAX;
         let mut predecessors = vec![Vec::new(); n];
         for (node, successors) in graph.successors.iter().enumerate() {
+            if !reached(node) {
+                continue;
+            }
             for &successor in successors {
                 predecessors[successor].push(node);
             }
@@ -145,6 +148,9 @@ impl Analysis {
         let mut loop_headers = HashSet::new();
         let mut forward_preds = vec![0usize; n];
         for (node, successors) in graph.successors.iter().enumerate() {
+            if !reached(node) {
+                continue;
+            }
             for &successor in successors {
                 if order[successor] <= order[node] {
                     if !dominates(successor, node) {
@@ -167,6 +173,9 @@ impl Analysis {
             .iter()
             .chain(&graph.switch_sources)
         {
+            if !reached(source) {
+                continue;
+            }
             for &successor in &graph.successors[source] {
                 if order[successor] > order[source] {
                     merge.insert(successor);

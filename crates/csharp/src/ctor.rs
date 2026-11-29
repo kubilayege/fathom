@@ -812,12 +812,16 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
     });
     let mut last = 0;
     for (index, _, _) in order {
-        if index < last && !is_pure(&values[index].1) {
+        // Values without side effects (copies, constants) may go anywhere.
+        if is_pure(&values[index].1) {
+            continue;
+        }
+        if index < last {
             return Err(
                 "values before the base constructor call would run in another order".into(),
             );
         }
-        last = last.max(index);
+        last = index;
     }
 
     let mut parts: Vec<String> = text.split(SEPARATOR).map(str::to_string).collect();

@@ -6,6 +6,8 @@
 pub mod body;
 pub mod ctor;
 pub mod decl;
+pub mod delegates;
+pub mod lambda;
 pub mod names;
 pub mod pinned;
 pub mod structure;

@@ -219,6 +219,49 @@ pub fn rva_data<'a>(
         .map_err(|e| e.to_string())
 }
 
+/// Whether a lambda can capture `receiver` (in the body `text`) in place of
+/// the value the delegate was bound to: `this`, a static or field path, a
+/// temporary (declared where assigned), or a local declared where it is
+/// assigned and never assigned again.
+fn captures_safely(text: &str, receiver: &str) -> bool {
+    if receiver.is_empty() || receiver == "this" {
+        return true;
+    }
+    if receiver.contains('.') {
+        return receiver.split('.').all(|part| {
+            part.chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+        });
+    }
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    if let Some(rest) = receiver.strip_prefix('v')
+        && digits(rest)
+    {
+        return true;
+    }
+    if receiver.strip_prefix('l').is_some_and(digits) {
+        let assignment = format!("{receiver} = ");
+        let mut declared = false;
+        for line in text.lines() {
+            let line = line.trim_start();
+            if line.starts_with(&assignment) {
+                return false;
+            }
+            if let Some(at) = line.find(&format!(" {assignment}"))
+                && !line[..at].contains('=')
+                && !line[..at].contains('(')
+            {
+                if declared {
+                    return false;
+                }
+                declared = true;
+            }
+        }
+        return declared;
+    }
+    false
+}
+
 pub struct ModuleWriter<'u, 'a> {
     universe: &'u Universe<'a>,
     module: ModuleId,
@@ -1309,7 +1352,12 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             .and_then(|function| BodyWriter::translate(self.universe, context, &function));
         self.stats.methods += 1;
         match result {
-            Ok(translated) => {
+            Ok(mut translated) => {
+                translated.text = self.expand_lambdas(&translated.text, 0);
+                translated.initializer = translated.initializer.map(|i| self.expand_lambdas(&i, 0));
+                for (_, value) in translated.field_initializers.iter_mut() {
+                    *value = self.expand_lambdas(value, 0);
+                }
                 if translated.text.contains("global::__FathomRuntime.") {
                     self.uses_runtime = true;
                 }
@@ -1400,6 +1448,91 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             });
         }
         Some(format!("base({})", args.join(", ")))
+    }
+
+    /// `text` with each lambda marker replaced by the lambda, or by the
+    /// method group when the lambda's body cannot be written.
+    fn expand_lambdas(&mut self, text: &str, depth: usize) -> String {
+        let markers = crate::lambda::find(text);
+        if markers.is_empty() {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for marker in markers {
+            out.push_str(&text[last..marker.start]);
+            // A lambda captures variables, the delegate its receiver's value:
+            // the receiver must be a variable that keeps that value.
+            let keeps_value = captures_safely(text, &marker.receiver);
+            match keeps_value
+                .then(|| self.lambda_text(marker.method, &marker.receiver, &marker.fallback, depth))
+                .flatten()
+            {
+                Some(lambda) => out.push_str(&format!("new {}({lambda})", marker.delegate)),
+                None => out.push_str(&marker.fallback),
+            }
+            last = marker.end;
+        }
+        out.push_str(&text[last..]);
+        out
+    }
+
+    /// The lambda for compiler-generated method `rid` called on `receiver`.
+    fn lambda_text(
+        &mut self,
+        rid: u32,
+        receiver: &str,
+        fallback: &str,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 16 {
+            return None;
+        }
+        let owner = *self
+            .universe
+            .module(self.module)
+            .relations
+            .method_owner
+            .get(&rid)?;
+        let generics = Generics {
+            type_params: self.generic_names(Token::new(TableId::TypeDef, owner)),
+            method_params: Vec::new(),
+        };
+        // A generic closure class must be used with its own type parameters
+        // (as compilers do), for the lambda's body to read the same.
+        if !generics.type_params.is_empty()
+            && !fallback.contains(&format!("<{}>)", generics.type_params.join(", ")))
+        {
+            return None;
+        }
+        let (_, params, context) = self.signature_parts(rid, &generics, false).ok()?;
+        if !context.generics.method_params.is_empty() {
+            return None;
+        }
+        let function = Importer::in_universe(self.universe, self.module)
+            .import(rid)
+            .ok()?;
+        let translated = BodyWriter::translate(self.universe, &context, &function).ok()?;
+        if translated.initializer.is_some() {
+            return None;
+        }
+        let body = self.expand_lambdas(&translated.text, depth + 1);
+        let prefix = format!("f{}_", depth + 1);
+        let mut body = crate::lambda::rename(&body, &prefix);
+        let params = crate::lambda::rename(&params.join(", "), &prefix);
+        if context.arg_names.first().is_some_and(|n| n == "this") {
+            body = crate::lambda::substitute_this(&body, receiver);
+        }
+        let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
+        if let [only] = lines.as_slice()
+            && let Some(value) = only
+                .trim()
+                .strip_prefix("return ")
+                .and_then(|l| l.strip_suffix(';'))
+        {
+            return Some(format!("({params}) => {value}"));
+        }
+        Some(format!("({params}) =>\n{{\n{body}\n}}"))
     }
 
     /// Records why a body is unsupported; its text and initializer.
