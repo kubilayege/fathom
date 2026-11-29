@@ -15,6 +15,7 @@ pub mod names;
 pub mod pinned;
 pub mod statements;
 pub mod structure;
+pub mod tidy;
 
 pub use decl::Stats;
 

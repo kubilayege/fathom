@@ -681,6 +681,9 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             self.lines.retain(|line| !line.ends_with(&declaration));
         }
         self.declare_in_place(&mut stmts);
+        let mut printed = Vec::new();
+        structure::print(&stmts, 0, &mut printed);
+        crate::tidy::fold_temporaries(&mut stmts, &printed.join("\n"));
         let mut out = Vec::new();
         structure::print(&stmts, self.indent, &mut out);
         // Exception filters, as local functions the catch clauses call.
