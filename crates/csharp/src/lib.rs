@@ -8,6 +8,7 @@ pub mod closures;
 pub mod ctor;
 pub mod decl;
 pub mod delegates;
+pub mod iterators;
 pub mod lambda;
 pub mod names;
 pub mod pinned;

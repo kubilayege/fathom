@@ -27,6 +27,7 @@ macro_rules! unsupported {
 }
 
 /// What the body translation needs to know about the method.
+#[derive(Clone)]
 pub struct MethodContext {
     pub universe_module: ModuleId,
     pub method: MethodDefId,
@@ -41,6 +42,8 @@ pub struct MethodContext {
     pub generics: Generics,
     pub is_instance_ctor: bool,
     pub is_value_type: bool,
+    /// For an iterator written with `yield`: the type it yields.
+    pub yield_type: Option<TypeSig>,
 }
 
 /// A translated body.
@@ -2260,6 +2263,16 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let result = inst.result;
         let result_ty = result.map(|r| self.function.value(r).ty.clone());
         let value_expr: Option<Expr> = match &inst.op {
+            Op::Yield => {
+                let ty = self
+                    .cx
+                    .yield_type
+                    .clone()
+                    .ok_or("yield outside an iterator")?;
+                let value = self.convert(&args[0], &ty)?;
+                self.statement(format!("yield return {value};"))?;
+                None
+            }
             Op::Const(constant) => Some(self.constant(*constant)?),
             Op::LdArg(index) => Some(self.arg_expr(*index)),
             Op::LdArgA(index) => {
@@ -3558,9 +3571,10 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             self.as_kind(expr, kind)
         };
         let (l, r) = (operand(left)?, operand(right)?);
+        // Inequality is the same signed or not.
         let unsigned = matches!(
             condition,
-            Condition::NeUn | Condition::GeUn | Condition::GtUn | Condition::LeUn | Condition::LtUn
+            Condition::GeUn | Condition::GtUn | Condition::LeUn | Condition::LtUn
         );
         let (l, r) = if unsigned && !float {
             let u = Self::unsigned_of(kind).expect("integer");
@@ -4891,6 +4905,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                         format!("return {};", self.convert(&exprs[0], &ret)?)
                     }
                 }
+                None if self.cx.yield_type.is_some() => "yield break;".into(),
                 None => "return;".into(),
             }]),
             Terminator::Throw(_) => {

@@ -24,6 +24,8 @@ pub fn recover(stmts: &mut Vec<Stmt>, cx: &Context) -> Vec<String> {
     let mut whole = Vec::new();
     structure::print(stmts, 0, &mut whole);
     let whole = whole.join("\n");
+    let merged = increments(stmts, &whole);
+    let whole = if merged { printed(stmts) } else { whole };
     walk(stmts, cx, &whole, &mut declared);
     declared
 }
@@ -293,6 +295,74 @@ fn foreach(stmts: &[Stmt], cx: &Context, whole: &str) -> Option<Found> {
         2,
         vec![enumerator.to_string()],
     ))
+}
+
+/// `t = x; x = t + 1;` (how `x++` reads a value it also stores) as
+/// `x = x + 1;`, when nothing else reads `t`. Returns whether any changed.
+fn increments(stmts: &mut Vec<Stmt>, whole: &str) -> bool {
+    let mut changed = false;
+    let mut index = 0;
+    while index + 1 < stmts.len() {
+        if let (Some((copy, value)), Some((target, step))) = (
+            assignment_to(&stmts[index]),
+            assignment_to(&stmts[index + 1]),
+        ) && copy != value
+            && target == value
+            && occurrences(whole, copy).len() == 2
+        {
+            let step = structure::strip_parens(step);
+            let rest = step.strip_prefix(copy).filter(|r| {
+                r.strip_prefix(" + ")
+                    .or_else(|| r.strip_prefix(" - "))
+                    .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            });
+            if let Some(rest) = rest {
+                let line = format!("{target} = {target}{rest};");
+                stmts.splice(index..index + 2, [Stmt::Line(line)]);
+                changed = true;
+                continue;
+            }
+        }
+        match &mut stmts[index] {
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                changed |= increments(then, whole);
+                changed |= increments(otherwise, whole);
+            }
+            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => {
+                changed |= increments(body, whole)
+            }
+            Stmt::Switch { cases, .. } => {
+                for (_, body) in cases {
+                    changed |= increments(body, whole);
+                }
+            }
+            Stmt::Try { body, handlers, .. } => {
+                changed |= increments(body, whole);
+                for (_, body) in handlers {
+                    changed |= increments(body, whole);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if let Some(last) = stmts.last_mut() {
+        match last {
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                changed |= increments(then, whole);
+                changed |= increments(otherwise, whole);
+            }
+            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => {
+                changed |= increments(body, whole)
+            }
+            _ => {}
+        }
+    }
+    changed
 }
 
 /// Whether `stmts` hold a `continue` of their own loop (not of a loop

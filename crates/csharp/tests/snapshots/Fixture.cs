@@ -260,9 +260,10 @@ namespace Fixture
 
         public static global::System.Collections.Generic.IEnumerable<int> Count(int limit)
         {
-            global::Fixture.Square<T>.___Count_d__25 v1 = new global::Fixture.Square<T>.___Count_d__25((-2));
-            v1.____3__limit = limit;
-            return (global::System.Collections.Generic.IEnumerable<int>)(v1);
+            for (int l2 = 0; l2 < limit; l2++)
+            {
+                yield return (l2 * l2);
+            }
         }
 
         public static global::System.Threading.Tasks.Task<int> LaterAsync(int x)
@@ -365,7 +366,7 @@ namespace Fixture
                     global::System.EventHandler l2 = (global::System.EventHandler)((global::System.EventHandler)((global::System.Delegate.Combine((global::System.Delegate)(l1), (global::System.Delegate)(value)))));
                     ref global::System.EventHandler v8 = ref this.Changed__field;
                     l0 = global::System.Threading.Interlocked.CompareExchange<global::System.EventHandler>(ref v8, l2, l1);
-                    if (!((object)(l0) != (object)(l1)))
+                    if ((object)(l0) == (object)(l1))
                     {
                         return;
                     }
@@ -380,101 +381,10 @@ namespace Fixture
                     global::System.EventHandler l2 = (global::System.EventHandler)((global::System.EventHandler)((global::System.Delegate.Remove((global::System.Delegate)(l1), (global::System.Delegate)(value)))));
                     ref global::System.EventHandler v8 = ref this.Changed__field;
                     l0 = global::System.Threading.Interlocked.CompareExchange<global::System.EventHandler>(ref v8, l2, l1);
-                    if (!((object)(l0) != (object)(l1)))
+                    if ((object)(l0) == (object)(l1))
                     {
                         return;
                     }
-                }
-            }
-        }
-
-        private unsafe sealed class ___Count_d__25 : global::System.Collections.Generic.IEnumerable<int>, global::System.Collections.IEnumerable, global::System.Collections.Generic.IEnumerator<int>, global::System.Collections.IEnumerator, global::System.IDisposable
-        {
-            private int ____1__state;
-            private int ____2__current;
-            private int ____l__initialThreadId;
-            private int limit;
-            public int ____3__limit;
-            private int ___i_5__2;
-
-            public ___Count_d__25(int ____1__state) : base()
-            {
-                this.____1__state = ____1__state;
-                this.____l__initialThreadId = global::System.Environment.get_CurrentManagedThreadId();
-                return;
-            }
-
-            void global::System.IDisposable.Dispose()
-            {
-                this.____1__state = -2;
-                return;
-            }
-
-            bool global::System.Collections.IEnumerator.MoveNext()
-            {
-                int l0 = this.____1__state;
-                if (!(l0 != 0))
-                {
-                    this.____1__state = -1;
-                    this.___i_5__2 = 0;
-                }
-                else
-                {
-                    if (!(l0 == 1))
-                    {
-                        return false;
-                    }
-                    this.____1__state = -1;
-                    int l1 = this.___i_5__2;
-                    this.___i_5__2 = l1 + 1;
-                }
-                if (this.___i_5__2 < this.limit)
-                {
-                    this.____2__current = this.___i_5__2 * this.___i_5__2;
-                    this.____1__state = 1;
-                    return true;
-                }
-                return false;
-            }
-
-            void global::System.Collections.IEnumerator.Reset()
-            {
-                throw new global::System.NotSupportedException();
-            }
-
-            global::System.Collections.Generic.IEnumerator<int> global::System.Collections.Generic.IEnumerable<int>.GetEnumerator()
-            {
-                global::Fixture.Square<T>.___Count_d__25 l0 = default;
-                if (!(((uint)(this.____1__state)) != unchecked((uint)((-2)))) && !(((uint)(this.____l__initialThreadId)) != ((uint)(global::System.Environment.get_CurrentManagedThreadId()))))
-                {
-                    this.____1__state = 0;
-                    l0 = this;
-                    goto L_0029;
-                }
-                l0 = new global::Fixture.Square<T>.___Count_d__25(0);
-                L_0029: ;
-                l0.limit = this.____3__limit;
-                return (global::System.Collections.Generic.IEnumerator<int>)(l0);
-            }
-
-            global::System.Collections.IEnumerator global::System.Collections.IEnumerable.GetEnumerator()
-            {
-                return (global::System.Collections.IEnumerator)(((global::System.Collections.Generic.IEnumerable<int>)(this)).GetEnumerator());
-            }
-
-            int global::System.Collections.Generic.IEnumerator<int>.Current
-            {
-                get
-                {
-                    return this.____2__current;
-                }
-            }
-
-            object global::System.Collections.IEnumerator.Current
-            {
-                get
-                {
-                    return (object)(this.____2__current);
                 }
             }
         }

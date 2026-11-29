@@ -67,8 +67,10 @@ classes, where a closure flows through a conditional expression).
 `throwInst` and `returnValue`), `ExplicitStructCalls.cs` (struct enumerators
 with an explicit `Dispose`, explicit interface methods called in place) and
 `PrimaryConstructors.cs` (parameters that initialize fields before the base
-constructor runs) and `Loops.cs` (for loops with break, continue and other
-steps, foreach over arrays and strings, compound assignments) pass too.
+constructor runs), `Loops.cs` (for loops with break, continue and other
+steps, foreach over arrays and strings, compound assignments) and
+`Iterators.cs` (yield return and yield break from instance, static, generic
+and non-generic iterators, enumerated twice) pass too.
 
 **Coverage on larger sets** (`cargo run --release -p fathom-csharp --example
 csstats LIST`): method bodies written without an `unsupported` marker are

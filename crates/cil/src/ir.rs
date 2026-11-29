@@ -258,6 +258,10 @@ pub enum Op {
     CpBlk,
     InitBlk,
     Break,
+    /// `yield return` of its argument. The importer never creates it; a
+    /// backend that rewrites an iterator's state machine into the method it
+    /// came from puts it where the state machine returned a value.
+    Yield,
 }
 
 #[derive(Clone, Debug, PartialEq)]

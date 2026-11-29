@@ -5,7 +5,7 @@ use crate::names::{Generics, TypeNamer, ident, split_arity};
 use fathom_cil::Token;
 use fathom_cil::sig::{self, MethodSig, Primitive, TypeKind, TypeSig};
 use fathom_cil::tables::*;
-use fathom_cil::universe::{MethodDefId, ModuleId, TypeDefId};
+use fathom_cil::universe::{MemberDef, MemberTarget, MethodDefId, ModuleId, TypeDefId};
 use fathom_cil::{Importer, TableId, Universe};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -309,6 +309,7 @@ struct Generated {
 fn is_generated_type(raw: &str) -> bool {
     raw == "<>c"
         || raw.starts_with("<>c__")
+        || (raw.starts_with('<') && raw.contains(">d__"))
         || raw.starts_with("<PrivateImplementationDetails>")
         || (raw.starts_with('<') && raw.contains(">c__AnonStorey"))
 }
@@ -1570,6 +1571,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             generics,
             is_instance_ctor: name == ".ctor",
             is_value_type: owner_value,
+            yield_type: None,
         };
         Ok((ret, params, context))
     }
@@ -1580,7 +1582,23 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         let result = importer
             .import(rid)
             .map_err(|e| format!("import: {e}"))
-            .and_then(|function| BodyWriter::translate(self.universe, context, &function));
+            .and_then(|function| {
+                // An iterator: the state machine's MoveNext in its place.
+                if let Some((body, cx)) = self.iterator(context, &function)
+                    && let Ok(mut translated) = BodyWriter::translate(self.universe, &cx, &body)
+                {
+                    // Falling off the end ends the iteration.
+                    let mut lines: Vec<&str> = translated.text.lines().collect();
+                    if lines.last().is_some_and(|l| l.trim() == "yield break;")
+                        && translated.text.contains("yield return ")
+                    {
+                        lines.pop();
+                        translated.text = lines.join("\n");
+                    }
+                    return Ok(translated);
+                }
+                BodyWriter::translate(self.universe, context, &function)
+            });
         self.stats.methods += 1;
         match result {
             Ok(mut translated) => {
@@ -1624,6 +1642,189 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 (text, initializer, Vec::new(), false)
             }
         }
+    }
+
+    /// The row of a field token of this module.
+    fn field_row(&self, token: Token) -> Option<u32> {
+        match token.table_id() {
+            Some(TableId::Field) => Some(token.rid()),
+            Some(TableId::MemberRef) => {
+                match self.universe.resolve_member_ref(self.module, token.rid()) {
+                    Ok(MemberTarget::Member(MemberDef::Field(field)))
+                        if field.module == self.module =>
+                    {
+                        Some(field.rid)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The type that declares a method token of this module.
+    fn method_owner_of(&self, token: Token) -> Option<u32> {
+        let rid = match token.table_id() {
+            Some(TableId::MethodDef) => token.rid(),
+            Some(TableId::MemberRef) => {
+                match self.universe.resolve_member_ref(self.module, token.rid()) {
+                    Ok(MemberTarget::Member(MemberDef::Method(method)))
+                        if method.module == self.module =>
+                    {
+                        method.rid
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        self.universe
+            .module(self.module)
+            .relations
+            .method_owner
+            .get(&rid)
+            .copied()
+    }
+
+    /// For a method that only makes an iterator's state machine: its
+    /// MoveNext rewritten as the method's body, with the context to write
+    /// it in.
+    fn iterator(
+        &self,
+        context: &MethodContext,
+        kickoff: &fathom_cil::ir::Function,
+    ) -> Option<(fathom_cil::ir::Function, MethodContext)> {
+        use fathom_cil::ir::{CallKind, Op, StackKind, Ty, ValueDef};
+        let names = |sig: &TypeSig| -> Option<String> {
+            let TypeSig::Type(_, token) = sig else {
+                return None;
+            };
+            let (namespace, parts) = self.universe.full_name(self.module, *token)?;
+            let mut name = String::from_utf8_lossy(namespace).to_string();
+            for part in parts {
+                if !name.is_empty() {
+                    name.push('.');
+                }
+                name.push_str(&String::from_utf8_lossy(part));
+            }
+            Some(name)
+        };
+        let element = crate::iterators::element_type(unmodified(&context.ret), &names)?;
+        // `new <M>d__N(state)`, a type nested in this one.
+        let (created, machine) = kickoff
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find_map(|inst| {
+                let Op::Call {
+                    kind: CallKind::NewObj,
+                    method,
+                } = inst.op
+                else {
+                    return None;
+                };
+                let owner = self.method_owner_of(method)?;
+                let row = TypeDefRow::read(self.tables(), owner).ok()?;
+                let name = self.string(row.name);
+                (name.starts_with('<') && name.contains(">d__")).then_some((inst.result?, owner))
+            })?;
+        if self
+            .universe
+            .module(self.module)
+            .relations
+            .enclosing_type
+            .get(&machine)
+            != Some(&context.declaring.rid)
+        {
+            return None;
+        }
+        let metadata = self.universe.module(self.module).metadata();
+        let fields: Vec<crate::iterators::Field> = metadata
+            .type_fields(machine)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|rid| {
+                let row = FieldRow::read(self.tables(), rid).ok()?;
+                let ty = sig::field(self.blob(row.signature)).ok()?;
+                Some(crate::iterators::Field {
+                    rid,
+                    name: self.string(row.name),
+                    ty: Ty::exact(StackKind::Unknown, unmodified(&ty).clone()),
+                })
+            })
+            .collect();
+        // The arguments the method copies into the state machine.
+        let mut argument_fields = HashMap::new();
+        for inst in kickoff.blocks.iter().flat_map(|b| &b.insts) {
+            let Op::StFld(token) = inst.op else { continue };
+            if inst.args[0] != created {
+                continue;
+            }
+            let ValueDef::Inst { block, index } = kickoff.value(inst.args[1]).def else {
+                continue;
+            };
+            let Op::LdArg(argument) = kickoff.block(block).insts[index as usize].op else {
+                continue;
+            };
+            let field = self.field_row(token)?;
+            let name = fields.iter().find(|f| f.rid == field)?.name.clone();
+            if name == "<>4__this" {
+                continue;
+            }
+            let target = name.strip_prefix("<>3__").unwrap_or(&name);
+            let Some(field) = fields.iter().find(|f| f.name == target) else {
+                continue;
+            };
+            argument_fields.insert(field.rid, argument);
+        }
+        let move_next = metadata
+            .type_methods(machine)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|&m| {
+                MethodDefRow::read(self.tables(), m)
+                    .is_ok_and(|r| self.string(r.name) == "MoveNext")
+            })?;
+        let function = Importer::in_universe(self.universe, self.module)
+            .import(move_next)
+            .ok()?;
+        let setup = crate::iterators::Setup {
+            fields: &fields,
+            argument_fields,
+            args: kickoff.args.clone(),
+            instance: context.arg_names.first().is_some_and(|n| n == "this"),
+        };
+        let rewritten =
+            crate::iterators::rewrite(&function, &setup, &|t| self.field_row(t)).ok()?;
+        // The state machine's own type parameters are the method's: its
+        // types read as the method's, and its tokens name them by position.
+        let mut rewritten = rewritten;
+        let mut cx = context.clone();
+        let machine_params = self
+            .generic_names(Token::new(TableId::TypeDef, machine))
+            .len();
+        let outer = cx.generics.type_params.len();
+        if machine_params > outer {
+            let extra = machine_params - outer;
+            if extra > cx.generics.method_params.len() {
+                return None;
+            }
+            let method_params = cx.generics.method_params[..extra].to_vec();
+            cx.generics.type_params.extend(method_params);
+            let class: Vec<TypeSig> = (0..outer as u32)
+                .map(TypeSig::Var)
+                .chain((0..extra as u32).map(TypeSig::MVar))
+                .collect();
+            let retype = |ty: &mut fathom_cil::ir::Ty| {
+                if let Some(sig) = &ty.sig {
+                    ty.sig = Some(crate::body::subst(sig, &class, &[]));
+                }
+            };
+            rewritten.values.iter_mut().for_each(|v| retype(&mut v.ty));
+            rewritten.locals.iter_mut().for_each(retype);
+        }
+        cx.yield_type = Some(element);
+        Some((rewritten, cx))
     }
 
     /// `base(default, ...)` for a constructor whose body is unsupported,

@@ -599,10 +599,11 @@ pub fn ends_in_jump(stmts: &[Stmt]) -> bool {
         Some(Stmt::Line(text)) => {
             // The keyword, not a variable named `returned` or `throwInst`.
             let text = text.trim_start();
-            ["return", "throw", "goto"].iter().any(|keyword| {
-                text.strip_prefix(keyword)
-                    .is_some_and(|rest| rest.starts_with([' ', ';', '(']))
-            })
+            text.starts_with("yield break;")
+                || ["return", "throw", "goto"].iter().any(|keyword| {
+                    text.strip_prefix(keyword)
+                        .is_some_and(|rest| rest.starts_with([' ', ';', '(']))
+                })
         }
         Some(Stmt::If {
             then, otherwise, ..
@@ -660,6 +661,19 @@ fn drop_unreachable(stmts: &mut Vec<Stmt>) {
     }
 }
 
+/// How deep in brackets byte `at` of `text` is.
+fn depth_at(text: &str, at: usize) -> i32 {
+    let mut depth = 0;
+    for b in text[..at].bytes() {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
+}
+
 /// A condition as an operand of `&&`: parenthesized when it holds an
 /// operator that binds less tightly.
 fn and_operand(cond: &str) -> String {
@@ -707,6 +721,27 @@ fn and_operand(cond: &str) -> String {
 }
 
 pub fn negate(cond: &str) -> String {
+    // `a == b` and `a != b` are each other's negation for every type, NaN
+    // included; the orderings are not.
+    let plain = strip_parens(cond);
+    if and_operand(plain) == plain && !plain.contains("&&") && !plain.contains("||") {
+        for (from, to) in [(" != ", " == "), (" == ", " != ")] {
+            // The comparison must be the whole condition: one operator at
+            // the top level, not one inside a call's arguments.
+            if plain.matches(from).count() == 1
+                && !plain.contains(to)
+                && let Some(at) = plain.find(from)
+                && depth_at(plain, at) == 0
+            {
+                let (left, right) = (&plain[..at], &plain[at + from.len()..]);
+                if !left.contains(['<', '>', '!', '&', '|', '^', '"'])
+                    && !right.contains(['<', '>', '&', '|', '^', '!', '"'])
+                {
+                    return format!("{left}{to}{right}");
+                }
+            }
+        }
+    }
     if let Some(inner) = cond.strip_prefix('!')
         && inner.starts_with('(')
         && balanced_outer(inner)
@@ -961,6 +996,33 @@ fn recover_loops(stmts: &mut Vec<Stmt>) {
                 exit = Some(rest);
             }
         }
+        // `while (true) { if (c) { B } else { R } }` where R leaves the loop
+        // and B falls back to its top: `while (c) { B } R`.
+        if exit.is_none()
+            && let Stmt::Loop { cond, body } = &mut stmts[index]
+            && cond == "true"
+            && let [Stmt::If {
+                cond: test,
+                then,
+                otherwise,
+            }] = body.as_slice()
+            && !otherwise.is_empty()
+            && ends_in_jump(otherwise)
+            && !has_loop_jump(otherwise)
+            && !ends_in_jump(then)
+            // A break in B would now run R.
+            && !contains_break(then)
+        {
+            let test = test.clone();
+            let mut then = then.clone();
+            if then.last() == Some(&Stmt::Continue) {
+                then.pop();
+            }
+            let rest = otherwise.clone();
+            *cond = test;
+            *body = then;
+            exit = Some(rest);
+        }
         if let Some(exit) = exit {
             stmts.splice(index + 1..index + 1, exit);
         }
@@ -1076,6 +1138,15 @@ fn replace_exits(stmts: &mut [Stmt], after: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negation_flips_only_a_whole_comparison() {
+        assert_eq!(negate("(x != null)"), "x == null");
+        assert_eq!(negate("a.Length == 1"), "a.Length != 1");
+        // The comparison is an argument, not the condition.
+        assert_eq!(negate("r.Read(c, (a != b))"), "!(r.Read(c, (a != b)))");
+        assert_eq!(negate("a < b"), "!(a < b)");
+    }
 
     #[test]
     fn prints_balanced_braces() {
