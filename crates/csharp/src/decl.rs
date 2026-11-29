@@ -224,7 +224,9 @@ pub fn rva_data<'a>(
 /// temporary (declared where assigned), or a local declared where it is
 /// assigned and never assigned again.
 fn captures_safely(text: &str, receiver: &str) -> bool {
-    if receiver.is_empty() || receiver == "this" {
+    // `<>c.<>9`, the one instance of the class holding lambdas that
+    // capture nothing, possibly cast to its own type.
+    if receiver.is_empty() || receiver == "this" || receiver.trim_end_matches(')').ends_with(".____9") {
         return true;
     }
     if receiver.contains('.') {
@@ -278,6 +280,91 @@ pub struct ModuleWriter<'u, 'a> {
     ctor_bodies: HashMap<u32, (String, Option<String>)>,
     /// Field initializers of the type being written, by field name.
     field_initializers: HashMap<String, String>,
+    /// Fields of closure classes the method being written and its lambdas
+    /// use.
+    closure_fields: crate::closures::Fields,
+    /// Compiler-generated types and methods, left out when nothing else
+    /// refers to them once their lambdas are written in place.
+    generated: Vec<Generated>,
+}
+
+/// Lines `start..end` of the output declare a compiler-generated member
+/// that `name` refers to; a type's references also start with `qualified`
+/// (its outermost generic type, when one encloses it).
+struct Generated {
+    start: usize,
+    end: usize,
+    name: String,
+    qualified: Option<String>,
+}
+
+/// Whether a type name is one compilers give closure classes and the
+/// holders of lambdas that capture nothing.
+fn is_generated_type(raw: &str) -> bool {
+    raw == "<>c"
+        || raw.starts_with("<>c__")
+        || raw.starts_with("<PrivateImplementationDetails>")
+        || (raw.starts_with('<') && raw.contains(">c__AnonStorey"))
+}
+
+fn is_lambda_name(raw: &str) -> bool {
+    raw.starts_with('<') && raw.contains(">b__")
+}
+
+/// The output lines without the generated members nothing refers to.
+fn without_unused(out: Vec<String>, generated: &[Generated]) -> Vec<String> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '@';
+    let wanted: HashSet<&str> = generated.iter().map(|g| g.name.as_str()).collect();
+    let mut mentions: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, line) in out.iter().enumerate() {
+        for word in line.split(|c: char| !is_word(c)) {
+            if wanted.contains(word) {
+                let lines = mentions.entry(word).or_default();
+                if lines.last() != Some(&index) {
+                    lines.push(index);
+                }
+            }
+        }
+    }
+    let refers = |line: &str, member: &Generated| match &member.qualified {
+        None => true,
+        Some(qualified) => line.match_indices(qualified.as_str()).any(|(at, _)| {
+            !line[at + qualified.len()..]
+                .chars()
+                .next()
+                .is_some_and(is_word)
+        }),
+    };
+    let mut removed = vec![false; out.len()];
+    let mut gone = vec![false; generated.len()];
+    loop {
+        let mut changed = false;
+        for (index, member) in generated.iter().enumerate() {
+            if gone[index] {
+                continue;
+            }
+            let used = mentions.get(member.name.as_str()).is_some_and(|lines| {
+                lines.iter().any(|&line| {
+                    (line < member.start || line >= member.end)
+                        && !removed[line]
+                        && refers(&out[line], member)
+                })
+            });
+            if !used {
+                gone[index] = true;
+                removed[member.start..member.end].fill(true);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    out.into_iter()
+        .zip(removed)
+        .filter(|(_, removed)| !removed)
+        .map(|(line, _)| line)
+        .collect()
 }
 
 type BodyResult = (String, Option<String>, Vec<(String, String)>);
@@ -309,6 +396,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             uses_runtime: false,
             ctor_bodies: HashMap::new(),
             field_initializers: HashMap::new(),
+            closure_fields: Default::default(),
+            generated: Vec::new(),
         }
     }
 
@@ -380,6 +469,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             }
         }
         if self.uses_runtime {
+            let start = self.out.len();
             self.line("");
             self.line("internal static class __FathomRuntime");
             self.line("{");
@@ -405,9 +495,17 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             self.line("        return ref global::System.Runtime.CompilerServices.Unsafe.As<RawData>(value).Data;");
             self.line("    }");
             self.line("}");
+            // Field data the output no longer reads needs no helper.
+            self.generated.push(Generated {
+                start,
+                end: self.out.len(),
+                name: "__FathomRuntime".into(),
+                qualified: Some("global::__FathomRuntime".into()),
+            });
         }
         let stats = self.stats.clone();
-        (self.out.join("\n") + "\n", stats)
+        let out = without_unused(std::mem::take(&mut self.out), &self.generated);
+        (out.join("\n") + "\n", stats)
     }
 
     fn generic_names(&self, owner: Token) -> Vec<String> {
@@ -621,6 +719,33 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
     }
 
     fn write_type(&mut self, rid: u32) {
+        let start = self.out.len();
+        self.write_type_lines(rid);
+        let Ok(row) = TypeDefRow::read(self.tables(), rid) else {
+            return;
+        };
+        let raw = self.string(row.name);
+        let generics = Generics {
+            type_params: self.generic_names(Token::new(TableId::TypeDef, rid)),
+            method_params: Vec::new(),
+        };
+        if is_generated_type(&raw)
+            && let Ok(text) = self.namer.ty(&self.type_sig(rid), &generics)
+        {
+            // `global::A.B<T>.<>c<U>`: references start with `global::A.B`
+            // and mention `<>c`.
+            let qualified = text.split('<').next().unwrap_or(&text).to_string();
+            let name = ident(split_arity(&raw).0);
+            self.generated.push(Generated {
+                start,
+                end: self.out.len(),
+                name,
+                qualified: Some(qualified),
+            });
+        }
+    }
+
+    fn write_type_lines(&mut self, rid: u32) {
         self.stats.types += 1;
         let Ok(row) = TypeDefRow::read(self.tables(), rid) else {
             return;
@@ -892,7 +1017,19 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             if self.accessors.contains(&method) {
                 continue;
             }
+            let start = self.out.len();
             self.write_method(method, &generics, &name, interface, value_type);
+            let raw = MethodDefRow::read(self.tables(), method)
+                .map(|row| self.string(row.name))
+                .unwrap_or_default();
+            if is_lambda_name(&raw) {
+                self.generated.push(Generated {
+                    start,
+                    end: self.out.len(),
+                    name: method_name(self.universe, self.module, method),
+                    qualified: None,
+                });
+            }
         }
         for property in properties {
             self.write_property(property, &generics, interface, value_type);
@@ -1353,11 +1490,28 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         self.stats.methods += 1;
         match result {
             Ok(mut translated) => {
-                translated.text = self.expand_lambdas(&translated.text, 0);
-                translated.initializer = translated.initializer.map(|i| self.expand_lambdas(&i, 0));
+                self.closure_fields = std::mem::take(&mut translated.closure_fields);
+                let params: Vec<String> = context
+                    .arg_names
+                    .iter()
+                    .filter(|n| *n != "this")
+                    .cloned()
+                    .collect();
+                let reserved: HashSet<String> = params.iter().cloned().collect();
+                translated.text = self.expand_lambdas(&translated.text, 0, &reserved);
+                translated.text = crate::closures::inline(
+                    &translated.text,
+                    &self.closure_fields,
+                    &params,
+                    &HashSet::new(),
+                );
+                translated.initializer = translated
+                    .initializer
+                    .map(|i| self.expand_lambdas(&i, 0, &reserved));
                 for (_, value) in translated.field_initializers.iter_mut() {
-                    *value = self.expand_lambdas(value, 0);
+                    *value = self.expand_lambdas(value, 0, &reserved);
                 }
+                self.closure_fields.clear();
                 if translated.text.contains("global::__FathomRuntime.") {
                     self.uses_runtime = true;
                 }
@@ -1452,11 +1606,14 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
 
     /// `text` with each lambda marker replaced by the lambda, or by the
     /// method group when the lambda's body cannot be written.
-    fn expand_lambdas(&mut self, text: &str, depth: usize) -> String {
+    /// `reserved` holds names of enclosing scopes.
+    fn expand_lambdas(&mut self, text: &str, depth: usize, reserved: &HashSet<String>) -> String {
         let markers = crate::lambda::find(text);
         if markers.is_empty() {
             return text.to_string();
         }
+        let mut inner_reserved = reserved.clone();
+        inner_reserved.extend(crate::closures::names(text));
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
         for marker in markers {
@@ -1465,7 +1622,15 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             // the receiver must be a variable that keeps that value.
             let keeps_value = captures_safely(text, &marker.receiver);
             match keeps_value
-                .then(|| self.lambda_text(marker.method, &marker.receiver, &marker.fallback, depth))
+                .then(|| {
+                    self.lambda_text(
+                        marker.method,
+                        &marker.receiver,
+                        &marker.fallback,
+                        depth,
+                        &inner_reserved,
+                    )
+                })
                 .flatten()
             {
                 Some(lambda) => out.push_str(&format!("new {}({lambda})", marker.delegate)),
@@ -1484,6 +1649,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         receiver: &str,
         fallback: &str,
         depth: usize,
+        reserved: &HashSet<String>,
     ) -> Option<String> {
         if depth > 16 {
             return None;
@@ -1500,10 +1666,17 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         };
         // A generic closure class must be used with its own type parameters
         // (as compilers do), for the lambda's body to read the same.
-        if !generics.type_params.is_empty()
-            && !fallback.contains(&format!("<{}>)", generics.type_params.join(", ")))
-        {
-            return None;
+        if !generics.type_params.is_empty() {
+            let own = self.namer.ty(&self.type_sig(owner), &generics).ok()?;
+            let used = fallback.match_indices(&own).any(|(at, _)| {
+                !fallback[at + own.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '<')
+            });
+            if !used {
+                return None;
+            }
         }
         let (_, params, context) = self.signature_parts(rid, &generics, false).ok()?;
         if !context.generics.method_params.is_empty() {
@@ -1516,13 +1689,23 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         if translated.initializer.is_some() {
             return None;
         }
-        let body = self.expand_lambdas(&translated.text, depth + 1);
+        crate::closures::merge(&mut self.closure_fields, translated.closure_fields);
         let prefix = format!("f{}_", depth + 1);
-        let mut body = crate::lambda::rename(&body, &prefix);
         let params = crate::lambda::rename(&params.join(", "), &prefix);
+        let param_names: Vec<String> = params
+            .split(", ")
+            .filter_map(|p| p.rsplit(' ').next())
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect();
+        let mut reserved = reserved.clone();
+        reserved.extend(param_names.iter().cloned());
+        let body = self.expand_lambdas(&translated.text, depth + 1, &reserved);
+        let mut body = crate::lambda::rename(&body, &prefix);
         if context.arg_names.first().is_some_and(|n| n == "this") {
             body = crate::lambda::substitute_this(&body, receiver);
         }
+        let body = crate::closures::inline(&body, &self.closure_fields, &param_names, &reserved);
         let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
         if let [only] = lines.as_slice()
             && let Some(value) = only

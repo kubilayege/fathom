@@ -2,16 +2,6 @@
 #pragma warning disable
 
 
-internal unsafe sealed class ___PrivateImplementationDetails_
-{
-    internal static readonly byte[] A9CE213E0C75B432A9E5C166E4F38E661EC95A3370CD111C72688ECB4B503205__data = global::__FathomRuntime.Pin(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 });
-
-    [global::System.Runtime.InteropServices.StructLayout(global::System.Runtime.InteropServices.LayoutKind.Explicit, Pack = 1, Size = 17)]
-    internal unsafe struct ____StaticArrayInitTypeSize_17
-    {
-    }
-}
-
 namespace Fixture
 {
 
@@ -293,9 +283,7 @@ namespace Fixture
 
         public static global::System.Func<int, int> Adder(int bias)
         {
-            global::Fixture.Square<T>.____c__DisplayClass27_0 v0 = new global::Fixture.Square<T>.____c__DisplayClass27_0();
-            v0.bias = bias;
-            return new global::System.Func<int, int>(((global::Fixture.Square<T>.____c__DisplayClass27_0)(v0)).___Adder_b__0);
+            return new global::System.Func<int, int>((int n) => unchecked(n + bias));
         }
 
         public static int Pointers(int* p, global::Fixture.Buffer* b, void** slots)
@@ -414,21 +402,6 @@ namespace Fixture
                         return;
                     }
                 }
-            }
-        }
-
-        private unsafe sealed class ____c__DisplayClass27_0
-        {
-            public int bias;
-
-            public ____c__DisplayClass27_0() : base()
-            {
-                return;
-            }
-
-            internal int ___Adder_b__0(int n)
-            {
-                return unchecked(n + this.bias);
             }
         }
 

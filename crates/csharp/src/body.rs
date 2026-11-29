@@ -53,6 +53,8 @@ pub struct Translated {
     /// Own fields set before the base constructor call, with their values:
     /// field initializers in C#.
     pub field_initializers: Vec<(String, String)>,
+    /// Fields of closure classes the body reads or writes, by class.
+    pub closure_fields: crate::closures::Fields,
 }
 
 #[derive(Clone, Debug)]
@@ -261,6 +263,7 @@ pub struct BodyWriter<'c, 'u, 'a> {
     pinned_targets: HashMap<RegionId, crate::pinned::Target>,
     /// Own fields a constructor sets before its base constructor call.
     field_initializers: Vec<(String, String)>,
+    closure_fields: std::cell::RefCell<crate::closures::Fields>,
 }
 
 #[derive(Clone, Debug)]
@@ -307,6 +310,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             goto_regions: self.goto_regions,
             initializer: self.initializer,
             field_initializers: self.field_initializers,
+            closure_fields: self.closure_fields.into_inner(),
         })
     }
 
@@ -386,6 +390,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             default_locals: HashMap::new(),
             pinned_targets,
             field_initializers: Vec::new(),
+            closure_fields: Default::default(),
         };
         for inst in function.blocks.iter().flat_map(|b| &b.insts) {
             match inst.op {
@@ -2903,7 +2908,17 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 let ty = sig::field(self.blobs(row.signature.0)?).map_err(|e| e.to_string())?;
                 let owner = self.ty(&self.field_owner_sig(token)?)?;
                 let _ = strings;
-                Ok((name, unmodified(&ty).clone(), owner))
+                let ty = unmodified(&ty).clone();
+                if crate::closures::is_closure_class(&owner) {
+                    let text = self.ty(&ty)?;
+                    crate::closures::record(
+                        &mut self.closure_fields.borrow_mut(),
+                        &owner,
+                        &name,
+                        &text,
+                    );
+                }
+                Ok((name, ty, owner))
             }
             Some(TableId::MemberRef) => {
                 let row =
@@ -2925,7 +2940,17 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     }
                     _ => ident(&strings.get(row.name.0).map_err(|e| e.to_string())?),
                 };
-                Ok((name, ty, self.ty(&parent)?))
+                let owner = self.ty(&parent)?;
+                if crate::closures::is_closure_class(&owner) {
+                    let text = self.ty(&ty)?;
+                    crate::closures::record(
+                        &mut self.closure_fields.borrow_mut(),
+                        &owner,
+                        &name,
+                        &text,
+                    );
+                }
+                Ok((name, ty, owner))
             }
             _ => unsupported!("field token {:#010x}", token.0),
         }

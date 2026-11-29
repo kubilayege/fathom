@@ -43,6 +43,27 @@ public static class Program
 
     static Func<int, Func<int, int>> Curried(int bias) => a => b => a * b + bias;
 
+    // A captured parameter changed after the lambda is made.
+    static Func<int> ParameterModified(int p)
+    {
+        Func<int> read = () => p;
+        p += 5;
+        return read;
+    }
+
+    // Closures at three levels, each lambda reading all of them.
+    static int Levels(int x)
+    {
+        int local = x * 2;
+        Func<int, int> outer = y =>
+        {
+            int inner = y + local;
+            Func<int, int> deepest = z => z + inner + local + x;
+            return deepest(1);
+        };
+        return outer(2);
+    }
+
     static IEnumerable<T> Where<T>(IEnumerable<T> items, Func<T, bool> keep)
     {
         var result = new List<T>();
@@ -59,6 +80,8 @@ public static class Program
         Console.WriteLine(string.Join(",", PerIteration().Select(f => f())));
         Console.WriteLine(Modified()());
         Console.WriteLine(Curried(3)(4)(5));
+        Console.WriteLine(ParameterModified(1)());
+        Console.WriteLine(Levels(10));
         Console.WriteLine(Generic(new[] { 1, 2, 3, 2 }, 2));
         var counter = new Counter();
         var inc = counter.Incrementer();

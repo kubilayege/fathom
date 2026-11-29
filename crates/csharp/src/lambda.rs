@@ -64,7 +64,7 @@ pub fn find(text: &str) -> Vec<Marker> {
 
 /// Whether the body writer made up `word`: locals, temporaries, stack
 /// slots, catch variables, labels and helpers, or one already prefixed.
-fn is_generated(word: &str) -> bool {
+pub(crate) fn is_generated(word: &str) -> bool {
     // A foreach variable named after its enumerator.
     let word = word.strip_suffix("_current").unwrap_or(word);
     let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
@@ -92,7 +92,7 @@ fn is_generated(word: &str) -> bool {
 
 /// Calls `visit` with each identifier of `text` outside literals that is not
 /// a member name (after `.`), with its byte offset.
-fn identifiers(text: &str, mut visit: impl FnMut(usize, &str)) {
+pub(crate) fn identifiers(text: &str, mut visit: impl FnMut(usize, &str)) {
     let bytes = text.as_bytes();
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'@';
     let mut i = 0;

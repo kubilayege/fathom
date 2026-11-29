@@ -74,27 +74,5 @@ namespace Consumer
         {
             return;
         }
-
-        private unsafe sealed class ____c
-        {
-            public static global::Consumer.Uses.____c ____9;
-            public static global::System.EventHandler ____9__3_0;
-
-            static ____c()
-            {
-                global::Consumer.Uses.____c.____9 = new global::Consumer.Uses.____c();
-                return;
-            }
-
-            public ____c() : base()
-            {
-                return;
-            }
-
-            internal void ___Run_b__3_0(object sender, global::System.EventArgs args)
-            {
-                return;
-            }
-        }
     }
 }

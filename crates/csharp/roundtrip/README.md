@@ -49,8 +49,12 @@ collection, index and array initializers, `x++` on static fields, closures
 over constructor parameters) and `Lambdas.cs` (static lambdas behind
 cached delegates, closures over locals and parameters, per-iteration
 captures in loops, captures changed after the lambda is made, nested and
-curried lambdas, `this` captures, generic closures, recursive lambdas) pass
-with optimised and with debug builds.
+curried lambdas, `this` captures, generic closures, recursive lambdas,
+closures three levels deep, captured parameters changed later) pass with
+optimised and with debug builds. Captured variables come out as plain locals
+and parameters; closure classes and lambda methods nothing refers to any more
+are left out of the output (Newtonsoft.Json keeps 7 of its 78 closure
+classes, where a closure flows through a conditional expression).
 
 **Coverage on larger sets** (`cargo run --release -p fathom-csharp --example
 csstats LIST`): method bodies written without an `unsupported` marker are
