@@ -262,6 +262,10 @@ pub enum Op {
     /// backend that rewrites an iterator's state machine into the method it
     /// came from puts it where the state machine returned a value.
     Yield,
+    /// `await` of its argument, an awaitable value; the result is what the
+    /// awaiter's `GetResult` returns. Like `Yield`, only a backend's rewrite
+    /// of an async state machine puts it in.
+    Await,
 }
 
 #[derive(Clone, Debug, PartialEq)]

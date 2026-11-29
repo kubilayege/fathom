@@ -15,12 +15,11 @@ Both need the .NET 10 SDK. `cargo test` only checks snapshots (`../tests`).
 ## Last run (2026-11-29)
 
 **ILSpy's correctness tests** (`ICSharpCode.Decompiler.Tests/TestCases/Correctness`
-at tag v11.2, MIT; the 33 `.cs` programs that build on .NET 10): 31 of 33 print
-exactly what the original prints, with optimised and with debug builds.
+at tag v11.2, MIT; the 33 `.cs` programs that build on .NET 10): 32 of 33 print
+exactly what the original prints, with optimised and with debug builds. `Async`
+passes since async methods are written with `await` again: its stack traces
+name the methods, not their state machines.
 
-- `Async` prints the same apart from 8 stack-trace lines: the runtime shows an
-  async method under its own name only for compiler-named state machines
-  (`<AwaitFinally>d__10`), and C# cannot declare that name.
 - `ExpressionTrees` needs `methodof`, which C# cannot write; that method stays
   unsupported until expression trees are rebuilt as lambdas.
 
@@ -70,7 +69,9 @@ with an explicit `Dispose`, explicit interface methods called in place) and
 constructor runs), `Loops.cs` (for loops with break, continue and other
 steps, foreach over arrays and strings, compound assignments) and
 `Iterators.cs` (yield return and yield break from instance, static, generic
-and non-generic iterators, enumerated twice) pass too.
+and non-generic iterators, enumerated twice) and `AsyncMethods.cs` (await
+with ConfigureAwait, in loops, try/catch/finally and using; generic, ValueTask
+and async void methods) pass too.
 
 **Coverage on larger sets** (`cargo run --release -p fathom-csharp --example
 csstats LIST`): method bodies written without an `unsupported` marker are

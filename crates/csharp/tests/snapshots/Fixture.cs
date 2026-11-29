@@ -72,20 +72,20 @@ namespace Fixture
         }
     }
 
-    public unsafe class Square<T> : global::Fixture.IShape<double>, global::System.IDisposable
+    public class Square<T> : global::Fixture.IShape<double>, global::System.IDisposable
         where T : class, new()
     {
         public const double Pi = unchecked((double)((3.14159d)));
         public const string Name = "sq\"uare\u000a";
         public const long Big = -9000000000L;
-        public static byte[] Table;
-        private double _side;
-        private T _tag = global::System.Activator.CreateInstance<T>();
-        private int[,] _grid = new int[3, 4];
-        private global::System.Collections.Generic.List<global::System.Collections.Generic.KeyValuePair<string, T[]>>[] _jagged;
-        private global::System.EventHandler Changed__field;
+        public unsafe static byte[] Table;
+        private unsafe double _side;
+        private unsafe T _tag = global::System.Activator.CreateInstance<T>();
+        private unsafe int[,] _grid = new int[3, 4];
+        private unsafe global::System.Collections.Generic.List<global::System.Collections.Generic.KeyValuePair<string, T[]>>[] _jagged;
+        private unsafe global::System.EventHandler Changed__field;
 
-        static Square()
+        unsafe static Square()
         {
             byte[] v1 = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 };
             global::Fixture.Square<T>.Table = v1;
@@ -93,7 +93,7 @@ namespace Fixture
             return;
         }
 
-        public void Scale<U>(U factor) where U : global::System.IComparable<U>
+        public unsafe void Scale<U>(U factor) where U : global::System.IComparable<U>
         {
             ref U s12_0 = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<U>();
             ref U s1a_0 = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<U>();
@@ -123,17 +123,17 @@ namespace Fixture
             return;
         }
 
-        void global::System.IDisposable.Dispose()
+        unsafe void global::System.IDisposable.Dispose()
         {
             return;
         }
 
-        public ref int Cell(int x, int y)
+        public unsafe ref int Cell(int x, int y)
         {
             return ref this._grid[x, y];
         }
 
-        public static int Classify(int value, ref long total, out string label, ref global::Fixture.Overlay overlay)
+        public unsafe static int Classify(int value, ref long total, out string label, ref global::Fixture.Overlay overlay)
         {
             ref string s49_0 = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<string>();
             ref string s50_0 = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<string>();
@@ -188,7 +188,7 @@ namespace Fixture
             return label.get_Length();
         }
 
-        public static string Dense(int day)
+        public unsafe static string Dense(int day)
         {
             switch (day)
             {
@@ -208,7 +208,7 @@ namespace Fixture
             return "sat";
         }
 
-        public static string Guard(global::System.Func<int> work)
+        public unsafe static string Guard(global::System.Func<int> work)
         {
             string l1 = default;
             object s11_0 = default;
@@ -258,7 +258,7 @@ namespace Fixture
             }
         }
 
-        public static global::System.Collections.Generic.IEnumerable<int> Count(int limit)
+        public unsafe static global::System.Collections.Generic.IEnumerable<int> Count(int limit)
         {
             for (int l2 = 0; l2 < limit; l2++)
             {
@@ -266,22 +266,20 @@ namespace Fixture
             }
         }
 
-        public static global::System.Threading.Tasks.Task<int> LaterAsync(int x)
+        public static async global::System.Threading.Tasks.Task<int> LaterAsync(int x)
         {
-            global::Fixture.Square<T>.___LaterAsync_d__26 l0 = default;
-            l0.____t__builder = global::System.Runtime.CompilerServices.AsyncTaskMethodBuilder<int>.Create();
-            l0.x = x;
-            l0.____1__state = -1;
-            l0.____t__builder.Start<global::Fixture.Square<T>.___LaterAsync_d__26>(ref l0);
-            return l0.____t__builder.get_Task();
+            global::System.Runtime.CompilerServices.YieldAwaitable l3 = global::System.Threading.Tasks.Task.Yield();
+            await l3;
+            int l1 = x + 1;
+            return l1;
         }
 
-        public static global::System.Func<int, int> Adder(int bias)
+        public unsafe static global::System.Func<int, int> Adder(int bias)
         {
             return new global::System.Func<int, int>((int n) => n + bias);
         }
 
-        public static int Pointers(int* p, global::Fixture.Buffer* b, void** slots)
+        public unsafe static int Pointers(int* p, global::Fixture.Buffer* b, void** slots)
         {
             int* l0 = default;
             int[] v1 = new int[1];
@@ -301,32 +299,32 @@ namespace Fixture
             }
         }
 
-        public static T2 Make<T1, T2>(T1 a) where T2 : new()
+        public unsafe static T2 Make<T1, T2>(T1 a) where T2 : new()
         {
             return global::System.Activator.CreateInstance<T2>();
         }
 
-        public static object Generic()
+        public unsafe static object Generic()
         {
             return (object)(global::Fixture.Square<T>.Make<string, global::System.Collections.Generic.List<int>>("x"));
         }
 
-        public static float Floats(double d)
+        public unsafe static float Floats(double d)
         {
             return (((float)d) * 1.5f) + 3.1415927f;
         }
 
-        public static global::System.Decimal Money([global::System.Runtime.InteropServices.Optional, global::System.Runtime.InteropServices.DefaultParameterValue((int)((5)))] int count, [global::System.Runtime.InteropServices.Optional] global::System.Decimal price)
+        public unsafe static global::System.Decimal Money([global::System.Runtime.InteropServices.Optional, global::System.Runtime.InteropServices.DefaultParameterValue((int)((5)))] int count, [global::System.Runtime.InteropServices.Optional] global::System.Decimal price)
         {
             return global::System.Decimal.op_Multiply(global::System.Decimal.op_Implicit(count), price);
         }
 
-        public Square() : base()
+        public unsafe Square() : base()
         {
             return;
         }
 
-        public double Area
+        public unsafe double Area
         {
             get
             {
@@ -342,7 +340,7 @@ namespace Fixture
             }
         }
 
-        public T this[int index, string key]
+        public unsafe T this[int index, string key]
         {
             get
             {
@@ -355,7 +353,7 @@ namespace Fixture
             }
         }
 
-        public event global::System.EventHandler Changed
+        public unsafe event global::System.EventHandler Changed
         {
             add
             {
@@ -386,64 +384,6 @@ namespace Fixture
                         return;
                     }
                 }
-            }
-        }
-
-        private unsafe struct ___LaterAsync_d__26 : global::System.Runtime.CompilerServices.IAsyncStateMachine
-        {
-            public int ____1__state;
-            public global::System.Runtime.CompilerServices.AsyncTaskMethodBuilder<int> ____t__builder;
-            public int x;
-            private global::System.Runtime.CompilerServices.YieldAwaitable.YieldAwaiter ____u__1;
-
-            void global::System.Runtime.CompilerServices.IAsyncStateMachine.MoveNext()
-            {
-                int l1 = default;
-                global::System.Runtime.CompilerServices.YieldAwaitable.YieldAwaiter l2 = default;
-                int l0 = this.____1__state;
-                try
-                {
-                    if (!(l0 != 0))
-                    {
-                        l2 = this.____u__1;
-                        this.____u__1 = default(global::System.Runtime.CompilerServices.YieldAwaitable.YieldAwaiter);
-                        l0 = -1;
-                        this.____1__state = -1;
-                    }
-                    else
-                    {
-                        global::System.Runtime.CompilerServices.YieldAwaitable l3 = global::System.Threading.Tasks.Task.Yield();
-                        l2 = l3.GetAwaiter();
-                        if (!(l2.get_IsCompleted()))
-                        {
-                            l0 = 0;
-                            this.____1__state = 0;
-                            this.____u__1 = l2;
-                            this.____t__builder.AwaitUnsafeOnCompleted<global::System.Runtime.CompilerServices.YieldAwaitable.YieldAwaiter, global::Fixture.Square<T>.___LaterAsync_d__26>(ref l2, ref this);
-                            goto L_009c;
-                        }
-                    }
-                    l2.GetResult();
-                    l1 = this.x + 1;
-                }
-                catch (global::System.Exception e1)
-                {
-                    global::System.Exception s6f_0 = e1;
-                    global::System.Exception l4 = (global::System.Exception)(s6f_0);
-                    this.____1__state = -2;
-                    this.____t__builder.SetException(l4);
-                    goto L_009c;
-                }
-                this.____1__state = -2;
-                this.____t__builder.SetResult(l1);
-                L_009c: ;
-                return;
-            }
-
-            void global::System.Runtime.CompilerServices.IAsyncStateMachine.SetStateMachine(global::System.Runtime.CompilerServices.IAsyncStateMachine stateMachine)
-            {
-                this.____t__builder.SetStateMachine(stateMachine);
-                return;
             }
         }
     }

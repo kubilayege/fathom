@@ -3,6 +3,7 @@
 //! The first goal is output that compiles and behaves like the original;
 //! readable structure (if/else, loops, expression recovery) builds on it.
 
+pub mod asyncs;
 pub mod body;
 pub mod closures;
 pub mod ctor;

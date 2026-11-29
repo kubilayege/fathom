@@ -284,9 +284,97 @@ pub fn rewrite(
     Ok(f)
 }
 
+/// The values that are the state machine (`ldarg.0` of MoveNext), with
+/// the block parameters that only ever carry it, which go: a receiver the
+/// compiler pushed before a branch and stored through after it.
+pub(crate) fn state_machine_values(f: &mut Function) -> HashSet<ValueId> {
+    let mut machine: HashSet<ValueId> = HashSet::new();
+    for block in &f.blocks {
+        for inst in &block.insts {
+            if matches!(inst.op, Op::LdArg(0))
+                && let Some(result) = inst.result
+            {
+                machine.insert(result);
+            }
+        }
+    }
+    // Parameters every incoming edge gives the state machine.
+    let mut params: HashSet<(usize, usize)> = HashSet::new();
+    loop {
+        let mut changed = false;
+        for (b, block) in f.blocks.iter().enumerate() {
+            for (i, param) in block.params.iter().enumerate() {
+                if params.contains(&(b, i)) {
+                    continue;
+                }
+                let mut incoming = f
+                    .blocks
+                    .iter()
+                    .flat_map(|p| p.terminator.edges())
+                    .filter(|e| e.target.0 as usize == b)
+                    .map(|e| e.args[i])
+                    .peekable();
+                if incoming.peek().is_none() {
+                    continue;
+                }
+                if incoming.all(|a| machine.contains(&a)) {
+                    machine.insert(*param);
+                    params.insert((b, i));
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    if params.is_empty() {
+        return machine;
+    }
+    // Drop them from the blocks and from the edges into them.
+    let mut by_block: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (b, i) in params {
+        by_block.entry(b).or_default().push(i);
+    }
+    for indexes in by_block.values_mut() {
+        indexes.sort_unstable_by(|a, b| b.cmp(a));
+    }
+    for block in &mut f.blocks {
+        let edges: Vec<&mut Edge> = match &mut block.terminator {
+            Terminator::Jump(edge) => vec![edge],
+            Terminator::Branch {
+                taken, fallthrough, ..
+            } => vec![taken, fallthrough],
+            Terminator::Switch {
+                targets, default, ..
+            } => targets.iter_mut().chain(std::iter::once(default)).collect(),
+            _ => Vec::new(),
+        };
+        for edge in edges {
+            if let Some(indexes) = by_block.get(&(edge.target.0 as usize)) {
+                for &i in indexes {
+                    edge.args.remove(i);
+                }
+            }
+        }
+    }
+    for (b, indexes) in &by_block {
+        for &i in indexes {
+            f.blocks[*b].params.remove(i);
+        }
+    }
+    machine
+}
+
 /// Points each value at the instruction that now defines it.
-fn redefine(f: &mut Function) {
+pub(crate) fn redefine(f: &mut Function) {
     for (b, block) in f.blocks.iter().enumerate() {
+        for (i, param) in block.params.iter().enumerate() {
+            f.values[param.0 as usize].def = ValueDef::Param {
+                block: BlockId(b as u32),
+                index: i as u32,
+            };
+        }
         for (i, inst) in block.insts.iter().enumerate() {
             if let Some(result) = inst.result {
                 f.values[result.0 as usize].def = ValueDef::Inst {
@@ -300,7 +388,7 @@ fn redefine(f: &mut Function) {
 
 /// A local set once to `this` (the compiler's copy of `<>4__this`) reads
 /// as `this`.
-fn forward_this(f: &mut Function) {
+pub(crate) fn forward_this(f: &mut Function) {
     let is_this = |f: &Function, value: ValueId| {
         matches!(f.value(value).def, ValueDef::Inst { block, index }
             if matches!(f.block(block).insts[index as usize].op, Op::LdArg(0)))
@@ -346,7 +434,7 @@ fn forward_this(f: &mut Function) {
 }
 
 /// Removes loads and constants nothing uses (what fed the dispatch).
-fn prune(f: &mut Function) {
+pub(crate) fn prune(f: &mut Function) {
     loop {
         let mut used: HashSet<ValueId> = HashSet::new();
         for block in &f.blocks {
@@ -377,7 +465,7 @@ fn prune(f: &mut Function) {
 }
 
 /// The integer a value always is, when it is a constant.
-fn constant(f: &Function, value: ValueId) -> Option<i64> {
+pub(crate) fn constant(f: &Function, value: ValueId) -> Option<i64> {
     match f.value(value).def {
         ValueDef::Inst { block, index } => match &f.block(block).insts[index as usize].op {
             Op::Const(Constant::I4(v)) => Some(*v as i64),
@@ -389,15 +477,34 @@ fn constant(f: &Function, value: ValueId) -> Option<i64> {
 
 /// Where the dispatch at the start of `MoveNext` leads for `state`: the
 /// first block that sets the state, or a return.
-fn dispatch(f: &Function, state: i64, is_state: &dyn Fn(Token) -> bool) -> Option<BlockId> {
+pub(crate) fn dispatch(
+    f: &Function,
+    state: i64,
+    is_state: &dyn Fn(Token) -> bool,
+) -> Option<BlockId> {
     let mut block = BlockId(0);
     let mut values: HashMap<ValueId, i64> = HashMap::new();
     let mut locals: HashMap<u16, i64> = HashMap::new();
     for _ in 0..64 {
         let b = f.block(block);
-        if b.insts
-            .iter()
-            .any(|i| matches!(i.op, Op::StFld(t) if is_state(t)))
+        // The dispatch only reads fields and locals and compares; the
+        // first block doing anything else (or setting the state) is where
+        // the state resumes.
+        let only_reads = b.insts.iter().all(|i| {
+            matches!(
+                i.op,
+                Op::LdArg(_)
+                    | Op::LdFld(_)
+                    | Op::LdLoc(_)
+                    | Op::StLoc(_)
+                    | Op::Const(_)
+                    | Op::Binary(_)
+            )
+        });
+        if block != BlockId(0) && !only_reads
+            || b.insts
+                .iter()
+                .any(|i| matches!(i.op, Op::StFld(t) if is_state(t)))
         {
             return Some(block);
         }
@@ -472,9 +579,18 @@ fn dispatch(f: &Function, state: i64, is_state: &dyn Fn(Token) -> bool) -> Optio
     None
 }
 
-fn reachable(f: &Function) -> Vec<bool> {
+/// Blocks the entry reaches, or a handler of the regions left: handlers
+/// are entered by exceptions and leaving, not by edges.
+pub(crate) fn reachable(f: &Function) -> Vec<bool> {
     let mut reached = vec![false; f.blocks.len()];
     let mut work = vec![0usize];
+    for region in &f.regions {
+        if !matches!(region.kind, RegionKind::Try | RegionKind::Pinned)
+            && let Some(first) = f.blocks.iter().position(|b| b.il_start == region.start)
+        {
+            work.push(first);
+        }
+    }
     while let Some(index) = work.pop() {
         if reached[index] {
             continue;

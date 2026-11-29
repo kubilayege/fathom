@@ -44,6 +44,9 @@ pub struct MethodContext {
     pub is_value_type: bool,
     /// For an iterator written with `yield`: the type it yields.
     pub yield_type: Option<TypeSig>,
+    /// For an async method written with `await`: the type it returns, if
+    /// it returns a value (`T` of `Task<T>`).
+    pub async_result: Option<Option<TypeSig>>,
 }
 
 /// A translated body.
@@ -2263,6 +2266,19 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let result = inst.result;
         let result_ty = result.map(|r| self.function.value(r).ty.clone());
         let value_expr: Option<Expr> = match &inst.op {
+            Op::Await => {
+                let text = format!("await {}", paren(&args[0].text));
+                match inst.result {
+                    Some(result) => {
+                        let ty = self.function.value(result).ty.sig.clone();
+                        let mut expr = Expr::new(text, ty);
+                        expr.uses_locals = true;
+                        self.produce(result, expr, &inst.op)?;
+                    }
+                    None => self.statement(format!("{text};"))?,
+                }
+                None
+            }
             Op::Yield => {
                 let ty = self
                     .cx
@@ -4897,6 +4913,15 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 }
             }
             Terminator::Return(value) => Term::Lines(vec![match value {
+                Some(_) if self.cx.async_result.is_some() => {
+                    let ret = self
+                        .cx
+                        .async_result
+                        .clone()
+                        .flatten()
+                        .ok_or("value returned from an async method without one")?;
+                    format!("return {};", self.convert(&exprs[0], &ret)?)
+                }
                 Some(_) => {
                     let ret = self.cx.ret.clone();
                     if let TypeSig::ByRef(_) = unmodified(&ret) {

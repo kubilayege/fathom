@@ -283,6 +283,12 @@ pub struct ModuleWriter<'u, 'a> {
     ctor_bodies: HashMap<u32, (String, Option<String>)>,
     /// Field initializers of the type being written, by field name.
     field_initializers: HashMap<String, String>,
+    /// The type being written has async methods, which cannot be in an
+    /// unsafe context: its other members are marked unsafe one by one.
+    safe_type: bool,
+    /// Whether the last body written was an async method's, so its
+    /// declaration says `async`.
+    last_async: bool,
     /// The primary constructor of the type being written: its method, its
     /// parameter list and its base constructor arguments (`(a, b)`).
     primary: Option<(u32, String, String)>,
@@ -405,6 +411,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             uses_runtime: false,
             ctor_bodies: HashMap::new(),
             primary: None,
+            last_async: false,
+            safe_type: false,
             field_initializers: HashMap::new(),
             closure_fields: Default::default(),
             generated: Vec::new(),
@@ -966,7 +974,21 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             }
             "class"
         };
-        modifiers.insert(1, "unsafe".into());
+        // Await cannot be in an unsafe context: a type with async methods
+        // marks its other members unsafe instead.
+        let has_async = !interface
+            && self
+                .universe
+                .module(self.module)
+                .metadata()
+                .type_methods(rid)
+                .unwrap_or_default()
+                .into_iter()
+                .any(|m| self.is_async(m));
+        let saved_safe = std::mem::replace(&mut self.safe_type, has_async);
+        if !has_async {
+            modifiers.insert(1, "unsafe".into());
+        }
         let mut bases = Vec::new();
         let mut has_base_class = false;
         let mut base_class_len = 0;
@@ -1073,9 +1095,12 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         self.ctor_bodies = saved_bodies;
         self.field_initializers = saved_initializers;
         self.primary = saved_primary;
+        let nested_safe = self.safe_type;
         for nested in self.nested.get(&rid).cloned().unwrap_or_default() {
             self.write_type(nested);
+            self.safe_type = nested_safe;
         }
+        self.safe_type = saved_safe;
         self.indent -= 1;
         self.line("}");
     }
@@ -1329,6 +1354,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         };
         let name = field_name(self.universe, self.module, rid);
         let mut modifiers = vec![Self::member_visibility(row.flags).to_string()];
+        if self.safe_type && row.flags & 0x40 == 0 {
+            modifiers.push("unsafe".into());
+        }
         if explicit
             && let Some(&layout) = self
                 .universe
@@ -1572,6 +1600,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             is_instance_ctor: name == ".ctor",
             is_value_type: owner_value,
             yield_type: None,
+            async_result: None,
         };
         Ok((ret, params, context))
     }
@@ -1584,6 +1613,13 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             .map_err(|e| format!("import: {e}"))
             .and_then(|function| {
                 // An iterator: the state machine's MoveNext in its place.
+                self.last_async = false;
+                if let Some((body, cx)) = self.async_method(context, &function)
+                    && let Ok(translated) = BodyWriter::translate(self.universe, &cx, &body)
+                {
+                    self.last_async = true;
+                    return Ok(translated);
+                }
                 if let Some((body, cx)) = self.iterator(context, &function)
                     && let Ok(mut translated) = BodyWriter::translate(self.universe, &cx, &body)
                 {
@@ -1684,6 +1720,171 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             .method_owner
             .get(&rid)
             .copied()
+    }
+
+    /// Whether a method of this module is an async method's kickoff.
+    fn is_async(&self, rid: u32) -> bool {
+        self.has_attribute(
+            Token::new(TableId::MethodDef, rid),
+            "System.Runtime.CompilerServices",
+            "AsyncStateMachineAttribute",
+        )
+    }
+
+    /// The name of a method token, and whether it returns a value.
+    fn method_token_info(&self, token: Token) -> Option<(String, bool)> {
+        let (name, signature) = match token.table_id() {
+            Some(TableId::MethodDef) => {
+                let row = MethodDefRow::read(self.tables(), token.rid()).ok()?;
+                (self.string(row.name), row.signature)
+            }
+            Some(TableId::MemberRef) => {
+                let row = MemberRefRow::read(self.tables(), token.rid()).ok()?;
+                (self.string(row.name), row.signature)
+            }
+            Some(TableId::MethodSpec) => {
+                let row = MethodSpecRow::read(self.tables(), token.rid()).ok()?;
+                return self.method_token_info(row.method);
+            }
+            _ => return None,
+        };
+        let signature = sig::method(self.blob(signature)).ok()?;
+        let value = !matches!(
+            unmodified(&signature.ret),
+            TypeSig::Primitive(Primitive::Void)
+        );
+        Some((name, value))
+    }
+
+    /// For a method that only starts an async state machine: its MoveNext
+    /// rewritten as the method's body, with the context to write it in.
+    fn async_method(
+        &self,
+        context: &MethodContext,
+        kickoff: &fathom_cil::ir::Function,
+    ) -> Option<(fathom_cil::ir::Function, MethodContext)> {
+        use fathom_cil::ir::{Op, StackKind, Ty, ValueDef};
+        // `<>t__builder` of a state machine nested in this type.
+        let machine = kickoff
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find_map(|inst| {
+                let Op::StFld(token) = inst.op else {
+                    return None;
+                };
+                let field = self.field_row(token)?;
+                let row = FieldRow::read(self.tables(), field).ok()?;
+                if self.string(row.name) != "<>t__builder" {
+                    return None;
+                }
+                self.universe
+                    .module(self.module)
+                    .relations
+                    .field_owner
+                    .get(&field)
+                    .copied()
+            })?;
+        let row = TypeDefRow::read(self.tables(), machine).ok()?;
+        let name = self.string(row.name);
+        if !(name.starts_with('<') && name.contains(">d__"))
+            || self
+                .universe
+                .module(self.module)
+                .relations
+                .enclosing_type
+                .get(&machine)
+                != Some(&context.declaring.rid)
+        {
+            return None;
+        }
+        let metadata = self.universe.module(self.module).metadata();
+        let fields: Vec<crate::iterators::Field> = metadata
+            .type_fields(machine)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|rid| {
+                let row = FieldRow::read(self.tables(), rid).ok()?;
+                let ty = sig::field(self.blob(row.signature)).ok()?;
+                Some(crate::iterators::Field {
+                    rid,
+                    name: self.string(row.name),
+                    ty: Ty::exact(StackKind::Unknown, unmodified(&ty).clone()),
+                })
+            })
+            .collect();
+        let mut argument_fields = HashMap::new();
+        for inst in kickoff.blocks.iter().flat_map(|b| &b.insts) {
+            let Op::StFld(token) = inst.op else { continue };
+            let ValueDef::Inst { block, index } = kickoff.value(inst.args[1]).def else {
+                continue;
+            };
+            let Op::LdArg(argument) = kickoff.block(block).insts[index as usize].op else {
+                continue;
+            };
+            let Some(field) = self.field_row(token) else {
+                continue;
+            };
+            let Some(f) = fields.iter().find(|f| f.rid == field) else {
+                continue;
+            };
+            if f.name != "<>4__this" {
+                argument_fields.insert(field, argument);
+            }
+        }
+        let move_next = metadata
+            .type_methods(machine)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|&m| {
+                MethodDefRow::read(self.tables(), m)
+                    .is_ok_and(|r| self.string(r.name) == "MoveNext")
+            })?;
+        let function = Importer::in_universe(self.universe, self.module)
+            .import(move_next)
+            .ok()?;
+        let method_name = |t: Token| self.method_token_info(t).map(|(n, _)| n);
+        let returns_value = |t: Token| self.method_token_info(t).map(|(_, v)| v);
+        let setup = crate::asyncs::Setup {
+            fields: &fields,
+            argument_fields,
+            args: kickoff.args.clone(),
+            instance: context.arg_names.first().is_some_and(|n| n == "this"),
+            method_name: &method_name,
+            returns_value: &returns_value,
+        };
+        let mut rewritten =
+            crate::asyncs::rewrite(&function, &setup, &|t| self.field_row(t)).ok()?;
+        let mut cx = context.clone();
+        let machine_params = self
+            .generic_names(Token::new(TableId::TypeDef, machine))
+            .len();
+        let outer = cx.generics.type_params.len();
+        if machine_params > outer {
+            let extra = machine_params - outer;
+            if extra > cx.generics.method_params.len() {
+                return None;
+            }
+            let method_params = cx.generics.method_params[..extra].to_vec();
+            cx.generics.type_params.extend(method_params);
+            let class: Vec<TypeSig> = (0..outer as u32)
+                .map(TypeSig::Var)
+                .chain((0..extra as u32).map(TypeSig::MVar))
+                .collect();
+            let retype = |ty: &mut fathom_cil::ir::Ty| {
+                if let Some(sig) = &ty.sig {
+                    ty.sig = Some(crate::body::subst(sig, &class, &[]));
+                }
+            };
+            rewritten.values.iter_mut().for_each(|v| retype(&mut v.ty));
+            rewritten.locals.iter_mut().for_each(retype);
+        }
+        // `Task<T>` and the like return a `T`; `Task`, `void` nothing.
+        cx.async_result = Some(match unmodified(&context.ret) {
+            TypeSig::GenericInst(_, args) if args.len() == 1 => Some(args[0].clone()),
+            _ => None,
+        });
+        Some((rewritten, cx))
     }
 
     /// For a method that only makes an iterator's state machine: its
@@ -2086,6 +2287,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         } else {
             modifiers.push(Self::member_visibility(flags));
         }
+        if self.safe_type && !self.is_async(rid) {
+            modifiers.push("unsafe");
+        }
         if is_static {
             modifiers.push("static");
         }
@@ -2287,7 +2491,10 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             self.line("[global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.InternalCall)]");
         }
         let header = if raw == ".cctor" {
-            format!("static {type_name}()")
+            format!(
+                "{}static {type_name}()",
+                if self.safe_type { "unsafe " } else { "" }
+            )
         } else if raw == ".ctor" {
             format!("{} {type_name}({params})", modifiers.join(" "))
         } else if raw == "Finalize"
@@ -2304,7 +2511,10 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             let (body, _, _, _) = self.body(rid, &context);
             match destructor_body(&body) {
                 Some(body) => {
-                    self.line(format!("~{type_name}()"));
+                    self.line(format!(
+                        "{}~{type_name}()",
+                        if self.safe_type { "unsafe " } else { "" }
+                    ));
                     self.line("{");
                     for line in body.lines() {
                         self.line(line);
@@ -2344,7 +2554,14 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             let implemented = self.implemented_name(rid).unwrap_or_else(|| raw.clone());
             let short =
                 ident(split_arity(implemented.rsplit('.').next().unwrap_or(&implemented)).0);
-            format!("{ret} {interface_type}.{short}{type_params}({params})")
+            format!(
+                "{}{ret} {interface_type}.{short}{type_params}({params})",
+                if self.safe_type && !self.is_async(rid) {
+                    "unsafe "
+                } else {
+                    ""
+                }
+            )
         } else {
             let name = method_name(self.universe, self.module, rid);
             format!(
@@ -2379,6 +2596,16 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 let (body, initializer, _, _) = self.body(rid, &context);
                 (body, initializer)
             }
+        };
+        // An async body's declaration says so, before the return type.
+        let header = if std::mem::take(&mut self.last_async) {
+            let marker = format!("{ret} ");
+            match header.find(&marker) {
+                Some(at) => format!("{}async {}", &header[..at], &header[at..]),
+                None => header,
+            }
+        } else {
+            header
         };
         // An unsupported constructor still has to name a base constructor
         // when the base has no parameterless one.
