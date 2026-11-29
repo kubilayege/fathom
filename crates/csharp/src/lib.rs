@@ -10,6 +10,7 @@ pub mod delegates;
 pub mod lambda;
 pub mod names;
 pub mod pinned;
+pub mod statements;
 pub mod structure;
 
 pub use decl::Stats;

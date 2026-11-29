@@ -445,6 +445,22 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             self.lift_initializer(&mut stmts)?;
         }
         self.declare_closures_in_place(&mut stmts)?;
+        let mut local_types = HashMap::new();
+        for (index, local) in self.function.locals.iter().enumerate() {
+            if let Some(sig) = &local.sig {
+                local_types.insert(format!("l{index}"), self.ty(sig)?);
+            }
+        }
+        let declared = crate::statements::recover(
+            &mut stmts,
+            &crate::statements::Context {
+                local_types: &local_types,
+            },
+        );
+        for name in declared {
+            let declaration = format!(" {name} = default;");
+            self.lines.retain(|line| !line.ends_with(&declaration));
+        }
         let mut out = Vec::new();
         structure::print(&stmts, self.indent, &mut out);
         // Exception filters, as local functions the catch clauses call.

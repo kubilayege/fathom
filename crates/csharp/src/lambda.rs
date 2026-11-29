@@ -65,6 +65,8 @@ pub fn find(text: &str) -> Vec<Marker> {
 /// Whether the body writer made up `word`: locals, temporaries, stack
 /// slots, catch variables, labels and helpers, or one already prefixed.
 fn is_generated(word: &str) -> bool {
+    // A foreach variable named after its enumerator.
+    let word = word.strip_suffix("_current").unwrap_or(word);
     let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
     if word.starts_with("L_") || word.starts_with("__filter") || word.starts_with("__pin") {
         return true;
