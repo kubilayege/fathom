@@ -10,6 +10,8 @@ pub mod body;
 pub mod dump;
 mod error;
 pub mod heaps;
+pub mod import;
+pub mod ir;
 pub mod metadata;
 pub mod opcodes;
 pub mod pe;
@@ -20,6 +22,7 @@ pub mod tables;
 
 pub use body::{ClauseKind, ExceptionClause, MethodBody};
 pub use error::{Error, Result};
+pub use import::Importer;
 pub use metadata::Metadata;
 pub use pe::{CliHeader, PeFile};
 pub use reader::Cursor;

@@ -86,6 +86,20 @@ namespace Fixture
             return label.Length;
         }
 
+        public static string Dense(int day)
+        {
+            switch (day)
+            {
+                case 0: return "sun";
+                case 1: return "mon";
+                case 2: return "tue";
+                case 3: return "wed";
+                case 4: return "thu";
+                case 5: return "fri";
+                default: return "sat";
+            }
+        }
+
         public static string Guard(Func<int> work)
         {
             try

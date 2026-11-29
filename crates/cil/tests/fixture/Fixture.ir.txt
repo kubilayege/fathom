@@ -1,0 +1,799 @@
+function 0x06000001
+  args (ref:class 0x02000002, ref:string, i4:i4, ref:class 0x01000014, ref:object[])
+  locals ()
+b0 IL_0000..IL_000e
+  v0 = LdArg(0) : ref:class 0x02000002
+  Call { kind: Call, method: 0x0a000025 } v0
+  v1 = LdArg(0) : ref:class 0x02000002
+  v2 = LdArg(1) : ref:string
+  StFld(0x04000001) v1 v2
+  return
+function 0x06000002
+  args (ref:class 0x02000002)
+  locals ()
+  returns ref:string
+b0 IL_0000..IL_0007
+  v0 = LdArg(0) : ref:class 0x02000002
+  v1 = LdFld(0x04000001) v0 : ref:string
+  return v1
+function 0x06000007
+  args (ref:class 0x02000007<!0>, ref:class 0x0100001a)
+  locals (ref:class 0x0100001a, ref:class 0x0100001a, ref:class 0x0100001a) init
+b0 IL_0000..IL_0007
+  v0 = LdArg(0) : ref:class 0x02000007<!0>
+  v1 = LdFld(0x0a000026) v0 : ref:class 0x0100001a
+  StLoc(0) v1
+  jump b1()
+b1 IL_0007..IL_0028
+  v2 = LdLoc(0) : ref:class 0x0100001a
+  StLoc(1) v2
+  v3 = LdLoc(1) : ref:class 0x0100001a
+  v4 = LdArg(1) : ref:class 0x0100001a
+  v5 = Call { kind: Call, method: 0x0a000027 } v3 v4 : ref:class 0x01000039
+  v6 = CastClass(0x0100001a) v5 : ref:0x0100001a
+  StLoc(2) v6
+  v7 = LdArg(0) : ref:class 0x02000007<!0>
+  v8 = LdFldA(0x0a000026) v7 : byref:class 0x0100001a&
+  v9 = LdLoc(2) : ref:class 0x0100001a
+  v10 = LdLoc(1) : ref:class 0x0100001a
+  v11 = Call { kind: Call, method: 0x2b000001 } v8 v9 v10 : ref:class 0x0100001a
+  StLoc(0) v11
+  v12 = LdLoc(0) : ref:class 0x0100001a
+  v13 = LdLoc(1) : ref:class 0x0100001a
+  branch NeUn v12 v13 -> b1() else b2()
+b2 IL_0028..IL_0029
+  return
+function 0x06000008
+  args (ref:class 0x02000007<!0>, ref:class 0x0100001a)
+  locals (ref:class 0x0100001a, ref:class 0x0100001a, ref:class 0x0100001a) init
+b0 IL_0000..IL_0007
+  v0 = LdArg(0) : ref:class 0x02000007<!0>
+  v1 = LdFld(0x0a000026) v0 : ref:class 0x0100001a
+  StLoc(0) v1
+  jump b1()
+b1 IL_0007..IL_0028
+  v2 = LdLoc(0) : ref:class 0x0100001a
+  StLoc(1) v2
+  v3 = LdLoc(1) : ref:class 0x0100001a
+  v4 = LdArg(1) : ref:class 0x0100001a
+  v5 = Call { kind: Call, method: 0x0a000029 } v3 v4 : ref:class 0x01000039
+  v6 = CastClass(0x0100001a) v5 : ref:0x0100001a
+  StLoc(2) v6
+  v7 = LdArg(0) : ref:class 0x02000007<!0>
+  v8 = LdFldA(0x0a000026) v7 : byref:class 0x0100001a&
+  v9 = LdLoc(2) : ref:class 0x0100001a
+  v10 = LdLoc(1) : ref:class 0x0100001a
+  v11 = Call { kind: Call, method: 0x2b000001 } v8 v9 v10 : ref:class 0x0100001a
+  StLoc(0) v11
+  v12 = LdLoc(0) : ref:class 0x0100001a
+  v13 = LdLoc(1) : ref:class 0x0100001a
+  branch NeUn v12 v13 -> b1() else b2()
+b2 IL_0028..IL_0029
+  return
+function 0x06000009
+  args (ref:class 0x02000007<!0>)
+  locals ()
+  returns f:r8
+b0 IL_0000..IL_000e
+  v0 = LdArg(0) : ref:class 0x02000007<!0>
+  v1 = LdFld(0x0a00002a) v0 : f:r8
+  v2 = LdArg(0) : ref:class 0x02000007<!0>
+  v3 = LdFld(0x0a00002a) v2 : f:r8
+  v4 = Binary(Mul) v1 v3 : f
+  return v4
+function 0x0600000a
+  args (ref:class 0x02000007<!0>)
+  locals ()
+  returns f:r8
+b0 IL_0000..IL_000a
+  v0 = const.r8 -1 : f:r8
+  return v0
+function 0x0600000b
+  args (ref:class 0x02000007<!0>, i4:i4, ref:string)
+  locals ()
+  returns ?:!0
+b0 IL_0000..IL_0007
+  v0 = LdArg(0) : ref:class 0x02000007<!0>
+  v1 = LdFld(0x0a00002b) v0 : ?:!0
+  return v1
+function 0x0600000c
+  args (ref:class 0x02000007<!0>, i4:i4, ref:string, ?:!0)
+  locals ()
+b0 IL_0000..IL_0008
+  v0 = LdArg(0) : ref:class 0x02000007<!0>
+  v1 = LdArg(3) : ?:!0
+  StFld(0x0a00002b) v0 v1
+  return
+function 0x0600000d
+  args ()
+  locals ()
+b0 IL_0000..IL_0022
+  v0 = const.i4 17 : i4:i4
+  v1 = NewArr(0x0100003b) v0 : ref:0x0100003b[]
+  v2 = Ld(0x04000017) : value
+  Call { kind: Call, method: 0x0a00002c } v1 v2
+  StSFld(0x0a00002d) v1
+  v3 = const.str 0x70000001 : ref:string
+  Call { kind: Call, method: 0x0a00002e } v3
+  return
+function 0x0600000e
+  args (ref:class 0x02000007<!0>, ?:!!0)
+  locals (?:!!0, ?:!!0) init
+b0 IL_0000..IL_0012
+  v0 = LdArgA(1) : byref:!!0&
+  v1 = LdLocA(0) : byref:!!0&
+  InitObj(0x1b000007) v1
+  v2 = LdLoc(0) : ?:!!0
+  v3 = Box(0x1b000007) v2 : ref:!!0
+  branch True v3 -> b2(v0) else b1(v0)
+b1 IL_0012..IL_001a (v4: byref:!!0&)
+  v5 = LdObj(0x1b000007) v4 : ?:!!0
+  StLoc(0) v5
+  v6 = LdLocA(0) : byref:!!0&
+  jump b2(v6)
+b2 IL_001a..IL_0031 (v7: byref:!!0&)
+  v8 = LdLocA(1) : byref:!!0&
+  InitObj(0x1b000007) v8
+  v9 = LdLoc(1) : ?:!!0
+  v10 = Call { kind: CallVirt, method: 0x0a00002f } v7 v9 Prefixes { volatile: false, tail: false, readonly: false, unaligned: None, constrained: Some(0x1b000007), no: 0 } : i4:i4
+  v11 = const.i4 0 : i4:i4
+  branch Le v10 v11 -> b4() else b3()
+b3 IL_0031..IL_0047
+  v12 = LdArg(0) : ref:class 0x02000007<!0>
+  v13 = LdArg(0) : ref:class 0x02000007<!0>
+  v14 = LdFld(0x0a00002a) v13 : f:r8
+  v15 = const.r8 2.5 : f:r8
+  v16 = Binary(Mul) v14 v15 : f
+  StFld(0x0a00002a) v12 v16
+  jump b4()
+b4 IL_0047..IL_0050
+  v17 = LdArg(0) : ref:class 0x02000007<!0>
+  v18 = LdFld(0x0a000026) v17 : ref:class 0x0100001a
+  branch True v18 -> b6(v18) else b5(v18)
+b5 IL_0050..IL_0052 (v19: ref:class 0x0100001a)
+  return
+b6 IL_0052..IL_005e (v20: ref:class 0x0100001a)
+  v21 = LdArg(0) : ref:class 0x02000007<!0>
+  v22 = LdSFld(0x0a000030) : ref:class 0x01000040
+  Call { kind: CallVirt, method: 0x0a000031 } v20 v21 v22
+  return
+function 0x0600000f
+  args (ref:class 0x02000007<!0>)
+  locals ()
+b0 IL_0000..IL_0001
+  return
+function 0x06000010
+  args (ref:class 0x02000007<!0>, i4:i4, i4:i4)
+  locals ()
+  returns byref:i4&
+b0 IL_0000..IL_000e
+  v0 = LdArg(0) : ref:class 0x02000007<!0>
+  v1 = LdFld(0x0a000032) v0 : ref:i4[rank=2;sizes=;lb=0,0]
+  v2 = LdArg(1) : i4:i4
+  v3 = LdArg(2) : i4:i4
+  v4 = Call { kind: Call, method: 0x0a000033 } v1 v2 v3 : byref:i4&
+  return v4
+function 0x06000011
+  args (i4:i4, byref:i8&, byref:string&, byref:valuetype 0x02000005&)
+  locals () init
+  returns i4:i4
+b0 IL_0000..IL_0007
+  v0 = LdArg(2) : byref:string&
+  v1 = const.null : ref
+  StInd(Ref) v0 v1
+  v2 = LdArg(0) : i4:i4
+  v3 = const.i4 2 : i4:i4
+  branch Gt v2 v3 -> b4() else b1()
+b1 IL_0007..IL_000a
+  v4 = LdArg(0) : i4:i4
+  branch False v4 -> b7() else b2()
+b2 IL_000a..IL_0010
+  v5 = LdArg(0) : i4:i4
+  v6 = const.i4 1 : i4:i4
+  v7 = Binary(Sub) v5 v6 : i4
+  v8 = const.i4 1 : i4:i4
+  branch LeUn v7 v8 -> b8() else b3()
+b3 IL_0010..IL_0012
+  jump b11()
+b4 IL_0012..IL_0016
+  v9 = LdArg(0) : i4:i4
+  v10 = const.i4 7 : i4:i4
+  branch Eq v9 v10 -> b9() else b5()
+b5 IL_0016..IL_001e
+  v11 = LdArg(0) : i4:i4
+  v12 = const.i4 1000 : i4:i4
+  branch Eq v11 v12 -> b10() else b6()
+b6 IL_001e..IL_0020
+  jump b11()
+b7 IL_0020..IL_0029
+  v13 = LdArg(2) : byref:string&
+  v14 = const.str 0x7000000d : ref:string
+  StInd(Ref) v13 v14
+  jump b15()
+b8 IL_0029..IL_0032
+  v15 = LdArg(2) : byref:string&
+  v16 = const.str 0x70000017 : ref:string
+  StInd(Ref) v15 v16
+  jump b15()
+b9 IL_0032..IL_003b
+  v17 = LdArg(2) : byref:string&
+  v18 = const.str 0x70000023 : ref:string
+  StInd(Ref) v17 v18
+  jump b15()
+b10 IL_003b..IL_0044
+  v19 = LdArg(2) : byref:string&
+  v20 = const.str 0x7000002f : ref:string
+  StInd(Ref) v19 v20
+  jump b15()
+b11 IL_0044..IL_0049
+  v21 = LdArg(2) : byref:string&
+  v22 = LdArg(0) : i4:i4
+  v23 = const.i4 0 : i4:i4
+  branch Lt v22 v23 -> b13(v21) else b12(v21)
+b12 IL_0049..IL_0050 (v24: byref:string&)
+  v25 = const.str 0x70000037 : ref:string
+  jump b14(v24, v25)
+b13 IL_0050..IL_0055 (v26: byref:string&)
+  v27 = const.str 0x70000043 : ref:string
+  jump b14(v26, v27)
+b14 IL_0055..IL_0056 (v28: byref:string&, v29: ref:string)
+  StInd(Ref) v28 v29
+  jump b15()
+b15 IL_0056..IL_0073
+  v30 = LdArg(1) : byref:i8&
+  v31 = LdArg(1) : byref:i8&
+  v32 = LdInd(I8) v31 : i8:i8
+  v33 = LdArg(3) : byref:valuetype 0x02000005&
+  v34 = LdFld(0x04000008) v33 : i8:i8
+  v35 = LdArg(0) : i4:i4
+  v36 = Conv { to: I8, overflow: false, unsigned: false } v35 : i8:i8
+  v37 = const.i4 -1294967296 : i4:i4
+  v38 = Conv { to: U8, overflow: false, unsigned: false } v37 : i8:u8
+  v39 = Binary(Mul) v36 v38 : i8
+  v40 = Binary(Add) v34 v39 : i8
+  v41 = Binary(Add) v32 v40 : i8
+  StInd(I8) v30 v41
+  v42 = LdArg(2) : byref:string&
+  v43 = LdInd(Ref) v42 : ref:string
+  v44 = Call { kind: CallVirt, method: 0x0a000034 } v43 : i4:i4
+  return v44
+function 0x06000012
+  args (i4:i4)
+  locals () init
+  returns ref:string
+b0 IL_0000..IL_001e
+  v0 = LdArg(0) : i4:i4
+  switch v0 [b2(), b3(), b4(), b5(), b6(), b7()] else b1()
+b1 IL_001e..IL_0020
+  jump b8()
+b2 IL_0020..IL_0026
+  v1 = const.str 0x70000055 : ref:string
+  return v1
+b3 IL_0026..IL_002c
+  v2 = const.str 0x7000005d : ref:string
+  return v2
+b4 IL_002c..IL_0032
+  v3 = const.str 0x70000065 : ref:string
+  return v3
+b5 IL_0032..IL_0038
+  v4 = const.str 0x7000006d : ref:string
+  return v4
+b6 IL_0038..IL_003e
+  v5 = const.str 0x70000075 : ref:string
+  return v5
+b7 IL_003e..IL_0044
+  v6 = const.str 0x7000007d : ref:string
+  return v6
+b8 IL_0044..IL_004a
+  v7 = const.str 0x70000085 : ref:string
+  return v7
+function 0x06000013
+  args (ref:class 0x01000026<i4>)
+  locals (i4:i4, ref:string) init
+  returns ref:string
+  r0 Try IL_0000..IL_0011 in r4
+  r1 Filter IL_0011..IL_002f in r4
+  r2 FilterHandler IL_002f..IL_0038 in r4
+  r3 Catch IL_0038..IL_0041 in r4 catch 0x01000027
+  r4 Try IL_0000..IL_0041
+  r5 Finally IL_0041..IL_004c
+b0 IL_0000..IL_0011 r0
+  v0 = LdArg(0) : ref:class 0x01000026<i4>
+  v1 = Call { kind: CallVirt, method: 0x0a000035 } v0 : i4:i4
+  StLoc(0) v1
+  v2 = LdLocA(0) : byref:i4&
+  v3 = Call { kind: Call, method: 0x0a000036 } v2 : ref:string
+  StLoc(1) v3
+  leave b8
+b1 IL_0011..IL_0019 r1 (v4: ref:object)
+  v5 = IsInst(0x01000043) v4 : ref:0x01000043
+  branch True v5 -> b3(v5) else b2(v5)
+b2 IL_0019..IL_001d r1 (v6: ref:0x01000043)
+  v7 = const.i4 0 : i4:i4
+  jump b4(v7)
+b3 IL_001d..IL_002d r1 (v8: ref:0x01000043)
+  v9 = Call { kind: CallVirt, method: 0x0a000037 } v8 : ref:string
+  v10 = Call { kind: CallVirt, method: 0x0a000034 } v9 : i4:i4
+  v11 = const.i4 3 : i4:i4
+  v12 = Compare(Gt) v10 v11 : i4
+  v13 = const.i4 0 : i4:i4
+  v14 = Compare(GtUn) v12 v13 : i4
+  jump b4(v14)
+b4 IL_002d..IL_002f r1 (v15: i4)
+  endfilter v15
+b5 IL_002f..IL_0038 r2 (v16: ref:object)
+  v17 = const.str 0x7000008d : ref:string
+  StLoc(1) v17
+  leave b8
+b6 IL_0038..IL_0041 r3 (v18: ref:0x01000027)
+  v19 = const.str 0x7000009f : ref:string
+  StLoc(1) v19
+  leave b8
+b7 IL_0041..IL_004c r5
+  v20 = const.str 0x700000ad : ref:string
+  Call { kind: Call, method: 0x0a00002e } v20
+  endfinally
+b8 IL_004c..IL_004e
+  v21 = LdLoc(1) : ref:string
+  return v21
+function 0x06000014
+  args (i4:i4)
+  locals ()
+  returns ref:class 0x01000029<i4>
+b0 IL_0000..IL_000f
+  v0 = const.i4 -2 : i4:i4
+  v1 = Call { kind: NewObj, method: 0x0a000038 } v0 : ref:class 0x0200000d<!0>
+  v2 = LdArg(0) : i4:i4
+  StFld(0x0a000039) v1 v2
+  return v1
+function 0x06000015
+  args (i4:i4)
+  locals (value:valuetype 0x0200000e<!0>) init
+  returns ref:class 0x0100002b<i4>
+b0 IL_0000..IL_0037
+  v0 = LdLocA(0) : byref:valuetype 0x0200000e<!0>&
+  v1 = Call { kind: Call, method: 0x0a00003a } : value:valuetype 0x01000037<i4>
+  StFld(0x0a00003b) v0 v1
+  v2 = LdLocA(0) : byref:valuetype 0x0200000e<!0>&
+  v3 = LdArg(0) : i4:i4
+  StFld(0x0a00003c) v2 v3
+  v4 = LdLocA(0) : byref:valuetype 0x0200000e<!0>&
+  v5 = const.i4 -1 : i4:i4
+  StFld(0x0a00003d) v4 v5
+  v6 = LdLocA(0) : byref:valuetype 0x0200000e<!0>&
+  v7 = LdFldA(0x0a00003b) v6 : byref:valuetype 0x01000037<i4>&
+  v8 = LdLocA(0) : byref:valuetype 0x0200000e<!0>&
+  Call { kind: Call, method: 0x2b000002 } v7 v8
+  v9 = LdLocA(0) : byref:valuetype 0x0200000e<!0>&
+  v10 = LdFldA(0x0a00003b) v9 : byref:valuetype 0x01000037<i4>&
+  v11 = Call { kind: Call, method: 0x0a00003f } v10 : ref:class 0x0100002b<i4>
+  return v11
+function 0x06000016
+  args (i4:i4)
+  locals ()
+  returns ref:class 0x0100002c<i4,i4>
+b0 IL_0000..IL_0018
+  v0 = Call { kind: NewObj, method: 0x0a000040 } : ref:class 0x0200000c<!0>
+  v1 = LdArg(0) : i4:i4
+  StFld(0x0a000041) v0 v1
+  v2 = LdFtn(0x0a000042) : i
+  v3 = Call { kind: NewObj, method: 0x0a000043 } v0 v2 : ref:class 0x0100002c<i4,i4>
+  return v3
+function 0x06000017
+  args (i:i4*, i:valuetype 0x02000006*, i:void**)
+  locals (i:i4*, ref:pinned i4[]) init
+  returns i4:i4
+b0 IL_0000..IL_001e
+  v0 = const.i4 1 : i4:i4
+  v1 = NewArr(0x01000042) v0 : ref:0x01000042[]
+  v2 = const.i4 0 : i4:i4
+  v3 = LdArg(0) : i:i4*
+  v4 = LdInd(I4) v3 : i4:i4
+  v5 = LdArg(1) : i:valuetype 0x02000006*
+  v6 = LdFldA(0x0400000b) v5 : byref:valuetype 0x0200000b&
+  v7 = LdFldA(0x04000018) v6 : byref:u1&
+  v8 = const.i4 3 : i4:i4
+  v9 = Binary(Add) v7 v8 : byref
+  v10 = LdInd(U1) v9 : i4:u1
+  v11 = Binary(Add) v4 v10 : i4
+  StElem(I4) v1 v2 v11
+  StLoc(1) v1
+  branch False v1 -> b2() else b1()
+b1 IL_001e..IL_0023
+  v12 = LdLoc(1) : ref:pinned i4[]
+  v13 = LdLen v12 : i:u
+  v14 = Conv { to: I4, overflow: false, unsigned: false } v13 : i4:i4
+  branch True v14 -> b3() else b2()
+b2 IL_0023..IL_0028
+  v15 = const.i4 0 : i4:i4
+  v16 = Conv { to: U, overflow: false, unsigned: false } v15 : i:u
+  StLoc(0) v16
+  jump b4()
+b3 IL_0028..IL_0031
+  v17 = LdLoc(1) : ref:pinned i4[]
+  v18 = const.i4 0 : i4:i4
+  v19 = LdElemA(0x01000042) v17 v18 : byref:0x01000042&
+  v20 = Conv { to: U, overflow: false, unsigned: false } v19 : i:u
+  StLoc(0) v20
+  jump b4()
+b4 IL_0031..IL_0040
+  v21 = LdLoc(0) : i:i4*
+  v22 = LdInd(I4) v21 : i4:i4
+  v23 = LdArg(2) : i:void**
+  v24 = SizeOf(0x1b00000f) : i4:u4
+  v25 = Binary(Add) v23 v24 : i
+  v26 = LdInd(I) v25 : i:i
+  v27 = Conv { to: U8, overflow: false, unsigned: false } v26 : i8:u8
+  v28 = Conv { to: I4, overflow: false, unsigned: false } v27 : i4:i4
+  v29 = Binary(Add) v22 v28 : i4
+  return v29
+function 0x06000018
+  args (?:!!0)
+  locals ()
+  returns ?:!!1
+b0 IL_0000..IL_0006
+  v0 = Call { kind: Call, method: 0x2b000003 } : ?:!!1
+  return v0
+function 0x06000019
+  args ()
+  locals ()
+  returns ref:object
+b0 IL_0000..IL_000b
+  v0 = const.str 0x700000bd : ref:string
+  v1 = Call { kind: Call, method: 0x2b000004 } v0 : ref:class 0x01000023<i4>
+  return v1
+function 0x0600001a
+  args (f:r8)
+  locals ()
+  returns f:r4
+b0 IL_0000..IL_000f
+  v0 = LdArg(0) : f:r8
+  v1 = Conv { to: R4, overflow: false, unsigned: false } v0 : f:r4
+  v2 = const.r4 1.5 : f:r4
+  v3 = Binary(Mul) v1 v2 : f
+  v4 = const.r4 3.1415927 : f:r4
+  v5 = Binary(Add) v3 v4 : f
+  return v5
+function 0x0600001b
+  args (i4:i4, value:valuetype 0x0100002d)
+  locals ()
+  returns value:valuetype 0x0100002d
+b0 IL_0000..IL_000d
+  v0 = LdArg(0) : i4:i4
+  v1 = Call { kind: Call, method: 0x0a000046 } v0 : value:valuetype 0x0100002d
+  v2 = LdArg(1) : value:valuetype 0x0100002d
+  v3 = Call { kind: Call, method: 0x0a000047 } v1 v2 : value:valuetype 0x0100002d
+  return v3
+function 0x0600001c
+  args (ref:class 0x02000007<!0>)
+  locals ()
+b0 IL_0000..IL_001f
+  v0 = LdArg(0) : ref:class 0x02000007<!0>
+  v1 = Call { kind: Call, method: 0x2b000005 } : ?:!0
+  StFld(0x0a00002b) v0 v1
+  v2 = LdArg(0) : ref:class 0x02000007<!0>
+  v3 = const.i4 3 : i4:i4
+  v4 = const.i4 4 : i4:i4
+  v5 = Call { kind: NewObj, method: 0x0a000048 } v3 v4 : ref:i4[rank=2;sizes=;lb=0,0]
+  StFld(0x0a000032) v2 v5
+  v6 = LdArg(0) : ref:class 0x02000007<!0>
+  Call { kind: Call, method: 0x0a000049 } v6
+  return
+function 0x0600001d
+  args ()
+  locals (value:valuetype 0x01000038, i4:i4) init
+  returns i4:i4
+b0 IL_0000..IL_000d
+  v0 = LdLocA(0) : byref:valuetype 0x01000038&
+  v1 = ArgList : value
+  Call { kind: Call, method: 0x0a00004a } v0 v1
+  v2 = const.i4 0 : i4:i4
+  StLoc(1) v2
+  jump b2()
+b1 IL_000d..IL_001d
+  v3 = LdLoc(1) : i4:i4
+  v4 = LdLocA(0) : byref:valuetype 0x01000038&
+  v5 = Call { kind: Call, method: 0x0a00004b } v4 : value:typedref
+  v6 = RefAnyVal(0x01000042) v5 : byref:0x01000042&
+  v7 = LdInd(I4) v6 : i4:i4
+  v8 = Binary(Add) v3 v7 : i4
+  StLoc(1) v8
+  jump b2()
+b2 IL_001d..IL_0027
+  v9 = LdLocA(0) : byref:valuetype 0x01000038&
+  v10 = Call { kind: Call, method: 0x0a00004c } v9 : i4:i4
+  v11 = const.i4 0 : i4:i4
+  branch Gt v10 v11 -> b1() else b3()
+b3 IL_0027..IL_0029
+  v12 = LdLoc(1) : i4:i4
+  return v12
+function 0x0600001e
+  args ()
+  locals ()
+  returns i4:i4
+b0 IL_0000..IL_0009
+  v0 = const.i4 1 : i4:i4
+  v1 = const.i4 2 : i4:i4
+  v2 = const.i4 3 : i4:i4
+  v3 = Call { kind: Call, method: 0x0a00004d } v0 v1 v2 : i4:i4
+  return v3
+function 0x0600001f
+  args (i4:i4)
+  locals ()
+  returns i4:i4
+b0 IL_0000..IL_000e
+  v0 = LdArgA(0) : byref:i4&
+  v1 = MkRefAny(0x01000042) v0 : value:typedref
+  v2 = RefAnyVal(0x01000042) v1 : byref:0x01000042&
+  v3 = LdInd(I4) v2 : i4:i4
+  return v3
+function 0x06000022
+  args (ref:class 0x02000009)
+  locals ()
+b0 IL_0000..IL_0007
+  v0 = LdArg(0) : ref:class 0x02000009
+  Call { kind: Call, method: 0x0a000049 } v0
+  return
+function 0x06000023
+  args (ref:class 0x0200000c<!0>)
+  locals ()
+b0 IL_0000..IL_0007
+  v0 = LdArg(0) : ref:class 0x0200000c<!0>
+  Call { kind: Call, method: 0x0a000049 } v0
+  return
+function 0x06000024
+  args (ref:class 0x0200000c<!0>, i4:i4)
+  locals ()
+  returns i4:i4
+b0 IL_0000..IL_0009
+  v0 = LdArg(1) : i4:i4
+  v1 = LdArg(0) : ref:class 0x0200000c<!0>
+  v2 = LdFld(0x0a000041) v1 : i4:i4
+  v3 = Binary(Add) v0 v2 : i4
+  return v3
+function 0x06000025
+  args (ref:class 0x0200000d<!0>, i4:i4)
+  locals ()
+b0 IL_0000..IL_0019
+  v0 = LdArg(0) : ref:class 0x0200000d<!0>
+  Call { kind: Call, method: 0x0a000049 } v0
+  v1 = LdArg(0) : ref:class 0x0200000d<!0>
+  v2 = LdArg(1) : i4:i4
+  StFld(0x0a00004e) v1 v2
+  v3 = LdArg(0) : ref:class 0x0200000d<!0>
+  v4 = Call { kind: Call, method: 0x0a00004f } : i4:i4
+  StFld(0x0a000050) v3 v4
+  return
+function 0x06000026
+  args (ref:class 0x0200000d<!0>)
+  locals ()
+b0 IL_0000..IL_0009
+  v0 = LdArg(0) : ref:class 0x0200000d<!0>
+  v1 = const.i4 -2 : i4:i4
+  StFld(0x0a00004e) v0 v1
+  return
+function 0x06000027
+  args (ref:class 0x0200000d<!0>)
+  locals (i4:i4, i4:i4) init
+  returns i4:bool
+b0 IL_0000..IL_000a
+  v0 = LdArg(0) : ref:class 0x0200000d<!0>
+  v1 = LdFld(0x0a00004e) v0 : i4:i4
+  StLoc(0) v1
+  v2 = LdLoc(0) : i4:i4
+  branch False v2 -> b3() else b1()
+b1 IL_000a..IL_000e
+  v3 = LdLoc(0) : i4:i4
+  v4 = const.i4 1 : i4:i4
+  branch Eq v3 v4 -> b5() else b2()
+b2 IL_000e..IL_0010
+  v5 = const.i4 0 : i4:i4
+  return v5
+b3 IL_0010..IL_0020
+  v6 = LdArg(0) : ref:class 0x0200000d<!0>
+  v7 = const.i4 -1 : i4:i4
+  StFld(0x0a00004e) v6 v7
+  v8 = LdArg(0) : ref:class 0x0200000d<!0>
+  v9 = const.i4 0 : i4:i4
+  StFld(0x0a000051) v8 v9
+  jump b6()
+b4 IL_0020..IL_003c
+  v10 = LdArg(0) : ref:class 0x0200000d<!0>
+  v11 = LdArg(0) : ref:class 0x0200000d<!0>
+  v12 = LdFld(0x0a000051) v11 : i4:i4
+  v13 = LdArg(0) : ref:class 0x0200000d<!0>
+  v14 = LdFld(0x0a000051) v13 : i4:i4
+  v15 = Binary(Mul) v12 v14 : i4
+  StFld(0x0a000052) v10 v15
+  v16 = LdArg(0) : ref:class 0x0200000d<!0>
+  v17 = const.i4 1 : i4:i4
+  StFld(0x0a00004e) v16 v17
+  v18 = const.i4 1 : i4:i4
+  return v18
+b5 IL_003c..IL_0053
+  v19 = LdArg(0) : ref:class 0x0200000d<!0>
+  v20 = const.i4 -1 : i4:i4
+  StFld(0x0a00004e) v19 v20
+  v21 = LdArg(0) : ref:class 0x0200000d<!0>
+  v22 = LdFld(0x0a000051) v21 : i4:i4
+  StLoc(1) v22
+  v23 = LdArg(0) : ref:class 0x0200000d<!0>
+  v24 = LdLoc(1) : i4:i4
+  v25 = const.i4 1 : i4:i4
+  v26 = Binary(Add) v24 v25 : i4
+  StFld(0x0a000051) v23 v26
+  jump b6()
+b6 IL_0053..IL_0061
+  v27 = LdArg(0) : ref:class 0x0200000d<!0>
+  v28 = LdFld(0x0a000051) v27 : i4:i4
+  v29 = LdArg(0) : ref:class 0x0200000d<!0>
+  v30 = LdFld(0x0a000053) v29 : i4:i4
+  branch Lt v28 v30 -> b4() else b7()
+b7 IL_0061..IL_0063
+  v31 = const.i4 0 : i4:i4
+  return v31
+function 0x06000028
+  args (ref:class 0x0200000d<!0>)
+  locals ()
+  returns i4:i4
+b0 IL_0000..IL_0007
+  v0 = LdArg(0) : ref:class 0x0200000d<!0>
+  v1 = LdFld(0x0a000052) v0 : i4:i4
+  return v1
+function 0x06000029
+  args (ref:class 0x0200000d<!0>)
+  locals ()
+b0 IL_0000..IL_0006
+  v0 = Call { kind: NewObj, method: 0x0a000054 } : ?:0x01000048
+  throw v0
+function 0x0600002a
+  args (ref:class 0x0200000d<!0>)
+  locals ()
+  returns ref:object
+b0 IL_0000..IL_000c
+  v0 = LdArg(0) : ref:class 0x0200000d<!0>
+  v1 = LdFld(0x0a000052) v0 : i4:i4
+  v2 = Box(0x01000042) v1 : ref:0x01000042
+  return v2
+function 0x0600002b
+  args (ref:class 0x0200000d<!0>)
+  locals (ref:class 0x0200000d<!0>) init
+  returns ref:class 0x01000030<i4>
+b0 IL_0000..IL_000a
+  v0 = LdArg(0) : ref:class 0x0200000d<!0>
+  v1 = LdFld(0x0a00004e) v0 : i4:i4
+  v2 = const.i4 -2 : i4:i4
+  branch NeUn v1 v2 -> b3() else b1()
+b1 IL_000a..IL_0017
+  v3 = LdArg(0) : ref:class 0x0200000d<!0>
+  v4 = LdFld(0x0a000050) v3 : i4:i4
+  v5 = Call { kind: Call, method: 0x0a00004f } : i4:i4
+  branch NeUn v4 v5 -> b3() else b2()
+b2 IL_0017..IL_0022
+  v6 = LdArg(0) : ref:class 0x0200000d<!0>
+  v7 = const.i4 0 : i4:i4
+  StFld(0x0a00004e) v6 v7
+  v8 = LdArg(0) : ref:class 0x0200000d<!0>
+  StLoc(0) v8
+  jump b4()
+b3 IL_0022..IL_0029
+  v9 = const.i4 0 : i4:i4
+  v10 = Call { kind: NewObj, method: 0x0a000038 } v9 : ref:class 0x0200000d<!0>
+  StLoc(0) v10
+  jump b4()
+b4 IL_0029..IL_0037
+  v11 = LdLoc(0) : ref:class 0x0200000d<!0>
+  v12 = LdArg(0) : ref:class 0x0200000d<!0>
+  v13 = LdFld(0x0a000039) v12 : i4:i4
+  StFld(0x0a000053) v11 v13
+  v14 = LdLoc(0) : ref:class 0x0200000d<!0>
+  return v14
+function 0x0600002c
+  args (ref:class 0x0200000d<!0>)
+  locals ()
+  returns ref:class 0x0100002f
+b0 IL_0000..IL_0007
+  v0 = LdArg(0) : ref:class 0x0200000d<!0>
+  v1 = Call { kind: Call, method: 0x0a000055 } v0 : ref:class 0x01000030<i4>
+  return v1
+function 0x0600002d
+  args (byref:valuetype 0x0200000e<!0>&)
+  locals (i4:i4, i4:i4, value:valuetype 0x01000036, value:valuetype 0x01000035, ref:class 0x01000027) init
+  r0 Try IL_0007..IL_006f
+  r1 Catch IL_006f..IL_0088 catch 0x01000027
+b0 IL_0000..IL_0007
+  v0 = LdArg(0) : byref:valuetype 0x0200000e<!0>&
+  v1 = LdFld(0x0a00003d) v0 : i4:i4
+  StLoc(0) v1
+  jump b1()
+b1 IL_0007..IL_000a r0
+  v2 = LdLoc(0) : i4:i4
+  branch False v2 -> b4() else b2()
+b2 IL_000a..IL_0021 r0
+  v3 = Call { kind: Call, method: 0x0a000056 } : value:valuetype 0x01000035
+  StLoc(3) v3
+  v4 = LdLocA(3) : byref:valuetype 0x01000035&
+  v5 = Call { kind: Call, method: 0x0a000057 } v4 : value:valuetype 0x01000036
+  StLoc(2) v5
+  v6 = LdLocA(2) : byref:valuetype 0x01000036&
+  v7 = Call { kind: Call, method: 0x0a000058 } v6 : i4:bool
+  branch True v7 -> b5() else b3()
+b3 IL_0021..IL_0041 r0
+  v8 = LdArg(0) : byref:valuetype 0x0200000e<!0>&
+  v9 = const.i4 0 : i4:i4
+  StLoc(0) v9
+  StFld(0x0a00003d) v8 v9
+  v10 = LdArg(0) : byref:valuetype 0x0200000e<!0>&
+  v11 = LdLoc(2) : value:valuetype 0x01000036
+  StFld(0x0a000059) v10 v11
+  v12 = LdArg(0) : byref:valuetype 0x0200000e<!0>&
+  v13 = LdFldA(0x0a00003b) v12 : byref:valuetype 0x01000037<i4>&
+  v14 = LdLocA(2) : byref:valuetype 0x01000036&
+  v15 = LdArg(0) : byref:valuetype 0x0200000e<!0>&
+  Call { kind: Call, method: 0x2b000006 } v13 v14 v15
+  leave b8
+b4 IL_0041..IL_005d r0
+  v16 = LdArg(0) : byref:valuetype 0x0200000e<!0>&
+  v17 = LdFld(0x0a000059) v16 : value:valuetype 0x01000036
+  StLoc(2) v17
+  v18 = LdArg(0) : byref:valuetype 0x0200000e<!0>&
+  v19 = LdFldA(0x0a000059) v18 : byref:valuetype 0x01000036&
+  InitObj(0x01000036) v19
+  v20 = LdArg(0) : byref:valuetype 0x0200000e<!0>&
+  v21 = const.i4 -1 : i4:i4
+  StLoc(0) v21
+  StFld(0x0a00003d) v20 v21
+  jump b5()
+b5 IL_005d..IL_006f r0
+  v22 = LdLocA(2) : byref:valuetype 0x01000036&
+  Call { kind: Call, method: 0x0a00005b } v22
+  v23 = LdArg(0) : byref:valuetype 0x0200000e<!0>&
+  v24 = LdFld(0x0a00003c) v23 : i4:i4
+  v25 = const.i4 1 : i4:i4
+  v26 = Binary(Add) v24 v25 : i4
+  StLoc(1) v26
+  leave b7
+b6 IL_006f..IL_0088 r1 (v27: ref:0x01000027)
+  StLoc(4) v27
+  v28 = LdArg(0) : byref:valuetype 0x0200000e<!0>&
+  v29 = const.i4 -2 : i4:i4
+  StFld(0x0a00003d) v28 v29
+  v30 = LdArg(0) : byref:valuetype 0x0200000e<!0>&
+  v31 = LdFldA(0x0a00003b) v30 : byref:valuetype 0x01000037<i4>&
+  v32 = LdLoc(4) : ref:class 0x01000027
+  Call { kind: Call, method: 0x0a00005c } v31 v32
+  leave b8
+b7 IL_0088..IL_009c
+  v33 = LdArg(0) : byref:valuetype 0x0200000e<!0>&
+  v34 = const.i4 -2 : i4:i4
+  StFld(0x0a00003d) v33 v34
+  v35 = LdArg(0) : byref:valuetype 0x0200000e<!0>&
+  v36 = LdFldA(0x0a00003b) v35 : byref:valuetype 0x01000037<i4>&
+  v37 = LdLoc(1) : i4:i4
+  Call { kind: Call, method: 0x0a00005d } v36 v37
+  jump b8()
+b8 IL_009c..IL_009d
+  return
+function 0x0600002e
+  args (byref:valuetype 0x0200000e<!0>&, ref:class 0x01000034)
+  locals ()
+b0 IL_0000..IL_000d
+  v0 = LdArg(0) : byref:valuetype 0x0200000e<!0>&
+  v1 = LdFldA(0x0a00003b) v0 : byref:valuetype 0x01000037<i4>&
+  v2 = LdArg(1) : ref:class 0x01000034
+  Call { kind: Call, method: 0x0a00005e } v1 v2
+  return
+function 0x0600002f
+  args (ref:class 0x0200000f<!0>)
+  locals ()
+b0 IL_0000..IL_0007
+  v0 = LdArg(0) : ref:class 0x0200000f<!0>
+  Call { kind: Call, method: 0x0a000049 } v0
+  return
+function 0x06000030
+  args (ref:class 0x02000011<!0>)
+  locals ()
+b0 IL_0000..IL_0007
+  v0 = LdArg(0) : ref:class 0x02000011<!0>
+  Call { kind: Call, method: 0x0a00005f } v0
+  return

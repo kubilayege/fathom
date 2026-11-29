@@ -1,6 +1,6 @@
 version v4.0.30319
-tables 00:1:10:256 01:73:6:266 02:17:14:704 04:36:6:942 06:47:14:1158 08:42:6:1816 09:8:4:2068 0a:95:6:2100 0b:8:6:2670 0c:46:6:2718 0d:3:4:2994 0e:1:6:3006 0f:3:8:3012 10:3:6:3036 11:9:2:3054 12:2:4:3072 14:2:6:3080 15:4:4:3092 17:7:6:3108 18:12:6:3150 19:11:6:3222 1a:2:2:3288 1b:15:2:3292 1c:2:8:3322 1d:1:6:3338 20:1:22:3344 23:4:20:3366 29:7:4:3446 2a:11:8:3474 2b:6:4:3562 2c:3:4:3586
-module gen=0 name=Fixture.dll mvid=b5bf975548c135498e6f60948a6be2e9 encid=- encbase=-
+tables 00:1:10:256 01:73:6:266 02:17:14:704 04:36:6:942 06:48:14:1158 08:43:6:1830 09:8:4:2088 0a:95:6:2120 0b:8:6:2690 0c:46:6:2738 0d:3:4:3014 0e:1:6:3026 0f:3:8:3032 10:3:6:3056 11:9:2:3074 12:2:4:3092 14:2:6:3100 15:4:4:3112 17:7:6:3128 18:12:6:3170 19:11:6:3242 1a:2:2:3308 1b:15:2:3312 1c:2:8:3342 1d:1:6:3358 20:1:22:3364 23:4:20:3386 29:7:4:3466 2a:11:8:3494 2b:6:4:3582 2c:3:4:3606
+module gen=0 name=Fixture.dll mvid=1187a93eddfb4a40af0652716aaeb821 encid=- encbase=-
 typeref 1 scope=0x23000001 name=CompilationRelaxationsAttribute ns=System.Runtime.CompilerServices
 typeref 2 scope=0x23000001 name=RuntimeCompatibilityAttribute ns=System.Runtime.CompilerServices
 typeref 3 scope=0x23000001 name=DebuggableAttribute ns=System.Diagnostics
@@ -80,17 +80,17 @@ typedef 3 flags=0x101 name=Kind ns=Fixture extends=0x01000018 decl=0 layout=0,0 
 typedef 4 flags=0x1000a1 name=IShape`1 ns=Fixture extends=0 decl=0 layout=0,0 fields= methods=3,4,5,6 props=2 events=1 gps=1 ifaces= mimpls=
 typedef 5 flags=0x100111 name=Overlay ns=Fixture extends=0x01000019 decl=0 layout=4,16 fields=8,9,10 methods= props= events= gps= ifaces= mimpls=
 typedef 6 flags=0x100109 name=Buffer ns=Fixture extends=0x01000019 decl=0 layout=0,0 fields=11,12,13 methods= props= events= gps= ifaces= mimpls=
-typedef 7 flags=0x1 name=Square`1 ns=Fixture extends=0x01000016 decl=0 layout=0,0 fields=14,15,16,17,18,19,20,21,22 methods=7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27 props=3,4,5 events=2 gps=3 ifaces=1,2 mimpls=1,2
-typedef 8 flags=0x100181 name=Native ns=Fixture extends=0x01000016 decl=0 layout=0,0 fields= methods=28,29,30,31,32 props= events= gps= ifaces= mimpls=
-typedef 9 flags=0x100001 name=Outer ns=Fixture extends=0x01000016 decl=0 layout=0,0 fields= methods=33 props= events= gps= ifaces= mimpls=
+typedef 7 flags=0x1 name=Square`1 ns=Fixture extends=0x01000016 decl=0 layout=0,0 fields=14,15,16,17,18,19,20,21,22 methods=7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28 props=3,4,5 events=2 gps=3 ifaces=1,2 mimpls=1,2
+typedef 8 flags=0x100181 name=Native ns=Fixture extends=0x01000016 decl=0 layout=0,0 fields= methods=29,30,31,32,33 props= events= gps= ifaces= mimpls=
+typedef 9 flags=0x100001 name=Outer ns=Fixture extends=0x01000016 decl=0 layout=0,0 fields= methods=34 props= events= gps= ifaces= mimpls=
 typedef 10 flags=0x100 name=<PrivateImplementationDetails> ns= extends=0x01000016 decl=0 layout=0,0 fields=23 methods= props= events= gps= ifaces= mimpls=
 typedef 11 flags=0x10010a name=<Bytes>e__FixedBuffer ns= extends=0x01000019 decl=0x02000006 layout=0,12 fields=24 methods= props= events= gps= ifaces= mimpls=
-typedef 12 flags=0x100103 name=<>c__DisplayClass26_0 ns= extends=0x01000016 decl=0x02000007 layout=0,0 fields=25 methods=34,35 props= events= gps=4 ifaces= mimpls=
-typedef 13 flags=0x100103 name=<Count>d__24 ns= extends=0x01000016 decl=0x02000007 layout=0,0 fields=26,27,28,29,30,31 methods=36,37,38,39,40,41,42,43 props=6,7 events= gps=5 ifaces=3,4,5,6,7 mimpls=3,4,5,6,7,8,9
-typedef 14 flags=0x100103 name=<LaterAsync>d__25 ns= extends=0x01000019 decl=0x02000007 layout=0,0 fields=32,33,34,35 methods=44,45 props= events= gps=6 ifaces=8 mimpls=10,11
-typedef 15 flags=0x100002 name=Middle`1 ns= extends=0x01000016 decl=0x02000009 layout=0,0 fields= methods=46 props= events= gps=8 ifaces= mimpls=
+typedef 12 flags=0x100103 name=<>c__DisplayClass27_0 ns= extends=0x01000016 decl=0x02000007 layout=0,0 fields=25 methods=35,36 props= events= gps=4 ifaces= mimpls=
+typedef 13 flags=0x100103 name=<Count>d__25 ns= extends=0x01000016 decl=0x02000007 layout=0,0 fields=26,27,28,29,30,31 methods=37,38,39,40,41,42,43,44 props=6,7 events= gps=5 ifaces=3,4,5,6,7 mimpls=3,4,5,6,7,8,9
+typedef 14 flags=0x100103 name=<LaterAsync>d__26 ns= extends=0x01000019 decl=0x02000007 layout=0,0 fields=32,33,34,35 methods=45,46 props= events= gps=6 ifaces=8 mimpls=10,11
+typedef 15 flags=0x100002 name=Middle`1 ns= extends=0x01000016 decl=0x02000009 layout=0,0 fields= methods=47 props= events= gps=8 ifaces= mimpls=
 typedef 16 flags=0x115 name=__StaticArrayInitTypeSize=17 ns= extends=0x01000019 decl=0x0200000a layout=1,17 fields= methods= props= events= gps= ifaces= mimpls=
-typedef 17 flags=0x100007 name=Inner ns= extends=0x1b000005 decl=0x0200000f layout=0,0 fields=36 methods=47 props= events= gps=9 ifaces= mimpls=
+typedef 17 flags=0x100007 name=Inner ns= extends=0x1b000005 decl=0x0200000f layout=0,0 fields=36 methods=48 props= events= gps=9 ifaces= mimpls=
 field 1 owner=0x02000002 flags=0x21 name=<Text>k__BackingField sig=string offset=-1 rva=0 const=0 marshal=-
 field 2 owner=0x02000002 flags=0x6 name=Named sig=valuetype 0x02000003 offset=-1 rva=0 const=0 marshal=-
 field 3 owner=0x02000003 flags=0x606 name=value__ sig=u2 offset=-1 rva=0 const=0 marshal=-
@@ -113,7 +113,7 @@ field 19 owner=0x02000007 flags=0x1 name=_tag sig=!0 offset=-1 rva=0 const=0 mar
 field 20 owner=0x02000007 flags=0x1 name=_grid sig=i4[rank=2;sizes=;lb=0,0] offset=-1 rva=0 const=0 marshal=-
 field 21 owner=0x02000007 flags=0x1 name=_jagged sig=class 0x01000023<valuetype 0x01000024<string,!0[]>>[] offset=-1 rva=0 const=0 marshal=-
 field 22 owner=0x02000007 flags=0x1 name=Changed sig=class 0x0100001a offset=-1 rva=0 const=0 marshal=-
-field 23 owner=0x0200000a flags=0x133 name=A9CE213E0C75B432A9E5C166E4F38E661EC95A3370CD111C72688ECB4B503205 sig=valuetype 0x02000010 offset=-1 rva=18480 const=0 marshal=-
+field 23 owner=0x0200000a flags=0x133 name=A9CE213E0C75B432A9E5C166E4F38E661EC95A3370CD111C72688ECB4B503205 sig=valuetype 0x02000010 offset=-1 rva=18656 const=0 marshal=-
 field 24 owner=0x0200000b flags=0x6 name=FixedElementField sig=u1 offset=-1 rva=0 const=0 marshal=-
 field 25 owner=0x0200000c flags=0x6 name=bias sig=i4 offset=-1 rva=0 const=0 marshal=-
 field 26 owner=0x0200000d flags=0x1 name=<>1__state sig=i4 offset=-1 rva=0 const=0 marshal=-
@@ -331,7 +331,26 @@ method 17 owner=0x02000007 rva=0x21a0 impl=0x0 flags=0x96 name=Classify sig=[0x0
   IL_006c ldind.ref
   IL_006d callvirt 0x0a000034
   IL_0072 ret
-method 18 owner=0x02000007 rva=0x2220 impl=0x0 flags=0x96 name=Guard sig=[0x00 g0] string(class 0x01000026<i4>) params=22 gps= import=-
+method 18 owner=0x02000007 rva=0x2220 impl=0x0 flags=0x96 name=Dense sig=[0x00 g0] string(i4) params=22 gps= import=-
+  body maxstack=1 locals=0 init=1 code=74
+  IL_0000 ldarg.0
+  IL_0001 switch (32,38,44,50,56,62)
+  IL_001e br.s 68
+  IL_0020 ldstr 0x70000055
+  IL_0025 ret
+  IL_0026 ldstr 0x7000005d
+  IL_002b ret
+  IL_002c ldstr 0x70000065
+  IL_0031 ret
+  IL_0032 ldstr 0x7000006d
+  IL_0037 ret
+  IL_0038 ldstr 0x70000075
+  IL_003d ret
+  IL_003e ldstr 0x7000007d
+  IL_0043 ret
+  IL_0044 ldstr 0x70000085
+  IL_0049 ret
+method 19 owner=0x02000007 rva=0x2278 impl=0x0 flags=0x96 name=Guard sig=[0x00 g0] string(class 0x01000026<i4>) params=23 gps= import=-
   body maxstack=2 locals=0x11000003 init=1 code=78
   eh kind=1 try=0+17 handler=47+9 extra=17
   eh kind=0 try=0+17 handler=56+9 extra=0x01000027
@@ -357,19 +376,19 @@ method 18 owner=0x02000007 rva=0x2220 impl=0x0 flags=0x96 name=Guard sig=[0x00 g
   IL_002b cgt.un
   IL_002d endfilter
   IL_002f pop
-  IL_0030 ldstr 0x70000055
+  IL_0030 ldstr 0x7000008d
   IL_0035 stloc.1
   IL_0036 leave.s 76
   IL_0038 pop
-  IL_0039 ldstr 0x70000067
+  IL_0039 ldstr 0x7000009f
   IL_003e stloc.1
   IL_003f leave.s 76
-  IL_0041 ldstr 0x70000075
+  IL_0041 ldstr 0x700000ad
   IL_0046 call 0x0a00002e
   IL_004b endfinally
   IL_004c ldloc.1
   IL_004d ret
-method 19 owner=0x02000007 rva=0x22a4 impl=0x0 flags=0x96 name=Count sig=[0x00 g0] class 0x01000029<i4>(i4) params=23 gps= import=-
+method 20 owner=0x02000007 rva=0x22fc impl=0x0 flags=0x96 name=Count sig=[0x00 g0] class 0x01000029<i4>(i4) params=24 gps= import=-
   body maxstack=8 locals=0 init=0 code=15
   IL_0000 ldc.i4.s -2
   IL_0002 newobj 0x0a000038
@@ -377,7 +396,7 @@ method 19 owner=0x02000007 rva=0x22a4 impl=0x0 flags=0x96 name=Count sig=[0x00 g
   IL_0008 ldarg.0
   IL_0009 stfld 0x0a000039
   IL_000e ret
-method 20 owner=0x02000007 rva=0x22b4 impl=0x0 flags=0x96 name=LaterAsync sig=[0x00 g0] class 0x0100002b<i4>(i4) params=24 gps= import=-
+method 21 owner=0x02000007 rva=0x230c impl=0x0 flags=0x96 name=LaterAsync sig=[0x00 g0] class 0x0100002b<i4>(i4) params=25 gps= import=-
   body maxstack=2 locals=0x11000004 init=1 code=55
   IL_0000 ldloca.s 0
   IL_0002 call 0x0a00003a
@@ -396,7 +415,7 @@ method 20 owner=0x02000007 rva=0x22b4 impl=0x0 flags=0x96 name=LaterAsync sig=[0
   IL_002c ldflda 0x0a00003b
   IL_0031 call 0x0a00003f
   IL_0036 ret
-method 21 owner=0x02000007 rva=0x22f7 impl=0x0 flags=0x96 name=Adder sig=[0x00 g0] class 0x0100002c<i4,i4>(i4) params=25 gps= import=-
+method 22 owner=0x02000007 rva=0x234f impl=0x0 flags=0x96 name=Adder sig=[0x00 g0] class 0x0100002c<i4,i4>(i4) params=26 gps= import=-
   body maxstack=8 locals=0 init=0 code=24
   IL_0000 newobj 0x0a000040
   IL_0005 dup
@@ -405,7 +424,7 @@ method 21 owner=0x02000007 rva=0x22f7 impl=0x0 flags=0x96 name=Adder sig=[0x00 g
   IL_000c ldftn 0x0a000042
   IL_0012 newobj 0x0a000043
   IL_0017 ret
-method 22 owner=0x02000007 rva=0x2310 impl=0x0 flags=0x96 name=Pointers sig=[0x00 g0] i4(i4*,valuetype 0x02000006*,void**) params=26,27,28 gps= import=-
+method 23 owner=0x02000007 rva=0x2368 impl=0x0 flags=0x96 name=Pointers sig=[0x00 g0] i4(i4*,valuetype 0x02000006*,void**) params=27,28,29 gps= import=-
   body maxstack=6 locals=0x11000005 init=1 code=64
   IL_0000 ldc.i4.1
   IL_0001 newarr 0x01000042
@@ -447,16 +466,16 @@ method 22 owner=0x02000007 rva=0x2310 impl=0x0 flags=0x96 name=Pointers sig=[0x0
   IL_003d conv.i4
   IL_003e add
   IL_003f ret
-method 23 owner=0x02000007 rva=0x235c impl=0x0 flags=0x96 name=Make sig=[0x10 g2] !!1(!!0) params=29 gps=10,11 import=-
+method 24 owner=0x02000007 rva=0x23b4 impl=0x0 flags=0x96 name=Make sig=[0x10 g2] !!1(!!0) params=30 gps=10,11 import=-
   body maxstack=8 locals=0 init=0 code=6
   IL_0000 call 0x2b000003
   IL_0005 ret
-method 24 owner=0x02000007 rva=0x2363 impl=0x0 flags=0x96 name=Generic sig=[0x00 g0] object() params= gps= import=-
+method 25 owner=0x02000007 rva=0x23bb impl=0x0 flags=0x96 name=Generic sig=[0x00 g0] object() params= gps= import=-
   body maxstack=8 locals=0 init=0 code=11
-  IL_0000 ldstr 0x70000085
+  IL_0000 ldstr 0x700000bd
   IL_0005 call 0x2b000004
   IL_000a ret
-method 25 owner=0x02000007 rva=0x236f impl=0x0 flags=0x96 name=Floats sig=[0x00 g0] r4(r8) params=30 gps= import=-
+method 26 owner=0x02000007 rva=0x23c7 impl=0x0 flags=0x96 name=Floats sig=[0x00 g0] r4(r8) params=31 gps= import=-
   body maxstack=8 locals=0 init=0 code=15
   IL_0000 ldarg.0
   IL_0001 conv.r4
@@ -465,14 +484,14 @@ method 25 owner=0x02000007 rva=0x236f impl=0x0 flags=0x96 name=Floats sig=[0x00 
   IL_0008 ldc.r4 0x40490fdb
   IL_000d add
   IL_000e ret
-method 26 owner=0x02000007 rva=0x237f impl=0x8 flags=0x96 name=Money sig=[0x00 g0] valuetype 0x0100002d(i4,valuetype 0x0100002d) params=31,32 gps= import=-
+method 27 owner=0x02000007 rva=0x23d7 impl=0x8 flags=0x96 name=Money sig=[0x00 g0] valuetype 0x0100002d(i4,valuetype 0x0100002d) params=32,33 gps= import=-
   body maxstack=8 locals=0 init=0 code=13
   IL_0000 ldarg.0
   IL_0001 call 0x0a000046
   IL_0006 ldarg.1
   IL_0007 call 0x0a000047
   IL_000c ret
-method 27 owner=0x02000007 rva=0x238d impl=0x0 flags=0x1886 name=.ctor sig=[0x20 g0] void() params= gps= import=-
+method 28 owner=0x02000007 rva=0x23e5 impl=0x0 flags=0x1886 name=.ctor sig=[0x20 g0] void() params= gps= import=-
   body maxstack=8 locals=0 init=0 code=31
   IL_0000 ldarg.0
   IL_0001 call 0x2b000005
@@ -485,7 +504,7 @@ method 27 owner=0x02000007 rva=0x238d impl=0x0 flags=0x1886 name=.ctor sig=[0x20
   IL_0018 ldarg.0
   IL_0019 call 0x0a000049
   IL_001e ret
-method 28 owner=0x02000008 rva=0x23b0 impl=0x0 flags=0x96 name=Sum sig=[0x05 g0] i4() params= gps= import=-
+method 29 owner=0x02000008 rva=0x2408 impl=0x0 flags=0x96 name=Sum sig=[0x05 g0] i4() params= gps= import=-
   body maxstack=2 locals=0x11000006 init=1 code=41
   IL_0000 ldloca.s 0
   IL_0002 arglist
@@ -506,40 +525,40 @@ method 28 owner=0x02000008 rva=0x23b0 impl=0x0 flags=0x96 name=Sum sig=[0x05 g0]
   IL_0025 bgt.s 13
   IL_0027 ldloc.1
   IL_0028 ret
-method 29 owner=0x02000008 rva=0x23e5 impl=0x0 flags=0x96 name=CallVarargs sig=[0x00 g0] i4() params= gps= import=-
+method 30 owner=0x02000008 rva=0x243d impl=0x0 flags=0x96 name=CallVarargs sig=[0x00 g0] i4() params= gps= import=-
   body maxstack=8 locals=0 init=0 code=9
   IL_0000 ldc.i4.1
   IL_0001 ldc.i4.2
   IL_0002 ldc.i4.3
   IL_0003 call 0x0a00004d
   IL_0008 ret
-method 30 owner=0x02000008 rva=0x23ef impl=0x0 flags=0x96 name=Deref sig=[0x00 g0] i4(i4) params=33 gps= import=-
+method 31 owner=0x02000008 rva=0x2447 impl=0x0 flags=0x96 name=Deref sig=[0x00 g0] i4(i4) params=34 gps= import=-
   body maxstack=8 locals=0 init=0 code=14
   IL_0000 ldarga.s 0
   IL_0002 mkrefany 0x01000042
   IL_0007 refanyval 0x01000042
   IL_000c ldind.i4
   IL_000d ret
-method 31 owner=0x02000008 rva=0x0 impl=0x80 flags=0x2096 name=Length sig=[0x00 g0] i4(string) params=34 gps= import=0x142,strlen,0x1a000001
-method 32 owner=0x02000008 rva=0x0 impl=0x80 flags=0x2096 name=Beep sig=[0x00 g0] bool(u4,u4) params=35,36,37 gps= import=0x100,Beep,0x1a000002
-method 33 owner=0x02000009 rva=0x23fe impl=0x0 flags=0x1886 name=.ctor sig=[0x20 g0] void() params= gps= import=-
+method 32 owner=0x02000008 rva=0x0 impl=0x80 flags=0x2096 name=Length sig=[0x00 g0] i4(string) params=35 gps= import=0x142,strlen,0x1a000001
+method 33 owner=0x02000008 rva=0x0 impl=0x80 flags=0x2096 name=Beep sig=[0x00 g0] bool(u4,u4) params=36,37,38 gps= import=0x100,Beep,0x1a000002
+method 34 owner=0x02000009 rva=0x2456 impl=0x0 flags=0x1886 name=.ctor sig=[0x20 g0] void() params= gps= import=-
   body maxstack=8 locals=0 init=0 code=7
   IL_0000 ldarg.0
   IL_0001 call 0x0a000049
   IL_0006 ret
-method 34 owner=0x0200000c rva=0x2406 impl=0x0 flags=0x1886 name=.ctor sig=[0x20 g0] void() params= gps= import=-
+method 35 owner=0x0200000c rva=0x245e impl=0x0 flags=0x1886 name=.ctor sig=[0x20 g0] void() params= gps= import=-
   body maxstack=8 locals=0 init=0 code=7
   IL_0000 ldarg.0
   IL_0001 call 0x0a000049
   IL_0006 ret
-method 35 owner=0x0200000c rva=0x240e impl=0x0 flags=0x83 name=<Adder>b__0 sig=[0x20 g0] i4(i4) params=38 gps= import=-
+method 36 owner=0x0200000c rva=0x2466 impl=0x0 flags=0x83 name=<Adder>b__0 sig=[0x20 g0] i4(i4) params=39 gps= import=-
   body maxstack=8 locals=0 init=0 code=9
   IL_0000 ldarg.1
   IL_0001 ldarg.0
   IL_0002 ldfld 0x0a000041
   IL_0007 add
   IL_0008 ret
-method 36 owner=0x0200000d rva=0x2418 impl=0x0 flags=0x1886 name=.ctor sig=[0x20 g0] void(i4) params=39 gps= import=-
+method 37 owner=0x0200000d rva=0x2470 impl=0x0 flags=0x1886 name=.ctor sig=[0x20 g0] void(i4) params=40 gps= import=-
   body maxstack=8 locals=0 init=0 code=25
   IL_0000 ldarg.0
   IL_0001 call 0x0a000049
@@ -550,13 +569,13 @@ method 36 owner=0x0200000d rva=0x2418 impl=0x0 flags=0x1886 name=.ctor sig=[0x20
   IL_000e call 0x0a00004f
   IL_0013 stfld 0x0a000050
   IL_0018 ret
-method 37 owner=0x0200000d rva=0x2432 impl=0x0 flags=0x1e1 name=System.IDisposable.Dispose sig=[0x20 g0] void() params= gps= import=-
+method 38 owner=0x0200000d rva=0x248a impl=0x0 flags=0x1e1 name=System.IDisposable.Dispose sig=[0x20 g0] void() params= gps= import=-
   body maxstack=8 locals=0 init=0 code=9
   IL_0000 ldarg.0
   IL_0001 ldc.i4.s -2
   IL_0003 stfld 0x0a00004e
   IL_0008 ret
-method 38 owner=0x0200000d rva=0x243c impl=0x0 flags=0x1e1 name=MoveNext sig=[0x20 g0] bool() params= gps= import=-
+method 39 owner=0x0200000d rva=0x2494 impl=0x0 flags=0x1e1 name=MoveNext sig=[0x20 g0] bool() params= gps= import=-
   body maxstack=3 locals=0x11000007 init=1 code=99
   IL_0000 ldarg.0
   IL_0001 ldfld 0x0a00004e
@@ -605,22 +624,22 @@ method 38 owner=0x0200000d rva=0x243c impl=0x0 flags=0x1e1 name=MoveNext sig=[0x
   IL_005f blt.s 32
   IL_0061 ldc.i4.0
   IL_0062 ret
-method 39 owner=0x0200000d rva=0x24ab impl=0x0 flags=0x9e1 name=System.Collections.Generic.IEnumerator<System.Int32>.get_Current sig=[0x20 g0] i4() params= gps= import=-
+method 40 owner=0x0200000d rva=0x2503 impl=0x0 flags=0x9e1 name=System.Collections.Generic.IEnumerator<System.Int32>.get_Current sig=[0x20 g0] i4() params= gps= import=-
   body maxstack=8 locals=0 init=0 code=7
   IL_0000 ldarg.0
   IL_0001 ldfld 0x0a000052
   IL_0006 ret
-method 40 owner=0x0200000d rva=0x24b3 impl=0x0 flags=0x1e1 name=System.Collections.IEnumerator.Reset sig=[0x20 g0] void() params= gps= import=-
+method 41 owner=0x0200000d rva=0x250b impl=0x0 flags=0x1e1 name=System.Collections.IEnumerator.Reset sig=[0x20 g0] void() params= gps= import=-
   body maxstack=8 locals=0 init=0 code=6
   IL_0000 newobj 0x0a000054
   IL_0005 throw
-method 41 owner=0x0200000d rva=0x24ba impl=0x0 flags=0x9e1 name=System.Collections.IEnumerator.get_Current sig=[0x20 g0] object() params= gps= import=-
+method 42 owner=0x0200000d rva=0x2512 impl=0x0 flags=0x9e1 name=System.Collections.IEnumerator.get_Current sig=[0x20 g0] object() params= gps= import=-
   body maxstack=8 locals=0 init=0 code=12
   IL_0000 ldarg.0
   IL_0001 ldfld 0x0a000052
   IL_0006 box 0x01000042
   IL_000b ret
-method 42 owner=0x0200000d rva=0x24c8 impl=0x0 flags=0x1e1 name=System.Collections.Generic.IEnumerable<System.Int32>.GetEnumerator sig=[0x20 g0] class 0x01000030<i4>() params=40 gps= import=-
+method 43 owner=0x0200000d rva=0x2520 impl=0x0 flags=0x1e1 name=System.Collections.Generic.IEnumerable<System.Int32>.GetEnumerator sig=[0x20 g0] class 0x01000030<i4>() params=41 gps= import=-
   body maxstack=2 locals=0x11000008 init=1 code=55
   IL_0000 ldarg.0
   IL_0001 ldfld 0x0a00004e
@@ -645,12 +664,12 @@ method 42 owner=0x0200000d rva=0x24c8 impl=0x0 flags=0x1e1 name=System.Collectio
   IL_0030 stfld 0x0a000053
   IL_0035 ldloc.0
   IL_0036 ret
-method 43 owner=0x0200000d rva=0x250b impl=0x0 flags=0x1e1 name=System.Collections.IEnumerable.GetEnumerator sig=[0x20 g0] class 0x0100002f() params=41 gps= import=-
+method 44 owner=0x0200000d rva=0x2563 impl=0x0 flags=0x1e1 name=System.Collections.IEnumerable.GetEnumerator sig=[0x20 g0] class 0x0100002f() params=42 gps= import=-
   body maxstack=8 locals=0 init=0 code=7
   IL_0000 ldarg.0
   IL_0001 call 0x0a000055
   IL_0006 ret
-method 44 owner=0x0200000e rva=0x2514 impl=0x0 flags=0x1e1 name=MoveNext sig=[0x20 g0] void() params= gps= import=-
+method 45 owner=0x0200000e rva=0x256c impl=0x0 flags=0x1e1 name=MoveNext sig=[0x20 g0] void() params= gps= import=-
   body maxstack=3 locals=0x11000009 init=1 code=157
   eh kind=0 try=7+104 handler=111+25 extra=0x01000027
   IL_0000 ldarg.0
@@ -716,19 +735,19 @@ method 44 owner=0x0200000e rva=0x2514 impl=0x0 flags=0x1e1 name=MoveNext sig=[0x
   IL_0096 ldloc.1
   IL_0097 call 0x0a00005d
   IL_009c ret
-method 45 owner=0x0200000e rva=0x25d0 impl=0x0 flags=0x1e1 name=SetStateMachine sig=[0x20 g0] void(class 0x01000034) params=42 gps= import=-
+method 46 owner=0x0200000e rva=0x2628 impl=0x0 flags=0x1e1 name=SetStateMachine sig=[0x20 g0] void(class 0x01000034) params=43 gps= import=-
   body maxstack=8 locals=0 init=0 code=13
   IL_0000 ldarg.0
   IL_0001 ldflda 0x0a00003b
   IL_0006 ldarg.1
   IL_0007 call 0x0a00005e
   IL_000c ret
-method 46 owner=0x0200000f rva=0x25de impl=0x0 flags=0x1886 name=.ctor sig=[0x20 g0] void() params= gps= import=-
+method 47 owner=0x0200000f rva=0x2636 impl=0x0 flags=0x1886 name=.ctor sig=[0x20 g0] void() params= gps= import=-
   body maxstack=8 locals=0 init=0 code=7
   IL_0000 ldarg.0
   IL_0001 call 0x0a000049
   IL_0006 ret
-method 47 owner=0x02000011 rva=0x25e6 impl=0x0 flags=0x1886 name=.ctor sig=[0x20 g0] void() params= gps= import=-
+method 48 owner=0x02000011 rva=0x263e impl=0x0 flags=0x1886 name=.ctor sig=[0x20 g0] void() params= gps= import=-
   body maxstack=8 locals=0 init=0 code=7
   IL_0000 ldarg.0
   IL_0001 call 0x0a00005f
@@ -754,27 +773,28 @@ param 18 flags=0x0 seq=1 name=value const=0 marshal=-
 param 19 flags=0x0 seq=2 name=total const=0 marshal=-
 param 20 flags=0x2 seq=3 name=label const=0 marshal=-
 param 21 flags=0x1 seq=4 name=overlay const=0 marshal=-
-param 22 flags=0x0 seq=1 name=work const=0 marshal=-
-param 23 flags=0x0 seq=1 name=limit const=0 marshal=-
-param 24 flags=0x0 seq=1 name=x const=0 marshal=-
-param 25 flags=0x0 seq=1 name=bias const=0 marshal=-
-param 26 flags=0x0 seq=1 name=p const=0 marshal=-
-param 27 flags=0x0 seq=2 name=b const=0 marshal=-
-param 28 flags=0x0 seq=3 name=slots const=0 marshal=-
-param 29 flags=0x0 seq=1 name=a const=0 marshal=-
-param 30 flags=0x0 seq=1 name=d const=0 marshal=-
-param 31 flags=0x1010 seq=1 name=count const=0x0b000008 marshal=-
-param 32 flags=0x10 seq=2 name=price const=0 marshal=-
-param 33 flags=0x0 seq=1 name=x const=0 marshal=-
-param 34 flags=0x2000 seq=1 name=text const=0 marshal=14
-param 35 flags=0x2000 seq=0 name= const=0 marshal=02
-param 36 flags=0x0 seq=1 name=frequency const=0 marshal=-
-param 37 flags=0x2000 seq=2 name=duration const=0 marshal=08
-param 38 flags=0x0 seq=1 name=n const=0 marshal=-
-param 39 flags=0x0 seq=1 name=<>1__state const=0 marshal=-
-param 40 flags=0x0 seq=0 name= const=0 marshal=-
+param 22 flags=0x0 seq=1 name=day const=0 marshal=-
+param 23 flags=0x0 seq=1 name=work const=0 marshal=-
+param 24 flags=0x0 seq=1 name=limit const=0 marshal=-
+param 25 flags=0x0 seq=1 name=x const=0 marshal=-
+param 26 flags=0x0 seq=1 name=bias const=0 marshal=-
+param 27 flags=0x0 seq=1 name=p const=0 marshal=-
+param 28 flags=0x0 seq=2 name=b const=0 marshal=-
+param 29 flags=0x0 seq=3 name=slots const=0 marshal=-
+param 30 flags=0x0 seq=1 name=a const=0 marshal=-
+param 31 flags=0x0 seq=1 name=d const=0 marshal=-
+param 32 flags=0x1010 seq=1 name=count const=0x0b000008 marshal=-
+param 33 flags=0x10 seq=2 name=price const=0 marshal=-
+param 34 flags=0x0 seq=1 name=x const=0 marshal=-
+param 35 flags=0x2000 seq=1 name=text const=0 marshal=14
+param 36 flags=0x2000 seq=0 name= const=0 marshal=02
+param 37 flags=0x0 seq=1 name=frequency const=0 marshal=-
+param 38 flags=0x2000 seq=2 name=duration const=0 marshal=08
+param 39 flags=0x0 seq=1 name=n const=0 marshal=-
+param 40 flags=0x0 seq=1 name=<>1__state const=0 marshal=-
 param 41 flags=0x0 seq=0 name= const=0 marshal=-
-param 42 flags=0x0 seq=1 name=stateMachine const=0 marshal=-
+param 42 flags=0x0 seq=0 name= const=0 marshal=-
+param 43 flags=0x0 seq=1 name=stateMachine const=0 marshal=-
 iface 1 type=0x1b000002
 iface 2 type=0x01000022
 iface 3 type=0x1b000004
@@ -859,7 +879,7 @@ memberref 73 parent=0x01000016 name=.ctor sig=[0x20 g0] void()
 memberref 74 parent=0x01000038 name=.ctor sig=[0x20 g0] void(valuetype 0x01000045)
 memberref 75 parent=0x01000038 name=GetNextArg sig=[0x20 g0] typedref()
 memberref 76 parent=0x01000038 name=GetRemainingCount sig=[0x20 g0] i4()
-memberref 77 parent=0x0600001c name=Sum sig=[0x05 g0] i4(...,i4,i4,i4)
+memberref 77 parent=0x0600001d name=Sum sig=[0x05 g0] i4(...,i4,i4,i4)
 memberref 78 parent=0x1b00000a name=<>1__state sig=field i4
 memberref 79 parent=0x01000047 name=get_CurrentManagedThreadId sig=[0x00 g0] i4()
 memberref 80 parent=0x1b00000a name=<>l__initialThreadId sig=field i4
@@ -885,7 +905,7 @@ const 4 type=7 parent=0x04000007 value=0080
 const 5 type=13 parent=0x0400000e value=6e861bf0f9210940
 const 6 type=14 parent=0x0400000f value=73007100220075006100720065000a00
 const 7 type=10 parent=0x04000010 value=00e68ee7fdffffff
-const 8 type=8 parent=0x0800001f value=05000000
+const 8 type=8 parent=0x08000020 value=05000000
 attr 1 parent=0x04000001 ctor=0x0a00000f value=01000000
 attr 2 parent=0x00000001 ctor=0x0a00000c value=01000000
 attr 3 parent=0x00000001 ctor=0x0a00000d value=01000b0000000000
@@ -896,7 +916,7 @@ attr 7 parent=0x20000001 ctor=0x0a000004 value=0100192e4e4554436f72654170702c566
 attr 8 parent=0x20000001 ctor=0x0a000005 value=010007466978747572650000
 attr 9 parent=0x20000001 ctor=0x0a000006 value=01000752656c656173650000
 attr 10 parent=0x20000001 ctor=0x0a000007 value=010007312e322e332e340000
-attr 11 parent=0x20000001 ctor=0x0a000008 value=01002e312e302e302b626364643635313432663230353530663062666263353134653335643334616130323438356531620000
+attr 11 parent=0x20000001 ctor=0x0a000008 value=01002e312e302e302b653266346538366335303935333834653931346537373737666136646262646432373233643561300000
 attr 12 parent=0x20000001 ctor=0x0a000009 value=010007466978747572650000
 attr 13 parent=0x20000001 ctor=0x0a00000a value=010007466978747572650000
 attr 14 parent=0x06000002 ctor=0x0a00000f value=01000000
@@ -916,22 +936,22 @@ attr 27 parent=0x0200000b ctor=0x0a000013 value=01000000
 attr 28 parent=0x0200000c ctor=0x0a00000f value=01000000
 attr 29 parent=0x0200000d ctor=0x0a00000f value=01000000
 attr 30 parent=0x0200000e ctor=0x0a00000f value=01000000
-attr 31 parent=0x06000013 ctor=0x0a000018 value=01001d466978747572652e53717561726560312b3c436f756e743e645f5f32340000
-attr 32 parent=0x06000014 ctor=0x0a000019 value=010022466978747572652e53717561726560312b3c4c617465724173796e633e645f5f32350000
+attr 31 parent=0x06000014 ctor=0x0a000018 value=01001d466978747572652e53717561726560312b3c436f756e743e645f5f32350000
+attr 32 parent=0x06000015 ctor=0x0a000019 value=010022466978747572652e53717561726560312b3c4c617465724173796e633e645f5f32360000
 attr 33 parent=0x08000015 ctor=0x0a000017 value=01000000
 attr 34 parent=0x04000016 ctor=0x0a00000f value=01000000
-attr 35 parent=0x08000020 ctor=0x0a00001a value=010002000000000000000000e70300000000
-attr 36 parent=0x06000024 ctor=0x0a000022 value=01000000
-attr 37 parent=0x06000025 ctor=0x0a000022 value=01000000
-attr 38 parent=0x06000027 ctor=0x0a000022 value=01000000
-attr 39 parent=0x06000028 ctor=0x0a000022 value=01000000
-attr 40 parent=0x08000028 ctor=0x0a000020 value=0100010000
-attr 41 parent=0x06000029 ctor=0x0a000022 value=01000000
-attr 42 parent=0x08000029 ctor=0x0a000020 value=0100010000
-attr 43 parent=0x0600002a ctor=0x0a000022 value=01000000
-attr 44 parent=0x0800002a ctor=0x0a000020 value=0100010000
-attr 45 parent=0x0600002b ctor=0x0a000022 value=01000000
-attr 46 parent=0x0600002d ctor=0x0a000022 value=01000000
+attr 35 parent=0x08000021 ctor=0x0a00001a value=010002000000000000000000e70300000000
+attr 36 parent=0x06000025 ctor=0x0a000022 value=01000000
+attr 37 parent=0x06000026 ctor=0x0a000022 value=01000000
+attr 38 parent=0x06000028 ctor=0x0a000022 value=01000000
+attr 39 parent=0x06000029 ctor=0x0a000022 value=01000000
+attr 40 parent=0x08000029 ctor=0x0a000020 value=0100010000
+attr 41 parent=0x0600002a ctor=0x0a000022 value=01000000
+attr 42 parent=0x0800002a ctor=0x0a000020 value=0100010000
+attr 43 parent=0x0600002b ctor=0x0a000022 value=01000000
+attr 44 parent=0x0800002b ctor=0x0a000020 value=0100010000
+attr 45 parent=0x0600002c ctor=0x0a000022 value=01000000
+attr 46 parent=0x0600002e ctor=0x0a000022 value=01000000
 security 1 action=8 parent=0x20000001 value=2e01808b53797374656d2e53656375726974792e5065726d697373696f6e732e53656375726974795065726d697373696f6e4174747269627574652c2053797374656d2e52756e74696d652c2056657273696f6e3d31302e302e302e302c2043756c747572653d6e65757472616c2c205075626c69634b6579546f6b656e3d623033663566376631316435306133611501540210536b6970566572696669636174696f6e01
 standalone 1 sig=locals(class 0x0100001a,class 0x0100001a,class 0x0100001a)
 standalone 2 sig=locals(!!0,!!0)
@@ -949,19 +969,19 @@ property 2 flags=0x0 name=Area sig=[0x28 g0] !0() get=0x06000003 set=0 other= co
 property 3 flags=0x0 name=Area sig=[0x28 g0] r8() get=0x06000009 set=0 other= const=0
 property 4 flags=0x0 name=Fixture.IShape<System.Double>.Area sig=[0x28 g0] r8() get=0x0600000a set=0 other= const=0
 property 5 flags=0x0 name=Item sig=[0x28 g0] !0(i4,string) get=0x0600000b set=0x0600000c other= const=0
-property 6 flags=0x0 name=System.Collections.Generic.IEnumerator<System.Int32>.Current sig=[0x28 g0] i4() get=0x06000027 set=0 other= const=0
-property 7 flags=0x0 name=System.Collections.IEnumerator.Current sig=[0x28 g0] object() get=0x06000029 set=0 other= const=0
+property 6 flags=0x0 name=System.Collections.Generic.IEnumerator<System.Int32>.Current sig=[0x28 g0] i4() get=0x06000028 set=0 other= const=0
+property 7 flags=0x0 name=System.Collections.IEnumerator.Current sig=[0x28 g0] object() get=0x0600002a set=0 other= const=0
 methodimpl 1 type=0x02000007 body=0x0600000a decl=0x0a000015
 methodimpl 2 type=0x02000007 body=0x0600000f decl=0x0a000016
-methodimpl 3 type=0x0200000d body=0x06000025 decl=0x0a000016
-methodimpl 4 type=0x0200000d body=0x06000026 decl=0x0a00001b
-methodimpl 5 type=0x0200000d body=0x06000027 decl=0x0a00001c
-methodimpl 6 type=0x0200000d body=0x06000028 decl=0x0a00001d
-methodimpl 7 type=0x0200000d body=0x06000029 decl=0x0a00001e
-methodimpl 8 type=0x0200000d body=0x0600002a decl=0x0a00001f
-methodimpl 9 type=0x0200000d body=0x0600002b decl=0x0a000021
-methodimpl 10 type=0x0200000e body=0x0600002c decl=0x0a000023
-methodimpl 11 type=0x0200000e body=0x0600002d decl=0x0a000024
+methodimpl 3 type=0x0200000d body=0x06000026 decl=0x0a000016
+methodimpl 4 type=0x0200000d body=0x06000027 decl=0x0a00001b
+methodimpl 5 type=0x0200000d body=0x06000028 decl=0x0a00001c
+methodimpl 6 type=0x0200000d body=0x06000029 decl=0x0a00001d
+methodimpl 7 type=0x0200000d body=0x0600002a decl=0x0a00001e
+methodimpl 8 type=0x0200000d body=0x0600002b decl=0x0a00001f
+methodimpl 9 type=0x0200000d body=0x0600002c decl=0x0a000021
+methodimpl 10 type=0x0200000e body=0x0600002d decl=0x0a000023
+methodimpl 11 type=0x0200000e body=0x0600002e decl=0x0a000024
 moduleref 1 name=libc
 moduleref 2 name=kernel32
 typespec 1 sig=class 0x0100001b<!!0>
@@ -993,8 +1013,8 @@ gparam 6 owner=0x0200000e index=0 flags=0x14 name=T constraints=
 gparam 7 owner=0x0600000e index=0 flags=0x0 name=U constraints=3
 gparam 8 owner=0x0200000f index=0 flags=0x0 name=TM constraints=
 gparam 9 owner=0x02000011 index=0 flags=0x0 name=TM constraints=
-gparam 10 owner=0x06000017 index=0 flags=0x0 name=T1 constraints=
-gparam 11 owner=0x06000017 index=1 flags=0x10 name=T2 constraints=
+gparam 10 owner=0x06000018 index=0 flags=0x0 name=T1 constraints=
+gparam 11 owner=0x06000018 index=1 flags=0x10 name=T2 constraints=
 gpconstraint 1 owner=0x2a000001 type=0x01000019
 gpconstraint 2 owner=0x2a000002 type=0x1b000001
 gpconstraint 3 owner=0x2a000007 type=0x1b000001
@@ -1011,10 +1031,17 @@ us 35 "seven"
 us 47 "big"
 us 55 "other"
 us 67 "negative"
-us 85 "filtered"
-us 103 "caught"
-us 117 "finally"
-us 133 "x"
-us 137 ""
-us 138 ""
-us 139 ""
+us 85 "sun"
+us 93 "mon"
+us 101 "tue"
+us 109 "wed"
+us 117 "thu"
+us 125 "fri"
+us 133 "sat"
+us 141 "filtered"
+us 159 "caught"
+us 173 "finally"
+us 189 "x"
+us 193 ""
+us 194 ""
+us 195 ""
