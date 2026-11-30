@@ -108,6 +108,11 @@ metadata says how:
   read as the tested class.
 - Generic methods whose reference-type instances share one body are called
   through it with the instance's MethodInfo, which names the method.
+- `new D(obj.M)` is an allocation of a delegate class and a call of the
+  runtime's delegate constructor with the target and M's MethodInfo:
+  `ldftn M; newobj D::.ctor`. Invoking a delegate is inlined as a call of
+  its `invoke_impl` with its `method_code` and `method` (fields found by
+  name): `D.Invoke`.
 
 Helpers are found without fingerprints. The library's exported API wraps
 the same internal functions the generated code calls. The static fields
@@ -128,8 +133,9 @@ recompiled C# prints with the original.
 
 Status on November 30, 2026:
 
-- **`Basics.cs`** and **`Objects.cs`** (type tests, casts, `out`
-  parameters): the recompiled programs print the same as the originals.
+- **`Basics.cs`**, **`Objects.cs`** (type tests, casts, `out` parameters)
+  and **`Delegates.cs`**: the recompiled programs print the same as the
+  originals.
   **`Generics.cs`** does not yet: the bodies of generic methods are only
   compiled as shared code, which reads its type arguments from the
   MethodInfo, and are not lifted.
@@ -138,11 +144,11 @@ Status on November 30, 2026:
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 2,042 | 5,007 |
-  | Gift Sort | 4,927 | 8,940 |
-  | Color Grass | 7,373 | 16,143 |
-  | Cat Block Jam | 21,218 | 32,536 |
-  | Tap Arrow | 121 | 237 |
+  | Bee Colony | 2,120 | 5,007 |
+  | Gift Sort | 5,399 | 8,940 |
+  | Color Grass | 7,810 | 16,143 |
+  | Cat Block Jam | 22,180 | 32,536 |
+  | Tap Arrow | 128 | 237 |
 
   Most of the rest use structs, read addresses the lifter does not follow
   yet (generic instance fields among them), or are generic code shared

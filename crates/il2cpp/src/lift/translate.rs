@@ -1969,7 +1969,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 Sem::VSlot { object, slot, .. } => self
                     .virtual_method(object, slot)?
                     .map(|(m, owner)| self.return_type(m, &owner)),
-                _ => None,
+                _ => match self.f.vn(v).get_def() {
+                    Some(d) => match self.delegate_invoke(d).ok().flatten() {
+                        Some((_, invoke, dty, _)) => {
+                            let class = match &dty {
+                                Ty::GenericInst { args, .. } => args.clone(),
+                                _ => Vec::new(),
+                            };
+                            self.rt.metadata.method(invoke).map(|m| {
+                                subst(&self.rt.registration.ty(m.return_type), &class, &[])
+                            })
+                        }
+                        None => None,
+                    },
+                    None => None,
+                },
             },
             OpCode::IntZext | OpCode::IntSext | OpCode::Subpiece | OpCode::FloatTrunc => {
                 Some(int_ty(size))
@@ -2311,6 +2325,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             {
                 self.widen_type(&field_ty);
             }
+            // A field-like event's field: C# names it as the event, so the
+            // event's accessors widen too.
+            if let Some(name) = self.rt.metadata.field(index).map(|f| f.name)
+                && let Some(d) = self.rt.metadata.type_def(owner)
+            {
+                for e in d.event_start..d.event_start + u32::from(d.event_count) {
+                    if let Some(event) = self.rt.metadata.event(e)
+                        && event.name == name
+                    {
+                        for accessor in [event.add, event.remove] {
+                            if accessor < u32::from(d.method_count) {
+                                self.widen_method(d.method_start + accessor)?;
+                            }
+                        }
+                    }
+                }
+            }
             // An auto-property's backing field: its accessors too, which
             // code naming the property uses once the field is folded away.
             if let Some(name) = self.rt.metadata.field(index).map(|f| f.name)
@@ -2509,16 +2540,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let Some(m) = self.rt.metadata.method(spec.method) else {
             return Ok(false);
         };
-        // Ghidra guessed the inputs of code it had no prototype for: give
-        // it the method's and analyse again.
-        let target = self.target(op);
-        if !self.shared.contains(&target) {
-            fail!("NEEDPROTO:{target}:{}", spec.method);
-        }
-        let instance = m.flags & 0x10 == 0;
-        if op.num_input() as usize != usize::from(m.parameter_count) + usize::from(instance) + 2 {
-            return Ok(false);
-        }
         let float = |t: &Ty| matches!(t, Ty::Primitive(kind::R4 | kind::R8));
         let ret = subst(
             &self.rt.registration.ty(m.return_type),
@@ -2528,7 +2549,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if float(&ret) || self.is_struct(&ret) {
             return Ok(false);
         }
-        Ok((0..u32::from(m.parameter_count)).all(|p| {
+        let plain = (0..u32::from(m.parameter_count)).all(|p| {
             self.rt
                 .metadata
                 .parameter(m.parameter_start + p)
@@ -2540,7 +2561,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     );
                     !float(&t) && !self.is_struct(&t)
                 })
-        }))
+        });
+        if !plain {
+            return Ok(false);
+        }
+        // Ghidra guessed the inputs of code it had no prototype for: give
+        // it the method's and analyse again.
+        let target = self.target(op);
+        if !self.shared.contains(&target) {
+            fail!("NEEDPROTO:{target}:{}", spec.method);
+        }
+        let instance = m.flags & 0x10 == 0;
+        Ok(op.num_input() as usize == usize::from(m.parameter_count) + usize::from(instance) + 2)
     }
 
     /// The method in `slot` of the vtable of `object`'s static type.
@@ -2684,6 +2716,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// Makes a method of this assembly that inlined code calls visible to
     /// the code it was inlined into.
+    fn widen_method_row(&mut self, rid: u32) {
+        let token = Token::new(TableId::MethodDef, rid);
+        if rid <= self.e.builder.row_count(TableId::MethodDef) {
+            let flags = self.e.builder.get(token, 2);
+            let wider = match flags & 7 {
+                1 | 2 => 3,
+                4 => 5,
+                other => other,
+            };
+            self.e.builder.set(token, 2, (flags & !7) | wider);
+        } else {
+            self.e.widen_methods.insert(rid);
+        }
+    }
+
     fn widen_method(&mut self, method: u32) -> R<()> {
         let owner = self.e.layout.method_owner[method as usize];
         let flags = self
@@ -2712,17 +2759,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.widen_type(&ty);
             }
         }
-        let token = Token::new(TableId::MethodDef, rid);
-        if rid <= self.e.builder.row_count(TableId::MethodDef) {
-            let flags = self.e.builder.get(token, 2);
-            let wider = match flags & 7 {
-                1 | 2 => 3,
-                4 => 5,
-                other => other,
-            };
-            self.e.builder.set(token, 2, (flags & !7) | wider);
-        } else {
-            self.e.widen_methods.insert(rid);
+        self.widen_method_row(rid);
+        // An event's accessors share its visibility, which C# reads from
+        // the adder: widen them together.
+        if let Some(d) = self.rt.metadata.type_def(owner) {
+            let relative = method - d.method_start;
+            for e in d.event_start..d.event_start + u32::from(d.event_count) {
+                let Some(event) = self.rt.metadata.event(e) else {
+                    continue;
+                };
+                if event.add != relative && event.remove != relative {
+                    continue;
+                }
+                for sibling in [event.add, event.remove] {
+                    if sibling < u32::from(d.method_count) && sibling != relative {
+                        let (image, rid) =
+                            self.e.layout.methods[(d.method_start + sibling) as usize];
+                        if image == self.e.image {
+                            self.widen_method_row(rid);
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -3110,6 +3168,117 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         None
     }
 
+    /// Writes `new D(target, method)` for the construction of a delegate
+    /// (an object of a class deriving from `System.MulticastDelegate`,
+    /// fresh from `object_new`), which IL2CPP compiles to a call of the
+    /// runtime's delegate constructor with the target object and the
+    /// method's MethodInfo. A MethodInfo from a usage variable is the
+    /// method itself: `ldftn`, not a virtual lookup.
+    fn delegate_ctor(&mut self, op: &PcodeOp) -> R<bool> {
+        // (object, target, method), and the constructor's own MethodInfo
+        // when the tables name the code.
+        if !matches!(op.num_input(), 4 | 5) {
+            return Ok(false);
+        }
+        // Code the tables name must be a constructor.
+        let target = self.target(op);
+        let mut named: Vec<u32> = self.rt.methods.get(&target).cloned().unwrap_or_default();
+        for &s in self.rt.specs.get(&target).map(Vec::as_slice).unwrap_or(&[]) {
+            if let Some(spec) = self.rt.registration.method_spec(s) {
+                named.push(spec.method);
+            }
+        }
+        if !named.is_empty()
+            && !named.iter().any(|&m| {
+                self.rt
+                    .metadata
+                    .method(m)
+                    .is_some_and(|m| m.name == ".ctor")
+            })
+        {
+            return Ok(false);
+        }
+        let Sem::Uninit(t) = self.sem(op.get_in(1))? else {
+            return Ok(false);
+        };
+        let class = self.rt.registration.ty(t);
+        let (Ty::Def { def, .. } | Ty::GenericInst { def, .. }) = class else {
+            return Ok(false);
+        };
+        let mut current = def;
+        let mut delegate = false;
+        for _ in 0..8 {
+            let Some(d) = self.rt.metadata.type_def(current) else {
+                break;
+            };
+            if d.namespace == "System" && d.name == "MulticastDelegate" {
+                delegate = true;
+                break;
+            }
+            if d.parent == NONE {
+                break;
+            }
+            match self.rt.registration.ty(d.parent) {
+                Ty::Def { def, .. } | Ty::GenericInst { def, .. } => current = def,
+                _ => break,
+            }
+        }
+        if !delegate || current == def {
+            return Ok(false);
+        }
+        let (method, spec) = match self.sem(op.get_in(3))? {
+            Sem::Usage(Usage::Method(m)) => (m, None),
+            Sem::Usage(Usage::MethodSpec(s)) => {
+                let spec = self.rt.registration.method_spec(s).ok_or("a method spec")?;
+                (spec.method, Some(spec))
+            }
+            _ => fail!("a delegate of a method not named"),
+        };
+        let m = self.rt.metadata.method(method).ok_or("method")?;
+        let is_static = m.flags & 0x10 != 0;
+        let d = self.rt.metadata.type_def(def).ok_or("type")?;
+        let ctor = (d.method_start..d.method_start + u32::from(d.method_count))
+            .find(|&mi| {
+                self.rt
+                    .metadata
+                    .method(mi)
+                    .is_some_and(|x| x.name == ".ctor" && x.parameter_count == 2)
+            })
+            .ok_or("delegate constructor")?;
+        // The target: null for a static method.
+        let target = op.get_in(2);
+        if is_static {
+            if !self.f.vn(target).is_constant() || self.f.vn(target).get_offset() != 0 {
+                fail!("a static method's delegate with a target");
+            }
+            self.asm.ldnull();
+        } else {
+            let owner = self.e.layout.method_owner[method as usize];
+            let owner_ty = self
+                .rt
+                .metadata
+                .type_def(owner)
+                .map(|d| self.rt.registration.ty(d.byval_type))
+                .ok_or("owner")?;
+            if !is_ref(&owner_ty) {
+                fail!("a delegate of a struct's method");
+            }
+            self.load(target, Some(&owner_ty))?;
+        }
+        self.widen_method(method)?;
+        let token = self.method_token(method, spec.as_ref());
+        self.asm.ldftn(token);
+        let parent = match &class {
+            Ty::GenericInst { .. } => Some(self.e.type_def_or_ref(&class)),
+            _ => None,
+        };
+        let ctor_token = self.e.method_ref(ctor, parent);
+        self.asm.newobj(ctor_token, 2);
+        let object = self.uninit_holder(op.get_in(1))?;
+        self.store(object)?;
+        Ok(true)
+    }
+
     /// Whether an indirect effect on a stack slot carries a value stored
     /// into the slot (not the slot's own earlier value).
     fn folded_stack_store(&self, op: &PcodeOp) -> bool {
@@ -3377,6 +3546,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 match op.code() {
                     OpCode::Store | OpCode::Return | OpCode::Branchind => {
                         work.extend((0..op.num_input()).map(|i| op.get_in(i)));
+                    }
+                    OpCode::Callind if matches!(self.delegate_invoke(o), Ok(Some(_))) => {
+                        if let Ok(Some((d, _, _, args))) = self.delegate_invoke(o) {
+                            work.push(d);
+                            work.extend(args);
+                        }
                     }
                     OpCode::Call | OpCode::Callind => {
                         if op.code() == OpCode::Callind {
@@ -4060,6 +4235,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 other => fail!("helper {other:?}"),
             };
         }
+        if self.delegate_ctor(op)? {
+            return Ok(());
+        }
         let Some(callee) = self.callee(op)? else {
             fail!("a call to unknown code at {target:#x}")
         };
@@ -4183,7 +4361,151 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(v)
     }
 
+    /// The delegate and field of `System.Delegate` a value was loaded
+    /// from.
+    fn delegate_field(&mut self, v: VarnodeId) -> R<Option<(VarnodeId, &'r str)>> {
+        let r = self.root(v);
+        let Some(load) = self.def(r) else {
+            return Ok(None);
+        };
+        if load.code() != OpCode::Load {
+            return Ok(None);
+        }
+        let Some(Place::Field {
+            owner,
+            field,
+            object,
+            ..
+        }) = self.place_of(load.get_in(1))?
+        else {
+            return Ok(None);
+        };
+        let Some(d) = self.rt.metadata.type_def(owner) else {
+            return Ok(None);
+        };
+        if d.namespace != "System" || d.name != "Delegate" {
+            return Ok(None);
+        }
+        Ok(self
+            .rt
+            .metadata
+            .field(d.field_start + field)
+            .map(|f| (self.root(object), f.name)))
+    }
+
+    /// A delegate's invocation, inlined: `invoke_impl(method_code, args...,
+    /// method)` with all three read from the delegate. Gives the delegate,
+    /// its `Invoke` method, the class arguments and the argument values.
+    #[allow(clippy::type_complexity)]
+    fn delegate_invoke(&mut self, o: OpId) -> R<Option<(VarnodeId, u32, Ty, Vec<VarnodeId>)>> {
+        let op = self.op(o);
+        if op.code() != OpCode::Callind {
+            return Ok(None);
+        }
+        let Some((d, "invoke_impl")) = self.delegate_field(op.get_in(0))? else {
+            return Ok(None);
+        };
+        // The delegate's type, or the one the code tested it for (after
+        // `Delegate.Combine`, say).
+        let mut candidates: Vec<Ty> = self.ty(d)?.into_iter().collect();
+        candidates.extend(
+            self.tested(d)
+                .into_iter()
+                .map(|k| self.rt.registration.ty(k)),
+        );
+        let mut found = None;
+        for t in candidates {
+            let (Ty::Def { def, .. } | Ty::GenericInst { def, .. }) = &t else {
+                continue;
+            };
+            let Some(td) = self.rt.metadata.type_def(*def) else {
+                continue;
+            };
+            if let Some(mi) =
+                (td.method_start..td.method_start + u32::from(td.method_count)).find(|&mi| {
+                    self.rt
+                        .metadata
+                        .method(mi)
+                        .is_some_and(|m| m.name == "Invoke")
+                })
+            {
+                found = Some((t.clone(), mi));
+                break;
+            }
+        }
+        let Some((dty, invoke)) = found else {
+            fail!("a delegate of an unknown type invoked");
+        };
+        let m = self.rt.metadata.method(invoke).ok_or("method")?;
+        let class = match &dty {
+            Ty::GenericInst { args, .. } => args.clone(),
+            _ => Vec::new(),
+        };
+        let pointer = Ty::Primitive(kind::I);
+        let mut types = vec![pointer.clone()];
+        for p in 0..u32::from(m.parameter_count) {
+            let param = self
+                .rt
+                .metadata
+                .parameter(m.parameter_start + p)
+                .ok_or("parameter")?;
+            let ty = subst(&self.rt.registration.ty(param.type_index), &class, &[]);
+            if self.is_struct(&ty) {
+                fail!("a delegate invoked with a struct");
+            }
+            types.push(ty);
+        }
+        types.push(pointer);
+        let slots = self.arg_slots(o, &types)?;
+        let first = self.delegate_field(op.get_in(slots[0]))?;
+        let last = self.delegate_field(op.get_in(*slots.last().ok_or("slots")?))?;
+        if first != Some((d, "method_code")) || last != Some((d, "method")) {
+            fail!("a delegate invocation not understood");
+        }
+        let args = slots[1..slots.len() - 1]
+            .iter()
+            .map(|&s| op.get_in(s))
+            .collect();
+        Ok(Some((d, invoke, dty, args)))
+    }
+
     fn call_indirect(&mut self, op: &PcodeOp) -> R<()> {
+        let current = self.current.ok_or("no current op")?;
+        if let Some((d, invoke, dty, args)) = self.delegate_invoke(current)? {
+            let m = self.rt.metadata.method(invoke).ok_or("method")?;
+            let class = match &dty {
+                Ty::GenericInst { args, .. } => args.clone(),
+                _ => Vec::new(),
+            };
+            self.load(d, Some(&dty))?;
+            for (p, &arg) in args.iter().enumerate() {
+                let param = self
+                    .rt
+                    .metadata
+                    .parameter(m.parameter_start + p as u32)
+                    .ok_or("parameter")?;
+                let ty = subst(&self.rt.registration.ty(param.type_index), &class, &[]);
+                self.load(arg, Some(&ty))?;
+            }
+            let ret = subst(&self.rt.registration.ty(m.return_type), &class, &[]);
+            if self.is_struct(&ret) {
+                fail!("a delegate that returns a struct");
+            }
+            let parent = match &dty {
+                Ty::GenericInst { .. } => Some(self.e.type_def_or_ref(&dty)),
+                _ => None,
+            };
+            let token = self.e.method_ref(invoke, parent);
+            let returns = ret != Ty::Primitive(kind::VOID);
+            self.asm.call(token, true, args.len() as i32 + 1, returns);
+            if returns {
+                match op.get_out() {
+                    Some(v) if self.is_needed(v) => self.store(v)?,
+                    _ => self.asm.pop(),
+                }
+            }
+            return Ok(());
+        }
         let Sem::VSlot {
             object,
             slot,

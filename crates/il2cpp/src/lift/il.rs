@@ -49,6 +49,12 @@ impl Asm {
         self.stack(pop, push);
     }
 
+    /// `ldftn method`: the method's code pointer, for a delegate.
+    pub fn ldftn(&mut self, token: Token) {
+        self.wide(0x06, 0, 1);
+        self.code.extend_from_slice(&token.0.to_le_bytes());
+    }
+
     pub fn ldarg(&mut self, n: u16) {
         self.wide(0x09, 0, 1);
         self.code.extend_from_slice(&n.to_le_bytes());
