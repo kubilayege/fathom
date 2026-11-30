@@ -35,6 +35,8 @@ pub struct Lifter<'a> {
     pub stats: Stats,
     /// Constructor templates for inlined constructors, by method.
     templates: HashMap<u32, Option<ctors::Template>>,
+    /// Shared generic code given the prototype of a method it is.
+    shared: HashSet<u64>,
 }
 
 /// How a value of `t` travels in a call.
@@ -100,6 +102,7 @@ impl<'a> Lifter<'a> {
             },
             stats: Stats::default(),
             templates: HashMap::new(),
+            shared: HashSet::new(),
         })
     }
 
@@ -132,6 +135,7 @@ impl<'a> Lifter<'a> {
             params,
             ret: registration.type_use(m.return_type),
             is_static,
+            constructor: m.name == ".ctor" && !is_static,
         })
     }
 
@@ -173,7 +177,7 @@ impl<'a> Lifter<'a> {
                         ret: Slot::Pointer,
                         params: vec![Slot::Pointer],
                     }),
-                    Some(Helper::Box) => Some(Proto {
+                    Some(Helper::Box | Helper::IsInst) => Some(Proto {
                         ret: Slot::Pointer,
                         params: vec![Slot::Pointer, Slot::Pointer],
                     }),
@@ -252,10 +256,11 @@ impl<'a> Lifter<'a> {
             .define(address, &format!("m{method}"), Some(&proto))?;
         self.defined.insert(address);
         let length = self.runtime.extent(address);
-        for _ in 0..4 {
+        for _ in 0..8 {
             let runtime = &self.runtime;
             let layout = self.layout;
             let templates = &self.templates;
+            let shared = &self.shared;
             let owner = e.layout.method_owner[method as usize];
             let dump = std::env::var("FATHOM_LIFT_DUMP").is_ok_and(|n| n == m.name);
             let result = self
@@ -264,8 +269,10 @@ impl<'a> Lifter<'a> {
                     if dump {
                         eprintln!("== {} at {address:#x}\n{}", m.name, dump::function(f, arch));
                     }
-                    Translator::new(f, arch, e, runtime, &sig, layout, templates, owner, calls)
-                        .run()
+                    Translator::new(
+                        f, arch, e, runtime, &sig, layout, templates, owner, calls, shared,
+                    )
+                    .run()
                 })?;
             match result {
                 Err(reason) if reason.starts_with("NEEDCTOR:") => {
@@ -273,6 +280,21 @@ impl<'a> Lifter<'a> {
                         .parse()
                         .map_err(|_| "class index")?;
                     self.constructor_templates(class)?;
+                }
+                Err(reason) if reason.starts_with("NEEDPROTO:") => {
+                    let mut parts = reason["NEEDPROTO:".len()..].split(':');
+                    let target: u64 = parts
+                        .next()
+                        .and_then(|t| t.parse().ok())
+                        .ok_or("shared code address")?;
+                    let callee: u32 = parts
+                        .next()
+                        .and_then(|t| t.parse().ok())
+                        .ok_or("shared code method")?;
+                    let proto = self.proto(callee).ok_or("prototype")?;
+                    self.session
+                        .define(target, &format!("shared{target:x}"), Some(&proto))?;
+                    self.shared.insert(target);
                 }
                 other => return other,
             }

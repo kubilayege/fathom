@@ -10,7 +10,7 @@
 
 use crate::image::Image;
 use crate::metadata::{Metadata, NONE};
-use crate::registration::{Registration, Ty};
+use crate::registration::{Registration, Ty, kind};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
@@ -26,6 +26,9 @@ pub enum Helper {
     WriteBarrier,
     /// A raiser of one of the runtime's own exceptions, by class name.
     RaiseNamed(&'static str),
+    /// `Object::IsInst(object, klass)`: the object when it is an instance
+    /// of the class, else null.
+    IsInst,
 }
 
 /// What a metadata usage variable stands for.
@@ -72,6 +75,12 @@ pub struct Runtime<'a> {
     starts: Vec<u64>,
     internals: HashMap<u64, Helper>,
     helpers: RefCell<HashMap<u64, Option<Helper>>>,
+    /// The internal `Class::IsAssignableFrom` that
+    /// `il2cpp_class_is_assignable_from` wraps.
+    assignable: Option<u64>,
+    /// The address of `il2cpp_defaults`, the runtime's table of the base
+    /// library's classes.
+    pub defaults: Option<u64>,
     noreturn: RefCell<HashMap<u64, bool>>,
 }
 
@@ -155,6 +164,8 @@ impl<'a> Runtime<'a> {
             starts: starts.into_iter().collect(),
             internals: HashMap::new(),
             helpers: RefCell::new(HashMap::new()),
+            assignable: None,
+            defaults: None,
             noreturn: RefCell::new(HashMap::new()),
         };
         // The internal function each export wraps.
@@ -163,7 +174,122 @@ impl<'a> Runtime<'a> {
             resolved.insert(runtime.unwrap(export), helper);
         }
         runtime.internals = resolved;
+        runtime.defaults = runtime_symbols
+            .iter()
+            .find(|(n, _)| *n == "il2cpp_get_corlib")
+            .and_then(|&(_, a)| runtime.global_read(runtime.unwrap(a)));
+        runtime.assignable = runtime_symbols
+            .iter()
+            .find(|(n, _)| *n == "il2cpp_class_is_assignable_from")
+            .map(|&(_, a)| runtime.unwrap(a));
         runtime
+    }
+
+    /// The global a function returns the first word of: `adrp xN, page;
+    /// add xN, xN, #lo; ldr x0, [xN]` or `adrp xN, page; ldr x0, [xN, #lo]`.
+    fn global_read(&self, address: u64) -> Option<u64> {
+        let adrp = self.word(address)?;
+        if adrp & 0x9f00_0000 != 0x9000_0000 {
+            return None;
+        }
+        let register = adrp & 0x1f;
+        let imm = (((adrp >> 5) & 0x7_ffff) << 2) | ((adrp >> 29) & 3);
+        let imm = ((imm << 11) as i32 >> 11) as i64;
+        let page = (address & !0xfff).wrapping_add((imm << 12) as u64);
+        let next = self.word(address + 4)?;
+        let from = |w: u32| (w >> 5) & 0x1f;
+        if next & 0xffc0_0000 == 0x9100_0000 && from(next) == register {
+            let base = page + u64::from((next >> 10) & 0xfff);
+            let load = self.word(address + 8)?;
+            return (load & 0xffff_fc1f == 0xf940_0000 && from(load) == register).then_some(base);
+        }
+        if next & 0xffc0_001f == 0xf940_0000 && from(next) == register {
+            return Some(page + u64::from((next >> 10) & 0xfff) * 8);
+        }
+        None
+    }
+
+    /// The base library class `il2cpp_defaults` keeps at `offset`, by its
+    /// primitive kind: the table starts with the corlib images, then
+    /// object, byte, void, boolean, sbyte, short, ushort, int, uint,
+    /// IntPtr, UIntPtr, long, ulong, float, double, char and string.
+    pub fn default_class(offset: i64) -> Option<u8> {
+        const ORDER: [u8; 17] = [
+            kind::OBJECT,
+            kind::U1,
+            kind::VOID,
+            kind::BOOLEAN,
+            kind::I1,
+            kind::I2,
+            kind::U2,
+            kind::I4,
+            kind::U4,
+            kind::I,
+            kind::U,
+            kind::I8,
+            kind::U8,
+            kind::R4,
+            kind::R8,
+            kind::CHAR,
+            kind::STRING,
+        ];
+        if offset < 0x10 || offset % 8 != 0 {
+            return None;
+        }
+        ORDER.get(((offset - 0x10) / 8) as usize).copied()
+    }
+
+    /// The field a method's code only returns: `ldr <x0|w0|s0|d0>, [x0,
+    /// #offset]; ret` gives (offset, size in bytes).
+    pub fn trivial_getter(&self, address: u64) -> Option<(i64, i32)> {
+        let load = self.word(address)?;
+        if self.word(address + 4)? != 0xd65f_03c0 || load & 0x3ff != 0 {
+            // Not `ret` next, or not from x0 into register 0.
+            return None;
+        }
+        let imm = i64::from((load >> 10) & 0xfff);
+        Some(match load & 0xffc0_0000 {
+            0xf940_0000 | 0xfd40_0000 => (imm * 8, 8),
+            0xb940_0000 | 0xbd40_0000 => (imm * 4, 4),
+            0x7940_0000 => (imm * 2, 2),
+            0x3940_0000 => (imm, 1),
+            _ => return None,
+        })
+    }
+
+    /// Whether the code at `address` is `Object::IsInst`: it returns a
+    /// null object at once, reads the object's class, and asks
+    /// `Class::IsAssignableFrom` (the function the exported
+    /// `il2cpp_class_is_assignable_from` wraps) about it, near its start.
+    fn is_isinst(&self, address: u64) -> bool {
+        let Some(assignable) = self.assignable else {
+            return false;
+        };
+        let (mut null_return, mut class_load, mut asks) = (false, false, false);
+        for i in 0..12u64 {
+            let at = address + 4 * i;
+            let Some(word) = self.word(at) else { break };
+            // cbz x0, ...
+            if word & 0xff00_001f == 0xb400_0000 {
+                null_return = true;
+            }
+            // ldr xN, [x0] / [x19] (the object kept in a callee-saved register)
+            if word & 0xffff_fc00 == 0xf940_0000 && matches!((word >> 5) & 0x1f, 0 | 19 | 20 | 21) {
+                class_load = true;
+            }
+            if word & 0xfc00_0000 == 0x9400_0000 {
+                let offset = (((word & 0x03ff_ffff) << 6) as i32 >> 6) as i64 * 4;
+                if at.wrapping_add(offset as u64) == assignable {
+                    asks = true;
+                    break;
+                }
+            }
+            if word == 0xd65f_03c0 {
+                // ret before asking
+                break;
+            }
+        }
+        null_return && class_load && asks
     }
 
     fn word(&self, address: u64) -> Option<u32> {
@@ -236,6 +362,11 @@ impl<'a> Runtime<'a> {
             .get(&inner)
             .or_else(|| self.internals.get(&target))
             .copied()
+            .or_else(|| {
+                let managed =
+                    self.methods.contains_key(&target) || self.specs.contains_key(&target);
+                (!managed && self.is_isinst(inner)).then_some(Helper::IsInst)
+            })
             .or_else(|| {
                 // Managed methods are never helpers.
                 if self.methods.contains_key(&target) || self.specs.contains_key(&target) {

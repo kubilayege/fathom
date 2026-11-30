@@ -109,6 +109,8 @@ pub struct Signature {
     pub params: Vec<Param>,
     pub ret: TypeUse,
     pub is_static: bool,
+    /// An instance constructor.
+    pub constructor: bool,
 }
 
 /// What a p-code value stands for.
@@ -142,6 +144,19 @@ enum Sem {
     Wide(Addr),
     /// A value nothing in C# corresponds to (a class-initialised flag).
     Ignore,
+    /// A field of an `Il2CppClass` (neither the vtable nor the static
+    /// fields): the class of an object, or a class the code names.
+    ClassField { of: ClassOf, offset: i64 },
+    /// `obj->klass->typeHierarchy[K->typeHierarchyDepth - 1]`: the
+    /// ancestor of the object's class at the depth of class `K` (an
+    /// Il2CppType index), which is `K` when the object is a `K`.
+    Ancestor { object: VarnodeId, class: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ClassOf {
+    Object(VarnodeId),
+    Type(u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -152,6 +167,14 @@ enum Base {
     Statics(u32),
     Klass(VarnodeId),
     Class(u32),
+    /// A table an object's class points to, at this offset in the class
+    /// (its type hierarchy).
+    ClassTable(VarnodeId, i64),
+    /// What the `ref` or `out` parameter with this IL argument number
+    /// points to.
+    ArgPointee(u16),
+    /// `il2cpp_defaults`.
+    Defaults,
 }
 
 /// What an address is indexed by.
@@ -198,6 +221,11 @@ enum Place {
         ty: Ty,
     },
     Length(VarnodeId),
+    /// What a `ref` or `out` parameter points to.
+    Pointee {
+        arg: u16,
+        ty: Ty,
+    },
     Element {
         array: VarnodeId,
         index: Option<Index>,
@@ -206,9 +234,6 @@ enum Place {
     },
 }
 
-/// The IL argument an input register holds under the AAPCS64 assignment of
-/// `sig`'s parameters, or None for the hidden `MethodInfo*` and registers
-/// past the parameters.
 /// Whether a type definition is one of the base library's numbers.
 fn is_primitive_def(d: &crate::metadata::TypeDef) -> bool {
     d.namespace == "System"
@@ -231,6 +256,9 @@ fn is_primitive_def(d: &crate::metadata::TypeDef) -> bool {
         )
 }
 
+/// The IL argument an input register holds under the AAPCS64 assignment of
+/// `sig`'s parameters, or None for the hidden `MethodInfo*` and registers
+/// past the parameters.
 pub fn param_of_register(sig: &Signature, name: &str) -> R<Option<u16>> {
     let (float, number) = match name.as_bytes().first() {
         Some(b'x' | b'w') => (
@@ -309,6 +337,10 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     receivers: HashMap<OpId, VarnodeId>,
     /// The op being written.
     current: Option<OpId>,
+    /// `IsInst` calls whose null result raises: casts.
+    castclass: HashSet<OpId>,
+    /// The classes (Il2CppType indices) each variable is tested for.
+    tests: HashMap<u32, Vec<u32>>,
     /// Call arguments (op, input slot) the caller left unset because the
     /// callee never reads them: registers holding something else.
     dead_args: HashSet<(OpId, i32)>,
@@ -324,10 +356,15 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     templates: &'x HashMap<u32, Option<Template>>,
     /// The registers each indirect call passes its arguments in.
     calls: &'x CallRegisters,
+    /// Shared generic code Ghidra has a prototype for.
+    shared: &'x HashSet<u64>,
     /// The type definition the method belongs to.
     owner: u32,
     /// Inlined constructors: the base constructor call to write as `new`.
     plans: HashMap<OpId, (u32, Vec<VarnodeId>)>,
+    /// Base constructor calls on `this` that stand for an inlined
+    /// constructor of the direct base class: (constructor, arguments).
+    base_plans: HashMap<OpId, (u32, Vec<VarnodeId>)>,
     /// Ops a `new` takes the place of.
     dropped: HashSet<OpId>,
 }
@@ -362,6 +399,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         templates: &'x HashMap<u32, Option<Template>>,
         owner: u32,
         calls: &'x CallRegisters,
+        shared: &'x HashSet<u64>,
     ) -> Self {
         Self {
             f,
@@ -385,6 +423,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             needed: HashSet::new(),
             dead_args: HashSet::new(),
             current: None,
+            castclass: HashSet::new(),
+            tests: HashMap::new(),
             null_checked: Vec::new(),
             receivers: HashMap::new(),
             stack_types: HashMap::new(),
@@ -395,8 +435,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             counters: HashMap::new(),
             templates,
             calls,
+            shared,
             owner,
             plans: HashMap::new(),
+            base_plans: HashMap::new(),
             dropped: HashSet::new(),
         }
     }
@@ -621,8 +663,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             Some(k) if *k == s => {}
                             // Registers holding nothing C# reads, whatever
                             // they held, merge into nothing.
-                            Some(Sem::MethodInfo | Sem::Ignore | Sem::Global(_))
-                                if matches!(s, Sem::MethodInfo | Sem::Ignore | Sem::Global(_)) =>
+                            Some(
+                                Sem::MethodInfo
+                                | Sem::Ignore
+                                | Sem::Global(_)
+                                | Sem::ClassField {
+                                    of: ClassOf::Type(_),
+                                    ..
+                                },
+                            ) if matches!(
+                                s,
+                                Sem::MethodInfo
+                                    | Sem::Ignore
+                                    | Sem::Global(_)
+                                    | Sem::ClassField {
+                                        of: ClassOf::Type(_),
+                                        ..
+                                    }
+                            ) =>
                             {
                                 kind = Some(Sem::Ignore)
                             }
@@ -669,10 +727,40 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 method: delta % 16 == 8,
                             }
                         }
+                        (Base::Klass(o), None) => Sem::ClassField {
+                            of: ClassOf::Object(*o),
+                            offset: a.offset,
+                        },
                         (Base::Class(t), None) if a.offset == self.layout.static_fields => {
                             Sem::Statics(*t)
                         }
+                        (Base::Class(t), None) => Sem::ClassField {
+                            of: ClassOf::Type(*t),
+                            offset: a.offset,
+                        },
                         (Base::Class(_), _) => Sem::Ignore,
+                        // A base library class the runtime keeps.
+                        (Base::Defaults, None) => {
+                            match Runtime::default_class(a.offset)
+                                .and_then(|k| self.e.layout.primitives.get(&k))
+                                .and_then(|&d| self.rt.metadata.type_def(d))
+                            {
+                                Some(d) => Sem::Usage(Usage::Class(d.byval_type)),
+                                None => Sem::Ignore,
+                            }
+                        }
+                        (Base::ClassTable(o, _), Some((Index::Value(x), 8))) if a.offset == -8 => {
+                            match self.sem(x)? {
+                                Sem::ClassField {
+                                    of: ClassOf::Type(t),
+                                    ..
+                                } => Sem::Ancestor {
+                                    object: *o,
+                                    class: t,
+                                },
+                                _ => Sem::Value,
+                            }
+                        }
                         _ => Sem::Value,
                     },
                     Sem::Usage(Usage::Class(t)) => {
@@ -682,6 +770,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     _ => Sem::Value,
                 }
             }
+            // A class's byte field widened for indexing.
+            OpCode::IntZext => match self.sem(input(0))? {
+                s @ Sem::ClassField { .. } => s,
+                _ => Sem::Value,
+            },
             OpCode::Call => {
                 let target = self.target(op);
                 match self.rt.helper(target) {
@@ -734,9 +827,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// there.
     fn wider_than_field(&mut self, a: &Addr, size: i32) -> R<bool> {
         Ok(match self.place_at(a.clone())? {
-            Some(Place::Field { ty, .. } | Place::Static { ty, .. }) => {
-                self.size_of(&ty) < i64::from(size)
-            }
+            Some(
+                Place::Field { ty, .. } | Place::Static { ty, .. } | Place::Pointee { ty, .. },
+            ) => self.size_of(&ty) < i64::from(size),
             _ => false,
         })
     }
@@ -887,14 +980,32 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     continue;
                 }
                 let object = op.get_in(1);
-                let Sem::Uninit(t) = self.sem(object)? else {
-                    continue;
+                // `new` of a class whose constructor was inlined, or this
+                // constructor's base call when the base class's
+                // constructor was inlined into it.
+                let (class, on_this) = match self.sem(object)? {
+                    Sem::Uninit(t) => (self.rt.registration.ty(t), false),
+                    _ if self.sig.constructor && self.is_this(object)? => {
+                        let own = self.rt.metadata.type_def(self.owner).ok_or("type")?;
+                        if own.parent == NONE {
+                            continue;
+                        }
+                        (self.rt.registration.ty(own.parent), true)
+                    }
+                    _ => continue,
                 };
-                let class = self.rt.registration.ty(t);
-                let Ty::Def { def: k, .. } = class else {
+                let callee_owner = self.e.layout.method_owner[callee.method as usize];
+                if on_this && callee_owner == self.owner {
                     continue;
+                }
+                let k = match class {
+                    Ty::Def { def, .. } => def,
+                    Ty::GenericInst { def, .. } if on_this && callee_owner != def => {
+                        fail!("a base constructor of a generic class inlined")
+                    }
+                    _ => continue,
                 };
-                if self.e.layout.method_owner[callee.method as usize] == k {
+                if callee_owner == k {
                     continue;
                 }
                 let object_high = self.key(object);
@@ -913,6 +1024,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         ..
                     }) = self.place_of(store.get_in(1))?
                         && self.key(target) == object_high
+                        // This class's own fields are not the base
+                        // constructor's to set.
+                        && !(on_this && owner == self.owner)
                     {
                         let entry = (so, (owner, field), store.get_in(2));
                         if q < pos {
@@ -968,7 +1082,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     );
                 }
                 let (ctor, args, after_count) = found.pop().unwrap();
-                self.plans.insert(o, (ctor, args));
+                if on_this {
+                    self.base_plans.insert(o, (ctor, args));
+                } else {
+                    self.plans.insert(o, (ctor, args));
+                }
                 self.dropped.extend(before.iter().map(|e| e.0));
                 self.dropped
                     .extend(after.iter().take(after_count).map(|e| e.0));
@@ -1066,6 +1184,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let Some(m) = self.rt.metadata.method(callee.method) else {
                     continue;
                 };
+                // A number's method takes the number by reference.
+                if m.flags & 0x10 == 0
+                    && op.num_input() > 1
+                    && let Some(d) = self.rt.metadata.type_def(m.declaring_type)
+                    && d.is_value_type()
+                    && (is_primitive_def(&d) || d.is_enum())
+                    && let Ok(Sem::Addr(Addr {
+                        base: Base::Stack(slot),
+                        offset: 0,
+                        index: None,
+                    })) = self.sem(op.get_in(1))
+                {
+                    self.stack_types
+                        .insert(slot, self.rt.registration.ty(d.byval_type));
+                }
                 let first = 1 + usize::from(m.flags & 0x10 == 0);
                 for p in 0..u32::from(m.parameter_count) {
                     let at = first + p as usize;
@@ -1273,6 +1406,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let op = self.op(o);
                 if !matches!(op.code(), OpCode::Call | OpCode::Callind)
                     || self.plans.contains_key(&o)
+                    || self.base_plans.contains_key(&o)
                 {
                     continue;
                 }
@@ -1295,8 +1429,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         Sem::Value | Sem::Uninit(_) => self.ty(arg)?,
                         _ => continue,
                     };
+                    let tested = self.tested(arg);
                     if let Some(actual) = actual
                         && !self.fits(&actual, param)
+                        && !tested
+                            .iter()
+                            .any(|&k| self.fits(&self.rt.registration.ty(k), param))
                     {
                         self.dead_args.insert((o, slot));
                         // The receiver the code null-checked last before
@@ -1460,14 +1598,192 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }))
     }
 
+    /// The `ref` or `out` parameter `v` is, through copies and casts.
+    fn byref_arg(&mut self, v: VarnodeId) -> R<Option<u16>> {
+        let r = self.root(v);
+        if self.f.vn(r).is_input()
+            && self.space(r) == "register"
+            && let Some(a) = self.input_arg(r)?
+            && self.sig.params[a as usize].ty.by_ref
+        {
+            return Ok(Some(a));
+        }
+        Ok(None)
+    }
+
     fn base_of(&mut self, v: VarnodeId) -> R<Option<Base>> {
+        if let Some(a) = self.byref_arg(v)? {
+            return Ok(Some(Base::ArgPointee(a)));
+        }
         Ok(match self.sem(v)? {
             Sem::Value | Sem::Uninit(_) if self.is_object(v)? => Some(Base::Object(v)),
             Sem::Statics(t) => Some(Base::Statics(t)),
             Sem::Klass(o) => Some(Base::Klass(o)),
             Sem::Usage(Usage::Class(t)) => Some(Base::Class(t)),
+            Sem::Global(g)
+                if self.rt.defaults.is_some() && self.rt.image.pointer(g) == self.rt.defaults =>
+            {
+                Some(Base::Defaults)
+            }
+            Sem::ClassField {
+                of: ClassOf::Object(o),
+                offset,
+            } => Some(Base::ClassTable(o, offset)),
             _ => None,
         })
+    }
+
+    /// A type test `object is K` the code makes by comparing (as
+    /// `IsInstClass` inlines it) the ancestor of the object's class at
+    /// `K`'s depth with `K`, or, for a sealed `K`, the object's class
+    /// itself: (object, Il2CppType index of `K`).
+    fn type_test(&mut self, op: &PcodeOp) -> R<Option<(VarnodeId, u32)>> {
+        if !matches!(op.code(), OpCode::IntEqual | OpCode::IntNotequal) {
+            return Ok(None);
+        }
+        for (x, y) in [(op.get_in(0), op.get_in(1)), (op.get_in(1), op.get_in(0))] {
+            let Sem::Usage(Usage::Class(k)) = self.sem(y)? else {
+                continue;
+            };
+            match self.sem(x)? {
+                Sem::Ancestor { object, class } if class == k => {
+                    return Ok(Some((self.root(object), k)));
+                }
+                Sem::Klass(object) => {
+                    let sealed_class = match self.rt.registration.ty(k) {
+                        Ty::Primitive(kind::STRING) => true,
+                        Ty::Def {
+                            def,
+                            value_type: false,
+                        } => self
+                            .rt
+                            .metadata
+                            .type_def(def)
+                            .is_some_and(|d| d.flags & 0x100 != 0 && d.flags & 0x20 == 0),
+                        _ => false,
+                    };
+                    if sealed_class {
+                        return Ok(Some((self.root(object), k)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether a branch only compares the depth of an object's class in
+    /// the type hierarchy with a class's, the guard of a type test:
+    /// (object, class field offset).
+    fn depth_check(&mut self, cond: VarnodeId) -> R<Option<(VarnodeId, u32)>> {
+        let Some(op) = self.def(cond) else {
+            return Ok(None);
+        };
+        if !matches!(
+            op.code(),
+            OpCode::IntLess | OpCode::IntLessequal | OpCode::IntSless | OpCode::IntSlessequal
+        ) {
+            return Ok(None);
+        }
+        let (a, b) = (self.sem(op.get_in(0))?, self.sem(op.get_in(1))?);
+        Ok(match (a, b) {
+            (
+                Sem::ClassField {
+                    of: ClassOf::Object(o),
+                    offset: d1,
+                },
+                Sem::ClassField {
+                    of: ClassOf::Type(k),
+                    offset: d2,
+                },
+            )
+            | (
+                Sem::ClassField {
+                    of: ClassOf::Type(k),
+                    offset: d2,
+                },
+                Sem::ClassField {
+                    of: ClassOf::Object(o),
+                    offset: d1,
+                },
+            ) if d1 == d2 => Some((o, k)),
+            _ => None,
+        })
+    }
+
+    /// The classes the code tests the variable of `v` for.
+    fn tested(&self, v: VarnodeId) -> Vec<u32> {
+        self.key(self.root(v))
+            .and_then(|h| self.tests.get(&h).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Whether class `want` is `have` or derives from it.
+    fn derives(&self, want: u32, have: u32) -> bool {
+        let mut current = want;
+        for _ in 0..64 {
+            if current == have {
+                return true;
+            }
+            let Some(d) = self.rt.metadata.type_def(current) else {
+                return false;
+            };
+            if d.parent == NONE {
+                return false;
+            }
+            match self.rt.registration.ty(d.parent) {
+                Ty::Def { def, .. } | Ty::GenericInst { def, .. } => current = def,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// After pushing `v`, casts it down to `want` when `want` is a class
+    /// deriving from the type `v` has: the code reached here only with
+    /// such an object (it read a field or called a method of `want`
+    /// through it), so the cast never fails.
+    fn downcast(&mut self, v: VarnodeId, want: Option<&Ty>) -> R<()> {
+        if let Some(want @ Ty::Primitive(kind::STRING)) = want {
+            if self.ty(v)? == Some(Ty::Primitive(kind::OBJECT)) {
+                let token = self.e.type_def_or_ref(want);
+                self.asm.castclass(token);
+            }
+            return Ok(());
+        }
+        let Some(
+            want @ (Ty::Def {
+                def: w,
+                value_type: false,
+            }
+            | Ty::GenericInst {
+                def: w,
+                value_type: false,
+                ..
+            }),
+        ) = want
+        else {
+            return Ok(());
+        };
+        let Some(have) = self.ty(v)? else {
+            return Ok(());
+        };
+        if have == *want {
+            return Ok(());
+        }
+        let below = match &have {
+            Ty::Primitive(kind::OBJECT) => true,
+            Ty::Def {
+                def,
+                value_type: false,
+            } => *def != *w && self.derives(*w, *def),
+            _ => false,
+        };
+        if below {
+            let token = self.e.type_def_or_ref(want);
+            self.asm.castclass(token);
+        }
+        Ok(())
     }
 
     /// `i * s + c` (or with `i << k`) as ((i, s), c).
@@ -1559,7 +1875,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         if n.is_input() && self.space(v) == "register" {
             return Ok(match self.input_arg(v)? {
-                Some(i) => Some(self.sig.params[i as usize].ty.ty.clone()),
+                Some(i) => {
+                    let p = &self.sig.params[i as usize].ty;
+                    Some(if p.by_ref {
+                        Ty::Ptr(Box::new(p.ty.clone()))
+                    } else {
+                        p.ty.clone()
+                    })
+                }
                 None => None,
             });
         }
@@ -1616,6 +1939,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 Some(
                     Place::Field { ty, .. }
                     | Place::Static { ty, .. }
+                    | Place::Pointee { ty, .. }
                     | Place::Element { element: ty, .. },
                 ) => Some(ty),
                 Some(Place::Length(_)) => Some(Ty::Primitive(kind::I4)),
@@ -1627,6 +1951,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Some(c) => Some(c.ret.clone()),
                     None => match self.rt.helper(target) {
                         Some(Helper::Box) => Some(Ty::Primitive(kind::OBJECT)),
+                        Some(Helper::IsInst) => match self.sem(op.get_in(2))? {
+                            Sem::Usage(Usage::Class(t)) => Some(self.rt.registration.ty(t)),
+                            _ => None,
+                        },
                         Some(Helper::ObjectNew | Helper::NewArray) => {
                             match self.sem(op.get_in(1))? {
                                 Sem::Usage(Usage::Class(t)) => Some(self.rt.registration.ty(t)),
@@ -1712,10 +2040,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 offset: 0,
                 index: None,
             },
-            Sem::Value if self.is_object(ptr)? => Addr {
-                base: Base::Object(ptr),
-                offset: 0,
-                index: None,
+            Sem::Value => match self.base_of(ptr)? {
+                Some(base @ (Base::Object(_) | Base::ArgPointee(_))) => Addr {
+                    base,
+                    offset: 0,
+                    index: None,
+                },
+                _ => return Ok(None),
             },
             _ => return Ok(None),
         };
@@ -1769,17 +2100,43 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         }
                     }
                     _ if addr.index.is_none() => {
-                        self.instance_field(&ty, addr.offset)
-                            .map(|(owner, field, owner_ty, ty)| Place::Field {
-                                owner,
-                                field,
-                                owner_ty,
-                                ty,
-                                object: *o,
-                            })
+                        let mut found = self.instance_field(&ty, addr.offset);
+                        // A field of a class the code tested the object
+                        // for: the same field whichever it is.
+                        if found.is_none() && is_ref(&ty) {
+                            let mut seen = None;
+                            for k in self.tested(*o) {
+                                let f =
+                                    self.instance_field(&self.rt.registration.ty(k), addr.offset);
+                                match (&seen, f) {
+                                    (_, None) => {
+                                        seen = None;
+                                        break;
+                                    }
+                                    (None, Some(f)) => seen = Some(f),
+                                    (Some(s), Some(f)) if (s.0, s.1) == (f.0, f.1) => {}
+                                    (Some(_), Some(_)) => {
+                                        seen = None;
+                                        break;
+                                    }
+                                }
+                            }
+                            found = seen;
+                        }
+                        found.map(|(owner, field, owner_ty, ty)| Place::Field {
+                            owner,
+                            field,
+                            owner_ty,
+                            ty,
+                            object: *o,
+                        })
                     }
                     _ => None,
                 }
+            }
+            Base::ArgPointee(a) if addr.offset == 0 && addr.index.is_none() => {
+                let ty = self.sig.params[usize::from(*a)].ty.ty.clone();
+                (!self.is_struct(&ty)).then_some(Place::Pointee { arg: *a, ty })
             }
             Base::Statics(t) if addr.index.is_none() => {
                 self.static_field(*t, addr.offset)
@@ -1880,6 +2237,55 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.e.builder.set(token, column, (flags & !7) | wider);
     }
 
+    /// A getter of `owner` whose whole code returns instance field
+    /// `field`, to read a field this assembly cannot name through: the
+    /// code had the getter inlined. Only one no virtual call can replace.
+    fn trivial_getter(&self, owner: u32, field: u32) -> Option<u32> {
+        let d = self.rt.metadata.type_def(owner)?;
+        let offset = i64::from(self.rt.registration.field_offset(owner, field)?);
+        let field_ty =
+            self.rt
+                .registration
+                .ty(self.rt.metadata.field(d.field_start + field)?.type_index);
+        let size = self.size_of(&field_ty);
+        let mut found = None;
+        for mi in d.method_start..d.method_start + u32::from(d.method_count) {
+            let m = self.rt.metadata.method(mi)?;
+            if m.flags & 0x10 != 0
+                || m.parameter_count != 0
+                || (m.flags & 0x40 != 0 && m.flags & 0x20 == 0)
+                || m.flags & 7 != 6
+                || self.rt.registration.ty(m.return_type) != field_ty
+            {
+                continue;
+            }
+            let Some(&address) = self.rt.method_addresses.get(&mi) else {
+                continue;
+            };
+            if self.rt.trivial_getter(address) == Some((offset, size as i32)) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(mi);
+            }
+        }
+        found
+    }
+
+    /// Whether this assembly can name instance field `field` of `owner`.
+    fn field_visible(&self, owner: u32, field: u32) -> bool {
+        let index = self
+            .rt
+            .metadata
+            .type_def(owner)
+            .map_or(0, |d| d.field_start)
+            + field;
+        let access = self.rt.metadata.field(index).map_or(6, |f| {
+            u32::from(self.rt.registration.type_use(f.type_index).attrs) & 7
+        });
+        self.accessible(owner, access) || self.e.layout.fields[index as usize].0 == self.e.image
+    }
+
     fn field_token(&mut self, owner: u32, field: u32, owner_ty: &Ty) -> R<Token> {
         let index = self
             .rt
@@ -1974,15 +2380,35 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let target = self.target(op);
         let candidates = self.rt.methods.get(&target).cloned().unwrap_or_default();
         let specs = self.rt.specs.get(&target).cloned().unwrap_or_default();
-        if candidates.is_empty() && specs.is_empty() {
-            return Ok(None);
-        }
         // The hidden MethodInfo argument names the method when given.
         let last = op.get_in(op.num_input() - 1);
         let hint = if op.num_input() > 1 {
             self.sem(last)?
         } else {
             Sem::Value
+        };
+        if candidates.is_empty() && specs.is_empty() && !self.shared_generic_call(op, &hint)? {
+            return Ok(None);
+        }
+        // A MethodInfo the code there may take: one of the methods compiled
+        // there, or an instance of one. The register may also still hold
+        // the MethodInfo of an earlier call when the callee never reads it.
+        let unnamed = candidates.is_empty() && specs.is_empty();
+        let hint = match hint {
+            Sem::Usage(Usage::Method(m)) if unnamed || candidates.contains(&m) => hint,
+            Sem::Usage(Usage::MethodSpec(s)) => {
+                let method = self.rt.registration.method_spec(s).map(|x| x.method);
+                let fits = unnamed
+                    || specs.contains(&s)
+                    || method.is_some_and(|m| {
+                        candidates.contains(&m)
+                            || specs.iter().any(|&x| {
+                                self.rt.registration.method_spec(x).map(|y| y.method) == Some(m)
+                            })
+                    });
+                if fits { hint } else { Sem::Value }
+            }
+            _ => Sem::Value,
         };
         let (method, spec) = match hint {
             Sem::Usage(Usage::Method(m)) => (m, None),
@@ -2060,11 +2486,109 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }))
     }
 
+    /// Whether a call of code no table names is a generic method's code
+    /// shared by its reference-type instances: the caller passes the
+    /// instance's MethodInfo, and the code reads its type arguments from
+    /// it. Only instances whose type arguments are all references share
+    /// code this way (value types get code of their own or fully shared
+    /// code that takes them by address), and Ghidra guessed the call's
+    /// inputs, so the call must have the method's shape in integer
+    /// registers.
+    fn shared_generic_call(&mut self, op: &PcodeOp, hint: &Sem) -> R<bool> {
+        let Sem::Usage(Usage::MethodSpec(s)) = *hint else {
+            return Ok(false);
+        };
+        let Some(spec) = self.rt.registration.method_spec(s) else {
+            return Ok(false);
+        };
+        if spec.class_args.is_empty() && spec.method_args.is_empty()
+            || !spec.class_args.iter().chain(&spec.method_args).all(is_ref)
+        {
+            return Ok(false);
+        }
+        let Some(m) = self.rt.metadata.method(spec.method) else {
+            return Ok(false);
+        };
+        // Ghidra guessed the inputs of code it had no prototype for: give
+        // it the method's and analyse again.
+        let target = self.target(op);
+        if !self.shared.contains(&target) {
+            fail!("NEEDPROTO:{target}:{}", spec.method);
+        }
+        let instance = m.flags & 0x10 == 0;
+        if op.num_input() as usize != usize::from(m.parameter_count) + usize::from(instance) + 2 {
+            return Ok(false);
+        }
+        let float = |t: &Ty| matches!(t, Ty::Primitive(kind::R4 | kind::R8));
+        let ret = subst(
+            &self.rt.registration.ty(m.return_type),
+            &spec.class_args,
+            &spec.method_args,
+        );
+        if float(&ret) || self.is_struct(&ret) {
+            return Ok(false);
+        }
+        Ok((0..u32::from(m.parameter_count)).all(|p| {
+            self.rt
+                .metadata
+                .parameter(m.parameter_start + p)
+                .is_some_and(|param| {
+                    let t = subst(
+                        &self.rt.registration.ty(param.type_index),
+                        &spec.class_args,
+                        &spec.method_args,
+                    );
+                    !float(&t) && !self.is_struct(&t)
+                })
+        }))
+    }
+
     /// The method in `slot` of the vtable of `object`'s static type.
     fn virtual_method(&mut self, object: VarnodeId, slot: i64) -> R<Option<(u32, Ty)>> {
-        let Some(ty) = self.ty(object)? else {
+        let Some(mut ty) = self.ty(object)? else {
             return Ok(None);
         };
+        // A slot past the static type's vtable: the class the code
+        // tested the object for has it. The least derived of them names
+        // the slot's method; tested classes off one line of descent do
+        // not say which.
+        let static_count = match &ty {
+            Ty::Def { def, .. } | Ty::GenericInst { def, .. } => self
+                .rt
+                .metadata
+                .type_def(*def)
+                .map_or(0, |d| d.vtable_count),
+            Ty::Primitive(k) => self
+                .e
+                .layout
+                .primitives
+                .get(k)
+                .and_then(|&d| self.rt.metadata.type_def(d))
+                .map_or(0, |d| d.vtable_count),
+            _ => 0,
+        };
+        if slot >= i64::from(static_count) {
+            let defs: Vec<(u32, u32)> = self
+                .tested(object)
+                .into_iter()
+                .filter_map(|k| match self.rt.registration.ty(k) {
+                    Ty::Def { def, .. } => Some((k, def)),
+                    _ => None,
+                })
+                .filter(|&(_, d)| {
+                    self.rt
+                        .metadata
+                        .type_def(d)
+                        .is_some_and(|t| slot < i64::from(t.vtable_count))
+                })
+                .collect();
+            let base = defs
+                .iter()
+                .find(|&&(_, d)| defs.iter().all(|&(_, other)| self.derives(other, d)));
+            if let Some(&(k, _)) = base {
+                ty = self.rt.registration.ty(k);
+            }
+        }
         let (def, owner) = match &ty {
             Ty::Def { def, .. } | Ty::GenericInst { def, .. } => (*def, ty.clone()),
             Ty::Primitive(kind::STRING) => match self.e.layout.primitives.get(&kind::STRING) {
@@ -2274,6 +2798,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// Pushes the value of `v`, as type `want` when known.
     fn load(&mut self, v: VarnodeId, want: Option<&Ty>) -> R<()> {
+        if !self.f.vn(v).is_input()
+            && let Some(a) = self.byref_arg(v)?
+        {
+            self.asm.ldarg(a);
+            return Ok(());
+        }
         let n = self.f.vn(v);
         if n.is_constant() {
             let value = n.get_offset();
@@ -2322,7 +2852,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         object,
                         ..
                     }) => {
-                        self.load(object, None)?;
+                        self.load(object, Some(&owner_ty))?;
                         let token = self.field_token(owner, field, &owner_ty)?;
                         self.asm.ldflda(token);
                         Ok(())
@@ -2380,7 +2910,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             match self.input_arg(v)? {
                 Some(a) => {
                     self.asm.ldarg(a);
-                    return Ok(());
+                    return self.downcast(v, want);
                 }
                 None => fail!("the MethodInfo argument used as a value"),
             }
@@ -2405,7 +2935,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.asm.ldloc(l)
             }
         }
-        Ok(())
+        self.downcast(v, want)
     }
 
     /// The local a stack slot lives in: the high variable Ghidra made of
@@ -2475,6 +3005,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         if let Ok(Some(
                             Place::Field { ty, .. }
                             | Place::Static { ty, .. }
+                            | Place::Pointee { ty, .. }
                             | Place::Element { element: ty, .. },
                         )) = self.place_of(op.get_in(1))
                         {
@@ -2553,6 +3084,60 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             op.code() == OpCode::Call
                 && matches!(self.rt.helper(self.target(op)), Some(Helper::RaiseNamed(_)))
         })
+    }
+
+    fn raises_named(&mut self, ops: &[OpId], name: &str) -> bool {
+        ops.iter().any(|&o| {
+            let op = self.op(o);
+            op.code() == OpCode::Call
+                && matches!(self.rt.helper(self.target(op)), Some(Helper::RaiseNamed(n)) if n == name)
+        })
+    }
+
+    /// The `IsInst` call whose result `v` is, through copies and casts.
+    fn isinst_call(&self, mut v: VarnodeId) -> Option<OpId> {
+        for _ in 0..8 {
+            let d = self.f.vn(v).get_def()?;
+            let op = self.f.op(d);
+            match op.code() {
+                OpCode::Copy | OpCode::Cast => v = op.get_in(0),
+                OpCode::Call if self.rt.helper(self.target(op)) == Some(Helper::IsInst) => {
+                    return Some(d);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether an indirect effect on a stack slot carries a value stored
+    /// into the slot (not the slot's own earlier value).
+    fn folded_stack_store(&self, op: &PcodeOp) -> bool {
+        let (Some(out), value) = (op.get_out(), op.get_in(0)) else {
+            return false;
+        };
+        self.space(out) == "stack"
+            && !self.f.vn(value).is_constant()
+            && (self.space(value) != "stack"
+                || self.f.vn(value).get_offset() != self.f.vn(out).get_offset())
+    }
+
+    /// Whether `v` is this method's `this`, through copies and casts.
+    fn is_this(&mut self, mut v: VarnodeId) -> R<bool> {
+        if self.sig.is_static {
+            return Ok(false);
+        }
+        for _ in 0..8 {
+            let n = self.f.vn(v);
+            if n.is_input() && self.space(v) == "register" {
+                return Ok(self.input_arg(v)? == Some(0));
+            }
+            match self.def(v) {
+                Some(op) if matches!(op.code(), OpCode::Copy | OpCode::Cast) => v = op.get_in(0),
+                _ => return Ok(false),
+            }
+        }
+        Ok(false)
     }
 
     /// A call that initialises metadata usage variables.
@@ -2645,7 +3230,43 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let outs: Vec<i32> = (0..fb.size_out())
                 .map(|i| self.block_index(fb.get_out(i)))
                 .collect();
-            if outs.len() == 2 {
+            // The depth guard of a type test goes on to the test, which
+            // fails where the guard would have.
+            if outs.len() == 2
+                && let Some(&last) = by_block.get(&index).and_then(|ops| ops.last())
+                && f.op(last).code() == OpCode::Cbranch
+                && let Some((object, class)) = self.depth_check(f.op(last).get_in(1))?
+            {
+                let mut keep = None;
+                for (k, d) in [(outs[0], outs[1]), (outs[1], outs[0])] {
+                    let Some(&test_last) = by_block.get(&k).and_then(|ops| ops.last()) else {
+                        continue;
+                    };
+                    let test_branch = f.op(test_last);
+                    if test_branch.code() != OpCode::Cbranch {
+                        continue;
+                    }
+                    let Some(cond) = self.def(test_branch.get_in(1)) else {
+                        continue;
+                    };
+                    let tb = f.block(by_index[&k]);
+                    let test_outs: Vec<i32> = (0..tb.size_out())
+                        .map(|i| self.block_index(tb.get_out(i)))
+                        .collect();
+                    if let Some((o, c)) = self.type_test(cond)?
+                        && c == class
+                        && self.key(o) == self.key(self.root(object))
+                        && test_outs.contains(&d)
+                    {
+                        keep = Some(k);
+                    }
+                }
+                let Some(keep) = keep else {
+                    fail!("a class hierarchy check not understood");
+                };
+                forced.insert(index, keep);
+            }
+            if outs.len() == 2 && !forced.contains_key(&index) {
                 let empty = Vec::new();
                 for (keep, drop) in [(outs[0], outs[1]), (outs[1], outs[0])] {
                     let dropped = by_block.get(&drop).unwrap_or(&empty).clone();
@@ -2654,6 +3275,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         && self.block_index(f.block(by_index[&drop]).get_out(0)) == keep;
                     if self.raises(&dropped) || skip_to_keep {
                         forced.insert(index, keep);
+                        // A cast: an `isinst` whose null result raises
+                        // InvalidCastException.
+                        if self.raises_named(&dropped, "InvalidCastException")
+                            && let Some(&last) = by_block.get(&index).and_then(|ops| ops.last())
+                            && f.op(last).code() == OpCode::Cbranch
+                            && let Some(cond) = self.def(f.op(last).get_in(1))
+                            && matches!(cond.code(), OpCode::IntEqual | OpCode::IntNotequal)
+                        {
+                            for i in 0..2 {
+                                if let Some(call) = self.isinst_call(cond.get_in(i)) {
+                                    self.castclass.insert(call);
+                                }
+                            }
+                        }
                         // A null check: the value is about to be a call's
                         // receiver.
                         if let Some(&last) = by_block.get(&index).and_then(|ops| ops.last())
@@ -2710,6 +3345,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         self.plan_constructors(&order, &by_block)?;
         self.find_stack_types(&order, &by_block)?;
+        for &b in &order {
+            for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+                let op = self.op(o);
+                if let Some((object, class)) = self.type_test(op)?
+                    && let Some(h) = self.key(object)
+                {
+                    let tests = self.tests.entry(h).or_default();
+                    if !tests.contains(&class) {
+                        tests.push(class);
+                    }
+                }
+            }
+        }
         self.find_dead_args(&order, &by_block)?;
         // What the kept effects read, transitively.
         let mut work: Vec<VarnodeId> = Vec::new();
@@ -2719,7 +3367,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if self.dropped.contains(&o) {
                     continue;
                 }
-                if let Some((_, args)) = self.plans.get(&o) {
+                if let Some((_, args)) = self.plans.get(&o).or(self.base_plans.get(&o)) {
                     work.extend(args.iter().copied());
                     continue;
                 }
@@ -2741,6 +3389,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         )
                     }
                     OpCode::Cbranch if !forced.contains_key(&b) => work.push(op.get_in(1)),
+                    // A store into a stack slot right before a call, which
+                    // Ghidra folds into the call's effect on the slot: the
+                    // slot may be read through its address.
+                    OpCode::Indirect if self.folded_stack_store(op) => work.push(op.get_in(0)),
                     _ => {}
                 }
             }
@@ -2756,6 +3408,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if let Some(op) = self.def(m)
                     && !matches!(op.code(), OpCode::Call | OpCode::Callind | OpCode::Indirect)
                 {
+                    // A type test reads only the object.
+                    if let Ok(Some((object, _))) = self.type_test(op) {
+                        work.push(object);
+                        continue;
+                    }
                     work.extend((0..op.num_input()).map(|i| op.get_in(i)));
                 }
             }
@@ -2821,6 +3478,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if self.dropped.contains(&o) {
             return Ok(false);
         }
+        if let Some((ctor, args)) = self.base_plans.get(&o).cloned() {
+            let m = self.rt.metadata.method(ctor).ok_or("constructor")?;
+            self.asm.ldarg(0);
+            for (p, &arg) in args.iter().enumerate() {
+                let param = self
+                    .rt
+                    .metadata
+                    .parameter(m.parameter_start + p as u32)
+                    .ok_or("parameter")?;
+                let ty = self.rt.registration.ty(param.type_index);
+                self.load(arg, Some(&ty))?;
+            }
+            self.widen_method(ctor)?;
+            let token = self.e.method_ref(ctor, None);
+            self.asm.call(token, false, args.len() as i32 + 1, false);
+            return Ok(false);
+        }
         if let Some((ctor, args)) = self.plans.get(&o).cloned() {
             let m = self.rt.metadata.method(ctor).ok_or("constructor")?;
             for (p, &arg) in args.iter().enumerate() {
@@ -2877,10 +3551,25 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         match code {
+            OpCode::Indirect if self.folded_stack_store(op) => {
+                let v = out.unwrap();
+                let value = op.get_in(0);
+                if self.key(value) != self.key(v) {
+                    let slot = self.f.vn(v).get_offset();
+                    let want = self.ty(value)?;
+                    let local = self.stack_local(slot, want.as_ref())?;
+                    self.load(value, want.as_ref())?;
+                    self.asm.stloc(local);
+                }
+            }
             OpCode::Indirect | OpCode::Multiequal => {}
             OpCode::Copy | OpCode::Cast => {
                 let v = out.unwrap();
                 let src = op.get_in(0);
+                // A `ref` parameter is read where it is used.
+                if self.byref_arg(src)?.is_some() {
+                    return Ok(false);
+                }
                 if !self.f.vn(src).is_constant()
                     && self.key(src) == self.key(v)
                     && !self.f.vn(src).is_input()
@@ -2904,9 +3593,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         object,
                         ..
                     }) => {
-                        self.load(object, None)?;
-                        let token = self.field_token(owner, field, &owner_ty)?;
-                        self.asm.ldfld(token);
+                        self.load(object, Some(&owner_ty))?;
+                        match self.trivial_getter(owner, field) {
+                            Some(getter)
+                                if !self.field_visible(owner, field)
+                                    && !matches!(owner_ty, Ty::GenericInst { .. }) =>
+                            {
+                                let token = self.method_token(getter, None);
+                                self.asm.call(token, false, 1, true);
+                            }
+                            _ => {
+                                let token = self.field_token(owner, field, &owner_ty)?;
+                                self.asm.ldfld(token);
+                            }
+                        }
                     }
                     Some(Place::Static {
                         owner,
@@ -2938,14 +3638,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         let token = self.e.type_def_or_ref(&element);
                         self.asm.ldelem(token);
                     }
+                    Some(Place::Pointee { arg, ty }) => {
+                        self.asm.ldarg(arg);
+                        let token = self.e.type_def_or_ref(&ty);
+                        self.asm.ldobj(token);
+                    }
                     None => fail!("a load from an address not understood"),
                 }
                 self.store(v)?;
             }
             OpCode::Store => {
                 let value = op.get_in(2);
-                if let Some(Place::Field { ty, .. } | Place::Static { ty, .. }) =
-                    self.place_of(op.get_in(1))?
+                if let Some(
+                    Place::Field { ty, .. } | Place::Static { ty, .. } | Place::Pointee { ty, .. },
+                ) = self.place_of(op.get_in(1))?
                     && i64::from(self.f.vn(value).get_size()) > self.size_of(&ty)
                 {
                     fail!("a store of several fields at once");
@@ -2958,7 +3664,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         object,
                         ty,
                     }) => {
-                        self.load(object, None)?;
+                        self.load(object, Some(&owner_ty))?;
                         self.load(value, Some(&ty))?;
                         let token = self.field_token(owner, field, &owner_ty)?;
                         self.asm.stfld(token);
@@ -2990,6 +3696,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         let local = self.stack_local(slot, want.as_ref())?;
                         self.load(value, want.as_ref())?;
                         self.asm.stloc(local);
+                    }
+                    Some(Place::Pointee { arg, ty }) => {
+                        self.asm.ldarg(arg);
+                        self.load(value, Some(&ty))?;
+                        let token = self.e.type_def_or_ref(&ty);
+                        self.asm.stobj(token);
                     }
                     _ => fail!("a store to an address not understood"),
                 }
@@ -3072,6 +3784,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let Some(v) = op.get_out() else {
             fail!("{:?} without an output", op.code())
         };
+        if let Some((object, class)) = self.type_test(op)? {
+            let ty = self.rt.registration.ty(class);
+            self.load(object, Some(&Ty::Primitive(kind::OBJECT)))?;
+            let token = self.e.type_def_or_ref(&ty);
+            self.asm.isinst(token);
+            self.asm.ldnull();
+            // cgt.un: not null; ceq: null.
+            self.asm
+                .compare(if op.code() == OpCode::IntEqual { 3 } else { 1 });
+            return self.store(v);
+        }
         // Only comparisons may take an object reference (with null or
         // another reference).
         if !matches!(op.code(), OpCode::IntEqual | OpCode::IntNotequal) {
@@ -3201,7 +3924,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             object,
                             ..
                         }) => {
-                            self.load(object, None)?;
+                            self.load(object, Some(&owner_ty))?;
                             let token = self.field_token(owner, field, &owner_ty)?;
                             self.asm.ldfld(token);
                         }
@@ -3287,6 +4010,39 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     self.load(op.get_in(2), Some(&Ty::Primitive(kind::I4)))?;
                     let token = self.e.type_def_or_ref(&element);
                     self.asm.newarr(token);
+                    match op.get_out() {
+                        Some(v) if self.is_needed(v) => self.store(v)?,
+                        _ => self.asm.pop(),
+                    }
+                    Ok(())
+                }
+                Helper::IsInst => {
+                    let ty = match self.sem(op.get_in(2))? {
+                        Sem::Usage(Usage::Class(t)) => self.rt.registration.ty(t),
+                        // An array store's check of the value against the
+                        // array's element class, which `stelem` makes
+                        // itself: only the dropped raise reads it.
+                        Sem::ClassField {
+                            of: ClassOf::Object(array),
+                            ..
+                        } if matches!(self.ty(array)?, Some(Ty::SzArray(_)))
+                            && op.get_out().is_none_or(|v| !self.is_needed(v)) =>
+                        {
+                            return Ok(());
+                        }
+                        _ => fail!("isinst of an unknown class"),
+                    };
+                    if !is_ref(&ty) {
+                        fail!("isinst of a value type");
+                    }
+                    self.load(op.get_in(1), Some(&Ty::Primitive(kind::OBJECT)))?;
+                    let token = self.e.type_def_or_ref(&ty);
+                    let current = self.current.ok_or("no current op")?;
+                    if self.castclass.contains(&current) {
+                        self.asm.castclass(token);
+                    } else {
+                        self.asm.isinst(token);
+                    }
                     match op.get_out() {
                         Some(v) if self.is_needed(v) => self.store(v)?,
                         _ => self.asm.pop(),

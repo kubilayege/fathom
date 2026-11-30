@@ -1614,9 +1614,10 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
     }
 
     /// Whether C# could see `out` argument `n` unassigned: a path reaches
-    /// `return` before a store through it, or its address is used other
-    /// than to store through or to pass on (to an `out` parameter, say).
-    /// Handlers start with nothing assigned.
+    /// `return`, or a read through it, before a store through it, or its
+    /// address is used other than to store through, read through or pass
+    /// on (to an `out` parameter, say). Handlers start with nothing
+    /// assigned.
     fn returns_before_use(&self, n: u16) -> bool {
         let f = &self.function;
         let address: HashSet<ValueId> = f
@@ -1626,7 +1627,9 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             .filter(|i| matches!(i.op, Op::LdArg(a) if a == n))
             .filter_map(|i| i.result)
             .collect();
-        let mut assigns = vec![false; f.blocks.len()];
+        // What each block does first through the address: assign (true)
+        // or read (false).
+        let mut first: Vec<Option<bool>> = vec![None; f.blocks.len()];
         for (b, block) in f.blocks.iter().enumerate() {
             for (j, inst) in block.insts.iter().enumerate() {
                 if matches!(inst.op, Op::LdArgA(a) | Op::StArg(a) if a == n) {
@@ -1649,6 +1652,9 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                                 Op::Const(_)
                                     | Op::LdArg(_)
                                     | Op::LdLoc(_)
+                                    | Op::LdLocA(_)
+                                    | Op::LdArgA(_)
+                                    | Op::LdToken(_)
                                     | Op::LdFld(_)
                                     | Op::LdSFld(_)
                                     | Op::Binary(_)
@@ -1658,13 +1664,13 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                             )
                         })
                     });
-                    match inst.op {
-                        Op::StInd(_) | Op::StObj(_) | Op::InitObj(_) if k == 0 && direct => {
-                            assigns[b] = true
-                        }
-                        Op::Call { .. } | Op::CallIndirect { .. } if direct => assigns[b] = true,
+                    let assigns = match inst.op {
+                        Op::StInd(_) | Op::StObj(_) | Op::InitObj(_) if k == 0 && direct => true,
+                        Op::Call { .. } | Op::CallIndirect { .. } if direct => true,
+                        Op::LdInd(_) | Op::LdObj(_) if direct => false,
                         _ => return true,
-                    }
+                    };
+                    first[b].get_or_insert(assigns);
                 }
             }
             let edge_args = block
@@ -1696,8 +1702,10 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 continue;
             }
             seen[b] = true;
-            if assigns[b] {
-                continue;
+            match first[b] {
+                Some(true) => continue,
+                Some(false) => return true,
+                None => {}
             }
             if matches!(f.blocks[b].terminator, Terminator::Return(_)) {
                 return true;

@@ -95,15 +95,27 @@ metadata says how:
 - An argument the callee never reads is often left unset. A receiver left
   unset is the value the code just checked for null, or `this`; any other
   such argument is its type's default.
+- A base class's constructor inlined into a derived one leaves a call of
+  the grandparent's; the same templates turn it back into `base(...)`.
 - Private members that inlined code reaches from another class of the same
   assembly are widened to `internal` (or `protected internal`). Nothing runs
-  differently.
+  differently. A private field of another assembly is read through the
+  public getter whose whole code returns it (`string.Length`).
+- `is`, `as` and casts come back from `Object::IsInst` calls and from the
+  type-hierarchy test IL2CPP inlines: the object's class's ancestor at the
+  tested class's depth compared with the class. A cast is an `IsInst` whose
+  null result raises `InvalidCastException`. After a test, the object is
+  read as the tested class.
+- Generic methods whose reference-type instances share one body are called
+  through it with the instance's MethodInfo, which names the method.
 
 Helpers are found without fingerprints. The library's exported API wraps
 the same internal functions the generated code calls. The static fields
 offset is read from `il2cpp_class_get_static_field_data`, the vtable offset
-from `Object::GetVirtualMethod`. Raisers are found by the exception names
-they look up.
+from `Object::GetVirtualMethod`, the base library's class table from
+`il2cpp_get_corlib`. `Object::IsInst` is the function that asks the internal
+`il2cpp_class_is_assignable_from` about a non-null object's class. Raisers
+are found by the exception names they look up.
 
 A method that uses something the lifter does not model fails and keeps
 `throw null`, rather than being written with code that guesses.
@@ -116,22 +128,25 @@ recompiled C# prints with the original.
 
 Status on November 30, 2026:
 
-- **`Basics.cs`:** 15 of 16 methods lift (the 16th returns a struct), and
-  the recompiled program prints the same as the original.
+- **`Basics.cs`** and **`Objects.cs`** (type tests, casts, `out`
+  parameters): the recompiled programs print the same as the originals.
+  **`Generics.cs`** does not yet: the bodies of generic methods are only
+  compiled as shared code, which reads its type arguments from the
+  MethodInfo, and are not lifted.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 1,957 | 5,007 |
-  | Gift Sort | 4,615 | 8,940 |
-  | Color Grass | 7,184 | 16,143 |
-  | Cat Block Jam | 19,285 | 32,536 |
-  | Tap Arrow | 123 | 237 |
+  | Bee Colony | 2,042 | 5,007 |
+  | Gift Sort | 4,927 | 8,940 |
+  | Color Grass | 7,373 | 16,143 |
+  | Cat Block Jam | 21,218 | 32,536 |
+  | Tap Arrow | 121 | 237 |
 
   Most of the rest use structs, read addresses the lifter does not follow
-  yet (generic instance fields among them), or call shared generic code it
-  cannot name.
+  yet (generic instance fields among them), or are generic code shared
+  between instances.
 
 ## Limits
 
