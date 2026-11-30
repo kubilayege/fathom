@@ -69,6 +69,9 @@ pub struct Runtime<'a> {
     pub methods: HashMap<u64, Vec<u32>>,
     /// The address of each method definition's code.
     pub method_addresses: HashMap<u32, u64>,
+    /// The code a generic method's instances share when all their type
+    /// arguments are references, by method definition.
+    pub shared_bodies: HashMap<u32, u64>,
     /// Method spec indices by the address of their code.
     pub specs: HashMap<u64, Vec<u32>>,
     /// Every known function start, sorted.
@@ -129,8 +132,32 @@ impl<'a> Runtime<'a> {
             }
         }
         let mut specs: HashMap<u64, Vec<u32>> = HashMap::new();
+        let mut shared_bodies = HashMap::new();
+        let reference = |t: &Ty| {
+            matches!(
+                t,
+                Ty::Primitive(kind::OBJECT | kind::STRING)
+                    | Ty::Def {
+                        value_type: false,
+                        ..
+                    }
+                    | Ty::GenericInst {
+                        value_type: false,
+                        ..
+                    }
+                    | Ty::SzArray(_)
+                    | Ty::Array(..)
+            )
+        };
         for (spec, address) in registration.generic_method_bodies() {
             specs.entry(address).or_default().push(spec);
+            if let Some(s) = registration.method_spec(spec)
+                && s.class_args.is_empty()
+                && !s.method_args.is_empty()
+                && s.method_args.iter().all(reference)
+            {
+                shared_bodies.entry(s.method).or_insert(address);
+            }
         }
         let mut starts: BTreeSet<u64> = methods.keys().chain(specs.keys()).copied().collect();
         let mut internals = HashMap::new();
@@ -159,6 +186,7 @@ impl<'a> Runtime<'a> {
             metadata,
             registration,
             method_addresses,
+            shared_bodies,
             methods,
             specs,
             starts: starts.into_iter().collect(),

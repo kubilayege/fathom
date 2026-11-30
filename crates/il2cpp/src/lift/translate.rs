@@ -113,6 +113,10 @@ pub struct Signature {
     pub constructor: bool,
 }
 
+/// Where `MethodInfo` keeps `rgctx_data`: after the method pointers, the
+/// invoker, the name, the class, the return type and the parameters.
+const METHOD_RGCTX: i64 = 0x38;
+
 /// What a p-code value stands for.
 #[derive(Clone, Debug, PartialEq)]
 enum Sem {
@@ -147,6 +151,8 @@ enum Sem {
     /// A field of an `Il2CppClass` (neither the vtable nor the static
     /// fields): the class of an object, or a class the code names.
     ClassField { of: ClassOf, offset: i64 },
+    /// `MethodInfo->rgctx_data`: this method's runtime generic context.
+    Rgctx,
     /// `obj->klass->typeHierarchy[K->typeHierarchyDepth - 1]`: the
     /// ancestor of the object's class at the depth of class `K` (an
     /// Il2CppType index), which is `K` when the object is a `K`.
@@ -175,6 +181,10 @@ enum Base {
     ArgPointee(u16),
     /// `il2cpp_defaults`.
     Defaults,
+    /// The hidden MethodInfo argument.
+    MethodInfo,
+    /// The runtime generic context.
+    Rgctx,
 }
 
 /// What an address is indexed by.
@@ -358,6 +368,8 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     calls: &'x CallRegisters,
     /// Shared generic code Ghidra has a prototype for.
     shared: &'x HashSet<u64>,
+    /// This method's runtime generic context entries (kind, index).
+    rgctx: &'x [(i32, u32)],
     /// The type definition the method belongs to.
     owner: u32,
     /// Inlined constructors: the base constructor call to write as `new`.
@@ -400,6 +412,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         owner: u32,
         calls: &'x CallRegisters,
         shared: &'x HashSet<u64>,
+        rgctx: &'x [(i32, u32)],
     ) -> Self {
         Self {
             f,
@@ -436,6 +449,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             templates,
             calls,
             shared,
+            rgctx,
             owner,
             plans: HashMap::new(),
             base_plans: HashMap::new(),
@@ -715,6 +729,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 match self.sem(ptr)? {
                     Sem::UsageAddr(at) => Sem::Usage(self.rt.usage(at).ok_or("usage")?),
+                    Sem::Rgctx => self.rgctx_entry(0)?,
                     Sem::Value | Sem::Uninit(_) if self.is_object(ptr)? => Sem::Klass(ptr),
                     Sem::Addr(a) if self.wider_than_field(&a, n.get_size())? => Sem::Wide(a),
                     Sem::Addr(a) => match (&a.base, a.index) {
@@ -739,6 +754,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             offset: a.offset,
                         },
                         (Base::Class(_), _) => Sem::Ignore,
+                        (Base::MethodInfo, None) if a.offset == METHOD_RGCTX => Sem::Rgctx,
+                        // An entry of the runtime generic context: what
+                        // the generic definition's code names by type
+                        // parameter.
+                        (Base::Rgctx, None) if a.offset % 8 == 0 && a.offset >= 0 => {
+                            self.rgctx_entry((a.offset / 8) as usize)?
+                        }
                         // A base library class the runtime keeps.
                         (Base::Defaults, None) => {
                             match Runtime::default_class(a.offset)
@@ -775,6 +797,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 s @ Sem::ClassField { .. } => s,
                 _ => Sem::Value,
             },
+            OpCode::Call if matches!(self.upkeep(op)?, Some(Some(_))) => {
+                let Some(Some(t)) = self.upkeep(op)? else {
+                    unreachable!()
+                };
+                Sem::Usage(Usage::Class(t))
+            }
             OpCode::Call => {
                 let target = self.target(op);
                 match self.rt.helper(target) {
@@ -1625,6 +1653,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             {
                 Some(Base::Defaults)
             }
+            Sem::MethodInfo => Some(Base::MethodInfo),
+            Sem::Rgctx => Some(Base::Rgctx),
             Sem::ClassField {
                 of: ClassOf::Object(o),
                 offset,
@@ -2873,6 +2903,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     self.asm.ldnull();
                 }
+                // Code shared by reference-type instances: zero is null.
+                Some(t @ (Ty::Var(_) | Ty::MVar(_))) => {
+                    if value != 0 {
+                        fail!("a non-null constant of a type parameter");
+                    }
+                    self.asm.ldnull();
+                    let token = self.e.type_def_or_ref(t);
+                    self.asm.unbox_any(token);
+                }
                 Some(Ty::Primitive(kind::R4)) => self.asm.ldc_r4(f32::from_bits(value as u32)),
                 Some(Ty::Primitive(kind::R8)) => self.asm.ldc_r8(f64::from_bits(value)),
                 Some(Ty::Primitive(kind::I8 | kind::U8)) => self.asm.ldc_i8(value as i64),
@@ -3117,6 +3156,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 OpCode::Call => {
                     let target = self.target(op);
                     if !(self.is_metadata_init(op)?
+                        || self.upkeep(op)?.is_some()
                         || self.rt.helper(target) == Some(Helper::ClassInit))
                     {
                         return Ok(false);
@@ -3277,6 +3317,82 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let object = self.uninit_holder(op.get_in(1))?;
         self.store(object)?;
         Ok(true)
+    }
+
+    /// What entry `i` of this method's runtime generic context holds.
+    fn rgctx_entry(&self, i: usize) -> R<Sem> {
+        Ok(match self.rgctx.get(i) {
+            Some(&(2, t)) => Sem::Usage(Usage::Class(t)),
+            Some(&(1, t)) => Sem::Usage(Usage::Type(t)),
+            Some(&(3, s)) => Sem::Usage(Usage::MethodSpec(s)),
+            _ => fail!("a runtime generic context entry not understood"),
+        })
+    }
+
+    /// Runtime upkeep of generic code no table names: a call of unnamed
+    /// code with the MethodInfo alone whose result nothing reads (it fills
+    /// the runtime generic context), or with a class alone whose result
+    /// only merges back with that class (it initialises the class and
+    /// returns it). Gives the class for the latter.
+    fn upkeep(&mut self, op: &PcodeOp) -> R<Option<Option<u32>>> {
+        if op.code() != OpCode::Call || op.num_input() != 2 {
+            return Ok(None);
+        }
+        let target = self.target(op);
+        if self.rt.methods.contains_key(&target)
+            || self.rt.specs.contains_key(&target)
+            || self.rt.helper(target).is_some()
+        {
+            return Ok(None);
+        }
+        let out = op.get_out();
+        match self.sem(op.get_in(1))? {
+            Sem::MethodInfo if out.is_none_or(|o| self.f.vn(o).descend().is_empty()) => {
+                Ok(Some(None))
+            }
+            Sem::Usage(Usage::Class(t)) => {
+                let Some(o) = out else {
+                    return Ok(Some(Some(t)));
+                };
+                // Through copies and casts to merges with the class read
+                // from the context.
+                let mut work = vec![o];
+                let mut seen = 0;
+                while let Some(x) = work.pop() {
+                    seen += 1;
+                    if seen > 16 {
+                        return Ok(None);
+                    }
+                    for &u in self.f.vn(x).descend() {
+                        let user = self.op(u);
+                        match user.code() {
+                            OpCode::Copy | OpCode::Cast => {
+                                if let Some(next) = user.get_out() {
+                                    work.push(next);
+                                }
+                            }
+                            OpCode::Multiequal => {
+                                let others = (0..user.num_input())
+                                    .map(|i| user.get_in(i))
+                                    .filter(|&y| y != x)
+                                    .all(|y| {
+                                        matches!(
+                                            self.def(self.root(y)).map(|d| d.code()),
+                                            Some(OpCode::Load | OpCode::Multiequal)
+                                        )
+                                    });
+                                if !others {
+                                    return Ok(None);
+                                }
+                            }
+                            _ => return Ok(None),
+                        }
+                    }
+                }
+                Ok(Some(Some(t)))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Whether an indirect effect on a stack slot carries a value stored
@@ -4163,7 +4279,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     fn call(&mut self, op: &PcodeOp) -> R<()> {
         let target = self.target(op);
-        if self.is_metadata_init(op)? {
+        if self.is_metadata_init(op)? || self.upkeep(op)?.is_some() {
             return Ok(());
         }
         if let Some(helper) = self.rt.helper(target) {
@@ -4207,7 +4323,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         }
                         _ => fail!("isinst of an unknown class"),
                     };
-                    if !is_ref(&ty) {
+                    let generic = matches!(ty, Ty::Var(_) | Ty::MVar(_));
+                    if !is_ref(&ty) && !generic {
                         fail!("isinst of a value type");
                     }
                     self.load(op.get_in(1), Some(&Ty::Primitive(kind::OBJECT)))?;
@@ -4217,6 +4334,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         self.asm.castclass(token);
                     } else {
                         self.asm.isinst(token);
+                    }
+                    // To the type parameter itself (what C# writes for
+                    // `(T)x` and `x as T`), the same for a reference type.
+                    if generic {
+                        self.asm.unbox_any(token);
                     }
                     match op.get_out() {
                         Some(v) if self.is_needed(v) => self.store(v)?,

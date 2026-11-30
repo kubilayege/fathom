@@ -3,6 +3,9 @@
 //! compiled there.
 //!
 //!   helpers LIBIL2CPP.so GLOBAL-METADATA.dat ADDRESS...
+//!
+//! An argument `rgctx:IMAGE:Type.Method` prints that method's runtime
+//! generic context entries instead.
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -13,6 +16,31 @@ fn main() {
     let registration = fathom_il2cpp::registration::Registration::find(&image, &metadata).unwrap();
     let rt = fathom_il2cpp::lift::runtime::Runtime::new(&image, &metadata, &registration);
     for a in &args[2..] {
+        if let Some(rest) = a.strip_prefix("rgctx:") {
+            let (image_name, qualified) = rest.split_once(':').unwrap();
+            let (type_name, method_name) = qualified.rsplit_once('.').unwrap();
+            for t in 0..metadata.type_count() {
+                let Some(d) = metadata.type_def(t) else {
+                    continue;
+                };
+                if d.name != type_name {
+                    continue;
+                }
+                for m in d.method_start..d.method_start + u32::from(d.method_count) {
+                    let Some(method) = metadata.method(m) else {
+                        continue;
+                    };
+                    if method.name == method_name {
+                        println!(
+                            "{qualified} {:#x}: {:?}",
+                            method.token,
+                            registration.rgctx(image_name, method.token)
+                        );
+                    }
+                }
+            }
+            continue;
+        }
         let address = u64::from_str_radix(a.trim_start_matches("0x"), 16).unwrap();
         let names: Vec<String> = rt
             .methods

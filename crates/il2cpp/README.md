@@ -107,7 +107,10 @@ metadata says how:
   null result raises `InvalidCastException`. After a test, the object is
   read as the tested class.
 - Generic methods whose reference-type instances share one body are called
-  through it with the instance's MethodInfo, which names the method.
+  through it with the instance's MethodInfo, which names the method. That
+  body is also what the generic definition is lifted from: what it reads
+  from the MethodInfo's runtime generic context comes from the code
+  generator's RGCTX definitions for the method (`T`'s class, say).
 - `new D(obj.M)` is an allocation of a delegate class and a call of the
   runtime's delegate constructor with the target and M's MethodInfo:
   `ldftn M; newobj D::.ctor`. Invoking a delegate is inlined as a call of
@@ -133,20 +136,17 @@ recompiled C# prints with the original.
 
 Status on November 30, 2026:
 
-- **`Basics.cs`**, **`Objects.cs`** (type tests, casts, `out` parameters)
-  and **`Delegates.cs`**: the recompiled programs print the same as the
-  originals.
-  **`Generics.cs`** does not yet: the bodies of generic methods are only
-  compiled as shared code, which reads its type arguments from the
-  MethodInfo, and are not lifted.
+- **`Basics.cs`**, **`Objects.cs`** (type tests, casts, `out` parameters),
+  **`Delegates.cs`** and **`Generics.cs`** (generic methods lifted from
+  shared code): the recompiled programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 2,120 | 5,007 |
+  | Bee Colony | 2,123 | 5,007 |
   | Gift Sort | 5,399 | 8,940 |
-  | Color Grass | 7,810 | 16,143 |
+  | Color Grass | 7,814 | 16,143 |
   | Cat Block Jam | 22,180 | 32,536 |
   | Tap Arrow | 128 | 237 |
 

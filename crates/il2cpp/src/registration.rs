@@ -87,8 +87,8 @@ pub struct MethodSpec {
 pub struct Registration<'a> {
     pub image: &'a Image<'a>,
     metadata: &'a Metadata<'a>,
-    /// Image name to (method pointer array, count).
-    modules: HashMap<String, (u64, u64)>,
+    /// Image name to (method pointer array, count, Il2CppCodeGenModule).
+    modules: HashMap<String, (u64, u64, u64)>,
     pub generic_method_pointers: (u64, u64),
     types: (u64, u64),
     field_offsets: (u64, u64),
@@ -111,7 +111,7 @@ impl<'a> Registration<'a> {
             let Some(array) = image.pointer(slot + 8) else {
                 continue;
             };
-            let modules: Option<HashMap<String, (u64, u64)>> =
+            let modules: Option<HashMap<String, (u64, u64, u64)>> =
                 (0..u64::from(metadata.image_count()))
                     .map(|i| {
                         let module = image.pointer(array + 8 * i)?;
@@ -121,7 +121,7 @@ impl<'a> Registration<'a> {
                         }
                         let count = image.u64_at(module + 8)?;
                         let pointers = image.pointer(module + 16)?;
-                        Some((name.to_owned(), (pointers, count)))
+                        Some((name.to_owned(), (pointers, count, module)))
                     })
                     .collect();
             let Some(modules) = modules.filter(|m| m.len() == image_names.len()) else {
@@ -427,7 +427,7 @@ impl<'a> Registration<'a> {
 
     /// The native code of a method definition, by its image and token.
     pub fn method_pointer(&self, image_name: &str, token: u32) -> Option<u64> {
-        let &(pointers, count) = self.modules.get(image_name)?;
+        let &(pointers, count, _) = self.modules.get(image_name)?;
         let rid = u64::from(token & 0x00ff_ffff);
         if rid == 0 || rid > count {
             return None;
@@ -435,6 +435,52 @@ impl<'a> Registration<'a> {
         self.image
             .pointer(pointers + 8 * (rid - 1))
             .filter(|&p| p != 0)
+    }
+
+    /// The runtime generic context a method's shared code reads from its
+    /// MethodInfo (or its class): the code generator's `Il2CppRGCTXDefinition`
+    /// entries for the method token, as (kind, index). Kinds: 1 a type, 2
+    /// a class (both by Il2CppType index), 3 a method (by method spec
+    /// index), 4 an array class, 5 a constrained call.
+    pub fn rgctx(&self, image_name: &str, token: u32) -> Vec<(i32, u32)> {
+        let Some(&(_, _, module)) = self.modules.get(image_name) else {
+            return Vec::new();
+        };
+        let (Some(range_count), Some(ranges), Some(count), Some(entries)) = (
+            self.image.u64_at(module + 64),
+            self.image.pointer(module + 72),
+            self.image.u64_at(module + 80),
+            self.image.pointer(module + 88),
+        ) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for r in 0..range_count.min(1 << 20) {
+            let at = ranges + 12 * r;
+            if self.image.u32_at(at) != Some(token) {
+                continue;
+            }
+            let (Some(start), Some(length)) =
+                (self.image.u32_at(at + 4), self.image.u32_at(at + 8))
+            else {
+                break;
+            };
+            for i in u64::from(start)..u64::from(start) + u64::from(length) {
+                if i >= count {
+                    break;
+                }
+                let entry = entries + 16 * i;
+                let kind = self.image.u32_at(entry).map_or(0, |k| k as i32);
+                let data = self
+                    .image
+                    .pointer(entry + 8)
+                    .and_then(|d| self.image.u32_at(d))
+                    .unwrap_or(u32::MAX);
+                out.push((kind, data));
+            }
+            break;
+        }
+        out
     }
 
     /// (method spec index, native code) of every compiled generic method

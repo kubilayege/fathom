@@ -227,11 +227,18 @@ impl<'a> Lifter<'a> {
         let metadata = self.runtime.metadata;
         let m = metadata.method(method).ok_or("method")?;
         let image = metadata.image(e.image).ok_or("image")?;
-        let address = self
+        // A generic method has code only per instance; the code its
+        // reference-type instances share stands for the definition, with
+        // its type arguments read from the runtime generic context.
+        let address = match self
             .runtime
             .registration
             .method_pointer(image.name, m.token)
-            .ok_or("no code")?;
+        {
+            Some(a) => a,
+            None => *self.runtime.shared_bodies.get(&method).ok_or("no code")?,
+        };
+        let rgctx = self.runtime.registration.rgctx(image.name, m.token);
         let sig = self.signature(method).ok_or("signature")?;
         if sig
             .params
@@ -270,7 +277,7 @@ impl<'a> Lifter<'a> {
                         eprintln!("== {} at {address:#x}\n{}", m.name, dump::function(f, arch));
                     }
                     Translator::new(
-                        f, arch, e, runtime, &sig, layout, templates, owner, calls, shared,
+                        f, arch, e, runtime, &sig, layout, templates, owner, calls, shared, &rgctx,
                     )
                     .run()
                 })?;
