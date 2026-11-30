@@ -145,7 +145,16 @@ fn initializers(stmts: &mut Vec<Stmt>, whole: &str) {
             continue;
         };
         let (name, creation) = (name.to_string(), creation.to_string());
-        if !is_temporary(&name) || !creation.starts_with("new ") || !creation.ends_with(')') {
+        // Closures stay variables: they become the variables they hold.
+        let closure = creation
+            .strip_prefix("new ")
+            .and_then(|c| c.strip_suffix("()"))
+            .is_some_and(crate::closures::is_closure_class);
+        if !is_temporary(&name)
+            || !creation.starts_with("new ")
+            || !creation.ends_with(')')
+            || closure
+        {
             index += 1;
             continue;
         }

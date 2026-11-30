@@ -350,7 +350,7 @@ fn is_state_machine_name(raw: &str) -> bool {
 }
 
 fn is_lambda_name(raw: &str) -> bool {
-    raw.starts_with('<') && raw.contains(">b__")
+    raw.starts_with('<') && (raw.contains(">b__") || raw.contains(">g__"))
 }
 
 /// The output lines without the generated members nothing refers to.
@@ -1808,6 +1808,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     .collect();
                 let reserved: HashSet<String> = params.iter().cloned().collect();
                 translated.text = self.expand_lambdas(&translated.text, 0, &reserved);
+                if translated.text.contains("_g__") {
+                    translated.text = self.local_functions(rid, context, translated.text);
+                }
                 translated.text = crate::closures::merge_declarations(&crate::closures::inline(
                     &translated.text,
                     &self.closure_fields,
@@ -2357,6 +2360,272 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         out
     }
 
+    /// The text of method `rid` with the local functions it refers to
+    /// declared at its end and called by name.
+    fn local_functions(&mut self, rid: u32, context: &MethodContext, text: String) -> String {
+        use crate::local_functions::sites;
+        let Ok(row) = MethodDefRow::read(self.tables(), rid) else {
+            return text;
+        };
+        let prefix = format!("<{}>g__", self.string(row.name));
+        let relations = &self.universe.module(self.module).relations;
+        let Some(&owner) = relations.method_owner.get(&rid) else {
+            return text;
+        };
+        let mut types = vec![owner];
+        for (&nested, &enclosing) in &relations.enclosing_type {
+            if enclosing == owner
+                && TypeDefRow::read(self.tables(), nested)
+                    .is_ok_and(|r| self.string(r.name).contains("c__DisplayClass"))
+            {
+                types.push(nested);
+            }
+        }
+        types[1..].sort_unstable();
+        let metadata = self.universe.module(self.module).metadata();
+        // (method, its type, written name, local name)
+        let mut candidates: Vec<(u32, u32, String, String)> = Vec::new();
+        for &ty in &types {
+            for m in metadata.type_methods(ty).unwrap_or_default() {
+                let Ok(row) = MethodDefRow::read(self.tables(), m) else {
+                    continue;
+                };
+                let raw = self.string(row.name);
+                if let Some(rest) = raw.strip_prefix(&prefix) {
+                    let local = ident(rest.split('|').next().unwrap_or(rest));
+                    candidates.push((m, ty, method_name(self.universe, self.module, m), local));
+                }
+            }
+        }
+        let mut text = text;
+        let mut done: HashSet<u32> = HashSet::new();
+        let mut taken: HashSet<String> = crate::closures::names(&text);
+        loop {
+            let mut progress = false;
+            for (method, ty, written, local) in &candidates {
+                if done.contains(method) || sites(&text, written).is_empty() {
+                    continue;
+                }
+                done.insert(*method);
+                let mut name = local.clone();
+                let mut n = 1;
+                while taken.contains(&name) {
+                    n += 1;
+                    name = format!("{local}{n}");
+                }
+                if let Some(rewritten) =
+                    self.local_function(*method, *ty, owner, written, &name, context, &text)
+                {
+                    text = rewritten;
+                    taken.insert(name);
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        text
+    }
+
+    /// `text` with local function `method` (of type `ty`, written as
+    /// `written`) declared at its end as `name` and its mentions calling it,
+    /// or None when that cannot be done.
+    #[allow(clippy::too_many_arguments)]
+    fn local_function(
+        &mut self,
+        method: u32,
+        ty: u32,
+        owner: u32,
+        written: &str,
+        name: &str,
+        context: &MethodContext,
+        text: &str,
+    ) -> Option<String> {
+        use crate::local_functions::{replace_identifier, sites, split_args};
+        let generics = Generics {
+            type_params: self.generic_names(Token::new(TableId::TypeDef, ty)),
+            method_params: Vec::new(),
+        };
+        let (ret, params, cx) = self.signature_parts(method, &generics, false).ok()?;
+        // Its type parameters must be the enclosing method's.
+        if ty == owner {
+            if cx.generics.method_params != context.generics.method_params {
+                return None;
+            }
+        } else if !cx.generics.method_params.is_empty()
+            || generics.type_params.len()
+                != self
+                    .generic_names(Token::new(TableId::TypeDef, owner))
+                    .len()
+                    + context.generics.method_params.len()
+        {
+            return None;
+        }
+        // The closures it takes by reference come last.
+        let closures = params
+            .iter()
+            .rev()
+            .take_while(|p| {
+                p.strip_prefix("ref ").is_some_and(|rest| {
+                    crate::closures::is_closure_class(rest.rsplit_once(' ').map_or(rest, |r| r.0))
+                })
+            })
+            .count();
+        let own = params.len() - closures;
+        let closure_names: Vec<String> = params[own..]
+            .iter()
+            .map(|p| p.rsplit(' ').next().unwrap_or(p).to_string())
+            .collect();
+        // What each mention passes for the closures and calls it on.
+        let mut variables: Option<Vec<String>> = None;
+        let mut receiver: Option<String> = None;
+        let check = |text: &str,
+                     variables: &mut Option<Vec<String>>,
+                     receiver: &mut Option<String>|
+         -> Option<()> {
+            for site in sites(text, written) {
+                if ty == owner {
+                    if site.receiver != "this" && !site.receiver.starts_with("global::") {
+                        return None;
+                    }
+                } else {
+                    if site.receiver == "this" || site.receiver.contains(':') {
+                        return None;
+                    }
+                    match receiver {
+                        Some(r) if *r != site.receiver => return None,
+                        Some(_) => {}
+                        None => *receiver = Some(site.receiver.clone()),
+                    }
+                }
+                match &site.call {
+                    Some((args, _)) => {
+                        let args = split_args(args);
+                        if args.len() != params.len() {
+                            return None;
+                        }
+                        let passed: Vec<String> = args[own..]
+                            .iter()
+                            .map(|a| a.strip_prefix("ref ").map(str::to_string))
+                            .collect::<Option<_>>()?;
+                        if passed
+                            .iter()
+                            .any(|v| !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                        {
+                            return None;
+                        }
+                        match variables {
+                            Some(known) if *known != passed => return None,
+                            Some(_) => {}
+                            None => *variables = Some(passed),
+                        }
+                    }
+                    None if closures > 0 => return None,
+                    None => {}
+                }
+            }
+            Some(())
+        };
+        check(text, &mut variables, &mut receiver)?;
+        let variables = variables.unwrap_or_default();
+        if variables.len() != closures {
+            return None;
+        }
+        // Its body, as the method's own would be written.
+        let function = Importer::in_universe(self.universe, self.module)
+            .import(method)
+            .ok()?;
+        let outer_async = self.last_async;
+        let translated = self.translate(&cx, &function);
+        let is_async = std::mem::replace(&mut self.last_async, outer_async);
+        let translated = translated.ok()?;
+        if translated.initializer.is_some() || translated.text.contains("global::__FathomRuntime.")
+        {
+            return None;
+        }
+        crate::closures::merge(&mut self.closure_fields, translated.closure_fields);
+        let own_params: Vec<String> = cx
+            .arg_names
+            .iter()
+            .filter(|n| *n != "this")
+            .cloned()
+            .collect();
+        let reserved: HashSet<String> = own_params.iter().cloned().collect();
+        let body = self.expand_lambdas(&translated.text, 1, &reserved);
+        // Its own compiler-named variables apart from the method's.
+        let renamed = format!("f{}_", 100 + method);
+        let mut body = crate::lambda::rename(&body, &renamed);
+        for (param, variable) in closure_names.iter().zip(&variables) {
+            let param = crate::lambda::rename(param, &renamed);
+            body = replace_identifier(&body, &param, variable);
+        }
+        if let Some(variable) = &receiver {
+            body = replace_identifier(&body, "this", variable);
+        }
+        let mut lines: Vec<&str> = body.lines().collect();
+        if ret == "void" && lines.last().is_some_and(|l| l.trim() == "return;") {
+            lines.pop();
+        }
+        let modifier = if is_async { "async " } else { "" };
+        // It goes at the end of the block its closures are made in, where
+        // their variables are in scope, or else at the end of the method.
+        let text_lines: Vec<&str> = text.lines().collect();
+        let indent_of = |l: &str| l.len() - l.trim_start().len();
+        let made = variables
+            .iter()
+            .chain(receiver.iter())
+            .filter_map(|variable| {
+                text_lines.iter().position(|l| {
+                    let t = l.trim();
+                    t.ends_with(&format!(" {variable} = default;"))
+                        || t.split_once(" = new ")
+                            .is_some_and(|(left, _)| left.ends_with(&format!(" {variable}")))
+                })
+            })
+            .max_by_key(|&at| indent_of(text_lines[at]));
+        let (at, indent) = match made {
+            Some(d) if indent_of(text_lines[d]) > 4 => {
+                let depth = indent_of(text_lines[d]);
+                let end = (d + 1..text_lines.len())
+                    .find(|&i| indent_of(text_lines[i]) < depth && text_lines[i].trim() == "}")?;
+                (end, " ".repeat(depth))
+            }
+            _ => (text_lines.len(), "    ".to_string()),
+        };
+        let mut declaration = vec![
+            format!(
+                "{indent}{modifier}{ret} {name}({})",
+                params[..own].join(", ")
+            ),
+            format!("{indent}{{"),
+        ];
+        for line in lines {
+            declaration.push(format!("{indent}{line}"));
+        }
+        declaration.push(format!("{indent}}}"));
+        let mut all: Vec<String> = text_lines.iter().map(|l| l.to_string()).collect();
+        all.splice(at..at, declaration);
+        let mut out = all.join("\n");
+        // The mentions, its own recursive calls among them, call it by name.
+        let mut variables_again = Some(variables.clone());
+        let mut receiver_again = receiver.clone();
+        check(&out, &mut variables_again, &mut receiver_again)?;
+        let mut found = sites(&out, written);
+        found.sort_by_key(|s| std::cmp::Reverse(s.start));
+        for site in found {
+            match site.call {
+                Some((args, end)) => {
+                    let args = split_args(&args);
+                    let call = format!("{name}({})", args[..own].join(", "));
+                    out.replace_range(site.start..end, &call);
+                }
+                None => out.replace_range(site.start..site.name_end, name),
+            }
+        }
+        Some(out)
+    }
+
     /// The lambda for compiler-generated method `rid` called on `receiver`.
     fn lambda_text(
         &mut self,
@@ -2826,6 +3095,13 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 let (body, initializer, _, _) = self.body(rid, &context);
                 (body, initializer)
             }
+        };
+        // C# cannot await in an unsafe context, which an async local
+        // function or lambda inside would be.
+        let header = if body.contains("await ") && header.contains("unsafe ") {
+            header.replacen("unsafe ", "", 1)
+        } else {
+            header
         };
         // An async body's declaration says so, before the return type.
         let header = if std::mem::take(&mut self.last_async) {

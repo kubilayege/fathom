@@ -11,6 +11,7 @@ pub mod decl;
 pub mod delegates;
 pub mod iterators;
 pub mod lambda;
+pub mod local_functions;
 pub mod names;
 pub mod naming;
 pub mod pinned;

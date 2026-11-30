@@ -167,7 +167,9 @@ pub fn inline(
         for owner in fields.keys() {
             if let Some(rest) = trimmed.strip_prefix(owner.as_str())
                 && let Some(rest) = rest.strip_prefix(' ')
-                && let Some(name) = rest.strip_suffix(&format!(" = new {owner}();"))
+                && let Some(name) = rest
+                    .strip_suffix(&format!(" = new {owner}();"))
+                    .or_else(|| rest.strip_suffix(" = default;"))
                 && !name.is_empty()
                 && name.bytes().all(is_word)
             {
@@ -194,11 +196,14 @@ fn inline_one(
     params: &[String],
     reserved: &HashSet<String>,
 ) -> Option<String> {
+    // A closure class is made with `new`; a struct one, for local
+    // functions, starts as `default`.
     let declaration = format!("{owner} {variable} = new {owner}();");
+    let struct_declaration = format!("{owner} {variable} = default;");
     let lines: Vec<&str> = text.lines().collect();
     let mut at = None;
     for (index, line) in lines.iter().enumerate() {
-        if line.trim() == declaration {
+        if line.trim() == declaration || line.trim() == struct_declaration {
             if at.is_some() {
                 return None;
             }
