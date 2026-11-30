@@ -1,0 +1,234 @@
+//! A Ghidra decompiler session over `libil2cpp.so`: functions with the
+//! prototypes the metadata gives them, analysed into SSA p-code.
+
+use crate::Result;
+use ghidra_decompiler::address::Address;
+use ghidra_decompiler::architecture::Architecture;
+use ghidra_decompiler::database::{Database, SymbolId};
+use ghidra_decompiler::flow::{ERROR_BADDATA, ERROR_UNIMPLEMENTED};
+use ghidra_decompiler::fspec::PrototypePieces;
+use ghidra_decompiler::funcdata::Funcdata;
+use ghidra_decompiler::program::Program;
+use ghidra_decompiler::types::{TypeId, TypeMetatype};
+use std::collections::HashMap;
+
+/// How a value travels in a call, as far as register assignment goes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Slot {
+    Void,
+    /// An integer of this many bytes.
+    Int(u8),
+    /// A float of 4 or 8 bytes.
+    Float(u8),
+    Pointer,
+    /// A struct with fields (offset, slot), and its size.
+    Struct(String, Vec<(u32, Slot)>, u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Proto {
+    pub ret: Slot,
+    pub params: Vec<Slot>,
+}
+
+pub struct Session {
+    program: Program,
+    defined: HashMap<u64, SymbolId>,
+    types: HashMap<Slot, TypeId>,
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+impl Session {
+    pub fn new(library: Vec<u8>) -> Result<Self> {
+        let mut program = Program::from_image("libil2cpp", library, None).map_err(err)?;
+        let architecture = program.architecture();
+        architecture.max_instructions = 100_000;
+        architecture.flowoptions |= ERROR_BADDATA | ERROR_UNIMPLEMENTED;
+        architecture.readonlypropagate = true;
+        Ok(Self {
+            program,
+            defined: HashMap::new(),
+            types: HashMap::new(),
+        })
+    }
+
+    fn ty(&mut self, slot: &Slot) -> Result<TypeId> {
+        if let Some(&t) = self.types.get(slot) {
+            return Ok(t);
+        }
+        let architecture = self.program.architecture();
+        let made = match slot {
+            Slot::Void => architecture
+                .types_mut()
+                .map_err(err)?
+                .get_type_void()
+                .map_err(err)?,
+            Slot::Int(size) => architecture
+                .types_mut()
+                .map_err(err)?
+                .get_base(i32::from(*size), TypeMetatype::Int)
+                .map_err(err)?,
+            Slot::Float(size) => architecture
+                .types_mut()
+                .map_err(err)?
+                .get_base(i32::from(*size), TypeMetatype::Float)
+                .map_err(err)?,
+            Slot::Pointer => {
+                let types = architecture.types_mut().map_err(err)?;
+                let byte = types.get_base(1, TypeMetatype::Unknown).map_err(err)?;
+                types.get_type_pointer(8, byte, 1).map_err(err)?
+            }
+            Slot::Struct(name, fields, size) => {
+                let field_types: Vec<(u32, TypeId)> = fields
+                    .iter()
+                    .map(|(offset, slot)| Ok((*offset, self.ty(slot)?)))
+                    .collect::<Result<_>>()?;
+                let architecture = self.program.architecture();
+                let types = architecture.types_mut().map_err(err)?;
+                let layout = types.get_type_struct(name).map_err(err)?;
+                if types.get(layout).get_size() == 0 {
+                    let mut list: Vec<_> = field_types
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (offset, t))| {
+                            ghidra_decompiler::types::TypeField::new(
+                                *offset as i32,
+                                -1,
+                                &format!("f{i}"),
+                                *t,
+                            )
+                        })
+                        .collect();
+                    types
+                        .assign_raw_fields_struct(layout, &mut list, &mut [])
+                        .map_err(err)?;
+                    let _ = size;
+                }
+                layout
+            }
+        };
+        self.types.insert(slot.clone(), made);
+        Ok(made)
+    }
+
+    /// Names the function at `address` and fixes its prototype.
+    pub fn define(&mut self, address: u64, name: &str, proto: Option<&Proto>) -> Result<SymbolId> {
+        let symbol = match self.defined.get(&address) {
+            Some(&symbol) => symbol,
+            None => {
+                let architecture = self.program.architecture();
+                let space = architecture
+                    .manager
+                    .get_default_code_space()
+                    .ok_or("Missing ARM64 address space")?;
+                let position = Address::new(space, address);
+                let symbols = architecture.symboltab_mut().map_err(err)?;
+                let scope = symbols.get_global_scope().ok_or("Missing global scope")?;
+                let symbol = match symbols.scope_find_function(scope, &position) {
+                    Some(symbol) => symbol,
+                    None => Database::scope_add_function(architecture, scope, &position, name)
+                        .map_err(err)?,
+                };
+                self.defined.insert(address, symbol);
+                symbol
+            }
+        };
+        if let Some(proto) = proto {
+            let outtype = self.ty(&proto.ret)?;
+            let intypes = proto
+                .params
+                .iter()
+                .map(|p| self.ty(p))
+                .collect::<Result<Vec<_>>>()?;
+            let architecture = self.program.architecture();
+            let model = architecture.defaultfp;
+            let pieces = PrototypePieces {
+                model,
+                name: name.to_string(),
+                outtype: Some(outtype),
+                innames: (0..intypes.len()).map(|i| format!("a{i}")).collect(),
+                intypes,
+                first_var_arg_slot: -1,
+            };
+            architecture
+                .with_function(symbol, |function, architecture| {
+                    function
+                        .get_func_proto_mut()
+                        .set_pieces(&pieces, architecture)
+                })
+                .map_err(err)?;
+        }
+        Ok(symbol)
+    }
+
+    /// Marks the function at `address` as never returning.
+    pub fn set_no_return(&mut self, address: u64) -> Result<()> {
+        let symbol = self.define(address, &format!("noreturn_{address:x}"), None)?;
+        self.program
+            .architecture()
+            .with_function(symbol, |function, _| {
+                function.get_func_proto_mut().set_no_return(true);
+                Ok(())
+            })
+            .map_err(err)
+    }
+
+    /// Analyses the function at `address` (defined first), whose code runs
+    /// for `length` bytes and whose branches at `tail_calls` leave it, and
+    /// hands the result to `read`.
+    pub fn analyze<R>(
+        &mut self,
+        address: u64,
+        length: u64,
+        tail_calls: &[u64],
+        read: impl FnOnce(&Funcdata, &Architecture) -> R,
+    ) -> Result<R> {
+        let symbol = *self.defined.get(&address).ok_or("function not defined")?;
+        let architecture = self.program.architecture();
+        let space = architecture
+            .manager
+            .get_default_code_space()
+            .ok_or("Missing ARM64 address space")?;
+        let first = Address::new(space.clone(), address);
+        let sites: Vec<Address> = tail_calls
+            .iter()
+            .map(|&a| Address::new(space.clone(), a))
+            .collect();
+        let original_flow = architecture.flowoptions;
+        architecture.flowoptions |= ghidra_decompiler::flow::ERROR_OUTOFBOUNDS;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            architecture.with_function(symbol, |function, architecture| {
+                if function.has_no_code() {
+                    return Ok(Err("no code".to_string()));
+                }
+                if function.is_proc_started() {
+                    architecture.clear_analysis(function);
+                }
+                for site in &sites {
+                    function
+                        .get_override()
+                        .insert_flow_override(site, "callreturn")?;
+                }
+                if length > 0 {
+                    function.follow_flow(&first, &first.add(length as i64 - 1), architecture)?;
+                }
+                let analysis = architecture.with_current_action(|action, architecture| {
+                    action.reset(function, architecture);
+                    action.perform(function, architecture)
+                });
+                let out = analysis.map(|_| read(function, architecture)).map_err(err);
+                architecture.clear_analysis(function);
+                Ok(out)
+            })
+        }));
+        architecture.flowoptions = original_flow;
+        match result {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => Err(err(e)),
+            Err(_) => Err("the decompiler panicked".into()),
+        }
+    }
+}

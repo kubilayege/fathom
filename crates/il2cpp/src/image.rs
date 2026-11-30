@@ -206,6 +206,58 @@ impl<'a> Image<'a> {
         std::str::from_utf8(&bytes[..length]).ok()
     }
 
+    /// The defined symbols of the dynamic symbol table: (name, address).
+    pub fn dynamic_symbols(&self) -> Vec<(&'a str, u64)> {
+        let data = self.data;
+        let u16_at = |at: usize| Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?));
+        let u32_at = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+        let u64_at = |at: usize| Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?));
+        let section = |index: usize| -> Option<(u32, usize, usize, u32)> {
+            let table = u64_at(0x28)? as usize;
+            let size = usize::from(u16_at(0x3a)?);
+            let at = table.checked_add(index.checked_mul(size)?)?;
+            Some((
+                u32_at(at + 4)?,
+                u64_at(at + 24)? as usize,
+                u64_at(at + 32)? as usize,
+                u32_at(at + 40)?,
+            ))
+        };
+        let count = u16_at(0x3c).map_or(0, usize::from);
+        let mut out = Vec::new();
+        for index in 0..count {
+            let Some((kind, offset, size, link)) = section(index) else {
+                continue;
+            };
+            // SHT_DYNSYM
+            if kind != 11 {
+                continue;
+            }
+            let Some((_, strings, strings_size, _)) = section(link as usize) else {
+                continue;
+            };
+            for entry in (offset..offset + size).step_by(24) {
+                let (Some(name), Some(shndx), Some(value)) =
+                    (u32_at(entry), u16_at(entry + 6), u64_at(entry + 8))
+                else {
+                    continue;
+                };
+                if shndx == 0 || value == 0 || name as usize >= strings_size {
+                    continue;
+                }
+                let start = strings + name as usize;
+                let Some(bytes) = data.get(start..strings + strings_size) else {
+                    continue;
+                };
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                if let Ok(text) = std::str::from_utf8(&bytes[..end]) {
+                    out.push((text, value));
+                }
+            }
+        }
+        out
+    }
+
     /// Aligned slots in writable data whose stored word is `value`.
     pub fn words_equal(&self, value: u64) -> Vec<u64> {
         let needle = value.to_le_bytes();

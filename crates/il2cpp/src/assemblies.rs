@@ -832,6 +832,22 @@ pub fn write(
                 }
             }
         }
+        // A struct with a size and no fields (a fixed buffer, constant data
+        // for array initializers) keeps its size.
+        if def.is_value_type() && !def.is_enum() {
+            let instance_fields = (0..u32::from(def.field_count)).any(|f| {
+                metadata
+                    .field(def.field_start + f)
+                    .is_some_and(|field| registration.type_use(field.type_index).attrs & 0x10 == 0)
+            });
+            if !instance_fields
+                && let Some((size, ..)) = registration.type_size(t)
+                && size > 16
+            {
+                e.builder
+                    .add(TableId::ClassLayout, &[1, size - 16, type_token.rid()]);
+            }
+        }
         properties_and_events(&mut e, t, &def, type_token, &mut owners)?;
         explicit_implementations(&mut e, t, &def, type_token);
     }

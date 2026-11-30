@@ -1,0 +1,267 @@
+//! An IL assembler: instructions with labels, long-form branches, and the
+//! stack depth tracked for `maxstack`.
+
+use fathom_cil::Token;
+
+#[derive(Default)]
+pub struct Asm {
+    pub code: Vec<u8>,
+    /// Label positions, once placed.
+    labels: Vec<Option<u32>>,
+    /// (where the 4-byte offset goes, label, offset counted from).
+    fixups: Vec<(usize, usize, u32)>,
+    depth: i32,
+    pub max_depth: i32,
+}
+
+impl Asm {
+    pub fn label(&mut self) -> usize {
+        self.labels.push(None);
+        self.labels.len() - 1
+    }
+
+    pub fn place(&mut self, label: usize) {
+        self.labels[label] = Some(self.code.len() as u32);
+        // Code after a branch starts with an empty stack.
+        self.depth = 0;
+    }
+
+    fn stack(&mut self, pop: i32, push: i32) {
+        self.depth -= pop;
+        self.depth += push;
+        self.max_depth = self.max_depth.max(self.depth);
+    }
+
+    fn byte(&mut self, b: u8, pop: i32, push: i32) {
+        self.code.push(b);
+        self.stack(pop, push);
+    }
+
+    fn wide(&mut self, b: u8, pop: i32, push: i32) {
+        self.code.push(0xfe);
+        self.code.push(b);
+        self.stack(pop, push);
+    }
+
+    fn token(&mut self, b: u8, token: Token, pop: i32, push: i32) {
+        self.code.push(b);
+        self.code.extend_from_slice(&token.0.to_le_bytes());
+        self.stack(pop, push);
+    }
+
+    pub fn ldarg(&mut self, n: u16) {
+        self.wide(0x09, 0, 1);
+        self.code.extend_from_slice(&n.to_le_bytes());
+    }
+
+    pub fn ldarga(&mut self, n: u16) {
+        self.wide(0x0a, 0, 1);
+        self.code.extend_from_slice(&n.to_le_bytes());
+    }
+
+    pub fn starg(&mut self, n: u16) {
+        self.wide(0x0b, 1, 0);
+        self.code.extend_from_slice(&n.to_le_bytes());
+    }
+
+    pub fn ldloc(&mut self, n: u16) {
+        self.wide(0x0c, 0, 1);
+        self.code.extend_from_slice(&n.to_le_bytes());
+    }
+
+    pub fn ldloca(&mut self, n: u16) {
+        self.wide(0x0d, 0, 1);
+        self.code.extend_from_slice(&n.to_le_bytes());
+    }
+
+    pub fn stloc(&mut self, n: u16) {
+        self.wide(0x0e, 1, 0);
+        self.code.extend_from_slice(&n.to_le_bytes());
+    }
+
+    pub fn ldnull(&mut self) {
+        self.byte(0x14, 0, 1);
+    }
+
+    pub fn ldc_i4(&mut self, v: i32) {
+        self.byte(0x20, 0, 1);
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn ldc_i8(&mut self, v: i64) {
+        self.byte(0x21, 0, 1);
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn ldc_r4(&mut self, v: f32) {
+        self.byte(0x22, 0, 1);
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn ldc_r8(&mut self, v: f64) {
+        self.byte(0x23, 0, 1);
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn dup(&mut self) {
+        self.byte(0x25, 1, 2);
+    }
+
+    pub fn pop(&mut self) {
+        self.byte(0x26, 1, 0);
+    }
+
+    /// `call` or `callvirt` taking `args` values (with `this`) and
+    /// pushing a result when `returns`.
+    pub fn call(&mut self, token: Token, virtual_call: bool, args: i32, returns: bool) {
+        self.token(
+            if virtual_call { 0x6f } else { 0x28 },
+            token,
+            args,
+            i32::from(returns),
+        );
+    }
+
+    pub fn newobj(&mut self, token: Token, args: i32) {
+        self.token(0x73, token, args, 1);
+    }
+
+    pub fn ret(&mut self, value: bool) {
+        self.byte(0x2a, i32::from(value), 0);
+    }
+
+    fn branch(&mut self, op: u8, label: usize, pop: i32) {
+        self.byte(op, pop, 0);
+        let at = self.code.len();
+        self.code.extend_from_slice(&[0; 4]);
+        self.fixups.push((at, label, at as u32 + 4));
+    }
+
+    pub fn br(&mut self, label: usize) {
+        self.branch(0x38, label, 0);
+    }
+
+    pub fn brtrue(&mut self, label: usize) {
+        self.branch(0x3a, label, 1);
+    }
+
+    pub fn brfalse(&mut self, label: usize) {
+        self.branch(0x39, label, 1);
+    }
+
+    /// A binary arithmetic or comparison op: `add` 0x58, `sub` 0x59,
+    /// `mul` 0x5a, `div` 0x5b, `div.un` 0x5c, `rem` 0x5d, `rem.un` 0x5e,
+    /// `and` 0x5f, `or` 0x60, `xor` 0x61, `shl` 0x62, `shr` 0x63,
+    /// `shr.un` 0x64.
+    pub fn binary(&mut self, op: u8) {
+        self.byte(op, 2, 1);
+    }
+
+    /// `ceq` 1, `cgt` 2, `cgt.un` 3, `clt` 4, `clt.un` 5 (after 0xfe).
+    pub fn compare(&mut self, op: u8) {
+        self.wide(op, 2, 1);
+    }
+
+    /// `neg` 0x65, `not` 0x66, and the `conv.*` ops.
+    pub fn unary(&mut self, op: u8) {
+        self.byte(op, 1, 1);
+    }
+
+    pub fn ldfld(&mut self, token: Token) {
+        self.token(0x7b, token, 1, 1);
+    }
+
+    pub fn ldflda(&mut self, token: Token) {
+        self.token(0x7c, token, 1, 1);
+    }
+
+    pub fn stfld(&mut self, token: Token) {
+        self.token(0x7d, token, 2, 0);
+    }
+
+    pub fn ldsfld(&mut self, token: Token) {
+        self.token(0x7e, token, 0, 1);
+    }
+
+    pub fn ldsflda(&mut self, token: Token) {
+        self.token(0x7f, token, 0, 1);
+    }
+
+    pub fn stsfld(&mut self, token: Token) {
+        self.token(0x80, token, 1, 0);
+    }
+
+    pub fn ldstr(&mut self, token: Token) {
+        self.token(0x72, token, 0, 1);
+    }
+
+    pub fn newarr(&mut self, token: Token) {
+        self.token(0x8d, token, 1, 1);
+    }
+
+    pub fn ldlen(&mut self) {
+        self.byte(0x8e, 1, 1);
+    }
+
+    pub fn ldelem(&mut self, token: Token) {
+        self.token(0xa3, token, 2, 1);
+    }
+
+    pub fn ldelema(&mut self, token: Token) {
+        self.token(0x8f, token, 2, 1);
+    }
+
+    pub fn stelem(&mut self, token: Token) {
+        self.token(0xa4, token, 3, 0);
+    }
+
+    pub fn box_(&mut self, token: Token) {
+        self.token(0x8c, token, 1, 1);
+    }
+
+    pub fn unbox_any(&mut self, token: Token) {
+        self.token(0xa5, token, 1, 1);
+    }
+
+    pub fn isinst(&mut self, token: Token) {
+        self.token(0x75, token, 1, 1);
+    }
+
+    pub fn castclass(&mut self, token: Token) {
+        self.token(0x74, token, 1, 1);
+    }
+
+    pub fn ldobj(&mut self, token: Token) {
+        self.token(0x71, token, 1, 1);
+    }
+
+    pub fn stobj(&mut self, token: Token) {
+        self.token(0x81, token, 2, 0);
+    }
+
+    pub fn initobj(&mut self, token: Token) {
+        self.wide(0x15, 1, 0);
+        self.code.extend_from_slice(&token.0.to_le_bytes());
+    }
+
+    pub fn ldtoken(&mut self, token: Token) {
+        self.token(0xd0, token, 0, 1);
+    }
+
+    pub fn throw(&mut self) {
+        self.byte(0x7a, 1, 0);
+    }
+
+    /// Resolves branches; fails on a label never placed.
+    pub fn finish(mut self) -> Result<(Vec<u8>, u16), String> {
+        for &(at, label, from) in &self.fixups {
+            let target = self.labels[label].ok_or("a branch to a block never written")?;
+            let delta = target as i64 - i64::from(from);
+            self.code[at..at + 4].copy_from_slice(&(delta as i32).to_le_bytes());
+        }
+        Ok((
+            self.code,
+            self.max_depth.clamp(1, u16::MAX as i32) as u16 + 1,
+        ))
+    }
+}

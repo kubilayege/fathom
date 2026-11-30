@@ -172,6 +172,7 @@ version = "0.1.0"
 dependencies = [
  "fathom-cil",
  "fathom-csharp",
+ "ghidra-decompiler",
 ]
 
 [[package]]

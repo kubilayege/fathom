@@ -18,7 +18,27 @@ fn main() {
     let start = Instant::now();
     let library = std::fs::read(library).expect("read library");
     let metadata = std::fs::read(metadata).expect("read metadata");
-    let written = fathom_il2cpp::write_assemblies(&library, &metadata).unwrap_or_else(|e| {
+    // FATHOM_LIFT=Name,Name lifts the bodies of those assemblies.
+    let lift: Vec<String> = std::env::var("FATHOM_LIFT")
+        .map(|v| v.split(',').map(str::to_string).collect())
+        .unwrap_or_default();
+    let written = if lift.is_empty() {
+        fathom_il2cpp::write_assemblies(&library, &metadata)
+    } else {
+        fathom_il2cpp::write_assemblies_lifted(&library, &metadata, &|name| {
+            lift.iter().any(|l| l == name)
+        })
+        .map(|(written, stats)| {
+            eprintln!("lifted {} methods, {} failed", stats.lifted, stats.failed);
+            let mut reasons: Vec<_> = stats.reasons.iter().collect();
+            reasons.sort_by(|a, b| b.1.cmp(a.1));
+            for (reason, count) in reasons.iter().take(25) {
+                eprintln!("  {count:5} {reason}");
+            }
+            written
+        })
+    }
+    .unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });
