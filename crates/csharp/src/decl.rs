@@ -337,9 +337,16 @@ struct Generated {
 fn is_generated_type(raw: &str) -> bool {
     raw == "<>c"
         || raw.starts_with("<>c__")
-        || (raw.starts_with('<') && raw.contains(">d__"))
+        || is_state_machine_name(raw)
         || raw.starts_with("<PrivateImplementationDetails>")
         || (raw.starts_with('<') && raw.contains(">c__AnonStorey"))
+}
+
+/// Whether a type name is one compilers give async and iterator state
+/// machines: `<Run>d__3`, or `<<Run>b__0_0>d` for a lambda's and
+/// `<<Run>g__Local|0_0>d` for a local function's.
+fn is_state_machine_name(raw: &str) -> bool {
+    raw.starts_with('<') && (raw.contains(">d__") || raw.ends_with(">d"))
 }
 
 fn is_lambda_name(raw: &str) -> bool {
@@ -1752,36 +1759,43 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         Ok((ret, params, context))
     }
 
+    /// A method's body: an async method's or iterator's state machine in
+    /// its place when it is one (`last_async` tells which), else its own.
+    fn translate(
+        &mut self,
+        context: &MethodContext,
+        function: &fathom_cil::ir::Function,
+    ) -> Result<crate::body::Translated, String> {
+        self.last_async = false;
+        if let Some((body, cx)) = self.async_method(context, function)
+            && let Ok(translated) = BodyWriter::translate(self.universe, &cx, &body)
+        {
+            self.last_async = true;
+            return Ok(translated);
+        }
+        if let Some((body, cx)) = self.iterator(context, function)
+            && let Ok(mut translated) = BodyWriter::translate(self.universe, &cx, &body)
+        {
+            // Falling off the end ends the iteration.
+            if translated.text.contains("yield return ") {
+                let mut lines: Vec<&str> = translated.text.lines().collect();
+                if let Some(at) = final_yield_break(&lines) {
+                    lines.remove(at);
+                    translated.text = lines.join("\n");
+                }
+            }
+            return Ok(translated);
+        }
+        BodyWriter::translate(self.universe, context, function)
+    }
+
     /// The body text, or `throw null;` with the reason when unsupported.
     fn body(&mut self, rid: u32, context: &MethodContext) -> BodyResult {
         let importer = Importer::in_universe(self.universe, self.module);
         let result = importer
             .import(rid)
             .map_err(|e| format!("import: {e}"))
-            .and_then(|function| {
-                // An iterator: the state machine's MoveNext in its place.
-                self.last_async = false;
-                if let Some((body, cx)) = self.async_method(context, &function)
-                    && let Ok(translated) = BodyWriter::translate(self.universe, &cx, &body)
-                {
-                    self.last_async = true;
-                    return Ok(translated);
-                }
-                if let Some((body, cx)) = self.iterator(context, &function)
-                    && let Ok(mut translated) = BodyWriter::translate(self.universe, &cx, &body)
-                {
-                    // Falling off the end ends the iteration.
-                    if translated.text.contains("yield return ") {
-                        let mut lines: Vec<&str> = translated.text.lines().collect();
-                        if let Some(at) = final_yield_break(&lines) {
-                            lines.remove(at);
-                            translated.text = lines.join("\n");
-                        }
-                    }
-                    return Ok(translated);
-                }
-                BodyWriter::translate(self.universe, context, &function)
-            });
+            .and_then(|function| self.translate(context, &function));
         self.stats.methods += 1;
         match result {
             Ok(mut translated) => {
@@ -1947,7 +1961,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             })?;
         let row = TypeDefRow::read(self.tables(), machine).ok()?;
         let name = self.string(row.name);
-        if !(name.starts_with('<') && name.contains(">d__"))
+        if !is_state_machine_name(&name)
             || self
                 .universe
                 .module(self.module)
@@ -2064,7 +2078,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 let owner = self.method_owner_of(method)?;
                 let row = TypeDefRow::read(self.tables(), owner).ok()?;
                 let name = self.string(row.name);
-                (name.starts_with('<') && name.contains(">d__")).then_some((inst.result?, owner))
+                is_state_machine_name(&name).then_some((inst.result?, owner))
             })?;
         if self
             .universe
@@ -2091,11 +2105,30 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 })
             })
             .collect();
+        // The state machine, also through a local it is kept in.
+        let mut machine_values = HashSet::from([created]);
+        let insts: Vec<&fathom_cil::ir::Inst> =
+            kickoff.blocks.iter().flat_map(|b| &b.insts).collect();
+        let kept: Vec<u16> = insts
+            .iter()
+            .filter_map(|i| match i.op {
+                Op::StLoc(n) if i.args[0] == created => Some(n),
+                _ => None,
+            })
+            .collect();
+        for inst in &insts {
+            if let Op::LdLoc(n) = inst.op
+                && kept.contains(&n)
+                && let Some(result) = inst.result
+            {
+                machine_values.insert(result);
+            }
+        }
         // The arguments the method copies into the state machine.
         let mut argument_fields = HashMap::new();
         for inst in kickoff.blocks.iter().flat_map(|b| &b.insts) {
             let Op::StFld(token) = inst.op else { continue };
-            if inst.args[0] != created {
+            if !machine_values.contains(&inst.args[0]) {
                 continue;
             }
             let ValueDef::Inst { block, index } = kickoff.value(inst.args[1]).def else {
@@ -2308,7 +2341,14 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 })
                 .flatten()
             {
-                Some(lambda) => out.push_str(&format!("new {}({lambda})", marker.delegate)),
+                Some(lambda) => {
+                    // The lambda's block lines up with the statement it is in.
+                    let line_start = text[..marker.start].rfind('\n').map_or(0, |i| i + 1);
+                    let line = &text[line_start..marker.start];
+                    let indent = &line[..line.len() - line.trim_start().len()];
+                    let lambda = lambda.replace('\n', &format!("\n{indent}"));
+                    out.push_str(&format!("new {}({lambda})", marker.delegate));
+                }
                 None => out.push_str(&marker.fallback),
             }
             last = marker.end;
@@ -2360,10 +2400,14 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         let function = Importer::in_universe(self.universe, self.module)
             .import(rid)
             .ok()?;
-        let translated = BodyWriter::translate(self.universe, &context, &function).ok()?;
-        if translated.initializer.is_some() {
+        let outer_async = self.last_async;
+        let translated = self.translate(&context, &function);
+        let is_async = std::mem::replace(&mut self.last_async, outer_async);
+        let translated = translated.ok()?;
+        if translated.initializer.is_some() || translated.text.contains("yield return ") {
             return None;
         }
+        let modifier = if is_async { "async " } else { "" };
         crate::closures::merge(&mut self.closure_fields, translated.closure_fields);
         let prefix = format!("f{}_", depth + 1);
         let params = crate::lambda::rename(&params.join(", "), &prefix);
@@ -2386,16 +2430,24 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             &param_names,
             &reserved,
         ));
-        let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
+        let mut lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
+        // Falling off the end returns.
+        if lines.last().is_some_and(|l| l.trim() == "return;") {
+            lines.pop();
+        }
+        if lines.is_empty() {
+            return Some(format!("{modifier}({params}) =>\n{{\n}}"));
+        }
+        let body = lines.join("\n");
         if let [only] = lines.as_slice()
             && let Some(value) = only
                 .trim()
                 .strip_prefix("return ")
                 .and_then(|l| l.strip_suffix(';'))
         {
-            return Some(format!("({params}) => {value}"));
+            return Some(format!("{modifier}({params}) => {value}"));
         }
-        Some(format!("({params}) =>\n{{\n{body}\n}}"))
+        Some(format!("{modifier}({params}) =>\n{{\n{body}\n}}"))
     }
 
     /// Records why a body is unsupported; its text and initializer.

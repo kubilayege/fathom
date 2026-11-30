@@ -100,6 +100,16 @@ pub fn rewrite(
         };
         roles.insert(field.rid, role);
     }
+    // Each `<>3__x` keeps argument x for GetEnumerator: x must be known to
+    // be that argument, or the body would read an unset variable.
+    for field in setup.fields {
+        if let Some(name) = field.name.strip_prefix("<>3__")
+            && let Some(target) = setup.fields.iter().find(|f| f.name == name)
+            && !matches!(roles.get(&target.rid), Some(Role::Argument(_) | Role::This))
+        {
+            return Err(format!("argument {name} not found"));
+        }
+    }
     let role_of = |token: Token| field_of(token).and_then(|rid| roles.get(&rid).copied());
 
     // The resume point of each state: where the dispatch leads.

@@ -73,7 +73,8 @@ and non-generic iterators, enumerated twice), `IteratorFinally.cs` (yields
 inside try/finally, using and foreach, nested tries, yield break from inside
 them, disposing an iterator halfway, struct iterators; neither
 Newtonsoft.Json nor ICSharpCode.Decompiler keeps an iterator state machine)
-and `AsyncMethods.cs` (await
+`AsyncLambdas.cs` (async lambdas capturing locals, parameters and `this`,
+async and iterator local functions, generic ones) and `AsyncMethods.cs` (await
 with ConfigureAwait, in loops, try/catch/finally and using; generic, ValueTask
 and async void methods) and `Properties.cs` (auto-properties with
 initializers, private setters, get-only ones set in constructors, static and

@@ -125,6 +125,35 @@ fn paren(text: &str) -> String {
     }
 }
 
+/// Whether an expression is a name, member access, call or index chain,
+/// which binds tighter than a prefix operator: its spaces are all inside
+/// brackets.
+fn is_postfix(text: &str) -> bool {
+    if !text.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '@') {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut quoted = false;
+    let mut previous = ' ';
+    for c in text.chars() {
+        if quoted {
+            if c == '"' && previous != '\\' {
+                quoted = false;
+            }
+        } else {
+            match c {
+                '"' => quoted = true,
+                '(' | '[' | '<' => depth += 1,
+                ')' | ']' | '>' => depth -= 1,
+                ' ' if depth == 0 => return false,
+                _ => {}
+            }
+        }
+        previous = c;
+    }
+    depth == 0 && !quoted
+}
+
 /// Where `name` can be declared in `text` as an `out` variable: its first
 /// mention is an `out` argument the expression always evaluates.
 fn out_declaration(text: &str, name: &str) -> Option<usize> {
@@ -2293,7 +2322,12 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let result_ty = result.map(|r| self.function.value(r).ty.clone());
         let value_expr: Option<Expr> = match &inst.op {
             Op::Await => {
-                let text = format!("await {}", paren(&args[0].text));
+                let operand = &args[0].text;
+                let text = if is_postfix(operand) {
+                    format!("await {operand}")
+                } else {
+                    format!("await {}", paren(operand))
+                };
                 match inst.result {
                     Some(result) => {
                         let ty = self.function.value(result).ty.sig.clone();
