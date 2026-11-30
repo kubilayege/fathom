@@ -413,6 +413,8 @@ pub struct ModuleWriter<'u, 'a> {
     nested: HashMap<u32, Vec<u32>>,
     /// Whether a field's data needed the pinning helper.
     uses_runtime: bool,
+    /// Whether a method pins an object, which `PinTarget` (and `Unsafe`) serves.
+    uses_pin_target: bool,
     /// Constructor bodies of the type being written, translated before its
     /// fields so their field initializers can go on the declarations.
     ctor_bodies: HashMap<u32, (String, Option<String>)>,
@@ -420,6 +422,9 @@ pub struct ModuleWriter<'u, 'a> {
     field_initializers: HashMap<String, String>,
     /// Auto-property candidates of the type being written.
     auto_properties: Vec<AutoProperty>,
+    /// (backing field, property) of every collapsed auto-property, for
+    /// code elsewhere that names the field.
+    collapsed: Vec<(String, String)>,
     /// The type being written has async methods, which cannot be in an
     /// unsafe context: its other members are marked unsafe one by one.
     safe_type: bool,
@@ -571,11 +576,13 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             accessors,
             nested,
             uses_runtime: false,
+            uses_pin_target: false,
             ctor_bodies: HashMap::new(),
             primary: None,
             last_async: false,
             safe_type: false,
             auto_properties: Vec::new(),
+            collapsed: Vec::new(),
             field_initializers: HashMap::new(),
             closure_fields: Default::default(),
             generated: Vec::new(),
@@ -683,21 +690,23 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             self.line("        global::System.Runtime.InteropServices.GCHandle.Alloc(data, global::System.Runtime.InteropServices.GCHandleType.Pinned);");
             self.line("        return data;");
             self.line("    }");
-            self.line("");
-            self.line("    internal sealed class RawData");
-            self.line("    {");
-            self.line("        public byte Data;");
-            self.line("    }");
-            self.line("");
-            self.line("    // The first byte of an object's data: a fixed statement over it pins the object, as a pinned local holding the object does.");
-            self.line("    internal static ref byte PinTarget(object value)");
-            self.line("    {");
-            self.line("        if (value is null)");
-            self.line("        {");
-            self.line("            return ref global::System.Runtime.CompilerServices.Unsafe.NullRef<byte>();");
-            self.line("        }");
-            self.line("        return ref global::System.Runtime.CompilerServices.Unsafe.As<RawData>(value).Data;");
-            self.line("    }");
+            if self.uses_pin_target {
+                self.line("");
+                self.line("    internal sealed class RawData");
+                self.line("    {");
+                self.line("        public byte Data;");
+                self.line("    }");
+                self.line("");
+                self.line("    // The first byte of an object's data: a fixed statement over it pins the object, as a pinned local holding the object does.");
+                self.line("    internal static ref byte PinTarget(object value)");
+                self.line("    {");
+                self.line("        if (value is null)");
+                self.line("        {");
+                self.line("            return ref global::System.Runtime.CompilerServices.Unsafe.NullRef<byte>();");
+                self.line("        }");
+                self.line("        return ref global::System.Runtime.CompilerServices.Unsafe.As<RawData>(value).Data;");
+                self.line("    }");
+            }
             self.line("}");
             // Field data the output no longer reads needs no helper.
             self.generated.push(Generated {
@@ -706,6 +715,54 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 name: "__FathomRuntime".into(),
                 qualified: Some("global::__FathomRuntime".into()),
             });
+        }
+        // Code in other types (an inlined getter, say) may still name a
+        // collapsed property's backing field: it reads the property.
+        if !self.collapsed.is_empty() {
+            let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '@';
+            let mut renames: HashMap<String, String> = self.collapsed.iter().cloned().collect();
+            // A field of that name some other type still declares keeps the
+            // accesses (they may be to it).
+            for line in &self.out {
+                let trimmed = line.trim_end();
+                // Only field declarations: `... Name;` with no call in it.
+                if !trimmed.contains("_k__BackingField")
+                    || !trimmed.ends_with(';')
+                    || trimmed.contains('(')
+                {
+                    continue;
+                }
+                renames.retain(|access, _| {
+                    let name = &access[1..];
+                    let declared = trimmed.split([' ', ';']).any(|w| w == name)
+                        && !trimmed.contains(access.as_str());
+                    !declared
+                });
+            }
+            for line in self.out.iter_mut() {
+                if !line.contains("_k__BackingField") {
+                    continue;
+                }
+                for (access, renamed) in &renames {
+                    if !line.contains(access.as_str()) {
+                        continue;
+                    }
+                    let text = std::mem::take(line);
+                    let mut out = String::with_capacity(text.len());
+                    let mut last = 0;
+                    for (at, _) in text.match_indices(access.as_str()) {
+                        let after_at = at + access.len();
+                        if text[after_at..].starts_with(is_word) {
+                            continue;
+                        }
+                        out.push_str(&text[last..at]);
+                        out.push_str(renamed);
+                        last = after_at;
+                    }
+                    out.push_str(&text[last..]);
+                    *line = out;
+                }
+            }
         }
         let stats = self.stats.clone();
         let out = without_unused(std::mem::take(&mut self.out), &self.generated);
@@ -1386,6 +1443,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 self.out[line] = REMOVED_LINE.into();
             }
             let renamed = format!(".{}", auto.name);
+            self.collapsed.push((access.clone(), renamed.clone()));
             for line in uses {
                 let text = std::mem::take(&mut self.out[line]);
                 let mut out = String::with_capacity(text.len());
@@ -1968,6 +2026,12 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 self.closure_fields.clear();
                 if translated.text.contains("global::__FathomRuntime.") {
                     self.uses_runtime = true;
+                }
+                if translated
+                    .text
+                    .contains("global::__FathomRuntime.PinTarget(")
+                {
+                    self.uses_pin_target = true;
                 }
                 if translated.goto_regions > 0 {
                     self.stats.goto_methods += 1;
@@ -3386,7 +3450,27 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             }
             _ => primary,
         };
-        let (modifiers, explicit) = self.method_modifiers(widest, interface);
+        let (mut modifiers, explicit) = self.method_modifiers(widest, interface);
+        // `protected` and `internal` accessors have no wider one between
+        // them: the property is `protected internal`, which C# lets only
+        // one accessor narrow, so the `internal` one widens to it.
+        let split = match (getter, setter) {
+            (Some(g), Some(s)) => {
+                let pair = (
+                    visibility_of(self.tables(), g),
+                    visibility_of(self.tables(), s),
+                );
+                matches!(pair, (3, 4) | (4, 3))
+            }
+            _ => false,
+        };
+        if split && !interface && !explicit {
+            for modifier in modifiers.iter_mut() {
+                if matches!(*modifier, "protected" | "internal") {
+                    *modifier = "protected internal";
+                }
+            }
+        }
         let indexer = !signature.params.is_empty();
         let accessor_generics = Generics {
             type_params: generics.type_params.clone(),
@@ -3449,7 +3533,11 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         self.line(&head);
         self.line("{");
         self.indent += 1;
-        let primary_visibility = visibility_of(self.tables(), widest);
+        let primary_visibility = if split {
+            3
+        } else {
+            visibility_of(self.tables(), widest)
+        };
         // Accessors the compiler made around `<Name>k__BackingField`.
         let generated = |m: Option<u32>| {
             m.is_none_or(|m| {

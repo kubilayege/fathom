@@ -151,6 +151,11 @@ pub struct Emitter<'a> {
     method_specs: HashMap<(Token, Vec<u8>), Token>,
     module_ref: Option<Token>,
     named_refs: HashMap<(String, String), Token>,
+    /// Field rows (by rid) lifted code inlined from elsewhere uses, to be
+    /// written `internal` instead of `private`.
+    pub widen_fields: std::collections::HashSet<u32>,
+    /// The same for method rows.
+    pub widen_methods: std::collections::HashSet<u32>,
 }
 
 impl<'a> Emitter<'a> {
@@ -173,6 +178,8 @@ impl<'a> Emitter<'a> {
             method_specs: HashMap::new(),
             module_ref: None,
             named_refs: HashMap::new(),
+            widen_fields: std::collections::HashSet::new(),
+            widen_methods: std::collections::HashSet::new(),
         }
     }
 
@@ -721,6 +728,14 @@ pub fn write(
             let token = e
                 .builder
                 .add(TableId::Field, &[u32::from(flags), name, blob]);
+            if e.widen_fields.contains(&token.rid()) {
+                let wider = match flags & 7 {
+                    1 | 2 => 3,
+                    4 => 5,
+                    other => other,
+                };
+                e.builder.set(token, 0, u32::from(flags & !7 | wider));
+            }
             debug_assert_eq!(token.rid(), layout.fields[index as usize].1);
             owners.insert(field.token, token);
             if flags & attrs::FIELD_HAS_DEFAULT != 0
@@ -778,6 +793,15 @@ pub fn write(
                     param_rid,
                 ],
             );
+            if e.widen_methods.contains(&added.rid()) {
+                let flags = e.builder.get(added, 2);
+                let wider = match flags & 7 {
+                    1 | 2 => 3,
+                    4 => 5,
+                    other => other,
+                };
+                e.builder.set(added, 2, (flags & !7) | wider);
+            }
             debug_assert_eq!(added, token);
             owners.insert(method.token, token);
             for p in 0..u32::from(method.parameter_count) {
@@ -1353,7 +1377,9 @@ fn vtable_implementations(
             let Some(implementation) = e.metadata.method(body) else {
                 continue;
             };
-            if implementation.name == method.name {
+            // A public method of the same name implements it implicitly; a
+            // non-public one (an iterator's `MoveNext`) explicitly.
+            if implementation.name == method.name && implementation.flags & 7 == 6 {
                 continue;
             }
             let parent = e.type_def_or_ref(&interface_ty);

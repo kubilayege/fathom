@@ -8,6 +8,7 @@ use ghidra_decompiler::database::{Database, SymbolId};
 use ghidra_decompiler::flow::{ERROR_BADDATA, ERROR_UNIMPLEMENTED};
 use ghidra_decompiler::fspec::PrototypePieces;
 use ghidra_decompiler::funcdata::Funcdata;
+use ghidra_decompiler::op::OpId;
 use ghidra_decompiler::program::Program;
 use ghidra_decompiler::types::{TypeId, TypeMetatype};
 use std::collections::HashMap;
@@ -29,6 +30,40 @@ pub enum Slot {
 pub struct Proto {
     pub ret: Slot,
     pub params: Vec<Slot>,
+}
+
+/// The registers each indirect call passes its arguments in, in order.
+///
+/// Ghidra names the call's inputs after the values passed, not after the
+/// registers that carry them: an argument copied into `x0` from `x1` shows
+/// up as the `x1` varnode. Only the call's prototype says where each goes.
+pub type CallRegisters = HashMap<OpId, Vec<String>>;
+
+fn call_registers(f: &Funcdata, arch: &Architecture) -> CallRegisters {
+    let mut out = CallRegisters::new();
+    for i in 0..f.num_calls() {
+        let spec = f.call_spec(f.get_call_specs(i));
+        // The inputs are built from the used trials, in trial order; the
+        // trials stay after the prototype is settled.
+        let trials = spec.get_active_input_ref();
+        let mut registers = Vec::new();
+        for t in 0..trials.get_num_trials() {
+            let trial = trials.get_trial(t);
+            if !trial.is_used() {
+                continue;
+            }
+            let address = trial.get_address();
+            let name = match (address.get_space(), arch.translate.as_ref()) {
+                (Some(space), Some(tr)) if space.get_name() == "register" => {
+                    tr.get_register_name(space, address.get_offset(), trial.get_size())
+                }
+                _ => String::new(),
+            };
+            registers.push(name);
+        }
+        out.insert(spec.get_op(), registers);
+    }
+    out
 }
 
 pub struct Session {
@@ -184,7 +219,7 @@ impl Session {
         address: u64,
         length: u64,
         tail_calls: &[u64],
-        read: impl FnOnce(&Funcdata, &Architecture) -> R,
+        read: impl FnOnce(&Funcdata, &Architecture, &CallRegisters) -> R,
     ) -> Result<R> {
         let symbol = *self.defined.get(&address).ok_or("function not defined")?;
         let architecture = self.program.architecture();
@@ -219,7 +254,12 @@ impl Session {
                     action.reset(function, architecture);
                     action.perform(function, architecture)
                 });
-                let out = analysis.map(|_| read(function, architecture)).map_err(err);
+                let out = analysis
+                    .map(|_| {
+                        let calls = call_registers(function, architecture);
+                        read(function, architecture, &calls)
+                    })
+                    .map_err(err);
                 architecture.clear_analysis(function);
                 Ok(out)
             })

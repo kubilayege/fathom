@@ -2,6 +2,7 @@
 //! the prototypes the metadata gives it and its callees, and
 //! [`translate`] reads the result back as IL.
 
+pub mod ctors;
 pub mod dump;
 pub mod ghidra;
 pub mod il;
@@ -15,7 +16,7 @@ use crate::registration::{Registration, Ty, TypeUse, kind};
 use fathom_cil::write::Body;
 use ghidra::{Proto, Session, Slot};
 use runtime::{Helper, Runtime};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use translate::{ClassLayout, Param, Signature, Translator};
 
 #[derive(Debug, Default)]
@@ -32,6 +33,8 @@ pub struct Lifter<'a> {
     defined: HashSet<u64>,
     layout: ClassLayout,
     pub stats: Stats,
+    /// Constructor templates for inlined constructors, by method.
+    templates: HashMap<u32, Option<ctors::Template>>,
 }
 
 /// How a value of `t` travels in a call.
@@ -86,15 +89,17 @@ impl<'a> Lifter<'a> {
             .and_then(|(_, a)| image.u32_at(a))
             .filter(|w| w & 0xffc0_03ff == 0xf940_0000)
             .map_or(0xb8, |w| i64::from((w >> 10) & 0xfff) * 8);
+        let vtable = runtime.vtable_offset().unwrap_or(0x138);
         Ok(Self {
             session: Session::new(library.to_vec())?,
             runtime,
             defined: HashSet::new(),
             layout: ClassLayout {
                 static_fields,
-                vtable: 0x158,
+                vtable,
             },
             stats: Stats::default(),
+            templates: HashMap::new(),
         })
     }
 
@@ -247,11 +252,77 @@ impl<'a> Lifter<'a> {
             .define(address, &format!("m{method}"), Some(&proto))?;
         self.defined.insert(address);
         let length = self.runtime.extent(address);
+        for _ in 0..4 {
+            let runtime = &self.runtime;
+            let layout = self.layout;
+            let templates = &self.templates;
+            let owner = e.layout.method_owner[method as usize];
+            let dump = std::env::var("FATHOM_LIFT_DUMP").is_ok_and(|n| n == m.name);
+            let result = self
+                .session
+                .analyze(address, length, &tails, |f, arch, calls| {
+                    if dump {
+                        eprintln!("== {} at {address:#x}\n{}", m.name, dump::function(f, arch));
+                    }
+                    Translator::new(f, arch, e, runtime, &sig, layout, templates, owner, calls)
+                        .run()
+                })?;
+            match result {
+                Err(reason) if reason.starts_with("NEEDCTOR:") => {
+                    let class: u32 = reason["NEEDCTOR:".len()..]
+                        .parse()
+                        .map_err(|_| "class index")?;
+                    self.constructor_templates(class)?;
+                }
+                other => return other,
+            }
+        }
+        Err("constructor templates did not settle".into())
+    }
+
+    /// Reads the constructors of type definition `class` into templates.
+    fn constructor_templates(&mut self, class: u32) -> Result<(), String> {
+        let metadata = self.runtime.metadata;
+        let def = metadata.type_def(class).ok_or("type")?;
+        for m in def.method_start..def.method_start + u32::from(def.method_count) {
+            if self.templates.contains_key(&m) {
+                continue;
+            }
+            let template = self.constructor_template(m).ok().flatten();
+            self.templates.insert(m, template);
+        }
+        Ok(())
+    }
+
+    fn constructor_template(&mut self, method: u32) -> Result<Option<ctors::Template>, String> {
+        let metadata = self.runtime.metadata;
+        let m = metadata.method(method).ok_or("method")?;
+        if m.name != ".ctor" || m.flags & 0x10 != 0 {
+            return Ok(None);
+        }
+        let Some(&address) = self.runtime.method_addresses.get(&method) else {
+            return Ok(None);
+        };
+        let sig = self.signature(method).ok_or("signature")?;
+        if sig
+            .params
+            .iter()
+            .any(|p| matches!(p.slot, Slot::Struct(..)))
+            || sig.params.first().is_some_and(|p| p.ty.by_ref)
+        {
+            return Ok(None);
+        }
+        let (targets, tails) = self.runtime.calls(address);
+        self.define_callees(targets)?;
+        let proto = self.proto(method).ok_or("prototype")?;
+        self.session
+            .define(address, &format!("m{method}"), Some(&proto))?;
+        self.defined.insert(address);
+        let length = self.runtime.extent(address);
         let runtime = &self.runtime;
-        let layout = self.layout;
-        self.session.analyze(address, length, &tails, |f, arch| {
-            Translator::new(f, arch, e, runtime, &sig, layout).run()
-        })?
+        self.session.analyze(address, length, &tails, |f, arch, _| {
+            ctors::extract(f, arch, &sig, runtime)
+        })
     }
 
     /// The lifted body of `method`, or None (and the reason counted).

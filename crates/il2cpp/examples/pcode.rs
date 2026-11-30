@@ -88,7 +88,7 @@ fn main() {
                 }
                 let length = runtime.extent(address);
                 let text = session
-                    .analyze(address, length, &tails, |f, a| {
+                    .analyze(address, length, &tails, |f, a, _| {
                         fathom_il2cpp::lift::dump::function(f, a)
                     })
                     .unwrap();

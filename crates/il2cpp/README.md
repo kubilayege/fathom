@@ -76,18 +76,39 @@ assemblies from their ARM64 code (`src/lift`):
 1. Ghidra's decompiler analyses each method, bounded to its code, with the
    prototypes the metadata gives it and its callees.
 2. Tail branches out of the method are calls, and raisers never return.
-3. `translate` reads the SSA p-code back as IL. Each high variable becomes
-   a local. Addresses off typed objects, statics and arrays become field,
-   static and element accesses. Calls to managed code become calls, vtable
-   loads become virtual calls, and usage variables become string literals,
-   classes and field handles.
+3. `translate` reads the SSA p-code back as IL. Registers that merges and
+   calls tie together become one variable. Addresses off typed objects,
+   statics and arrays become field, static and element accesses, and
+   pointers stepping through an array become an index. Calls to managed
+   code become calls, vtable loads become virtual calls (their arguments
+   placed by the registers the call's prototype assigns), and usage
+   variables become string literals, classes and field handles.
 4. The null, bounds, class-initialisation and metadata-initialisation checks
    are dropped, together with the branches that lead to them.
 
+What Clang's whole-program optimisation did to the code is undone where the
+metadata says how:
+
+- A constructor inlined into `new` leaves the allocation, its field stores
+  and a call of the base constructor. Each constructor of the class is read
+  into a template, and the sequence matching one becomes `newobj`.
+- An argument the callee never reads is often left unset. A receiver left
+  unset is the value the code just checked for null, or `this`; any other
+  such argument is its type's default.
+- Private members that inlined code reaches from another class of the same
+  assembly are widened to `internal` (or `protected internal`). Nothing runs
+  differently.
+
 Helpers are found without fingerprints. The library's exported API wraps
 the same internal functions the generated code calls. The static fields
-offset is read from `il2cpp_class_get_static_field_data`. Raisers are found
-by the exception names they look up.
+offset is read from `il2cpp_class_get_static_field_data`, the vtable offset
+from `Object::GetVirtualMethod`. Raisers are found by the exception names
+they look up.
+
+A method that uses something the lifter does not model fails and keeps
+`throw null`, rather than being written with code that guesses.
+Structs are the main such thing: as `this`, parameters, results, fields,
+elements or callees.
 
 `roundtrip/roundtrip.sh` builds the programs in `roundtrip/tests` into an
 Android IL2CPP player with Unity, lifts them back, and compares what the
@@ -95,12 +116,22 @@ recompiled C# prints with the original.
 
 Status on November 30, 2026:
 
-- **`Basics.cs`:** 15 of 16 methods lift. The program does not print the
-  same yet, because Clang inlined `Doubler`'s constructor into `Main`, which
-  leaves a base constructor call on a new derived object.
-- **Bee Colony's `Assembly-CSharp`:** 2,120 of 5,007 methods lift in 44 s.
-  Most of the rest use structs (as `this`, parameters or results), generic
-  instance fields, or inlined constructors and getters.
+- **`Basics.cs`:** 15 of 16 methods lift (the 16th returns a struct), and
+  the recompiled program prints the same as the original.
+- **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
+  with Roslyn against Unity 6000.0's reference assemblies with no errors.
+
+  | Game | Methods lifted | Of |
+  | --- | ---: | ---: |
+  | Bee Colony | 1,957 | 5,007 |
+  | Gift Sort | 4,615 | 8,940 |
+  | Color Grass | 7,184 | 16,143 |
+  | Cat Block Jam | 19,285 | 32,536 |
+  | Tap Arrow | 123 | 237 |
+
+  Most of the rest use structs, read addresses the lifter does not follow
+  yet (generic instance fields among them), or call shared generic code it
+  cannot name.
 
 ## Limits
 
@@ -109,6 +140,7 @@ Status on November 30, 2026:
   - 25 are version 39 (Unity 6000.1 and later).
   - 1 is version 29.
   - The rest have encrypted metadata or keep it elsewhere.
-- Method bodies are not lifted yet.
+- Method bodies are lifted only on request (`FATHOM_LIFT`), and only
+  where the lifter models everything the method does.
 - Attributes on generic parameters and return values are not written yet.
   Marshalling information is not in the metadata.

@@ -64,6 +64,8 @@ pub struct Runtime<'a> {
     pub registration: &'a Registration<'a>,
     /// Managed method definitions by the address of their code.
     pub methods: HashMap<u64, Vec<u32>>,
+    /// The address of each method definition's code.
+    pub method_addresses: HashMap<u32, u64>,
     /// Method spec indices by the address of their code.
     pub specs: HashMap<u64, Vec<u32>>,
     /// Every known function start, sorted.
@@ -139,10 +141,15 @@ impl<'a> Runtime<'a> {
                 internals.insert(address, *helper);
             }
         }
+        let method_addresses = methods
+            .iter()
+            .flat_map(|(&a, ms)| ms.iter().map(move |&m| (m, a)))
+            .collect();
         let mut runtime = Self {
             image,
             metadata,
             registration,
+            method_addresses,
             methods,
             specs,
             starts: starts.into_iter().collect(),
@@ -291,6 +298,37 @@ impl<'a> Runtime<'a> {
         callees
             .into_iter()
             .find_map(|callee| self.exception_name(callee, depth + 1, visited))
+    }
+
+    /// Where `Il2CppClass` keeps its vtable: `il2cpp_object_get_virtual_method`
+    /// indexes it as `klass + slot * 16 + offset`.
+    pub fn vtable_offset(&self) -> Option<i64> {
+        let (_, export) = self
+            .image
+            .dynamic_symbols()
+            .into_iter()
+            .find(|(n, _)| *n == "il2cpp_object_get_virtual_method")?;
+        let start = self.unwrap(export);
+        let mut previous = 0u32;
+        let mut shifted = None;
+        for i in 0..96u64 {
+            let word = self.word(start + 4 * i)?;
+            // add xd, xn, #imm after an index scaled by 16.
+            if word & 0xffc0_0000 == 0x9100_0000 {
+                let imm = i64::from((word >> 10) & 0xfff);
+                let extended = previous & 0xffe0_0000 == 0x8b20_0000 && (previous >> 10) & 7 == 4;
+                let plain = previous & 0xff20_0000 == 0x8b00_0000 && (previous >> 10) & 0x3f == 4;
+                if extended {
+                    return Some(imm);
+                }
+                if plain && shifted.is_none() {
+                    // That one reads `.method`, 8 bytes in.
+                    shifted = Some(imm - 8);
+                }
+            }
+            previous = word;
+        }
+        shifted
     }
 
     /// The start of the function after `address`.
