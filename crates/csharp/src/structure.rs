@@ -268,7 +268,9 @@ pub fn print(stmts: &[Stmt], indent: usize, out: &mut Vec<String>) {
                 out.push(format!("{pad}switch ({value})"));
                 out.push(format!("{pad}{{"));
                 for (label, body) in cases {
-                    out.push(format!("{pad}    {label}"));
+                    for line in label.lines() {
+                        out.push(format!("{pad}    {line}"));
+                    }
                     print(body, indent + 2, out);
                 }
                 out.push(format!("{pad}}}"));
@@ -875,8 +877,8 @@ fn hoist_guards(stmts: &mut Vec<Stmt>) {
 }
 
 /// In a switch, `goto L` where L follows the switch becomes `break`, and a
-/// section that only breaks is dropped: the value then reaches the code
-/// after the switch, as the break did.
+/// section that only breaks is dropped when there is no default: the value
+/// then reaches the code after the switch, as the break did.
 fn recover_switch_breaks(stmts: &mut [Stmt]) {
     for index in 0..stmts.len() {
         let after = leading_labels(stmts, index + 1);
@@ -886,7 +888,13 @@ fn recover_switch_breaks(stmts: &mut [Stmt]) {
                     replace_exits(body, &after);
                 }
             }
-            cases.retain(|(_, body)| body.as_slice() != [Stmt::Break]);
+            // Without a default; with one, breaking is not what it does.
+            if !cases
+                .iter()
+                .any(|(label, _)| label.lines().any(|l| l == "default:"))
+            {
+                cases.retain(|(_, body)| body.as_slice() != [Stmt::Break]);
+            }
         }
         match &mut stmts[index] {
             Stmt::If {

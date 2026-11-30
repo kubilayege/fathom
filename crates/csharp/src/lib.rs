@@ -15,6 +15,7 @@ pub mod names;
 pub mod naming;
 pub mod pinned;
 pub mod statements;
+pub mod strings;
 pub mod structure;
 pub mod tidy;
 

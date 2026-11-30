@@ -196,8 +196,9 @@ namespace Fixture
                     return "thu";
                 case 5:
                     return "fri";
+                default:
+                    return "sat";
             }
-            return "sat";
         }
 
         public unsafe static string Guard(global::System.Func<int> work)

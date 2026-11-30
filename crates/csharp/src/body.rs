@@ -347,6 +347,9 @@ enum Term {
     },
     Switch {
         value: String,
+        /// The label of each case: its index, or a switch on a string's
+        /// literals.
+        labels: Vec<String>,
         cases: Vec<(Vec<String>, BlockId)>,
         default: (Vec<String>, BlockId),
     },
@@ -439,6 +442,8 @@ pub struct BodyWriter<'c, 'u, 'a> {
     default_locals: HashMap<u16, String>,
     /// What each `fixed` region pins.
     pinned_targets: HashMap<RegionId, crate::pinned::Target>,
+    /// Case labels of the switches on strings, by their block.
+    string_cases: HashMap<BlockId, Vec<String>>,
     /// Own fields a constructor sets before its base constructor call.
     field_initializers: Vec<(String, String)>,
     closure_fields: std::cell::RefCell<crate::closures::Fields>,
@@ -475,13 +480,57 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let is_cache = |token: Token| plain.is_delegate_cache(token);
         let uncached = crate::delegates::uncache(function, &is_cache);
         let function = uncached.as_ref().unwrap_or(function);
-        match crate::pinned::add_regions(function, &pins_string)? {
-            Some(pins) => BodyWriter::new(universe, cx, &pins.function, pins.targets).run(),
-            None if uncached.is_some() => {
-                BodyWriter::new(universe, cx, function, HashMap::new()).run()
+        let classify = |token: Token| plain.string_op(token);
+        let literal = |token: Token| plain.string_constant(token);
+        let switched = crate::strings::recover(function, &classify, &literal);
+        let (function, string_cases) = match &switched {
+            Some((f, cases)) => (f, cases.clone()),
+            None => (function, HashMap::new()),
+        };
+        let mut writer = match crate::pinned::add_regions(function, &pins_string)? {
+            Some(pins) => {
+                return BodyWriter::new(universe, cx, &pins.function, pins.targets)
+                    .with_string_cases(string_cases)
+                    .run();
             }
-            None => plain.run(),
+            None if uncached.is_some() || switched.is_some() => {
+                BodyWriter::new(universe, cx, function, HashMap::new())
+            }
+            None => plain,
+        };
+        writer.string_cases = string_cases;
+        writer.run()
+    }
+
+    fn with_string_cases(mut self, cases: HashMap<BlockId, Vec<String>>) -> Self {
+        self.string_cases = cases;
+        self
+    }
+
+    /// What a method token does to a string a switch dispatches on.
+    fn string_op(&self, token: Token) -> Option<crate::strings::StringOp> {
+        use crate::strings::StringOp;
+        let (name, _, _, _, owner) = self.method_ref(token).ok()?;
+        let on_string = matches!(owner, Some(TypeSig::Primitive(Primitive::String)));
+        match name.as_str() {
+            "get_Length" if on_string => Some(StringOp::Length),
+            "get_Chars" if on_string => Some(StringOp::Chars),
+            "op_Equality" | "Equals" if on_string => Some(StringOp::Equality),
+            "ComputeStringHash" => Some(StringOp::Hash),
+            _ => None,
         }
+    }
+
+    /// The C# literal of a `#US` string.
+    fn string_constant(&self, token: Token) -> Option<String> {
+        let units = self
+            .universe
+            .module(self.cx.universe_module)
+            .metadata()
+            .user_strings
+            .get(token.rid())
+            .ok()?;
+        Some(string_literal(&units))
     }
 
     fn run(mut self) -> Result<Translated, Unsupported> {
@@ -571,6 +620,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             local_writes: HashMap::new(),
             default_locals: HashMap::new(),
             pinned_targets,
+            string_cases: HashMap::new(),
             field_initializers: Vec::new(),
             closure_fields: Default::default(),
             fields_read_parameters: false,
@@ -1174,24 +1224,50 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             }
             Term::Switch {
                 value,
+                labels,
                 cases,
                 default,
             } => {
-                let mut sections = Vec::new();
-                for (index, (assigns, target)) in cases.into_iter().enumerate() {
+                let mut sections: Vec<(String, Vec<Stmt>)> = Vec::new();
+                let mut by_target: HashMap<BlockId, usize> = HashMap::new();
+                for (label, (assigns, target)) in labels.into_iter().zip(cases) {
+                    // Cases going to the same code share its section.
+                    if assigns.is_empty()
+                        && let Some(&at) = by_target.get(&target)
+                    {
+                        sections[at].0.push_str(&format!("\ncase {label}:"));
+                        continue;
+                    }
+                    let plain = assigns.is_empty();
                     let mut section = self.do_branch(cx, x, block, target, assigns, loops)?;
                     // A section must not fall through; falling out of it means
                     // continuing after the switch, which is what `break` does.
                     if !structure::ends_in_jump(&section) {
                         section.push(Stmt::Break);
                     }
-                    sections.push((format!("case {index}:"), section));
+                    if plain {
+                        by_target.insert(target, sections.len());
+                    }
+                    sections.push((format!("case {label}:"), section));
+                }
+                let mut otherwise = self.do_branch(cx, x, block, default.1, default.0, loops)?;
+                // Default code of its own goes in the switch, so the cases'
+                // jumps past it become breaks.
+                let first = otherwise.iter().find(|s| !matches!(s, Stmt::Label(_)));
+                let own_code = first.is_some()
+                    && !matches!(first, Some(Stmt::Goto(_)))
+                    && !matches!(otherwise.last(), Some(Stmt::Label(_)));
+                if own_code && !sections.is_empty() {
+                    if !structure::ends_in_jump(&otherwise) {
+                        otherwise.push(Stmt::Break);
+                    }
+                    sections.push(("default:".into(), std::mem::take(&mut otherwise)));
                 }
                 out.push(Stmt::Switch {
                     value,
                     cases: sections,
                 });
-                out.extend(self.do_branch(cx, x, block, default.1, default.0, loops)?);
+                out.extend(otherwise);
             }
             Term::Lines(lines) => {
                 for line in lines {
@@ -1835,14 +1911,15 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             }
             Term::Switch {
                 value,
+                labels,
                 cases,
                 default,
             } => {
                 self.line(format!("switch ({value})"));
                 self.line("{");
                 self.indent += 1;
-                for (index, (assigns, target)) in cases.into_iter().enumerate() {
-                    self.line(format!("case {index}:"));
+                for (label, (assigns, target)) in labels.into_iter().zip(cases) {
+                    self.line(format!("case {label}:"));
                     self.indent += 1;
                     for line in assigns {
                         self.line(line);
@@ -4961,13 +5038,20 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             Terminator::Switch {
                 targets, default, ..
             } => {
-                let value = self.convert(&exprs[0], &int())?;
+                let (value, labels) = match self.string_cases.get(&block_id) {
+                    Some(labels) => (exprs[0].text.clone(), labels.clone()),
+                    None => (
+                        self.convert(&exprs[0], &int())?,
+                        (0..targets.len()).map(|i| i.to_string()).collect(),
+                    ),
+                };
                 let mut cases = Vec::new();
                 for target in targets {
                     cases.push(edge(self, target)?);
                 }
                 Term::Switch {
                     value,
+                    labels,
                     cases,
                     default: edge(self, default)?,
                 }
