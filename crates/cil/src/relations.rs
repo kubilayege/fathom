@@ -143,6 +143,10 @@ pub struct Relations {
     pub class_layout: HashMap<u32, u32>,
     pub field_layout: HashMap<u32, u32>,
     pub field_rva: HashMap<u32, u32>,
+    /// MethodSemantics rows by method: (association, row).
+    pub method_semantics: HashMap<u32, Vec<(Token, u32)>>,
+    /// CustomAttribute rows by the token they are attached to.
+    pub custom_attributes: HashMap<Token, Vec<u32>>,
 }
 
 impl Relations {
@@ -217,6 +221,11 @@ impl Relations {
                 .entry(row.association)
                 .or_default()
                 .push(rid);
+            relations
+                .method_semantics
+                .entry(row.method)
+                .or_default()
+                .push((row.association, rid));
         }
         for rid in rows(TableId::Constant) {
             let Ok(row) = ConstantRow::read(tables, rid) else {
@@ -256,6 +265,16 @@ impl Relations {
                 continue;
             };
             relations.field_rva.entry(row.field).or_insert(rid);
+        }
+        for rid in rows(TableId::CustomAttribute) {
+            let Ok(row) = CustomAttributeRow::read(tables, rid) else {
+                continue;
+            };
+            relations
+                .custom_attributes
+                .entry(row.parent)
+                .or_default()
+                .push(rid);
         }
         relations
     }

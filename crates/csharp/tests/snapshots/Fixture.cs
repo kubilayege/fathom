@@ -65,6 +65,7 @@ namespace Fixture
         }
     }
 
+    [global::Fixture.Note("square \u00e9\u4e16\ud83d\ude00", -3, typeof(global::System.Collections.Generic.Dictionary<,>), new object[] { (object)1, "two", (object)(global::Fixture.Kind)(ushort)32768 }, Named = (global::Fixture.Kind)(ushort)2)]
     public class Square<T> : global::Fixture.IShape<double>, global::System.IDisposable
         where T : class, new()
     {
@@ -125,7 +126,7 @@ namespace Fixture
             return ref this._grid[x, y];
         }
 
-        public unsafe static int Classify(int value, ref long total, out string label, ref global::Fixture.Overlay overlay)
+        public unsafe static int Classify(int value, ref long total, out string label, in global::Fixture.Overlay overlay)
         {
             ref string text = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<string>();
             ref string text2 = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<string>();

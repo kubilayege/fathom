@@ -33,7 +33,7 @@ namespace Consumer
         public static string Run(global::Consumer.Uses target, global::System.Func<int> work)
         {
             long num = 0L;
-            int num2 = global::Fixture.Square<global::Consumer.Uses>.Classify(3, ref num, out string text, ref target.Layout);
+            int num2 = global::Fixture.Square<global::Consumer.Uses>.Classify(3, ref num, out string text, in target.Layout);
             target.Scale<double>(2.0d);
             global::System.EventHandler eventHandler = new global::System.EventHandler((object sender, global::System.EventArgs args) =>
             {

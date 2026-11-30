@@ -6,7 +6,7 @@ description = "Fathom: a command-line decompiler for Unity IL2CPP games, and a b
 default-run = "fathom"
 
 [workspace]
-members = [".", "crates/readable", "crates/cil", "crates/csharp"]
+members = [".", "crates/readable", "crates/cil", "crates/csharp", "crates/il2cpp"]
 
 [dependencies]
 capstone = { version = "0.14", default-features = false, features = ["arch_arm64", "arch_x86", "full", "std"] }

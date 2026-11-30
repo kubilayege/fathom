@@ -4,6 +4,7 @@
 //! readable structure (if/else, loops, expression recovery) builds on it.
 
 pub mod asyncs;
+pub mod attributes;
 pub mod body;
 pub mod closures;
 pub mod ctor;

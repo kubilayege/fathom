@@ -747,7 +747,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         }
         // `out` parameters need not be written before return in IL.
         for (index, mode) in self.cx.arg_modes.iter().enumerate() {
-            if *mode == "out" {
+            if *mode == "out" && self.returns_before_use(index as u16) {
                 let name = self.cx.arg_names[index].clone();
                 // A pointer cannot be a type argument; giving it a value
                 // reads the same where the IL wrote it first.
@@ -1550,13 +1550,13 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
     fn has_attribute_on(&self, module: ModuleId, parent: Token, name: &str) -> bool {
         let loaded = self.universe.module(module);
         let tables = &loaded.metadata().tables;
-        (1..=tables.row_count(TableId::CustomAttribute)).any(|rid| {
+        let Some(rows) = loaded.relations.custom_attributes.get(&parent) else {
+            return false;
+        };
+        rows.iter().any(|&rid| {
             let Ok(row) = CustomAttributeRow::read(tables, rid) else {
                 return false;
             };
-            if row.parent != parent {
-                return false;
-            }
             let owner = match row.constructor.table_id() {
                 Some(TableId::MemberRef) => MemberRefRow::read(tables, row.constructor.rid())
                     .ok()
@@ -1592,31 +1592,11 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         else {
             return false;
         };
-        let module = self.universe.module(id.module);
-        let tables = &module.metadata().tables;
-        let parent = Token::new(TableId::TypeDef, id.rid);
-        (1..=tables.row_count(TableId::CustomAttribute)).any(|rid| {
-            let Ok(row) = CustomAttributeRow::read(tables, rid) else {
-                return false;
-            };
-            if row.parent != parent {
-                return false;
-            }
-            let owner = match row.constructor.table_id() {
-                Some(TableId::MemberRef) => MemberRefRow::read(tables, row.constructor.rid())
-                    .ok()
-                    .map(|r| r.class),
-                Some(TableId::MethodDef) => module
-                    .relations
-                    .method_owner
-                    .get(&row.constructor.rid())
-                    .map(|&o| Token::new(TableId::TypeDef, o)),
-                _ => None,
-            };
-            owner
-                .and_then(|owner| self.universe.full_name(id.module, owner))
-                .is_some_and(|(_, names)| names.last() == Some(&b"IsByRefLikeAttribute".as_slice()))
-        })
+        self.has_attribute_on(
+            id.module,
+            Token::new(TableId::TypeDef, id.rid),
+            "IsByRefLikeAttribute",
+        )
     }
 
     fn slot_sig(&self, ty: &Ty) -> Result<TypeSig, Unsupported> {
@@ -1631,6 +1611,102 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             StackKind::Ref => prim(Primitive::Object),
             other => unsupported!("a stack slot of category {other:?} without a type"),
         })
+    }
+
+    /// Whether C# could see `out` argument `n` unassigned: a path reaches
+    /// `return` before a store through it, or its address is used other
+    /// than to store through or to pass on (to an `out` parameter, say).
+    /// Handlers start with nothing assigned.
+    fn returns_before_use(&self, n: u16) -> bool {
+        let f = &self.function;
+        let address: HashSet<ValueId> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i.op, Op::LdArg(a) if a == n))
+            .filter_map(|i| i.result)
+            .collect();
+        let mut assigns = vec![false; f.blocks.len()];
+        for (b, block) in f.blocks.iter().enumerate() {
+            for (j, inst) in block.insts.iter().enumerate() {
+                if matches!(inst.op, Op::LdArgA(a) | Op::StArg(a) if a == n) {
+                    return true;
+                }
+                for (k, arg) in inst.args.iter().enumerate() {
+                    if !address.contains(arg) {
+                        continue;
+                    }
+                    // The address must be loaded right for the store: one
+                    // held across other statements becomes a ref local,
+                    // which C# rejects for an unassigned out parameter.
+                    let loaded = block.insts[..j]
+                        .iter()
+                        .rposition(|i| i.result == Some(*arg));
+                    let direct = loaded.is_some_and(|i| {
+                        block.insts[i + 1..j].iter().all(|x| {
+                            matches!(
+                                x.op,
+                                Op::Const(_)
+                                    | Op::LdArg(_)
+                                    | Op::LdLoc(_)
+                                    | Op::LdFld(_)
+                                    | Op::LdSFld(_)
+                                    | Op::Binary(_)
+                                    | Op::Unary(_)
+                                    | Op::Compare(_)
+                                    | Op::Conv { .. }
+                            )
+                        })
+                    });
+                    match inst.op {
+                        Op::StInd(_) | Op::StObj(_) | Op::InitObj(_) if k == 0 && direct => {
+                            assigns[b] = true
+                        }
+                        Op::Call { .. } | Op::CallIndirect { .. } if direct => assigns[b] = true,
+                        _ => return true,
+                    }
+                }
+            }
+            let edge_args = block
+                .terminator
+                .edges()
+                .into_iter()
+                .flat_map(|e| e.args.iter().copied());
+            if block
+                .terminator
+                .operands()
+                .into_iter()
+                .chain(edge_args)
+                .any(|v| address.contains(&v))
+            {
+                return true;
+            }
+        }
+        let mut seen = vec![false; f.blocks.len()];
+        let mut work = vec![0usize];
+        for region in &f.regions {
+            if !matches!(region.kind, RegionKind::Try | RegionKind::Pinned)
+                && let Some(first) = f.blocks.iter().position(|b| b.il_start == region.start)
+            {
+                work.push(first);
+            }
+        }
+        while let Some(b) = work.pop() {
+            if seen[b] {
+                continue;
+            }
+            seen[b] = true;
+            if assigns[b] {
+                continue;
+            }
+            if matches!(f.blocks[b].terminator, Terminator::Return(_)) {
+                return true;
+            }
+            for s in f.blocks[b].terminator.successors() {
+                work.push(s.0 as usize);
+            }
+        }
+        false
     }
 
     fn slot_name(&self, block_start: u32, index: usize) -> String {
@@ -3976,13 +4052,10 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let name = module.metadata().strings.get(row.name.0).ok()?;
         let special = row.flags & 0x800 != 0;
         if special {
-            let method_token = Token::new(TableId::MethodDef, id.rid);
-            for (association, rows) in &module.relations.semantics {
-                for &semantics_rid in rows {
-                    let semantics = MethodSemanticsRow::read(tables, semantics_rid).ok()?;
-                    if semantics.method != method_token.rid() {
-                        continue;
-                    }
+            let rows = module.relations.method_semantics.get(&id.rid);
+            for (association, semantics_rid) in rows.into_iter().flatten() {
+                {
+                    let semantics = MethodSemanticsRow::read(tables, *semantics_rid).ok()?;
                     match association.table_id()? {
                         TableId::Property => {
                             let property = PropertyRow::read(tables, association.rid()).ok()?;

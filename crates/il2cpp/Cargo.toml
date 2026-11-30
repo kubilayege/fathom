@@ -1,0 +1,9 @@
+[package]
+name = "fathom-il2cpp"
+version = "0.1.0"
+edition = "2024"
+description = "Reads IL2CPP builds (global-metadata.dat and libil2cpp.so) and writes the .NET assemblies they were built from."
+
+[dependencies]
+fathom-cil = { path = "../cil" }
+fathom-csharp = { path = "../csharp" }

@@ -220,6 +220,32 @@ impl<'a> Universe<'a> {
     }
 
     /// The module of the assembly called `name`, ignoring case.
+    /// A type definition by namespace and its chain of names (outermost
+    /// first), in the named assembly or, without one, in any module.
+    /// Searching every module is slow in a large universe.
+    pub fn find_type(
+        &self,
+        assembly: Option<&str>,
+        namespace: &str,
+        names: &[&str],
+    ) -> Option<TypeDefId> {
+        let find_in = |id: ModuleId| -> Option<TypeDefId> {
+            let module = self.module(id);
+            let (first, rest) = names.split_first()?;
+            let mut rid = *module
+                .top_level
+                .get(&(namespace.as_bytes().to_vec(), first.as_bytes().to_vec()))?;
+            for name in rest {
+                rid = *module.nested.get(&(rid, name.as_bytes().to_vec()))?;
+            }
+            Some(TypeDefId { module: id, rid })
+        };
+        match assembly {
+            Some(name) => self.find_assembly(name).and_then(find_in),
+            None => (0..self.modules.len() as u32).find_map(|m| find_in(ModuleId(m))),
+        }
+    }
+
     pub fn find_assembly(&self, name: &str) -> Option<ModuleId> {
         self.by_name.get(&name.to_ascii_lowercase()).copied()
     }

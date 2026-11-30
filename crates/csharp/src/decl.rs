@@ -121,6 +121,125 @@ pub fn method_name(universe: &Universe, module: ModuleId, rid: u32) -> String {
 }
 
 /// `ref`, `out`, `in` or empty for each parameter of method `id`.
+/// A constant of element type `kind` stored as `blob`, as a C# literal.
+pub fn constant_literal(kind: u8, blob: &[u8]) -> Option<String> {
+    let le = |n: usize| -> Option<u64> {
+        let bytes = blob.get(..n)?;
+        let mut value = 0u64;
+        for (i, b) in bytes.iter().enumerate() {
+            value |= u64::from(*b) << (8 * i);
+        }
+        Some(value)
+    };
+    Some(match kind {
+        0x02 => {
+            if le(1)? != 0 {
+                "true".into()
+            } else {
+                "false".into()
+            }
+        }
+        0x03 => format!("'\\u{:04x}'", le(2)?),
+        0x04 => format!("(sbyte)({})", le(1)? as u8 as i8),
+        0x05 => format!("(byte){}", le(1)?),
+        0x06 => format!("(short)({})", le(2)? as u16 as i16),
+        0x07 => format!("(ushort){}", le(2)?),
+        0x08 => {
+            let v = le(4)? as u32 as i32;
+            if v == i32::MIN {
+                "(-2147483647 - 1)".into()
+            } else {
+                format!("({v})")
+            }
+        }
+        0x09 => format!("{}u", le(4)?),
+        0x0a => {
+            let v = le(8)? as i64;
+            if v == i64::MIN {
+                "(-9223372036854775807L - 1L)".into()
+            } else {
+                format!("({v}L)")
+            }
+        }
+        0x0b => format!("{}ul", le(8)?),
+        0x0c => {
+            let v = f32::from_bits(le(4)? as u32);
+            if v.is_nan() {
+                "float.NaN".into()
+            } else if v.is_infinite() {
+                if v > 0.0 {
+                    "float.PositiveInfinity".into()
+                } else {
+                    "float.NegativeInfinity".into()
+                }
+            } else {
+                format!("({v:?}f)")
+            }
+        }
+        0x0d => {
+            let v = f64::from_bits(le(8)?);
+            if v.is_nan() {
+                "double.NaN".into()
+            } else if v.is_infinite() {
+                if v > 0.0 {
+                    "double.PositiveInfinity".into()
+                } else {
+                    "double.NegativeInfinity".into()
+                }
+            } else {
+                format!("({v:?}d)")
+            }
+        }
+        0x0e => {
+            let units: Vec<u16> = blob
+                .chunks_exact(2)
+                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                .collect();
+            crate::names::string_literal(&units)
+        }
+        0x12 => "null".into(),
+        _ => return None,
+    })
+}
+
+/// Whether `parent` carries a custom attribute of type `namespace.name`.
+pub fn has_attribute_in(
+    universe: &Universe,
+    module: ModuleId,
+    parent: Token,
+    namespace: &str,
+    name: &str,
+) -> bool {
+    let m = universe.module(module);
+    let tables = &m.metadata().tables;
+    m.relations
+        .custom_attributes
+        .get(&parent)
+        .into_iter()
+        .flatten()
+        .any(|&rid| {
+            let Ok(row) = CustomAttributeRow::read(tables, rid) else {
+                return false;
+            };
+            let owner = match row.constructor.table_id() {
+                Some(TableId::MemberRef) => MemberRefRow::read(tables, row.constructor.rid())
+                    .ok()
+                    .map(|r| r.class),
+                Some(TableId::MethodDef) => m
+                    .relations
+                    .method_owner
+                    .get(&row.constructor.rid())
+                    .map(|&o| Token::new(TableId::TypeDef, o)),
+                _ => None,
+            };
+            owner
+                .and_then(|owner| universe.full_name(module, owner))
+                .is_some_and(|(ns, names)| {
+                    ns == namespace.as_bytes() && names.last() == Some(&name.as_bytes())
+                })
+        })
+}
+
 pub fn param_modes(
     universe: &Universe,
     id: MethodDefId,
@@ -128,19 +247,33 @@ pub fn param_modes(
 ) -> Vec<&'static str> {
     let module = universe.module(id.module);
     let metadata = module.metadata();
-    let params: HashMap<u16, u16> = metadata
+    let params: HashMap<u16, (u16, u32)> = metadata
         .method_params(id.rid)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|rid| ParamRow::read(&metadata.tables, rid).ok())
-        .map(|row| (row.sequence, row.flags))
+        .filter_map(|rid| Some((ParamRow::read(&metadata.tables, rid).ok()?, rid)))
+        .map(|(row, rid)| (row.sequence, (row.flags, rid)))
         .collect();
     signature
         .params
         .iter()
         .enumerate()
         .map(|(index, param)| {
-            let flags = params.get(&(index as u16 + 1)).copied().unwrap_or(0);
+            let (flags, rid) = params.get(&(index as u16 + 1)).copied().unwrap_or((0, 0));
+            // A non-virtual `in` parameter is `[In, IsReadOnly] ref`, a
+            // `ref readonly` one `[RequiresLocation] ref`; both take `in`.
+            let attribute = |name: &str| {
+                rid != 0
+                    && has_attribute_in(
+                        universe,
+                        id.module,
+                        Token::new(TableId::Param, rid),
+                        "System.Runtime.CompilerServices",
+                        name,
+                    )
+            };
+            let read_only = || attribute("IsReadOnlyAttribute");
+            let requires_location = || attribute("RequiresLocationAttribute");
             match param {
                 TypeSig::Modified {
                     required: true,
@@ -160,6 +293,8 @@ pub fn param_modes(
                     }
                 }
                 TypeSig::ByRef(_) if flags & 0x2 != 0 && flags & 0x1 == 0 => "out",
+                TypeSig::ByRef(_) if flags & 0x1 != 0 && read_only() => "in",
+                TypeSig::ByRef(_) if requires_location() => "in",
                 TypeSig::ByRef(_) => "ref",
                 _ => "",
             }
@@ -307,6 +442,8 @@ pub struct ModuleWriter<'u, 'a> {
 /// `{ get; set; }` instead.
 struct AutoProperty {
     start: usize,
+    /// The line of the declaration, after any attribute lines.
+    head_at: usize,
     end: usize,
     /// The backing field's name as written (`___Name_k__BackingField`).
     backing: String,
@@ -416,11 +553,7 @@ type BodyResult = (String, Option<String>, Vec<(String, String)>, bool);
 impl<'u, 'a> ModuleWriter<'u, 'a> {
     pub fn new(universe: &'u Universe<'a>, module: ModuleId) -> Self {
         let loaded = universe.module(module);
-        let tables = &loaded.metadata().tables;
-        let accessors = (1..=tables.row_count(TableId::MethodSemantics))
-            .filter_map(|rid| MethodSemanticsRow::read(tables, rid).ok())
-            .map(|row| row.method)
-            .collect();
+        let accessors = loaded.relations.method_semantics.keys().copied().collect();
         let mut nested: HashMap<u32, Vec<u32>> = HashMap::new();
         for (&inner, &outer) in &loaded.relations.enclosing_type {
             nested.entry(outer).or_default().push(inner);
@@ -466,6 +599,24 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             .unwrap_or_default()
     }
 
+    /// `[target: Attribute(...)]` lines for the attributes on `parent`.
+    fn attribute_lines(&mut self, parent: Token, target: &str) {
+        let list = crate::attributes::Attributes { namer: &self.namer }.of(parent);
+        for attribute in list {
+            self.line(format!("[{target}{attribute}]"));
+        }
+    }
+
+    /// The attributes on `parent` as one inline `[A, B] ` prefix.
+    fn attribute_prefix(&self, parent: Token) -> String {
+        let list = crate::attributes::Attributes { namer: &self.namer }.of(parent);
+        if list.is_empty() {
+            String::new()
+        } else {
+            format!("[{}] ", list.join(", "))
+        }
+    }
+
     fn line(&mut self, text: impl AsRef<str>) {
         let text = text.as_ref();
         if text.is_empty() {
@@ -494,6 +645,11 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 .push(rid);
         }
         self.line("// Decompiled by Fathom.");
+        // Calls to `[Conditional]` methods were compiled in, so their
+        // symbols were defined.
+        for symbol in crate::attributes::conditional_symbols(self.universe, self.module) {
+            self.line(format!("#define {symbol}"));
+        }
         self.line("#pragma warning disable");
         for (namespace, types) in by_namespace {
             self.line("");
@@ -649,33 +805,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
     }
 
     fn has_attribute(&self, parent: Token, namespace: &str, name: &str) -> bool {
-        let tables = self.tables();
-        (1..=tables.row_count(TableId::CustomAttribute)).any(|rid| {
-            let Ok(row) = CustomAttributeRow::read(tables, rid) else {
-                return false;
-            };
-            if row.parent != parent {
-                return false;
-            }
-            let owner = match row.constructor.table_id() {
-                Some(TableId::MemberRef) => MemberRefRow::read(tables, row.constructor.rid())
-                    .ok()
-                    .map(|r| r.class),
-                Some(TableId::MethodDef) => self
-                    .universe
-                    .module(self.module)
-                    .relations
-                    .method_owner
-                    .get(&row.constructor.rid())
-                    .map(|&o| Token::new(TableId::TypeDef, o)),
-                _ => None,
-            };
-            owner
-                .and_then(|owner| self.universe.full_name(self.module, owner))
-                .is_some_and(|(ns, names)| {
-                    ns == namespace.as_bytes() && names.last() == Some(&name.as_bytes())
-                })
-        })
+        has_attribute_in(self.universe, self.module, parent, namespace, name)
     }
 
     fn constraints(&self, owner: Token, generics: &Generics, own_from: usize) -> Vec<String> {
@@ -862,6 +992,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             }
         };
         self.line("");
+        self.attribute_lines(token, "");
 
         if is_enum {
             let underlying = self
@@ -1227,16 +1358,31 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 .trim_end()
                 .strip_suffix(';')
                 .and_then(|f| f.split_once(" = ").map(|(_, v)| v.to_string()));
-            let indent = &self.out[auto.start + 1]
-                [..self.out[auto.start + 1].len() - self.out[auto.start + 1].trim_start().len()]
+            let indent = &self.out[auto.head_at]
+                [..self.out[auto.head_at].len() - self.out[auto.head_at].trim_start().len()]
                 .to_string();
-            let declaration = match initializer {
+            // The field's attributes go on the property as `[field: …]`.
+            let mut field_attributes = Vec::new();
+            let mut above = field_line;
+            while above > start
+                && self.out[above - 1].trim_start().starts_with('[')
+                && !self.out[above - 1].contains("InteropServices.FieldOffset(")
+            {
+                above -= 1;
+                let text = self.out[above].trim();
+                field_attributes.insert(0, format!("{indent}[field: {}", &text[1..]));
+                self.out[above] = REMOVED_LINE.into();
+            }
+            let mut declaration = match initializer {
                 Some(value) => format!("{indent}{} {{ {} }} = {value};", auto.head, auto.accessors),
                 None => format!("{indent}{} {{ {} }}", auto.head, auto.accessors),
             };
+            if !field_attributes.is_empty() {
+                declaration = format!("{}\n{declaration}", field_attributes.join("\n"));
+            }
             self.out[field_line] = REMOVED_LINE.into();
-            self.out[auto.start + 1] = declaration;
-            for line in auto.start + 2..auto.end {
+            self.out[auto.head_at] = declaration;
+            for line in auto.head_at + 1..auto.end {
                 self.out[line] = REMOVED_LINE.into();
             }
             let renamed = format!(".{}", auto.name);
@@ -1372,83 +1518,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         let relations = &self.universe.module(self.module).relations;
         let row = ConstantRow::read(self.tables(), *relations.constant.get(&parent)?).ok()?;
         let blob = self.blob(row.value);
-        let le = |n: usize| -> Option<u64> {
-            let bytes = blob.get(..n)?;
-            let mut value = 0u64;
-            for (i, b) in bytes.iter().enumerate() {
-                value |= u64::from(*b) << (8 * i);
-            }
-            Some(value)
-        };
-        Some(match row.kind {
-            0x02 => {
-                if le(1)? != 0 {
-                    "true".into()
-                } else {
-                    "false".into()
-                }
-            }
-            0x03 => format!("'\\u{:04x}'", le(2)?),
-            0x04 => format!("(sbyte)({})", le(1)? as u8 as i8),
-            0x05 => format!("(byte){}", le(1)?),
-            0x06 => format!("(short)({})", le(2)? as u16 as i16),
-            0x07 => format!("(ushort){}", le(2)?),
-            0x08 => {
-                let v = le(4)? as u32 as i32;
-                if v == i32::MIN {
-                    "(-2147483647 - 1)".into()
-                } else {
-                    format!("({v})")
-                }
-            }
-            0x09 => format!("{}u", le(4)?),
-            0x0a => {
-                let v = le(8)? as i64;
-                if v == i64::MIN {
-                    "(-9223372036854775807L - 1L)".into()
-                } else {
-                    format!("({v}L)")
-                }
-            }
-            0x0b => format!("{}ul", le(8)?),
-            0x0c => {
-                let v = f32::from_bits(le(4)? as u32);
-                if v.is_nan() {
-                    "float.NaN".into()
-                } else if v.is_infinite() {
-                    if v > 0.0 {
-                        "float.PositiveInfinity".into()
-                    } else {
-                        "float.NegativeInfinity".into()
-                    }
-                } else {
-                    format!("({v:?}f)")
-                }
-            }
-            0x0d => {
-                let v = f64::from_bits(le(8)?);
-                if v.is_nan() {
-                    "double.NaN".into()
-                } else if v.is_infinite() {
-                    if v > 0.0 {
-                        "double.PositiveInfinity".into()
-                    } else {
-                        "double.NegativeInfinity".into()
-                    }
-                } else {
-                    format!("({v:?}d)")
-                }
-            }
-            0x0e => {
-                let units: Vec<u16> = blob
-                    .chunks_exact(2)
-                    .map(|p| u16::from_le_bytes([p[0], p[1]]))
-                    .collect();
-                crate::names::string_literal(&units)
-            }
-            0x12 => "null".into(),
-            _ => return None,
-        })
+        constant_literal(row.kind, blob)
     }
 
     fn write_field(
@@ -1525,6 +1595,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 layout.offset
             ));
         }
+        self.attribute_lines(token, "");
         if row.flags & 0x40 != 0 {
             let value = self.constant_of(token).unwrap_or_else(|| "default".into());
             let value = if value == "null"
@@ -1634,6 +1705,36 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         }
         let mut params = Vec::new();
         let mut used = HashSet::new();
+        // From here on every parameter has a default (or is a params
+        // array), so the defaults can be written as `= value`.
+        let extension = self.has_attribute(
+            Token::new(TableId::MethodDef, rid),
+            "System.Runtime.CompilerServices",
+            "ExtensionAttribute",
+        );
+        let mut defaults_from = signature.params.len();
+        while defaults_from > 0 {
+            let index = defaults_from - 1;
+            let sequence = index as u16 + 1;
+            let flags = names.get(&sequence).map_or(0, |n| n.1);
+            let by_ref = matches!(unmodified(&signature.params[index]), TypeSig::ByRef(_));
+            let params_array = index + 1 == signature.params.len()
+                && param_rids.get(&sequence).is_some_and(|&rid| {
+                    self.has_attribute(
+                        Token::new(TableId::Param, rid),
+                        "System",
+                        "ParamArrayAttribute",
+                    )
+                });
+            let defaulted = flags & 0x1000 != 0
+                && param_rids.get(&sequence).is_some_and(|&rid| {
+                    self.constant_of(Token::new(TableId::Param, rid)).is_some()
+                });
+            if setter || by_ref || !(defaulted || params_array) {
+                break;
+            }
+            defaults_from = index;
+        }
         for (index, param) in signature.params.iter().enumerate() {
             let (raw, _flags) = names.get(&(index as u16 + 1)).cloned().unwrap_or_default();
             let last = index + 1 == signature.params.len();
@@ -1662,6 +1763,13 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 ),
                 other => format!("{} {name}", self.namer.ty(other, &generics)?),
             };
+            if index == 0 && extension {
+                text = format!("this {text}");
+            }
+            if let Some(&param_rid) = param_rids.get(&(index as u16 + 1)) {
+                let prefix = self.attribute_prefix(Token::new(TableId::Param, param_rid));
+                text = format!("{prefix}{text}");
+            }
             // Callers rely on params arrays and optional values.
             let flags = names.get(&(index as u16 + 1)).map_or(0, |n| n.1);
             if let Some(&param_rid) = param_rids.get(&(index as u16 + 1)) {
@@ -1709,7 +1817,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                             TypeSig::GenericInst(base, _)
                                 if matches!(**base, TypeSig::Type(TypeKind::ValueType, _))
                         );
-                        if !(typed == "null"
+                        let null_for_value = typed == "null"
                             && (value_generic
                                 || is_value_type
                                     && !matches!(
@@ -1718,8 +1826,26 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                                             | TypeSig::Array(..)
                                             | TypeSig::Type(TypeKind::Class, _)
                                             | TypeSig::GenericInst(..)
-                                    )))
-                        {
+                                    ));
+                        if index >= defaults_from {
+                            let nullable = matches!(
+                                unmodified(param),
+                                TypeSig::GenericInst(base, _)
+                                    if matches!(&**base, TypeSig::Type(TypeKind::ValueType, token)
+                                        if self.universe.full_name(self.module, *token).is_some_and(|(ns, n)| ns == b"System" && n == [b"Nullable`1".as_slice()]))
+                            );
+                            let value = if null_for_value && !nullable {
+                                "default".to_string()
+                            } else {
+                                typed
+                            };
+                            params.push(format!("{text} = {value}"));
+                            arg_names.push(name);
+                            arg_sigs.push(unmodified(param).clone());
+                            arg_modes.push(mode);
+                            continue;
+                        }
+                        if !null_for_value {
                             attributes.push(format!("global::System.Runtime.InteropServices.DefaultParameterValue({typed})"));
                         }
                     }
@@ -2980,8 +3106,23 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         } else {
             format!("<{}>", method_generics.method_params.join(", "))
         };
-        let constraints = self.constraints(token, method_generics, 0);
+        let mut constraints = self.constraints(token, method_generics, 0);
         let (modifiers, explicit) = self.method_modifiers(rid, interface);
+        // An override or explicit implementation inherits its constraints;
+        // only `class` and `struct` may be repeated.
+        if explicit || modifiers.iter().any(|m| m.contains("override")) {
+            constraints = constraints
+                .into_iter()
+                .filter_map(|clause| {
+                    let (head, list) = clause.split_once(" : ")?;
+                    let kept: Vec<&str> = list
+                        .split(", ")
+                        .filter(|c| matches!(*c, "class" | "struct"))
+                        .collect();
+                    (!kept.is_empty()).then(|| format!("{head} : {}", kept.join(", ")))
+                })
+                .collect();
+        }
         let abstract_body = row.flags & 0x400 != 0 || row.rva == 0 && row.flags & 0x2000 == 0;
         let pinvoke = row.flags & 0x2000 != 0;
         self.line("");
@@ -2991,6 +3132,18 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             }
         } else if row.impl_flags & 0x1000 != 0 {
             self.line("[global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.InternalCall)]");
+        }
+        self.attribute_lines(token, "");
+        let return_param = self
+            .universe
+            .module(self.module)
+            .metadata()
+            .method_params(rid)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|&p| ParamRow::read(self.tables(), p).is_ok_and(|r| r.sequence == 0));
+        if let Some(p) = return_param {
+            self.attribute_lines(Token::new(TableId::Param, p), "return: ");
         }
         let header = if raw == ".cctor" {
             format!(
@@ -3222,7 +3375,18 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             self.line(format!("// fathom: property {raw} has an unwritable type"));
             return;
         };
-        let (modifiers, explicit) = self.method_modifiers(primary, interface);
+        // The property is as visible as its most visible accessor.
+        let visibility_of =
+            |tables: &Tables, m: u32| MethodDefRow::read(tables, m).map_or(0, |r| r.flags & 7);
+        let widest = match (getter, setter) {
+            (Some(g), Some(s))
+                if visibility_of(self.tables(), s) > visibility_of(self.tables(), g) =>
+            {
+                s
+            }
+            _ => primary,
+        };
+        let (modifiers, explicit) = self.method_modifiers(widest, interface);
         let indexer = !signature.params.is_empty();
         let accessor_generics = Generics {
             type_params: generics.type_params.clone(),
@@ -3277,15 +3441,15 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         };
         let start = self.out.len();
         self.line("");
+        self.attribute_lines(token, "");
+        let head_at = self.out.len();
         let head = format!("{} {property_type} {name}", modifiers.join(" "))
             .trim_start()
             .to_string();
         self.line(&head);
         self.line("{");
         self.indent += 1;
-        let primary_visibility = MethodDefRow::read(self.tables(), primary)
-            .map(|r| r.flags & 7)
-            .unwrap_or(0);
+        let primary_visibility = visibility_of(self.tables(), widest);
         // Accessors the compiler made around `<Name>k__BackingField`.
         let generated = |m: Option<u32>| {
             m.is_none_or(|m| {
@@ -3372,6 +3536,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         if auto {
             self.auto_properties.push(AutoProperty {
                 start,
+                head_at,
                 end: self.out.len(),
                 backing: ident(&format!("<{raw}>k__BackingField")),
                 name: name.clone(),
@@ -3419,6 +3584,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             ident(&raw)
         };
         self.line("");
+        self.attribute_lines(token, "");
         if abstract_event {
             self.line(format!("{} event {event_type} {name};", modifiers.join(" ")).trim_start());
             return;

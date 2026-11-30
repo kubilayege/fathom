@@ -167,6 +167,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fathom-il2cpp"
+version = "0.1.0"
+dependencies = [
+ "fathom-cil",
+ "fathom-csharp",
+]
+
+[[package]]
 name = "fathom-readable"
 version = "0.1.0"
 dependencies = [
