@@ -253,9 +253,6 @@ impl<'a> Lifter<'a> {
         ) {
             return Err("a struct return".into());
         }
-        if sig.params.first().is_some_and(|p| p.ty.by_ref) && !sig.is_static {
-            return Err("a struct method".into());
-        }
         let (targets, tails) = self.runtime.calls(address);
         self.define_callees(targets)?;
         let proto = self.proto(method).ok_or("prototype")?;

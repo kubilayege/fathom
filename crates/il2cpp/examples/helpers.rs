@@ -5,7 +5,8 @@
 //!   helpers LIBIL2CPP.so GLOBAL-METADATA.dat ADDRESS...
 //!
 //! An argument `rgctx:IMAGE:Type.Method` prints that method's runtime
-//! generic context entries instead.
+//! generic context entries instead, and `fields:Type` the offsets of a
+//! type's fields.
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -16,6 +17,25 @@ fn main() {
     let registration = fathom_il2cpp::registration::Registration::find(&image, &metadata).unwrap();
     let rt = fathom_il2cpp::lift::runtime::Runtime::new(&image, &metadata, &registration);
     for a in &args[2..] {
+        if let Some(type_name) = a.strip_prefix("fields:") {
+            for t in 0..metadata.type_count() {
+                let Some(d) = metadata.type_def(t) else {
+                    continue;
+                };
+                if d.name != type_name {
+                    continue;
+                }
+                for i in 0..u32::from(d.field_count) {
+                    let f = metadata.field(d.field_start + i).unwrap();
+                    println!(
+                        "{type_name}.{} at {:?}",
+                        f.name,
+                        registration.field_offset(t, i)
+                    );
+                }
+            }
+            continue;
+        }
         if let Some(rest) = a.strip_prefix("rgctx:") {
             let (image_name, qualified) = rest.split_once(':').unwrap();
             let (type_name, method_name) = qualified.rsplit_once('.').unwrap();

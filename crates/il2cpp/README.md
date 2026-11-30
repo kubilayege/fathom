@@ -125,10 +125,17 @@ from `Object::GetVirtualMethod`, the base library's class table from
 `il2cpp_class_is_assignable_from` about a non-null object's class. Raisers
 are found by the exception names they look up.
 
+Structs are followed where they sit in memory: a field of a struct kept in
+an object, a static, an array element or behind a `ref` parameter (a struct
+method's `this` among them) is `ldflda`/`ldelema` and the field. A struct
+and its first field share an address; the callee's type says which one a
+call's receiver is.
+
 A method that uses something the lifter does not model fails and keeps
-`throw null`, rather than being written with code that guesses.
-Structs are the main such thing: as `this`, parameters, results, fields,
-elements or callees.
+`throw null`, rather than being written with code that guesses. Structs
+passed or returned by value, or kept on the stack, are the main such
+thing: Ghidra cannot place them in registers here, and their register
+assignment is not written yet.
 
 `roundtrip/roundtrip.sh` builds the programs in `roundtrip/tests` into an
 Android IL2CPP player with Unity, lifts them back, and compares what the
@@ -139,15 +146,16 @@ Status on November 30, 2026:
 - **`Basics.cs`**, **`Objects.cs`** (type tests, casts, `out` parameters),
   **`Delegates.cs`** and **`Generics.cs`** (generic methods lifted from
   shared code): the recompiled programs print the same as the originals.
+  **`Structs.cs`** does not yet, for the reason above.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 2,123 | 5,007 |
-  | Gift Sort | 5,399 | 8,940 |
-  | Color Grass | 7,814 | 16,143 |
-  | Cat Block Jam | 22,180 | 32,536 |
+  | Bee Colony | 2,180 | 5,007 |
+  | Gift Sort | 5,418 | 8,940 |
+  | Color Grass | 7,969 | 16,143 |
+  | Cat Block Jam | 22,254 | 32,536 |
   | Tap Arrow | 128 | 237 |
 
   Most of the rest use structs, read addresses the lifter does not follow
