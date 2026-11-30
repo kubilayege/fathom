@@ -260,6 +260,29 @@ fn declare_at(stmts: &mut [Stmt], prefix: &str, ty: &str, total: usize) -> bool 
             }
             return true;
         }
+        // `using (x = X)` declares x for the statement alone, which cannot
+        // write it or take its address.
+        if let Stmt::Try { head, .. } = &stmts[k]
+            && let Some(value) = head.strip_prefix(&format!("using ({prefix}"))
+        {
+            let mut own = Vec::new();
+            structure::print(&stmts[k..=k], 0, &mut own);
+            let own = own.join("\n");
+            let mentions = crate::ctor::occurrences(&own, name);
+            let escapes = mentions.iter().any(|&at| {
+                let before = own[..at].trim_end();
+                before.ends_with("ref") || before.ends_with("out") || before.ends_with('&')
+            });
+            if mentions.len() != total || crate::ctor::occurrences(head, name).len() != 1 || escapes
+            {
+                return false;
+            }
+            let value = value.to_string();
+            if let Stmt::Try { head, .. } = &mut stmts[k] {
+                *head = format!("using ({ty} {name} = {value}");
+            }
+            return true;
+        }
         let found = match &mut stmts[k] {
             Stmt::If {
                 then, otherwise, ..

@@ -1771,12 +1771,12 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     && let Ok(mut translated) = BodyWriter::translate(self.universe, &cx, &body)
                 {
                     // Falling off the end ends the iteration.
-                    let mut lines: Vec<&str> = translated.text.lines().collect();
-                    if lines.last().is_some_and(|l| l.trim() == "yield break;")
-                        && translated.text.contains("yield return ")
-                    {
-                        lines.pop();
-                        translated.text = lines.join("\n");
+                    if translated.text.contains("yield return ") {
+                        let mut lines: Vec<&str> = translated.text.lines().collect();
+                        if let Some(at) = final_yield_break(&lines) {
+                            lines.remove(at);
+                            translated.text = lines.join("\n");
+                        }
                     }
                     return Ok(translated);
                 }
@@ -2015,32 +2015,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         };
         let mut rewritten =
             crate::asyncs::rewrite(&function, &setup, &|t| self.field_row(t)).ok()?;
-        let mut cx = context.clone();
-        let machine_params = self
-            .generic_names(Token::new(TableId::TypeDef, machine))
-            .len();
-        let outer = cx.generics.type_params.len();
-        if machine_params > outer {
-            let extra = machine_params - outer;
-            if extra > cx.generics.method_params.len() {
-                return None;
-            }
-            let method_params = cx.generics.method_params[..extra].to_vec();
-            cx.generics.type_params.extend(method_params);
-            let class: Vec<TypeSig> = (0..outer as u32)
-                .map(TypeSig::Var)
-                .chain((0..extra as u32).map(TypeSig::MVar))
-                .collect();
-            let retype = |ty: &mut fathom_cil::ir::Ty| {
-                if let Some(sig) = &ty.sig {
-                    ty.sig = Some(crate::body::subst(sig, &class, &[]));
-                }
-            };
-            rewritten.values.iter_mut().for_each(|v| retype(&mut v.ty));
-            rewritten.locals.iter_mut().for_each(retype);
-        }
+        let mut cx = self.machine_generics(machine, context, &mut rewritten)?;
         // `Task<T>` and the like return a `T`; `Task`, `void` nothing.
-        cx.async_result = Some(match unmodified(&context.ret) {
+        cx.async_result = Some(match unmodified(&cx.ret) {
             TypeSig::GenericInst(_, args) if args.len() == 1 => Some(args[0].clone()),
             _ => None,
         });
@@ -2149,43 +2126,84 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         let function = Importer::in_universe(self.universe, self.module)
             .import(move_next)
             .ok()?;
+        let mut finally_methods = Vec::new();
+        for m in metadata.type_methods(machine).unwrap_or_default() {
+            let Ok(row) = MethodDefRow::read(self.tables(), m) else {
+                continue;
+            };
+            let name = self.string(row.name);
+            if let Some(n) = name
+                .strip_prefix("<>m__Finally")
+                .and_then(|n| n.parse::<u32>().ok())
+            {
+                let body = Importer::in_universe(self.universe, self.module)
+                    .import(m)
+                    .ok()?;
+                finally_methods.push((n, body));
+            }
+        }
+        let method_name = |t: Token| self.method_token_info(t).map(|(n, _)| n);
         let setup = crate::iterators::Setup {
             fields: &fields,
             argument_fields,
             args: kickoff.args.clone(),
             instance: context.arg_names.first().is_some_and(|n| n == "this"),
+            method_name: &method_name,
+            finally_methods,
         };
         let rewritten =
             crate::iterators::rewrite(&function, &setup, &|t| self.field_row(t)).ok()?;
-        // The state machine's own type parameters are the method's: its
-        // types read as the method's, and its tokens name them by position.
         let mut rewritten = rewritten;
-        let mut cx = context.clone();
+        let mut cx = self.machine_generics(machine, context, &mut rewritten)?;
+        cx.yield_type = Some(crate::body::subst(
+            &element,
+            &[],
+            &self.method_as_machine(context, machine),
+        ));
+        Some((rewritten, cx))
+    }
+
+    /// The method's own type parameters as the state machine names them:
+    /// after the enclosing type's.
+    fn method_as_machine(&self, context: &MethodContext, machine: u32) -> Vec<TypeSig> {
         let machine_params = self
             .generic_names(Token::new(TableId::TypeDef, machine))
             .len();
-        let outer = cx.generics.type_params.len();
-        if machine_params > outer {
-            let extra = machine_params - outer;
-            if extra > cx.generics.method_params.len() {
-                return None;
-            }
-            let method_params = cx.generics.method_params[..extra].to_vec();
-            cx.generics.type_params.extend(method_params);
-            let class: Vec<TypeSig> = (0..outer as u32)
-                .map(TypeSig::Var)
-                .chain((0..extra as u32).map(TypeSig::MVar))
-                .collect();
-            let retype = |ty: &mut fathom_cil::ir::Ty| {
-                if let Some(sig) = &ty.sig {
-                    ty.sig = Some(crate::body::subst(sig, &class, &[]));
-                }
-            };
-            rewritten.values.iter_mut().for_each(|v| retype(&mut v.ty));
-            rewritten.locals.iter_mut().for_each(retype);
+        let outer = context.generics.type_params.len();
+        (outer..machine_params.max(outer))
+            .map(|i| TypeSig::Var(i as u32))
+            .collect()
+    }
+
+    /// A generic state machine's body names the method's type parameters
+    /// as its own, after the enclosing type's: the method's arguments and
+    /// return type read the same way, so the two sides agree, and those
+    /// type parameters print with the method's names.
+    fn machine_generics(
+        &self,
+        machine: u32,
+        context: &MethodContext,
+        rewritten: &mut fathom_cil::ir::Function,
+    ) -> Option<MethodContext> {
+        let mut cx = context.clone();
+        let method = self.method_as_machine(context, machine);
+        if method.is_empty() {
+            return Some(cx);
         }
-        cx.yield_type = Some(element);
-        Some((rewritten, cx))
+        if method.len() > cx.generics.method_params.len() {
+            return None;
+        }
+        let names = cx.generics.method_params[..method.len()].to_vec();
+        cx.generics.type_params.extend(names);
+        let retype = |sig: &TypeSig| crate::body::subst(sig, &[], &method);
+        cx.ret = retype(&cx.ret);
+        cx.arg_sigs = cx.arg_sigs.iter().map(retype).collect();
+        for ty in &mut rewritten.args {
+            if let Some(sig) = &ty.sig {
+                ty.sig = Some(retype(sig));
+            }
+        }
+        Some(cx)
     }
 
     /// `base(default, ...)` for a constructor whose body is unsupported,
@@ -3278,6 +3296,55 @@ pub fn explicit_target(universe: &Universe, id: MethodDefId) -> Option<(TypeSig,
             _ => TypeSig::Type(TypeKind::Class, parent),
         };
         return Some((interface, name));
+    }
+    None
+}
+
+/// The line of a `yield break;` that only ends the iteration where falling
+/// off the end would: the last statement, or the last one of a block that
+/// ends it (a try block with its finally, a using, an if).
+fn final_yield_break(lines: &[&str]) -> Option<usize> {
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let mut at = lines.len().checked_sub(1)?;
+    for _ in 0..16 {
+        let line = lines[at].trim();
+        if line == "yield break;" {
+            return Some(at);
+        }
+        if line != "}" {
+            return None;
+        }
+        // The block this brace closes, and its header.
+        let depth = indent(lines[at]);
+        let open = (0..at)
+            .rev()
+            .find(|&i| indent(lines[i]) == depth && lines[i].trim() == "{")?;
+        let header = lines[open.checked_sub(1)?].trim();
+        if header == "finally" {
+            // The try block's closing brace comes before the finally.
+            at = open.checked_sub(2)?;
+            if lines[at].trim() != "}" || indent(lines[at]) != depth {
+                return None;
+            }
+        }
+        let opens_block = |h: &str| {
+            h == "try"
+                || h == "else"
+                || h.starts_with("using (")
+                || h.starts_with("lock (")
+                || h.starts_with("if (")
+                || h.starts_with("else if (")
+                || h.starts_with("catch")
+        };
+        let header = lines[(0..at)
+            .rev()
+            .find(|&i| indent(lines[i]) == depth && lines[i].trim() == "{")?
+            .checked_sub(1)?]
+        .trim();
+        if !opens_block(header) {
+            return None;
+        }
+        at = at.checked_sub(1)?;
     }
     None
 }

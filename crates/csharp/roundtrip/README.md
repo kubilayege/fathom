@@ -69,7 +69,11 @@ with an explicit `Dispose`, explicit interface methods called in place) and
 constructor runs), `Loops.cs` (for loops with break, continue and other
 steps, foreach over arrays and strings, compound assignments) and
 `Iterators.cs` (yield return and yield break from instance, static, generic
-and non-generic iterators, enumerated twice) and `AsyncMethods.cs` (await
+and non-generic iterators, enumerated twice), `IteratorFinally.cs` (yields
+inside try/finally, using and foreach, nested tries, yield break from inside
+them, disposing an iterator halfway, struct iterators; neither
+Newtonsoft.Json nor ICSharpCode.Decompiler keeps an iterator state machine)
+and `AsyncMethods.cs` (await
 with ConfigureAwait, in loops, try/catch/finally and using; generic, ValueTask
 and async void methods) and `Properties.cs` (auto-properties with
 initializers, private setters, get-only ones set in constructors, static and

@@ -11,9 +11,16 @@
 //! This pass rewrites `MoveNext` into the method's own frame: fields of the
 //! state machine become locals, the arguments and `this` they copy become
 //! the arguments, the dispatch goes, and each return of true becomes a
-//! `yield` followed by a jump to where the state machine resumes. Iterators
-//! with try/finally (whose finally blocks the compiler moves into other
-//! methods) are left as they are.
+//! `yield` followed by a jump to where the state machine resumes.
+//!
+//! A try/finally around yields is not an IL try region: the compiler moves
+//! the finally block into a method (`<>m__Finally1`), marks the code inside
+//! the try by a negative state (-3 for the first, -4 for the second, ...),
+//! calls the method where the try is left, and wraps `MoveNext` in a
+//! try/fault that runs `Dispose` (which calls the finally methods of the
+//! state it is in) on an exception. The pass rebuilds those try/finally
+//! statements from the states, with the finally methods' bodies as their
+//! handlers.
 
 use fathom_cil::Token;
 use fathom_cil::ir::*;
@@ -36,6 +43,10 @@ pub struct Setup<'a> {
     /// The method's argument types, `this` first for an instance method.
     pub args: Vec<Ty>,
     pub instance: bool,
+    /// The name of a method token, to tell calls of the finally methods.
+    pub method_name: &'a dyn Fn(Token) -> Option<String>,
+    /// The state machine's `<>m__FinallyN` methods, by N.
+    pub finally_methods: Vec<(u32, Function)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -57,12 +68,12 @@ pub fn rewrite(
     setup: &Setup,
     field_of: &dyn Fn(Token) -> Option<u32>,
 ) -> Result<Function, String> {
-    if !move_next.regions.is_empty() {
-        return Err("iterator with try blocks".into());
-    }
     let mut f = move_next.clone();
+    strip_fault(&mut f);
+    return_flags(&mut f);
     // Roles of the fields; hoisted locals get new locals.
     let mut roles: HashMap<u32, Role> = HashMap::new();
+    let mut hoisted: HashSet<u16> = HashSet::new();
     for field in setup.fields {
         let role = if field.name == "<>1__state" {
             Role::State
@@ -79,24 +90,17 @@ pub fn rewrite(
             Role::Argument(index)
         } else if field.name.starts_with("<>3__") {
             Role::Unused
-        } else if field.name.starts_with('<') {
-            // `<x>5__2`, `<>7__wrap1`, `<>s__3`: the method's own variables.
-            let index = f.locals.len() as u16;
-            f.locals.push(field.ty.clone());
-            Role::Local(index)
         } else {
-            // A field named as a parameter the method does not copy.
+            // `<x>5__2`, `<>7__wrap1`, `<>s__3`: the method's own variables
+            // (or a field named as a parameter the method does not copy).
             let index = f.locals.len() as u16;
             f.locals.push(field.ty.clone());
+            hoisted.insert(index);
             Role::Local(index)
         };
         roles.insert(field.rid, role);
     }
     let role_of = |token: Token| field_of(token).and_then(|rid| roles.get(&rid).copied());
-    let state_machine = |f: &Function, value: ValueId| {
-        matches!(f.value(value).def, ValueDef::Inst { block, index }
-            if matches!(f.block(block).insts[index as usize].op, Op::LdArg(0)))
-    };
 
     // The resume point of each state: where the dispatch leads.
     let mut states: Vec<i64> = vec![0];
@@ -170,8 +174,33 @@ pub fn rewrite(
         target: entry_target,
         args: Vec::new(),
     });
+    redefine(&mut f);
+    let finally_number = |token: Token| {
+        (setup.method_name)(token)?
+            .strip_prefix("<>m__Finally")?
+            .parse::<u32>()
+            .ok()
+    };
+    rebuild_finally(
+        &mut f,
+        &|t| role_of(t) == Some(Role::State),
+        &finally_number,
+        &setup.finally_methods,
+    )?;
+    // What the dispatch and the try/fault ran no longer runs.
+    let live = reachable(&f);
+    for (index, block) in f.blocks.iter_mut().enumerate() {
+        if !live[index] && index != 0 {
+            block.insts.clear();
+            block.terminator = Terminator::Return(None);
+        }
+    }
+    redefine(&mut f);
 
     // Field accesses on the state machine become variables.
+    let machine = state_machine_values(&mut f);
+    redefine(&mut f);
+    let state_machine = |value: ValueId| machine.contains(&value);
     let mut removed: HashSet<ValueId> = HashSet::new();
     for b in 0..f.blocks.len() {
         let mut insts = std::mem::take(&mut f.blocks[b].insts);
@@ -185,7 +214,7 @@ pub fn rewrite(
                     continue;
                 }
                 Op::LdFld(token) | Op::LdFldA(token) | Op::StFld(token)
-                    if state_machine(move_next, inst.args[0]) =>
+                    if state_machine(inst.args[0]) =>
                 {
                     let address = matches!(inst.op, Op::LdFldA(_));
                     let store = matches!(inst.op, Op::StFld(_));
@@ -201,6 +230,15 @@ pub fn rewrite(
                             None
                         }
                         (Role::This, false, false) => Some(Op::LdArg(0)),
+                        // A struct's copy of itself: its `this` is an address.
+                        (Role::This, false, true)
+                            if setup
+                                .args
+                                .first()
+                                .is_some_and(|a| a.kind == StackKind::ByRef) =>
+                        {
+                            Some(Op::LdArg(0))
+                        }
                         (Role::Argument(i), false, false) => Some(Op::LdArg(i)),
                         (Role::Argument(i), false, true) => Some(Op::LdArgA(i)),
                         (Role::Argument(i), true, _) => Some(Op::StArg(i)),
@@ -279,9 +317,859 @@ pub fn rewrite(
         }
     }
     redefine(&mut f);
+    remove_dead_clears(&mut f, &hoisted);
     f.args = setup.args.clone();
     f.ret = None;
     Ok(f)
+}
+
+/// Removes the try/fault around `MoveNext` that disposes the iterator when
+/// the body throws; the rebuilt finally blocks do that now.
+fn strip_fault(f: &mut Function) {
+    let Some(fault) = f
+        .regions
+        .iter()
+        .position(|r| r.kind == RegionKind::Fault && r.parent.is_none() && r.clauses.len() == 1)
+    else {
+        return;
+    };
+    let Some(protected) = f.regions.iter().position(|r| {
+        r.kind == RegionKind::Try && r.parent.is_none() && r.clauses == f.regions[fault].clauses
+    }) else {
+        return;
+    };
+    let removed = [protected, fault];
+    for block in &mut f.blocks {
+        if let Terminator::Leave(target) = block.terminator
+            && leaves_only(&f.regions, block.region, &removed)
+        {
+            block.terminator = Terminator::Jump(Edge {
+                target,
+                args: Vec::new(),
+            });
+        }
+    }
+    remove_regions(f, &removed);
+}
+
+/// `MoveNext` that returns from inside a try region sets a local and
+/// leaves to a `return flag`: each block leaving there with the flag known
+/// returns that value itself.
+fn return_flags(f: &mut Function) {
+    let follow = |f: &Function, mut b: BlockId| -> BlockId {
+        for _ in 0..16 {
+            let block = f.block(b);
+            if !block.insts.is_empty() || !block.params.is_empty() {
+                break;
+            }
+            match &block.terminator {
+                Terminator::Jump(e) if e.args.is_empty() => b = e.target,
+                Terminator::Leave(t) => b = *t,
+                _ => break,
+            }
+        }
+        b
+    };
+    let exit = |f: &Function, b: usize| -> Option<u16> {
+        let target = match &f.blocks[b].terminator {
+            Terminator::Jump(e) if e.args.is_empty() => e.target,
+            Terminator::Leave(t) => *t,
+            _ => return None,
+        };
+        let ret = f.block(follow(f, target));
+        let [load] = ret.insts.as_slice() else {
+            return None;
+        };
+        let Op::LdLoc(flag) = load.op else {
+            return None;
+        };
+        (ret.params.is_empty() && ret.terminator == Terminator::Return(load.result)).then_some(flag)
+    };
+    let flags: HashSet<u16> = (0..f.blocks.len()).filter_map(|b| exit(f, b)).collect();
+    for flag in flags {
+        // Read only by the return.
+        let reads = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i.op, Op::LdLoc(n) | Op::LdLocA(n) if n == flag))
+            .count();
+        if reads != 1 {
+            continue;
+        }
+        // The flag's constant value at the end of each block.
+        let count = f.blocks.len();
+        let mut at_start: Vec<Option<Option<i64>>> = vec![None; count];
+        let mut work = vec![0usize];
+        at_start[0] = Some(None);
+        for region in &f.regions {
+            if region.kind != RegionKind::Try
+                && let Some(b) = f.blocks.iter().position(|b| b.il_start == region.start)
+            {
+                at_start[b] = Some(None);
+                work.push(b);
+            }
+        }
+        let mut at_end: Vec<Option<i64>> = vec![None; count];
+        while let Some(b) = work.pop() {
+            let mut value = at_start[b].flatten();
+            for inst in &f.blocks[b].insts {
+                if let Op::StLoc(n) = inst.op
+                    && n == flag
+                {
+                    value = constant(f, inst.args[0]);
+                }
+            }
+            at_end[b] = value;
+            for s in f.blocks[b].terminator.successors() {
+                let s = s.0 as usize;
+                let merged = match at_start[s] {
+                    None => Some(value),
+                    Some(known) if known == value => continue,
+                    Some(_) => Some(None),
+                };
+                if at_start[s] != merged {
+                    at_start[s] = merged;
+                    work.push(s);
+                }
+            }
+        }
+        let leaving: Vec<usize> = (0..count)
+            .filter(|&b| at_start[b].is_some() && exit(f, b) == Some(flag))
+            .collect();
+        if leaving.iter().any(|&b| at_end[b].is_none()) {
+            continue;
+        }
+        for b in leaving {
+            let value = ValueId(f.values.len() as u32);
+            f.values.push(Value {
+                ty: Ty::exact(
+                    StackKind::I4,
+                    TypeSig::Primitive(fathom_cil::sig::Primitive::I4),
+                ),
+                def: ValueDef::Inst {
+                    block: BlockId(b as u32),
+                    index: f.blocks[b].insts.len() as u32,
+                },
+            });
+            let il_offset = f.blocks[b].il_end;
+            f.blocks[b].insts.push(Inst {
+                il_offset,
+                op: Op::Const(Constant::I4(at_end[b].expect("known") as i32)),
+                args: Vec::new(),
+                result: Some(value),
+                prefixes: Default::default(),
+            });
+            f.blocks[b].terminator = Terminator::Return(Some(value));
+        }
+        for block in &mut f.blocks {
+            block
+                .insts
+                .retain(|i| !matches!(i.op, Op::StLoc(n) if n == flag));
+            // The return of the flag, now reached by nothing.
+            if block.insts.len() == 1 && matches!(block.insts[0].op, Op::LdLoc(n) if n == flag) {
+                block.insts.clear();
+                block.terminator = Terminator::Return(None);
+            }
+        }
+    }
+    redefine(f);
+}
+
+/// The try/finally statements around yields, rebuilt from the states that
+/// mark them (see the module comment). `finally_number` tells a call of
+/// `<>m__FinallyN` and its N; `bodies` are those methods.
+fn rebuild_finally(
+    f: &mut Function,
+    is_state: &dyn Fn(Token) -> bool,
+    finally_number: &dyn Fn(Token) -> Option<u32>,
+    bodies: &[(u32, Function)],
+) -> Result<(), String> {
+    let calls = |f: &Function| {
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.op, Op::Call { method, .. } if finally_number(method).is_some()))
+    };
+    if bodies.is_empty() {
+        return if calls(f) {
+            Err("finally method that could not be read".into())
+        } else {
+            Ok(())
+        };
+    }
+    // The state inside each try, and the state its finally method goes
+    // back to: -1 outside any try, or the enclosing try's state.
+    let state_of = |n: u32| -(n as i64) - 2;
+    let mut parent: HashMap<u32, i64> = HashMap::new();
+    let mut try_of: HashMap<i64, u32> = HashMap::new();
+    for (n, body) in bodies {
+        if !body.regions.is_empty() {
+            return Err("finally method with try blocks".into());
+        }
+        let back = body
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find_map(|i| match i.op {
+                Op::StFld(t) if is_state(t) => constant(body, i.args[1]),
+                _ => None,
+            })
+            .ok_or("finally method that does not set the state")?;
+        parent.insert(*n, back);
+        try_of.insert(state_of(*n), *n);
+    }
+    for back in parent.values() {
+        if *back != -1 && !try_of.contains_key(back) {
+            return Err("finally method going back to an unknown state".into());
+        }
+    }
+    let is_call = |inst: &Inst| match inst.op {
+        Op::Call { method, .. } => finally_number(method),
+        _ => None,
+    };
+
+    // The state each block runs in, from the entry and the stores.
+    let count = f.blocks.len();
+    let block_at = |f: &Function, offset: u32| f.blocks.iter().position(|b| b.il_start == offset);
+    let mut handlers: HashMap<usize, Vec<usize>> = HashMap::new();
+    for region in &f.regions {
+        if region.kind != RegionKind::Try {
+            continue;
+        }
+        let Some(entry) = block_at(f, region.start) else {
+            continue;
+        };
+        for handler in &f.regions {
+            if handler.kind != RegionKind::Try
+                && handler.parent == region.parent
+                && !handler.clauses.is_empty()
+                && handler.clauses.iter().all(|c| region.clauses.contains(c))
+                && let Some(first) = block_at(f, handler.start)
+            {
+                handlers.entry(entry).or_default().push(first);
+            }
+        }
+    }
+    let step = |f: &Function, state: i64, inst: &Inst| -> Result<i64, String> {
+        match inst.op {
+            Op::StFld(t) if is_state(t) => {
+                let k = constant(f, inst.args[1]).ok_or("state set to a computed value")?;
+                if k >= 0 {
+                    // Suspending; the state resumes where the yield jumps.
+                    Ok(state)
+                } else if k == -1 || try_of.contains_key(&k) {
+                    Ok(k)
+                } else {
+                    Err(format!("unknown state {k}"))
+                }
+            }
+            _ => match is_call(inst) {
+                Some(n) => {
+                    if state != state_of(n) {
+                        return Err("finally method run outside its try".into());
+                    }
+                    Ok(parent[&n])
+                }
+                None => Ok(state),
+            },
+        }
+    };
+    let states = |f: &Function| -> Result<Vec<Option<i64>>, String> {
+        let mut state_in: Vec<Option<i64>> = vec![None; count];
+        state_in[0] = Some(-1);
+        let mut work = vec![0usize];
+        while let Some(b) = work.pop() {
+            let entry_state = state_in[b].expect("queued with a state");
+            let mut state = entry_state;
+            for inst in &f.blocks[b].insts {
+                state = step(f, state, inst)?;
+            }
+            let mut next: Vec<(usize, i64)> = f.blocks[b]
+                .terminator
+                .successors()
+                .into_iter()
+                .map(|s| (s.0 as usize, state))
+                .collect();
+            for &h in handlers.get(&b).into_iter().flatten() {
+                next.push((h, entry_state));
+            }
+            for (s, k) in next {
+                match state_in[s] {
+                    Some(known) if known != k => {
+                        return Err("block reached in two states".into());
+                    }
+                    Some(_) => {}
+                    None => {
+                        state_in[s] = Some(k);
+                        work.push(s);
+                    }
+                }
+            }
+        }
+        Ok(state_in)
+    };
+    // Checks each finally call runs where its try ends.
+    states(f)?;
+
+    // `yield break` inside tries runs their finally methods, innermost
+    // first, and returns: a return from inside them does that. A block
+    // that only runs finally methods and returns, or goes on to one that
+    // does, is such an exit.
+    let mut exits: Vec<Option<Vec<u32>>> = vec![None; count];
+    for _ in 0..count {
+        let mut changed = false;
+        for b in 0..count {
+            if exits[b].is_some() {
+                continue;
+            }
+            let block = &f.blocks[b];
+            if !block
+                .insts
+                .iter()
+                .all(|i| matches!(i.op, Op::LdArg(0) | Op::Const(_)) || is_call(i).is_some())
+            {
+                continue;
+            }
+            let mut numbers: Vec<u32> = block.insts.iter().filter_map(is_call).collect();
+            match &block.terminator {
+                Terminator::Return(None) => {}
+                Terminator::Jump(e) if e.args.is_empty() && block.params.is_empty() => {
+                    match &exits[e.target.0 as usize] {
+                        Some(rest) => numbers.extend(rest),
+                        None => continue,
+                    }
+                }
+                _ => continue,
+            }
+            exits[b] = Some(numbers);
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    let leaves_all = |numbers: &[u32]| numbers.last().and_then(|n| parent.get(n)) == Some(&-1);
+    for b in 0..count {
+        let block = &f.blocks[b];
+        let suffix_from = block
+            .insts
+            .iter()
+            .rposition(|i| !matches!(i.op, Op::LdArg(0) | Op::Const(_)) && is_call(i).is_none())
+            .map_or(0, |i| i + 1);
+        let mut numbers: Vec<u32> = block.insts[suffix_from..]
+            .iter()
+            .filter_map(is_call)
+            .collect();
+        match &block.terminator {
+            Terminator::Return(None) => {}
+            Terminator::Jump(e) if e.args.is_empty() => match &exits[e.target.0 as usize] {
+                Some(rest) => numbers.extend(rest),
+                None => continue,
+            },
+            _ => continue,
+        }
+        if numbers.is_empty() || !leaves_all(&numbers) {
+            continue;
+        }
+        let block = &mut f.blocks[b];
+        block.insts.truncate(suffix_from);
+        block.terminator = Terminator::Return(None);
+    }
+    let state_in = states(f)?;
+
+    // Split blocks where the state changes, dropping the finally calls:
+    // leaving a try is now leaving its block.
+    let mut state_of_block = state_in.clone();
+    for (b, &start) in state_in.iter().enumerate() {
+        let Some(mut state) = start else {
+            continue;
+        };
+        let mut after = Vec::with_capacity(f.blocks[b].insts.len());
+        for inst in &f.blocks[b].insts {
+            after.push(step(f, *after.last().unwrap_or(&state), inst)?);
+        }
+        let insts = std::mem::take(&mut f.blocks[b].insts);
+        // (state, instructions, IL offset the part starts at)
+        let mut parts: Vec<(i64, Vec<Inst>, u32)> = vec![(state, Vec::new(), f.blocks[b].il_start)];
+        for (inst, next) in insts.into_iter().zip(after) {
+            let offset = inst.il_offset;
+            if is_call(&inst).is_none() {
+                parts.last_mut().expect("a part").1.push(inst);
+            }
+            if next != state {
+                parts.push((next, Vec::new(), offset));
+                state = next;
+            }
+        }
+        if parts.len() == 1 {
+            f.blocks[b].insts = parts.pop().expect("a part").1;
+            continue;
+        }
+        // Values stay in their part: these are statement boundaries.
+        let mut defined: HashSet<ValueId> = HashSet::new();
+        for (index, (_, part, _)) in parts.iter().enumerate() {
+            let own: HashSet<ValueId> = part.iter().filter_map(|i| i.result).collect();
+            if part
+                .iter()
+                .flat_map(|i| &i.args)
+                .any(|a| defined.contains(a) && !own.contains(a))
+            {
+                return Err("value kept across a try boundary".into());
+            }
+            if index + 1 == parts.len() {
+                let terminator = &f.blocks[b].terminator;
+                if terminator
+                    .operands()
+                    .iter()
+                    .chain(terminator.edges().iter().flat_map(|e| e.args.iter()))
+                    .any(|a| defined.contains(a) && !own.contains(a))
+                {
+                    return Err("value kept across a try boundary".into());
+                }
+            }
+            defined.extend(own);
+        }
+        let terminator = f.blocks[b].terminator.clone();
+        let il_end = f.blocks[b].il_end;
+        let region = f.blocks[b].region;
+        let mut parts = parts.into_iter();
+        let (_, first, _) = parts.next().expect("a part");
+        f.blocks[b].insts = first;
+        let mut previous = b;
+        for (k, insts, start) in parts {
+            let id = f.blocks.len();
+            f.blocks[previous].terminator = Terminator::Jump(Edge {
+                target: BlockId(id as u32),
+                args: Vec::new(),
+            });
+            f.blocks[previous].il_end = start;
+            f.blocks.push(Block {
+                il_start: start,
+                il_end,
+                region,
+                params: Vec::new(),
+                insts,
+                terminator: terminator.clone(),
+            });
+            state_of_block.push(Some(k));
+            previous = id;
+        }
+    }
+    redefine(f);
+
+    // Each try holds the blocks running in its state or a nested one's.
+    let depth = |mut state: i64| {
+        let mut depth = 0;
+        while state != -1 {
+            state = parent[&try_of[&state]];
+            depth += 1;
+        }
+        depth
+    };
+    let mut order: Vec<u32> = bodies.iter().map(|(n, _)| *n).collect();
+    order.sort_by_key(|n| (depth(state_of(*n)), *n));
+    let mut try_region: HashMap<u32, RegionId> = HashMap::new();
+    let mut handler_region: HashMap<u32, RegionId> = HashMap::new();
+    let synthetic_from = f.regions.len();
+    for &n in &order {
+        let enclosing = match parent[&n] {
+            -1 => None,
+            back => Some(try_region[&try_of[&back]]),
+        };
+        let clause = 1_000_000 + n as usize;
+        try_region.insert(n, RegionId(f.regions.len() as u32));
+        f.regions.push(Region {
+            kind: RegionKind::Try,
+            start: 0,
+            end: 0,
+            parent: enclosing,
+            clauses: vec![clause],
+            catch_type: None,
+        });
+        handler_region.insert(n, RegionId(f.regions.len() as u32));
+        f.regions.push(Region {
+            kind: RegionKind::Finally,
+            start: 0,
+            end: 0,
+            parent: enclosing,
+            clauses: vec![clause],
+            catch_type: None,
+        });
+    }
+    let within = |state: i64, n: u32| {
+        let mut state = state;
+        while state != -1 {
+            let m = try_of[&state];
+            if m == n {
+                return true;
+            }
+            state = parent[&m];
+        }
+        false
+    };
+    for (b, &known) in state_of_block.iter().enumerate() {
+        let Some(state) = known else {
+            continue;
+        };
+        if state == -1 {
+            continue;
+        }
+        let innermost = try_region[&try_of[&state]];
+        match f.blocks[b].region {
+            None => f.blocks[b].region = Some(innermost),
+            Some(mut id) => {
+                // A try statement without yields inside: its outermost
+                // region goes in the try.
+                while let Some(up) = f.regions[id.0 as usize].parent {
+                    if up.0 as usize >= synthetic_from {
+                        break;
+                    }
+                    id = up;
+                }
+                match f.regions[id.0 as usize].parent {
+                    None => f.regions[id.0 as usize].parent = Some(innermost),
+                    Some(up) if up == innermost => {}
+                    Some(_) => return Err("try statement across a try boundary".into()),
+                }
+            }
+        }
+    }
+    // Where each try starts: the one block entered from outside it.
+    for &n in &order {
+        let members: Vec<usize> = (0..f.blocks.len())
+            .filter(|&b| state_of_block[b].is_some_and(|s| within(s, n)))
+            .collect();
+        let mut entries: Vec<usize> = Vec::new();
+        for (b, block) in f.blocks.iter().enumerate() {
+            if state_of_block[b].is_none() || members.contains(&b) {
+                continue;
+            }
+            for target in block.terminator.successors() {
+                let t = target.0 as usize;
+                if members.contains(&t) && !entries.contains(&t) {
+                    entries.push(t);
+                }
+            }
+        }
+        let [entry] = entries.as_slice() else {
+            return Err("try entered at other than one place".into());
+        };
+        let id = try_region[&n].0 as usize;
+        f.regions[id].start = f.blocks[*entry].il_start;
+        f.regions[id].end = members
+            .iter()
+            .map(|&b| f.blocks[b].il_end)
+            .max()
+            .unwrap_or(0);
+    }
+
+    // The finally methods' bodies become the handlers.
+    let mut next_offset = f.blocks.iter().map(|b| b.il_end).max().unwrap_or(0) + 0x10;
+    for (n, body) in bodies {
+        let block_base = f.blocks.len() as u32;
+        let value_base = f.values.len() as u32;
+        let local_base = f.locals.len() as u16;
+        let il_base = next_offset;
+        next_offset += body.blocks.iter().map(|b| b.il_end).max().unwrap_or(0) + 0x10;
+        f.locals.extend(body.locals.iter().cloned());
+        f.values.extend(body.values.iter().cloned());
+        let value = |v: ValueId| ValueId(v.0 + value_base);
+        let block_id = |b: BlockId| BlockId(b.0 + block_base);
+        let region = handler_region[n];
+        for block in &body.blocks {
+            let mut insts = Vec::with_capacity(block.insts.len());
+            for inst in &block.insts {
+                let op = match inst.op {
+                    Op::LdLoc(i) => Op::LdLoc(i + local_base),
+                    Op::StLoc(i) => Op::StLoc(i + local_base),
+                    Op::LdLocA(i) => Op::LdLocA(i + local_base),
+                    Op::LdArg(0) => Op::LdArg(0),
+                    Op::LdArg(_) | Op::LdArgA(_) | Op::StArg(_) => {
+                        return Err("finally method using an argument".into());
+                    }
+                    ref op => op.clone(),
+                };
+                insts.push(Inst {
+                    il_offset: inst.il_offset + il_base,
+                    op,
+                    args: inst.args.iter().map(|&a| value(a)).collect(),
+                    result: inst.result.map(value),
+                    prefixes: inst.prefixes,
+                });
+            }
+            let terminator = match &block.terminator {
+                Terminator::Return(None) => Terminator::EndFinally,
+                Terminator::Return(Some(_)) => return Err("finally method returning".into()),
+                other => map_terminator(other, &value, &block_id),
+            };
+            f.blocks.push(Block {
+                il_start: block.il_start + il_base,
+                il_end: block.il_end + il_base,
+                region: Some(region),
+                params: block.params.iter().map(|&p| value(p)).collect(),
+                insts,
+                terminator,
+            });
+        }
+        let handler = &mut f.regions[region.0 as usize];
+        handler.start = body.blocks[0].il_start + il_base;
+        handler.end = body.blocks.iter().map(|b| b.il_end).max().unwrap_or(0) + il_base;
+    }
+    redefine(f);
+    if calls(f) {
+        return Err("finally method run where no try ends".into());
+    }
+    Ok(())
+}
+
+/// A terminator with its values and blocks renamed.
+fn map_terminator(
+    t: &Terminator,
+    value: &dyn Fn(ValueId) -> ValueId,
+    block: &dyn Fn(BlockId) -> BlockId,
+) -> Terminator {
+    let edge = |e: &Edge| Edge {
+        target: block(e.target),
+        args: e.args.iter().map(|&a| value(a)).collect(),
+    };
+    match t {
+        Terminator::Jump(e) => Terminator::Jump(edge(e)),
+        Terminator::Branch {
+            condition,
+            operands,
+            taken,
+            fallthrough,
+        } => Terminator::Branch {
+            condition: *condition,
+            operands: operands.iter().map(|&a| value(a)).collect(),
+            taken: edge(taken),
+            fallthrough: edge(fallthrough),
+        },
+        Terminator::Switch {
+            value: v,
+            targets,
+            default,
+        } => Terminator::Switch {
+            value: value(*v),
+            targets: targets.iter().map(edge).collect(),
+            default: edge(default),
+        },
+        Terminator::Return(v) => Terminator::Return(v.map(value)),
+        Terminator::Throw(v) => Terminator::Throw(value(*v)),
+        Terminator::Rethrow => Terminator::Rethrow,
+        Terminator::Leave(b) => Terminator::Leave(block(*b)),
+        Terminator::EndFinally => Terminator::EndFinally,
+        Terminator::EndFilter(v) => Terminator::EndFilter(value(*v)),
+        Terminator::Jmp(t) => Terminator::Jmp(*t),
+    }
+}
+
+/// Clears of hoisted variables that nothing reads afterwards: the compiler
+/// sets a state machine's fields to null or default where their variable's
+/// scope ends, so the collector can take what they held.
+pub(crate) fn remove_dead_clears(f: &mut Function, hoisted: &HashSet<u16>) {
+    let def_op = |f: &Function, v: ValueId| match f.value(v).def {
+        ValueDef::Inst { block, index } => Some(f.block(block).insts[index as usize].op.clone()),
+        ValueDef::Param { .. } => None,
+    };
+    // `ldloca x; initobj`: a write of x.
+    let mut initialized: HashMap<ValueId, u16> = HashMap::new();
+    for block in &f.blocks {
+        for inst in &block.insts {
+            if let Op::InitObj(_) = inst.op
+                && let Some(Op::LdLocA(n)) = def_op(f, inst.args[0])
+            {
+                initialized.insert(inst.args[0], n);
+            }
+        }
+    }
+    // Exceptions reach a handler from anywhere in its try, and clears
+    // inside handlers stay.
+    let mut handler_entries: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
+    let mut in_handler: Vec<bool> = vec![false; f.blocks.len()];
+    for (b, block) in f.blocks.iter().enumerate() {
+        let mut region = block.region;
+        while let Some(id) = region {
+            let info = &f.regions[id.0 as usize];
+            match info.kind {
+                RegionKind::Try => {
+                    for handler in &f.regions {
+                        if handler.kind != RegionKind::Try
+                            && handler.kind != RegionKind::Pinned
+                            && handler.parent == info.parent
+                            && !handler.clauses.is_empty()
+                            && handler.clauses.iter().all(|c| info.clauses.contains(c))
+                            && let Some(h) =
+                                f.blocks.iter().position(|x| x.il_start == handler.start)
+                        {
+                            handler_entries[b].push(h);
+                        }
+                    }
+                }
+                RegionKind::Pinned => {}
+                _ => in_handler[b] = true,
+            }
+            region = info.parent;
+        }
+    }
+    let successors: Vec<Vec<usize>> = (0..f.blocks.len())
+        .map(|b| {
+            let mut next: Vec<usize> = f.blocks[b]
+                .terminator
+                .successors()
+                .iter()
+                .map(|s| s.0 as usize)
+                .collect();
+            next.extend(handler_entries[b].iter().copied());
+            next
+        })
+        .collect();
+    let count = f.blocks.len();
+    let mut uses: Vec<HashSet<u16>> = vec![HashSet::new(); count];
+    let mut defs: Vec<HashSet<u16>> = vec![HashSet::new(); count];
+    for (b, block) in f.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            match inst.op {
+                Op::LdLoc(n) if !defs[b].contains(&n) => {
+                    uses[b].insert(n);
+                }
+                Op::LdLocA(n) => {
+                    if inst.result.is_some_and(|r| initialized.contains_key(&r)) {
+                        defs[b].insert(n);
+                    } else if !defs[b].contains(&n) {
+                        uses[b].insert(n);
+                    }
+                }
+                Op::StLoc(n) => {
+                    defs[b].insert(n);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut live_in: Vec<HashSet<u16>> = uses.clone();
+    loop {
+        let mut changed = false;
+        for b in (0..count).rev() {
+            let mut live: HashSet<u16> = HashSet::new();
+            for &s in &successors[b] {
+                live.extend(live_in[s].iter().copied());
+            }
+            for n in &defs[b] {
+                live.remove(n);
+            }
+            live.extend(uses[b].iter().copied());
+            if live != live_in[b] {
+                live_in[b] = live;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for b in 0..count {
+        if in_handler[b] {
+            continue;
+        }
+        let mut live: HashSet<u16> = HashSet::new();
+        for &s in &successors[b] {
+            live.extend(live_in[s].iter().copied());
+        }
+        let mut dead: HashSet<usize> = HashSet::new();
+        let insts = &f.blocks[b].insts;
+        for i in (0..insts.len()).rev() {
+            let inst = &insts[i];
+            match inst.op {
+                Op::StLoc(n) => {
+                    let clear = matches!(def_op(f, inst.args[0]), Some(Op::Const(Constant::Null)));
+                    if clear && hoisted.contains(&n) && !live.contains(&n) {
+                        dead.insert(i);
+                    }
+                    live.remove(&n);
+                }
+                Op::InitObj(_) => {
+                    if let Some(&n) = initialized.get(&inst.args[0]) {
+                        if hoisted.contains(&n) && !live.contains(&n) {
+                            dead.insert(i);
+                            if let Some(a) =
+                                insts.iter().position(|x| x.result == Some(inst.args[0]))
+                            {
+                                dead.insert(a);
+                            }
+                        }
+                        live.remove(&n);
+                    }
+                }
+                Op::LdLoc(n) => {
+                    live.insert(n);
+                }
+                Op::LdLocA(n) if !inst.result.is_some_and(|r| initialized.contains_key(&r)) => {
+                    live.insert(n);
+                }
+                _ => {}
+            }
+        }
+        if !dead.is_empty() {
+            let mut index = 0;
+            f.blocks[b].insts.retain(|_| {
+                index += 1;
+                !dead.contains(&(index - 1))
+            });
+        }
+    }
+    redefine(f);
+    prune(f);
+    redefine(f);
+}
+
+/// Whether a `leave` from `region` exits only the removed regions.
+pub(crate) fn leaves_only(regions: &[Region], region: Option<RegionId>, removed: &[usize]) -> bool {
+    match region {
+        None => true,
+        Some(id) => {
+            removed.contains(&(id.0 as usize))
+                && leaves_only(regions, regions[id.0 as usize].parent, removed)
+        }
+    }
+}
+
+/// The regions without `removed`; their blocks belong to the parents.
+pub(crate) fn remove_regions(f: &mut Function, removed: &[usize]) {
+    let mut map: Vec<Option<u32>> = Vec::with_capacity(f.regions.len());
+    let mut next = 0;
+    for index in 0..f.regions.len() {
+        if removed.contains(&index) {
+            map.push(None);
+        } else {
+            map.push(Some(next));
+            next += 1;
+        }
+    }
+    let lift = |mut region: Option<RegionId>, regions: &[Region]| -> Option<RegionId> {
+        while let Some(id) = region {
+            match map[id.0 as usize] {
+                Some(new) => return Some(RegionId(new)),
+                None => region = regions[id.0 as usize].parent,
+            }
+        }
+        None
+    };
+    let old = f.regions.clone();
+    for block in &mut f.blocks {
+        block.region = lift(block.region, &old);
+    }
+    f.regions = old
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !removed.contains(index))
+        .map(|(_, region)| {
+            let mut region = region.clone();
+            region.parent = lift(region.parent, &old);
+            region
+        })
+        .collect();
 }
 
 /// The values that are the state machine (`ldarg.0` of MoveNext), with

@@ -14,7 +14,10 @@
 //! awaitable whose result `GetResult()` then reads, and `SetResult(x)`
 //! becomes `return x`.
 
-use crate::iterators::{dispatch, forward_this, prune, reachable, redefine};
+use crate::iterators::{
+    dispatch, forward_this, leaves_only, prune, reachable, redefine, remove_dead_clears,
+    remove_regions,
+};
 use fathom_cil::Token;
 use fathom_cil::ir::*;
 use std::collections::{HashMap, HashSet};
@@ -53,6 +56,7 @@ pub fn rewrite(
 ) -> Result<Function, String> {
     let mut f = move_next.clone();
     let mut roles: HashMap<u32, Role> = HashMap::new();
+    let mut hoisted: HashSet<u16> = HashSet::new();
     for field in setup.fields {
         let role = match field.name.as_str() {
             "<>1__state" => Role::State,
@@ -65,6 +69,7 @@ pub fn rewrite(
                 None => {
                     let index = f.locals.len() as u16;
                     f.locals.push(field.ty.clone());
+                    hoisted.insert(index);
                     Role::Local(index)
                 }
             },
@@ -455,57 +460,10 @@ pub fn rewrite(
     prune(&mut f);
     redefine(&mut f);
     fold_constant_branches(&mut f);
+    remove_dead_clears(&mut f, &hoisted);
     f.args = setup.args.clone();
     f.ret = None;
     Ok(f)
-}
-
-/// Whether a `leave` from `region` exits only the removed regions.
-fn leaves_only(regions: &[Region], region: Option<RegionId>, removed: &[usize]) -> bool {
-    match region {
-        None => true,
-        Some(id) => {
-            removed.contains(&(id.0 as usize))
-                && leaves_only(regions, regions[id.0 as usize].parent, removed)
-        }
-    }
-}
-
-/// The regions without `removed`; their blocks belong to the parents.
-fn remove_regions(f: &mut Function, removed: &[usize]) {
-    let mut map: Vec<Option<u32>> = Vec::with_capacity(f.regions.len());
-    let mut next = 0;
-    for index in 0..f.regions.len() {
-        if removed.contains(&index) {
-            map.push(None);
-        } else {
-            map.push(Some(next));
-            next += 1;
-        }
-    }
-    let lift = |mut region: Option<RegionId>, regions: &[Region]| -> Option<RegionId> {
-        while let Some(id) = region {
-            match map[id.0 as usize] {
-                Some(new) => return Some(RegionId(new)),
-                None => region = regions[id.0 as usize].parent,
-            }
-        }
-        None
-    };
-    let old = f.regions.clone();
-    for block in &mut f.blocks {
-        block.region = lift(block.region, &old);
-    }
-    f.regions = old
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !removed.contains(index))
-        .map(|(_, region)| {
-            let mut region = region.clone();
-            region.parent = lift(region.parent, &old);
-            region
-        })
-        .collect();
 }
 
 fn state_machine_arg(f: &Function, value: Option<ValueId>) -> bool {
