@@ -1811,6 +1811,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 if translated.text.contains("_g__") {
                     translated.text = self.local_functions(rid, context, translated.text);
                 }
+                if translated.text.contains("FromHandle(") {
+                    translated.text = crate::tidy::handles(&translated.text);
+                }
                 translated.text = crate::closures::merge_declarations(&crate::closures::inline(
                     &translated.text,
                     &self.closure_fields,

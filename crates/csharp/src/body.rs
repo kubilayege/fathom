@@ -2220,10 +2220,11 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             }
             return Ok(expr.text.clone());
         }
-        if expr.text.starts_with("__field:")
-            || expr.text.starts_with("__ftn:")
-            || expr.text.starts_with("__vftn:")
-        {
+        if let Some(token) = expr.text.strip_prefix("__field:") {
+            let token = u32::from_str_radix(token, 16).map_err(|e| e.to_string())?;
+            return self.member_handle(Token(token));
+        }
+        if expr.text.starts_with("__ftn:") || expr.text.starts_with("__vftn:") {
             unsupported!("a method or field handle outside the patterns C# can express");
         }
         if expr.ty.is_none() && expr.text != "null" {
@@ -3414,6 +3415,60 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             }
             _ => unsupported!("field token {:#010x}", token.0),
         }
+    }
+
+    /// The runtime handle of a field or method, found by reflection: C#
+    /// writes `ldtoken` of a member only inside expression trees.
+    fn member_handle(&self, token: Token) -> Result<String, Unsupported> {
+        // Public, non-public, instance, static, declared only.
+        const FLAGS: &str = "(global::System.Reflection.BindingFlags)62";
+        let is_field = match token.table_id() {
+            Some(TableId::Field) => true,
+            Some(TableId::MemberRef) => {
+                let row =
+                    MemberRefRow::read(self.tables(), token.rid()).map_err(|e| e.to_string())?;
+                self.blobs(row.signature.0)?.first() == Some(&0x06)
+            }
+            _ => false,
+        };
+        if is_field {
+            let (name, _, owner) = self.field(token)?;
+            return Ok(format!(
+                "typeof({owner}).GetField(\"{}\", {FLAGS}).FieldHandle",
+                name.trim_start_matches('@')
+            ));
+        }
+        if !matches!(
+            token.table_id(),
+            Some(TableId::MethodDef | TableId::MemberRef)
+        ) {
+            unsupported!("a handle of a generic method instance");
+        }
+        let (name, owner, signature, _, _) = self.method_ref(token)?;
+        if signature.generic_param_count > 0 {
+            unsupported!("a handle of a generic method");
+        }
+        let owner = owner.ok_or("method handle without a declaring type")?;
+        let types = signature
+            .params
+            .iter()
+            .map(|p| Ok(format!("typeof({})", self.ty(p)?)))
+            .collect::<Result<Vec<_>, Unsupported>>()?
+            .join(", ");
+        let types = format!("new global::System.Type[] {{ {types} }}");
+        Ok(if name == ".ctor" || name == ".cctor" {
+            let flags = if name == ".cctor" {
+                "(global::System.Reflection.BindingFlags)40"
+            } else {
+                FLAGS
+            };
+            format!("typeof({owner}).GetConstructor({flags}, null, {types}, null).MethodHandle")
+        } else {
+            format!(
+                "typeof({owner}).GetMethod(\"{}\", {FLAGS}, null, {types}, null).MethodHandle",
+                name.trim_start_matches('@')
+            )
+        })
     }
 
     fn is_rva_field(&self, token: Token) -> bool {

@@ -113,7 +113,7 @@ fn receiver_before(text: &str, dot: usize) -> Option<(usize, String)> {
 }
 
 /// The `)` matching the `(` at `open`.
-fn closing(text: &str, open: usize) -> Option<usize> {
+pub(crate) fn closing(text: &str, open: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut depth = 0;
     let mut i = open;

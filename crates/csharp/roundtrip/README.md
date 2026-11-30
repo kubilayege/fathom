@@ -15,13 +15,15 @@ Both need the .NET 10 SDK. `cargo test` only checks snapshots (`../tests`).
 ## Last run (2026-11-29)
 
 **ILSpy's correctness tests** (`ICSharpCode.Decompiler.Tests/TestCases/Correctness`
-at tag v11.2, MIT; the 33 `.cs` programs that build on .NET 10): 32 of 33 print
+at tag v11.2, MIT; the 33 `.cs` programs that build on .NET 10): all 33 print
 exactly what the original prints, with optimised and with debug builds. `Async`
 passes since async methods are written with `await` again: its stack traces
 name the methods, not their state machines.
 
-- `ExpressionTrees` needs `methodof`, which C# cannot write; that method stays
-  unsupported until expression trees are rebuilt as lambdas.
+`ExpressionTrees` passes since member handles (`ldtoken` of a field or
+method, which C# writes only inside expression trees) are found by
+reflection; the trees are still written as the `Expression` calls they
+compile to, not as lambdas.
 
 **Newtonsoft.Json 13** from the Unity 6000.0 editor: 4,037 method bodies,
 2 unsupported. The 111,746 lines of C# compile with no errors, and
@@ -76,7 +78,9 @@ Newtonsoft.Json nor ICSharpCode.Decompiler keeps an iterator state machine)
 `LocalFunctions.cs` (local functions capturing nothing, locals
 in a struct closure, loop-body variables, `this`, used as delegates,
 recursive, generic, async and iterator ones; all written back inside their
-methods), `StringSwitch.cs` (switches on strings
+methods), `Expressions.cs` (expression trees over fields, captured
+variables, properties, methods and constructors), `StringSwitch.cs`
+(switches on strings
 compiled to length, character or hash decision trees, shared and break-only
 sections beside a default, `case null`, switches in loops),
 `AsyncLambdas.cs` (async lambdas capturing locals, parameters and `this`,

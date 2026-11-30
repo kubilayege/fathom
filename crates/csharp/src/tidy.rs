@@ -333,6 +333,46 @@ fn assigned_through(after: &str) -> bool {
             .any(|op| rest.starts_with(op)))
 }
 
+/// Reflection round trips through handles, without the handle:
+/// `Type.GetTypeFromHandle(typeof(T).TypeHandle)` is `typeof(T)`, and a
+/// member found by reflection need not go through its handle and back.
+pub fn handles(text: &str) -> String {
+    const CALLS: [(&str, &str); 3] = [
+        ("global::System.Type.GetTypeFromHandle(", ".TypeHandle"),
+        (
+            "global::System.Reflection.FieldInfo.GetFieldFromHandle(",
+            ".FieldHandle",
+        ),
+        (
+            "global::System.Reflection.MethodBase.GetMethodFromHandle(",
+            ".MethodHandle",
+        ),
+    ];
+    let mut text = text.to_string();
+    for (call, handle) in CALLS {
+        let mut from = 0;
+        while let Some(found) = text[from..].find(call) {
+            let at = from + found;
+            let open = at + call.len() - 1;
+            let Some(close) = crate::local_functions::closing(&text, open) else {
+                break;
+            };
+            let args = &text[open + 1..close];
+            // The handle, and for a member of a generic type its type's
+            // handle, which the reflection lookup already has.
+            let first = crate::ctor::top_level_comma(args).map_or(args, |c| &args[..c]);
+            let Some(inner) = first.trim().strip_suffix(handle) else {
+                from = close;
+                continue;
+            };
+            let replacement = inner.to_string();
+            text.replace_range(at..=close, &replacement);
+            from = at + replacement.len();
+        }
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
