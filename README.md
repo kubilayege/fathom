@@ -89,8 +89,6 @@ The index agrees with a Cpp2IL dump of the same build on all 118,962 method addr
 
 For scale, an archived Ghidra 12.1.4 headless run over 5,890 of these methods took 613 s and recovered 5,778 of them. That run started from a method table Cpp2IL had already produced, and the two runs did not cover the same method set, so the times are not a like-for-like benchmark.
 
-`bench/agents` asks coding agents the same 15 questions about this game over Ghidra's listing and over Fathom's, and grades the answers against the game's source. Its first run exposed three defects in Fathom's output: two are fixed and the third, missing exception handlers, is now flagged in the listing. See [the agent benchmark](bench/agents/README.md) for the results and how to regenerate its report.
-
 To rerun the end-to-end checks on a game of your own:
 
 ```sh
