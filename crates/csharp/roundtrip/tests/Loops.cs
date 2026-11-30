@@ -1,6 +1,8 @@
 // Round-trip test for loops: for loops (with break, continue, nested,
 // counters used after the loop, steps other than one), foreach over arrays
-// and strings (with break and continue), and compound assignments.
+// and strings (with break and continue), compound assignments, returns
+// from inside foreach and using bodies, and a finally that changes the
+// variable returned after it.
 using System;
 using System.Collections.Generic;
 
@@ -75,8 +77,48 @@ public static class Program
         return x;
     }
 
+    static int FirstOver(List<int> items, int limit)
+    {
+        foreach (var item in items)
+        {
+            if (item > limit)
+                return item;
+        }
+        return -1;
+    }
+
+    static string ReadFirst(string text)
+    {
+        using (var reader = new System.IO.StringReader(text))
+        {
+            string line = reader.ReadLine();
+            if (line == null)
+                return "<empty>";
+            return line.ToUpperInvariant();
+        }
+    }
+
+    static int Overwritten()
+    {
+        int x = 1;
+        try
+        {
+            x = 5;
+            goto done;
+        }
+        finally
+        {
+            x = 6;
+        }
+    done:
+        return x;
+    }
+
     public static int Main()
     {
+        Console.WriteLine(FirstOver(new List<int> { 1, 5, 9 }, 4) + " " + FirstOver(new List<int> { 1 }, 4));
+        Console.WriteLine(ReadFirst("ab\ncd") + " " + ReadFirst(""));
+        Console.WriteLine(Overwritten());
         Console.WriteLine(SumArray(new[] { 1, 2, 3, 4 }));
         Console.WriteLine(CountVowels("decompiler"));
         Console.WriteLine(FirstLong(new[] { "a", "bb", "cccc", "ddddd" }));

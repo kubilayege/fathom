@@ -487,13 +487,15 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             Some((f, cases)) => (f, cases.clone()),
             None => (function, HashMap::new()),
         };
+        let direct = crate::returns::direct(function);
+        let function = direct.as_ref().unwrap_or(function);
         let mut writer = match crate::pinned::add_regions(function, &pins_string)? {
             Some(pins) => {
                 return BodyWriter::new(universe, cx, &pins.function, pins.targets)
                     .with_string_cases(string_cases)
                     .run();
             }
-            None if uncached.is_some() || switched.is_some() => {
+            None if uncached.is_some() || direct.is_some() || switched.is_some() => {
                 BodyWriter::new(universe, cx, function, HashMap::new())
             }
             None => plain,
