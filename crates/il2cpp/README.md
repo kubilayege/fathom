@@ -100,7 +100,10 @@ metadata says how:
 - Private members that inlined code reaches from another class of the same
   assembly are widened to `internal` (or `protected internal`). Nothing runs
   differently. A private field of another assembly is read through the
-  public getter whose whole code returns it (`string.Length`).
+  getter whose whole code returns it (`string.Length`), and written
+  through the setter whose whole code stores it; a static one through the
+  static getter whose code, past initialising its metadata and class,
+  returns it (`Vector3.one`, `Task.CompletedTask`).
 - `is`, `as` and casts come back from `Object::IsInst` calls and from the
   type-hierarchy test IL2CPP inlines: the object's class's ancestor at the
   tested class's depth compared with the class. A cast is an `IsInst` whose
@@ -174,8 +177,17 @@ the runtime call is dropped, and the call is a `callvirt` of the
 interface method.
 
 Private fields of other assemblies that inlined code reads are read
-through the public getter whose whole code loads the same field into the
-result registers. A struct the code zeroes whole is set to `default`.
+through an accessor this class can call (public, or protected in a derived
+class) whose whole code loads the same field into the result registers;
+writes go through a setter that stores its argument registers there.
+Static fields go through a static getter: `Arch::static_getter` follows
+its code forward (only forward branches, every path merged) from the
+usage variable of its class to the static fields and the loads from them,
+allowing calls that initialise its metadata or the class. Accessors whose
+code matches do the same, so the first one serves. A struct whose fields
+C# cannot set one by one (read-only, or private to another assembly) that
+gets all its bytes at once is copied whole. A struct the code zeroes whole
+is set to `default`.
 
 Values are written as expressions where the compiled code computes them
 for one later use in the same block: the value stays on the IL stack, as
@@ -250,9 +262,11 @@ Status on December 1, 2026:
   - 25 are version 39 (Unity 6000.1 and later).
   - 1 is version 29.
   - The rest have encrypted metadata or keep it elsewhere.
-- In version 39 builds some class usage variables hold values the
-  runtime does not decode as they are in the file (something rewrites them
-  before use); calls that allocate or test such classes do not lift.
+- In some builds (of both versions; about 6,400 slots each time, and no
+  type usages at all) class usage variables hold values that do not decode
+  as they are in the file: something rewrites them before use, and no
+  relocation or initialiser found does. Code that allocates or tests such
+  classes does not lift.
 - Method bodies are lifted only on request (`FATHOM_LIFT`), and only
   where the lifter models everything the method does.
 - Attributes on generic parameters and return values are not written yet.

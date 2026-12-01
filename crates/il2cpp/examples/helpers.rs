@@ -6,7 +6,8 @@
 //!
 //! An argument `rgctx:IMAGE:Type.Method` prints that method's runtime
 //! generic context entries instead, and `fields:Type` the offsets of a
-//! type's fields. `layouts` lays out every type definition the way
+//! type's fields, `method:Type.Method` the code addresses of the methods
+//! so named. `layouts` lays out every type definition the way
 //! generic instances are laid out and counts where that differs from the
 //! registration.
 
@@ -80,6 +81,31 @@ fn main() {
             }
             continue;
         }
+        if let Some(qualified) = a.strip_prefix("method:") {
+            // The code addresses of every method named Type.Method.
+            let (type_name, method_name) = qualified.rsplit_once('.').unwrap();
+            for t in 0..metadata.type_count() {
+                let Some(d) = metadata.type_def(t) else {
+                    continue;
+                };
+                if d.name != type_name {
+                    continue;
+                }
+                for m in d.method_start..d.method_start + u32::from(d.method_count) {
+                    let Some(method) = metadata.method(m) else {
+                        continue;
+                    };
+                    if method.name == method_name {
+                        println!(
+                            "{}.{qualified} (method {m}): {:?}",
+                            d.namespace,
+                            rt.method_addresses.get(&m).map(|a| format!("{a:#x}"))
+                        );
+                    }
+                }
+            }
+            continue;
+        }
         if let Some(rest) = a.strip_prefix("rgctx:") {
             let (image_name, qualified) = rest.split_once(':').unwrap();
             let (type_name, method_name) = qualified.rsplit_once('.').unwrap();
@@ -111,7 +137,18 @@ fn main() {
             .get(&address)
             .into_iter()
             .flatten()
-            .map(|&m| metadata.method(m).unwrap().name.to_string())
+            .map(|&m| {
+                let method = metadata.method(m).unwrap();
+                let owner = metadata.type_def(method.declaring_type).unwrap();
+                format!(
+                    "{}.{}.{} (type def {}, byval type {})",
+                    owner.namespace,
+                    owner.name,
+                    method.name,
+                    method.declaring_type,
+                    owner.byval_type
+                )
+            })
             .collect();
         let specs: Vec<String> = rt
             .specs

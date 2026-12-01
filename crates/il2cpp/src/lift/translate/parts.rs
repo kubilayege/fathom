@@ -588,7 +588,7 @@ impl Translator<'_, '_, '_, '_> {
                 Ok(())
             }
             _ => {
-                self.place_address(p)?;
+                self.read_address(p)?;
                 let token = self.e.type_def_or_ref(ty);
                 self.asm.ldobj(token);
                 Ok(())
@@ -747,11 +747,65 @@ impl Translator<'_, '_, '_, '_> {
             offset: n.get_offset().wrapping_sub(start) as i64,
             index: None,
         };
-        let _ = ty;
+        // A struct whose fields C# cannot set one by one (read-only or
+        // private ones of another assembly) given all its bytes: a copy of
+        // a value of it.
+        if a.offset == 0
+            && i64::from(n.get_size()) == self.size_of(&ty)
+            && matches!(op.code(), OpCode::Copy | OpCode::Indirect)
+            && !self.fields_settable(&ty)
+        {
+            let value = op.get_in(0);
+            return self.store_place(
+                &Place::Slot {
+                    start,
+                    ty: ty.clone(),
+                },
+                |t| t.load(value, Some(&ty)),
+            );
+        }
         match op.code() {
             OpCode::Copy | OpCode::Indirect => self.store_fields(&a, op.get_in(0)),
             _ => self.store_fields_of(&a, out, Some(op)),
         }
+    }
+
+    /// Whether this assembly can set every field of struct `ty`.
+    fn fields_settable(&self, ty: &Ty) -> bool {
+        let probe = Place::Local {
+            local: u16::MAX,
+            ty: ty.clone(),
+        };
+        let Some(leaves) = self.leaves(probe, ty) else {
+            return false;
+        };
+        leaves.iter().all(|(_, place, _)| {
+            let mut current = place;
+            while let Place::Inner {
+                owner,
+                field,
+                outer,
+                ..
+            } = current
+            {
+                let index = self
+                    .rt
+                    .metadata
+                    .type_def(*owner)
+                    .map_or(0, |d| d.field_start)
+                    + field;
+                let read_only =
+                    self.rt.metadata.field(index).is_none_or(|f| {
+                        self.rt.registration.type_use(f.type_index).attrs & 0x20 != 0
+                    });
+                let own = self.e.layout.fields[index as usize].0 == self.e.image;
+                if !self.field_visible(*owner, *field) || (read_only && !own) {
+                    return false;
+                }
+                current = outer;
+            }
+            true
+        })
     }
 
     /// Whether `v` is zero: a constant, or bytes put together from zeros.

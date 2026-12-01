@@ -178,6 +178,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             {
                 return self.build_struct(v, w);
             }
+            // A variable that keeps a struct read as a number: C# has no
+            // such conversion.
+            Sem::Value
+                if want.is_some_and(|w| !self.is_struct(w) && !has_generic(w))
+                    && matches!(self.holder_of(v)?, Holder::Local(l)
+                        if self.local_types.get(&l).is_some_and(|t| self.is_struct(t))) =>
+            {
+                fail!("a struct variable read as a number")
+            }
             Sem::Value => {}
             // A new object, once its constructor ran: in the variable the
             // constructor call stored it in.
@@ -377,10 +386,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             Holder::Local(l) => self.local_types.get(&l).cloned(),
         };
-        if let (Some(d), Some(t)) = (declared, self.ty(v)?)
-            && self.unrelated(&d, &t)
-        {
-            fail!("one variable for references of unrelated classes");
+        if let (Some(d), Some(t)) = (declared, self.ty(v)?) {
+            if self.unrelated(&d, &t) {
+                fail!("one variable for references of unrelated classes");
+            }
+            // Nor a reference and a number.
+            let number = |t: &Ty| {
+                matches!(t, Ty::Primitive(k) if (kind::BOOLEAN..=kind::R8).contains(k)
+                    || matches!(*k, kind::I | kind::U))
+            };
+            if (is_ref(&d) && number(&t)) || (number(&d) && is_ref(&t)) {
+                fail!("one variable for a reference and a number");
+            }
         }
         if let Some(user) = self.inlinable(v)? {
             self.pushes += 1;

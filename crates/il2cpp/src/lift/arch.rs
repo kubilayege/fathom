@@ -53,6 +53,23 @@ pub trait Arch: Sync {
     /// registers: (float register, register number, offset, size), sorted.
     fn getter_loads(&self, image: &Image, address: u64) -> Option<Vec<(bool, u32, i64, i32)>>;
 
+    /// What a setter whose whole code stores its value arguments into the
+    /// object or struct the first argument points to stores: (float
+    /// register, register number, offset, size) for each, sorted.
+    fn setter_stores(&self, image: &Image, address: u64) -> Option<Vec<(bool, u32, i64, i32)>>;
+
+    /// A static getter: code that may first initialise its metadata and
+    /// its class, then reads its result from a class's static fields
+    /// (`statics` into `Il2CppClass`). `follow` gives the usage variable a
+    /// global points to, when it is a pointer to one.
+    fn static_getter(
+        &self,
+        image: &Image,
+        address: u64,
+        statics: i64,
+        follow: &dyn Fn(u64) -> Option<u64>,
+    ) -> Option<StaticGetter>;
+
     /// The strings a short function loads the addresses of, and the
     /// functions it calls or jumps to (a raiser's call chain).
     fn raiser_scan<'i>(&self, image: &Image<'i>, address: u64) -> (Vec<&'i str>, Vec<u64>);
@@ -72,6 +89,35 @@ pub trait Arch: Sync {
     /// The function the last instruction before `end` calls, if it is a
     /// call.
     fn last_call(&self, image: &Image, end: u64) -> Option<u64>;
+}
+
+/// What [`Arch::static_getter`] finds.
+#[derive(Debug)]
+pub struct StaticGetter {
+    /// The usage variable of the class whose static fields it reads.
+    pub class: u64,
+    /// What it leaves in the argument registers: (float register,
+    /// register number, offset into the static fields, size), sorted.
+    pub loads: Vec<(bool, u32, i64, i32)>,
+    /// The functions it calls on the way, each with the usage variable
+    /// its first argument is about and whether that argument is the
+    /// class (else the variable's address).
+    pub calls: Vec<(u64, u64, bool)>,
+}
+
+/// A value [`Arch::static_getter`] follows through registers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Symbol {
+    /// An address in the image.
+    Const(u64),
+    /// The address of a usage variable.
+    Variable(u64),
+    /// The class a usage variable holds once initialised.
+    Class(u64),
+    /// That class's static fields.
+    Statics(u64),
+    /// What was read from them: (variable, offset, size).
+    Field(u64, i64, i32),
 }
 
 /// The word at `address` when it is code.
@@ -350,6 +396,288 @@ impl Arch for Arm64 {
                     base = false;
                 }
             }
+        }
+        None
+    }
+
+    fn setter_stores(&self, image: &Image, address: u64) -> Option<Vec<(bool, u32, i64, i32)>> {
+        let mut out = Vec::new();
+        for i in 0..6u64 {
+            let word = code_word(image, address + 4 * i)?;
+            if word == 0xd65f_03c0 {
+                out.sort_unstable();
+                return (!out.is_empty()).then_some(out);
+            }
+            if (word >> 5) & 0x1f != 0 {
+                return None;
+            }
+            let rt = word & 0x1f;
+            let imm = i64::from((word >> 10) & 0xfff);
+            // STR (immediate, unsigned offset), integer and SIMD&FP.
+            let single = match word & 0xffc0_0000 {
+                0xf900_0000 => Some((false, 8)),
+                0xb900_0000 => Some((false, 4)),
+                0x7900_0000 => Some((false, 2)),
+                0x3900_0000 => Some((false, 1)),
+                0xfd00_0000 => Some((true, 8)),
+                0xbd00_0000 => Some((true, 4)),
+                _ => None,
+            };
+            let stored: Vec<(bool, u32, i64, i32)> = match single {
+                Some((float, size)) => vec![(float, rt, imm * i64::from(size), size)],
+                None => {
+                    // STP (signed offset): x, w, d and s pairs.
+                    let (float, size) = match word & 0xffc0_0000 {
+                        0xa900_0000 => (false, 8),
+                        0x2900_0000 => (false, 4),
+                        0x6d00_0000 => (true, 8),
+                        0x2d00_0000 => (true, 4),
+                        _ => return None,
+                    };
+                    let offset = (((word >> 15) & 0x7f) as i32) << 25 >> 25;
+                    let offset = i64::from(offset) * i64::from(size);
+                    let rt2 = (word >> 10) & 0x1f;
+                    vec![
+                        (float, rt, offset, size),
+                        (float, rt2, offset + i64::from(size), size),
+                    ]
+                }
+            };
+            for s in stored {
+                // The object's own address is no value to store; an
+                // argument register stored twice is no plain setter.
+                if (!s.0 && s.1 == 0)
+                    || out
+                        .iter()
+                        .any(|o: &(bool, u32, i64, i32)| (o.0, o.1) == (s.0, s.1))
+                {
+                    return None;
+                }
+                out.push(s);
+            }
+        }
+        None
+    }
+
+    fn static_getter(
+        &self,
+        image: &Image,
+        address: u64,
+        statics: i64,
+        follow: &dyn Fn(u64) -> Option<u64>,
+    ) -> Option<StaticGetter> {
+        type Regs = HashMap<(bool, u32), Symbol>;
+        // The registers on each way into an address: only forward
+        // branches, so every way in is known when the address is reached.
+        let mut incoming: HashMap<u64, Vec<Regs>> = HashMap::new();
+        let mut current: Option<Regs> = Some(Regs::new());
+        let mut calls = Vec::new();
+        let merge = |ways: Vec<Regs>| -> Regs {
+            let mut ways = ways.into_iter();
+            let mut first = ways.next().unwrap_or_default();
+            for other in ways {
+                first.retain(|k, v| other.get(k) == Some(v));
+            }
+            first
+        };
+        for i in 0..48u64 {
+            let at = address + 4 * i;
+            let mut ways: Vec<Regs> = incoming.remove(&at).unwrap_or_default();
+            ways.extend(current.take());
+            if ways.is_empty() {
+                // Nothing reaches here.
+                return None;
+            }
+            let mut regs = merge(ways);
+            let word = code_word(image, at)?;
+            let rd = word & 0x1f;
+            let rn = (word >> 5) & 0x1f;
+            if word == 0xd65f_03c0 {
+                if !incoming.is_empty() {
+                    return None;
+                }
+                let mut class = None;
+                let mut loads = Vec::new();
+                for (&(float, r), &v) in &regs {
+                    if let Symbol::Field(var, offset, size) = v
+                        && r < 8
+                    {
+                        if class.is_some_and(|c| c != var) {
+                            return None;
+                        }
+                        class = Some(var);
+                        loads.push((float, r, offset, size));
+                    }
+                }
+                loads.sort_unstable();
+                return Some(StaticGetter {
+                    class: class?,
+                    loads,
+                    calls,
+                });
+            }
+            // adrp
+            if word & 0x9f00_0000 == 0x9000_0000 {
+                let imm = (((word >> 5) & 0x7_ffff) << 2) | ((word >> 29) & 3);
+                let imm = ((imm << 11) as i32 >> 11) as i64;
+                let page = (at & !0xfff).wrapping_add((imm << 12) as u64);
+                regs.insert((false, rd), Symbol::Const(page));
+                current = Some(regs);
+                continue;
+            }
+            // add xd, xn, #imm
+            if word & 0xff80_0000 == 0x9100_0000 {
+                let imm = u64::from((word >> 10) & 0xfff) << (((word >> 22) & 1) * 12);
+                match regs.get(&(false, rn)) {
+                    Some(Symbol::Const(c)) => {
+                        let c = *c;
+                        regs.insert((false, rd), Symbol::Const(c + imm));
+                    }
+                    _ if rn == 31 => {}
+                    _ => {
+                        regs.remove(&(false, rd));
+                    }
+                }
+                current = Some(regs);
+                continue;
+            }
+            // mov xd, xm / mov wd, wm (orr with the zero register).
+            if word & 0x7fe0_ffe0 == 0x2a00_03e0 {
+                let m = (word >> 16) & 0x1f;
+                match regs.get(&(false, m)).copied() {
+                    Some(v) if word >> 31 == 1 || matches!(v, Symbol::Field(_, _, n) if n <= 4) => {
+                        regs.insert((false, rd), v);
+                    }
+                    _ => {
+                        regs.remove(&(false, rd));
+                    }
+                }
+                current = Some(regs);
+                continue;
+            }
+            // movz / movn (a constant nothing here reads as an address).
+            if word & 0x1f80_0000 == 0x1280_0000 {
+                regs.remove(&(false, rd));
+                current = Some(regs);
+                continue;
+            }
+            // bl: the first argument says what it is about.
+            if is_bl(word) {
+                let about = match regs.get(&(false, 0)) {
+                    Some(Symbol::Variable(v)) => (*v, false),
+                    Some(Symbol::Class(v)) => (*v, true),
+                    _ => return None,
+                };
+                calls.push((branch_target(word, at), about.0, about.1));
+                // Caller-saved registers.
+                regs.retain(|&(float, r), _| !float && (19..=28).contains(&r));
+                current = Some(regs);
+                continue;
+            }
+            // Forward branches: b, b.cond, cbz/cbnz, tbz/tbnz.
+            let target = if is_b(word) {
+                Some(branch_target(word, at))
+            } else if word & 0xff00_0010 == 0x5400_0000 || word & 0x7e00_0000 == 0x3400_0000 {
+                let imm = (((word >> 5) & 0x7_ffff) as i32) << 13 >> 11;
+                Some(at.wrapping_add_signed(i64::from(imm)))
+            } else if word & 0x7e00_0000 == 0x3600_0000 {
+                let imm = (((word >> 5) & 0x3fff) as i32) << 18 >> 16;
+                Some(at.wrapping_add_signed(i64::from(imm)))
+            } else {
+                None
+            };
+            if let Some(target) = target {
+                if target <= at || target > address + 4 * 48 {
+                    return None;
+                }
+                incoming.entry(target).or_default().push(regs.clone());
+                if !is_b(word) {
+                    current = Some(regs);
+                }
+                continue;
+            }
+            // Loads and stores.
+            if word & 0x0a00_0000 != 0x0800_0000 {
+                return None;
+            }
+            let pair = word & 0x3800_0000 == 0x2800_0000;
+            let float = (word >> 26) & 1 == 1;
+            let load = (word >> 22) & 1 == 1 || (!pair && (word >> 23) & 1 == 1 && !float);
+            let rt2 = (word >> 10) & 0x1f;
+            if rn == 31 {
+                // The stack: saved registers.
+                if load {
+                    regs.remove(&(float, rd));
+                    if pair {
+                        regs.remove(&(float, rt2));
+                    }
+                }
+                current = Some(regs);
+                continue;
+            }
+            let base = regs.get(&(false, rn)).copied();
+            if !load {
+                // Only the method's own initialised flag.
+                if !matches!(base, Some(Symbol::Const(_))) {
+                    return None;
+                }
+                current = Some(regs);
+                continue;
+            }
+            // Unsigned offset forms only past the base.
+            let (offsets, size): (Vec<i64>, i32) = if pair {
+                if word & 0x0180_0000 != 0x0100_0000 {
+                    return None;
+                }
+                let size = match (word >> 30, float) {
+                    (2, false) => 8,
+                    (0, false) | (0, true) => 4,
+                    (1, true) => 8,
+                    (2, true) => 16,
+                    _ => return None,
+                };
+                let offset =
+                    i64::from((((word >> 15) & 0x7f) as i32) << 25 >> 25) * i64::from(size);
+                (vec![offset, offset + i64::from(size)], size)
+            } else {
+                if word & 0x3b00_0000 != 0x3900_0000 {
+                    return None;
+                }
+                let mut scale = word >> 30;
+                if float && (word >> 23) & 1 == 1 {
+                    scale = 4;
+                }
+                let size = 1i32 << scale;
+                (
+                    vec![i64::from((word >> 10) & 0xfff) * i64::from(size)],
+                    size,
+                )
+            };
+            let targets: Vec<u32> = if pair { vec![rd, rt2] } else { vec![rd] };
+            for (r, offset) in targets.into_iter().zip(offsets) {
+                let value = match base {
+                    Some(Symbol::Const(c)) if size == 8 && !float => {
+                        follow(c.wrapping_add(offset as u64)).map(Symbol::Variable)
+                    }
+                    Some(Symbol::Variable(v)) if offset == 0 && size == 8 && !float => {
+                        Some(Symbol::Class(v))
+                    }
+                    Some(Symbol::Class(v)) if offset == statics && size == 8 && !float => {
+                        Some(Symbol::Statics(v))
+                    }
+                    Some(Symbol::Statics(v)) => Some(Symbol::Field(v, offset, size)),
+                    _ => None,
+                };
+                match value {
+                    Some(v) => {
+                        regs.insert((float, r), v);
+                    }
+                    None => {
+                        regs.remove(&(float, r));
+                    }
+                }
+            }
+            current = Some(regs);
         }
         None
     }
