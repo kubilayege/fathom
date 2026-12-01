@@ -156,6 +156,13 @@ pub fn rename(text: &str, prefix: &str) -> String {
 }
 
 /// `text` with `this` read as `receiver`.
+/// Whether `text` has the identifier `name` outside strings.
+pub fn mentions(text: &str, name: &str) -> bool {
+    let mut found = false;
+    identifiers(text, |_, word| found |= word == name);
+    found
+}
+
 pub fn substitute_this(text: &str, receiver: &str) -> String {
     let simple = receiver
         .chars()

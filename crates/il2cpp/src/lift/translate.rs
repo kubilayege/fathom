@@ -18,6 +18,7 @@
 //!
 //! Anything else fails the method, which then keeps a `throw null` body.
 
+use super::abi;
 use super::ctors::{Source, Template};
 use super::ghidra::{CallRegisters, Slot};
 use super::il::Asm;
@@ -41,6 +42,8 @@ type R<T> = Result<T, String>;
 macro_rules! fail {
     ($($t:tt)*) => { return Err(format!($($t)*)) };
 }
+
+mod parts;
 
 /// Where `Il2CppClass` keeps what compiled code reads.
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +114,8 @@ pub struct Signature {
     pub is_static: bool,
     /// An instance constructor.
     pub constructor: bool,
+    /// A static constructor.
+    pub class_constructor: bool,
 }
 
 /// Where `MethodInfo` keeps `rgctx_data`: after the method pointers, the
@@ -146,6 +151,9 @@ enum Sem {
     MethodInfo,
     /// One load of several adjacent fields, which `Subpiece` takes apart.
     Wide(Addr),
+    /// Bytes of several fields together, not one C# value: see
+    /// [`parts`].
+    Packed,
     /// A value nothing in C# corresponds to (a class-initialised flag).
     Ignore,
     /// A field of an `Il2CppClass` (neither the vtable nor the static
@@ -185,6 +193,9 @@ enum Base {
     MethodInfo,
     /// The runtime generic context.
     Rgctx,
+    /// The memory a struct result goes to, which the caller passes in
+    /// `x8`.
+    Result,
 }
 
 /// What an address is indexed by.
@@ -214,10 +225,30 @@ struct Addr {
 }
 
 /// What an address resolves to.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 enum Place {
     /// A local variable kept on the stack.
     Stack(u64),
+    /// A struct kept on the stack at this offset, in a local.
+    Slot {
+        start: u64,
+        ty: Ty,
+    },
+    /// A struct a varnode's variable holds (a parameter or a result
+    /// passed in registers).
+    Value {
+        v: VarnodeId,
+        ty: Ty,
+    },
+    /// A local the lifter made.
+    Local {
+        local: u16,
+        ty: Ty,
+    },
+    /// The struct this method returns through `x8`.
+    Result {
+        ty: Ty,
+    },
     Field {
         owner: u32,
         field: u32,
@@ -251,6 +282,29 @@ enum Place {
         constant: i64,
         element: Ty,
     },
+}
+
+/// `p` with `from`, a place it lies within, replaced by `to`.
+fn replace_outer(p: &Place, from: &Place, to: &Place) -> Place {
+    if p == from {
+        return to.clone();
+    }
+    match p {
+        Place::Inner {
+            outer,
+            owner,
+            field,
+            owner_ty,
+            ty,
+        } => Place::Inner {
+            outer: Box::new(replace_outer(outer, from, to)),
+            owner: *owner,
+            field: *field,
+            owner_ty: owner_ty.clone(),
+            ty: ty.clone(),
+        },
+        other => other.clone(),
+    }
 }
 
 /// Whether a type definition is one of the base library's numbers.
@@ -294,31 +348,32 @@ pub fn param_of_register(sig: &Signature, name: &str) -> R<Option<u16>> {
         ),
         _ => fail!("input register {name}"),
     };
-    let (mut ints, mut floats) = (0u32, 0u32);
-    let mut found = None;
-    for (i, p) in sig.params.iter().enumerate() {
-        match p.slot {
-            Slot::Float(_) => {
-                if float && floats == number {
-                    found = Some(Some(i as u16));
-                }
-                floats += 1;
+    let slots: Vec<Slot> = sig.params.iter().map(|p| p.slot.clone()).collect();
+    let mut ints = 0;
+    for (i, (first, p)) in abi::assign(&slots).into_iter().zip(&slots).enumerate() {
+        let Some((is_float, at)) = first else {
+            continue;
+        };
+        let count = match abi::pass(p) {
+            abi::Pass::Floats(n) | abi::Pass::Ints(n) => n,
+            _ => 1,
+        };
+        if !is_float {
+            ints = ints.max(at + count);
+        }
+        if is_float == float && (at..at + count).contains(&number) {
+            if number != at {
+                fail!("input {name}, a later register of a struct parameter");
             }
-            Slot::Struct(..) => fail!("a struct parameter"),
-            _ => {
-                if !float && ints == number {
-                    found = Some(Some(i as u16));
-                }
-                ints += 1;
-            }
+            return Ok(Some(i as u16));
         }
     }
     // The hidden MethodInfo, or a register a tail call leaves as it
     // was: nothing C# reads.
     if !float && number >= ints {
-        found = Some(None);
+        return Ok(None);
     }
-    found.ok_or_else(|| format!("input {name} is no parameter"))
+    fail!("input {name} is no parameter")
 }
 
 pub struct Translator<'x, 'e, 'a, 'r> {
@@ -365,6 +420,17 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     dead_args: HashSet<(OpId, i32)>,
     /// High variables something written reads.
     needed: HashSet<u32>,
+    /// Indirect calls given the prototype of the method they call.
+    fixed_calls: &'x HashSet<u64>,
+    /// Copies of scalars packed values read, taken where the packed
+    /// value was made, for variables that change before it is read.
+    snaps: HashMap<VarnodeId, u16>,
+    /// The fields a load of several copied out, by (load, offset).
+    wide_temps: HashMap<(VarnodeId, i64), u16>,
+    /// Structs kept on the stack, by their start.
+    struct_slots: std::collections::BTreeMap<u64, Ty>,
+    /// The local of the struct returned through `x8`.
+    result_local: Option<u16>,
     /// Pointers stepping through arrays, by high variable.
     inductions: HashMap<u32, Induction>,
     /// Varnodes that start (`counter = 0`) or step (`counter++`) one.
@@ -422,6 +488,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         calls: &'x CallRegisters,
         shared: &'x HashSet<u64>,
         rgctx: &'x [(i32, u32)],
+        fixed_calls: &'x HashSet<u64>,
     ) -> Self {
         Self {
             f,
@@ -443,6 +510,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             ty_progress: HashSet::new(),
             members: HashMap::new(),
             needed: HashSet::new(),
+            snaps: HashMap::new(),
+            fixed_calls,
+            wide_temps: HashMap::new(),
+            struct_slots: Default::default(),
+            result_local: None,
             dead_args: HashSet::new(),
             current: None,
             castclass: HashSet::new(),
@@ -581,6 +653,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     fn register(&self, v: VarnodeId) -> Option<String> {
         let n = self.f.vn(v);
         let space = n.get_space()?;
+        // A value in several registers (a struct): its first, which holds
+        // the least significant piece and comes last.
+        if space.get_name() == "join" {
+            let record = space.find_join(n.get_offset()).ok()??;
+            let low = record.get_pieces().last()?;
+            let piece_space = low.space.as_ref()?;
+            if piece_space.get_name() != "register" {
+                return None;
+            }
+            return Some(self.arch.translate.as_ref()?.get_register_name(
+                piece_space,
+                low.offset,
+                low.size as i32,
+            ));
+        }
         if space.get_name() != "register" {
             return None;
         }
@@ -590,6 +677,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .as_ref()?
                 .get_register_name(space, n.get_offset(), n.get_size()),
         )
+    }
+
+    /// The name of the user-defined op a `CALLOTHER` runs (a SIMD
+    /// instruction, say).
+    fn userop(&self, op: &PcodeOp) -> String {
+        self.constant(op.get_in(0))
+            .and_then(|i| self.arch.userops.get_op(i as u32))
+            .map_or_else(String::new, |u| u.get_name().to_string())
+    }
+
+    /// Whether `v` is an input in registers (one, or several joined).
+    fn is_reg_input(&self, v: VarnodeId) -> bool {
+        self.f.vn(v).is_input() && matches!(self.space(v).as_str(), "register" | "join")
+    }
+
+    /// Whether this method returns a struct through memory its caller
+    /// passes in `x8`.
+    fn returns_indirect(&self) -> bool {
+        let ret = super::slot(self.rt.metadata, self.rt.registration, &self.sig.ret);
+        abi::pass(&ret) == abi::Pass::Indirect
     }
 
     fn space(&self, v: VarnodeId) -> String {
@@ -647,8 +754,32 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             return Ok(Sem::Global(address));
         }
-        if n.is_input() && self.space(v) == "register" {
+        if self.space(v) == "stack" && self.struct_slot_at(n.get_offset()).is_some() {
+            return Ok(Sem::Packed);
+        }
+        if self.is_reg_input(v) {
+            // The memory for a struct result, which the caller passes.
+            if self.register(v).as_deref() == Some("x8") && self.returns_indirect() {
+                return Ok(Sem::Addr(Addr {
+                    base: Base::Result,
+                    offset: 0,
+                    index: None,
+                }));
+            }
             return Ok(match self.input_arg(v)? {
+                // A struct too big for registers: the address of the
+                // caller's copy.
+                Some(a)
+                    if !self.sig.params[usize::from(a)].ty.by_ref
+                        && abi::pass(&self.sig.params[usize::from(a)].slot)
+                            == abi::Pass::Indirect =>
+                {
+                    Sem::Addr(Addr {
+                        base: Base::ArgPointee(a),
+                        offset: 0,
+                        index: None,
+                    })
+                }
                 Some(_) => Sem::Value,
                 None => Sem::MethodInfo,
             });
@@ -657,6 +788,42 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return Ok(Sem::Value);
         };
         let input = |i: i32| op.get_in(i);
+        // Bytes of a struct moved, shifted or put together in registers
+        // (a variable in memory keeps what it is given).
+        let in_register = matches!(self.space(v).as_str(), "register" | "unique" | "join");
+        match op.code() {
+            _ if !in_register => {}
+            OpCode::Piece => return Ok(Sem::Packed),
+            // A vector of one value in every lane.
+            OpCode::Callother if matches!(self.userop(op).as_str(), "NEON_fmov" | "NEON_dup") => {
+                return Ok(Sem::Packed);
+            }
+            OpCode::Copy
+            | OpCode::Cast
+            | OpCode::Subpiece
+            | OpCode::IntZext
+            | OpCode::IntRight
+            | OpCode::IntLeft
+            | OpCode::IntOr
+            | OpCode::IntXor
+            | OpCode::IntAnd
+            | OpCode::Indirect => {
+                // Wider than any number, or in several registers: a
+                // struct's bytes.
+                if op.code() != OpCode::Indirect && (n.get_size() > 8 || self.space(v) == "join") {
+                    return Ok(Sem::Packed);
+                }
+                for i in 0..op.num_input() {
+                    if op.code() == OpCode::Indirect && i > 0 {
+                        break;
+                    }
+                    if self.structy(input(i))? {
+                        return Ok(Sem::Packed);
+                    }
+                }
+            }
+            _ => {}
+        }
         Ok(match op.code() {
             // A register a call clobbers holds nothing.
             OpCode::Indirect if self.f.vn(input(0)).is_constant() => Sem::Ignore,
@@ -725,8 +892,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                 }
             }
+            OpCode::IntOr if self.address(v)?.is_some() => Sem::Addr(self.address(v)?.unwrap()),
             OpCode::IntAdd | OpCode::Ptradd | OpCode::Ptrsub => match self.address(v)? {
                 Some(a) => Sem::Addr(a),
+                None if op.code() == OpCode::IntAdd
+                    && (self.structy(input(0))? || self.structy(input(1))?) =>
+                {
+                    Sem::Packed
+                }
                 None => Sem::Value,
             },
             OpCode::Load => {
@@ -1212,58 +1385,214 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         order: &[i32],
         by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
     ) -> R<()> {
+        let stack_at = |t: &mut Self, v: VarnodeId| match t.sem(v) {
+            Ok(Sem::Addr(Addr {
+                base: Base::Stack(slot),
+                offset: 0,
+                index: None,
+            })) => Some(slot),
+            _ => None,
+        };
+        let mut built: Vec<(VarnodeId, Ty)> = Vec::new();
         for &b in order {
             for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
                 let op = self.op(o);
-                if op.code() != OpCode::Call {
-                    continue;
-                }
-                let Ok(Some(callee)) = self.callee(op) else {
-                    continue;
-                };
-                let Some(m) = self.rt.metadata.method(callee.method) else {
-                    continue;
-                };
-                // A number's method takes the number by reference.
-                if m.flags & 0x10 == 0
-                    && op.num_input() > 1
-                    && let Some(d) = self.rt.metadata.type_def(m.declaring_type)
-                    && d.is_value_type()
-                    && (is_primitive_def(&d) || d.is_enum())
-                    && let Ok(Sem::Addr(Addr {
-                        base: Base::Stack(slot),
-                        offset: 0,
-                        index: None,
-                    })) = self.sem(op.get_in(1))
+                // A struct value's bytes kept on the stack: a struct kept
+                // there.
+                if matches!(
+                    op.code(),
+                    OpCode::Copy | OpCode::Indirect | OpCode::Subpiece
+                ) && let Some(out) = op.get_out()
+                    && self.space(out) == "stack"
+                    && let Some((at, ty)) = self.struct_source(op)?
                 {
-                    self.stack_types
-                        .insert(slot, self.rt.registration.ty(d.byval_type));
+                    let start = self.f.vn(out).get_offset().wrapping_sub(at as u64);
+                    self.struct_slots.entry(start).or_insert(ty);
                 }
-                let first = 1 + usize::from(m.flags & 0x10 == 0);
-                for p in 0..u32::from(m.parameter_count) {
-                    let at = first + p as usize;
-                    if at as i32 >= op.num_input() {
+                if op.code() == OpCode::Return
+                    && op.num_input() > 1
+                    && self.is_struct(&self.sig.ret.ty)
+                    && !self.returns_indirect()
+                {
+                    built.push((op.get_in(1), self.sig.ret.ty.clone()));
+                }
+                // A direct call, or a virtual one given its method's
+                // prototype.
+                let (method, ret) = match op.code() {
+                    OpCode::Call => match self.callee(op) {
+                        Ok(Some(c)) => (c.method, c.ret),
+                        _ => continue,
+                    },
+                    OpCode::Callind if self.fixed_calls.contains(&op.get_addr().get_offset()) => {
+                        let Ok(Sem::VSlot { object, slot, .. }) = self.sem(op.get_in(0)) else {
+                            continue;
+                        };
+                        match self.virtual_method(object, slot) {
+                            Ok(Some((m, owner))) => (m, self.return_type(m, &owner)),
+                            _ => continue,
+                        }
+                    }
+                    _ => continue,
+                };
+                let Some(m) = self.rt.metadata.method(method) else {
+                    continue;
+                };
+                // The memory a struct result goes to.
+                let hidden = self.passes(&ret) == abi::Pass::Indirect;
+                if hidden
+                    && op.num_input() > 1
+                    && let Some(slot) = stack_at(self, op.get_in(1))
+                {
+                    self.struct_slots.insert(slot, ret.clone());
+                }
+                let Ok(Some((_, types))) = self.call_params(op) else {
+                    continue;
+                };
+                let first = 1 + i32::from(hidden);
+                for (k, ty) in types.iter().enumerate() {
+                    let at = first + k as i32;
+                    if at >= op.num_input() {
                         break;
                     }
-                    let Some(param) = self.rt.metadata.parameter(m.parameter_start + p) else {
-                        continue;
+                    let arg = op.get_in(at);
+                    let instance = m.flags & 0x10 == 0;
+                    // A value type's method takes the value by reference.
+                    let ty = if k == 0 && instance {
+                        match self.rt.metadata.type_def(m.declaring_type) {
+                            Some(d) if d.is_value_type() => {
+                                if is_primitive_def(&d) || d.is_enum() {
+                                    if let Some(slot) = stack_at(self, arg) {
+                                        self.stack_types
+                                            .insert(slot, self.rt.registration.ty(d.byval_type));
+                                    }
+                                    continue;
+                                }
+                                Ty::Ptr(Box::new(ty.clone()))
+                            }
+                            _ => continue,
+                        }
+                    } else {
+                        ty.clone()
                     };
-                    let ty = self.rt.registration.type_use(param.type_index);
-                    if !ty.by_ref {
-                        continue;
-                    }
-                    if let Ok(Sem::Addr(Addr {
-                        base: Base::Stack(slot),
-                        offset: 0,
-                        index: None,
-                    })) = self.sem(op.get_in(at as i32))
-                    {
-                        self.stack_types.insert(slot, ty.ty);
+                    match &ty {
+                        Ty::Ptr(inner) => {
+                            if let Some(slot) = stack_at(self, arg) {
+                                if self.is_struct(inner) {
+                                    if self.passes(inner) != abi::Pass::None {
+                                        self.struct_slots.insert(slot, (**inner).clone());
+                                    }
+                                } else {
+                                    self.stack_types.insert(slot, (**inner).clone());
+                                }
+                            }
+                        }
+                        t if self.is_struct(t) => match self.passes(t) {
+                            abi::Pass::Indirect => {
+                                if let Some(slot) = stack_at(self, arg) {
+                                    self.struct_slots.insert(slot, t.clone());
+                                }
+                            }
+                            _ => built.push((arg, t.clone())),
+                        },
+                        _ => {}
                     }
                 }
             }
         }
+        // A struct put together from stack slots: a struct kept there.
+        for (v, ty) in built {
+            let mut pieces = Vec::new();
+            self.stack_pieces(v, 0, &mut pieces);
+            let starts: HashSet<u64> = pieces
+                .iter()
+                .map(|&(at, slot)| slot.wrapping_sub(at as u64))
+                .collect();
+            if starts.len() == 1 {
+                let start = *starts.iter().next().unwrap();
+                self.struct_slots.entry(start).or_insert(ty);
+            }
+        }
+        // What stack varnodes are depends on the structs found.
+        if !self.struct_slots.is_empty() {
+            self.sem_memo.clear();
+            self.ty_memo.clear();
+        }
         Ok(())
+    }
+
+    /// The struct value whose bytes `op` copies, with the offset in it
+    /// they start at.
+    fn struct_source(&mut self, op: &PcodeOp) -> R<Option<(i64, Ty)>> {
+        let (mut v, mut at) = match op.code() {
+            OpCode::Copy | OpCode::Indirect => (op.get_in(0), 0),
+            OpCode::Subpiece => match self.constant(op.get_in(1)) {
+                Some(c) => (op.get_in(0), c as i64),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        for _ in 0..8 {
+            if self.f.vn(v).is_constant() {
+                return Ok(None);
+            }
+            if let Some(t) = self.struct_value(v)? {
+                return Ok(Some((at, t)));
+            }
+            // A load of several fields of a struct in memory.
+            if let Sem::Wide(a) = self.sem(v)?
+                && let Some(leaf) = self.place_at(a)?
+                && let Some((outer, ty, offset)) = self.outermost_struct(&leaf)
+            {
+                let _ = outer;
+                return Ok(Some((at + offset, ty)));
+            }
+            match self.def(v) {
+                Some(d) if matches!(d.code(), OpCode::Copy | OpCode::Cast) => v = d.get_in(0),
+                Some(d) if d.code() == OpCode::Subpiece => {
+                    at += self.constant(d.get_in(1)).ok_or("subpiece")? as i64;
+                    v = d.get_in(0);
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The stack varnodes a value is put together from, with where each
+    /// goes in it: (offset in the value, stack offset).
+    fn stack_pieces(&self, v: VarnodeId, at: i64, out: &mut Vec<(i64, u64)>) {
+        if self.space(v) == "stack" {
+            out.push((at, self.f.vn(v).get_offset()));
+            return;
+        }
+        let Some(op) = self.def(v) else { return };
+        match op.code() {
+            OpCode::Copy | OpCode::Cast => self.stack_pieces(op.get_in(0), at, out),
+            OpCode::Piece => {
+                let low = op.get_in(1);
+                self.stack_pieces(low, at, out);
+                let width = i64::from(self.f.vn(low).get_size());
+                self.stack_pieces(op.get_in(0), at + width, out);
+            }
+            _ => {}
+        }
+    }
+
+    /// How a value of type `ty` travels in a call.
+    fn passes(&self, ty: &Ty) -> abi::Pass {
+        let slot = super::slot(
+            self.rt.metadata,
+            self.rt.registration,
+            &TypeUse {
+                ty: ty.clone(),
+                by_ref: false,
+                attrs: 0,
+            },
+        );
+        if matches!(slot, Slot::Struct(..)) && super::slot_size(&slot).is_none() {
+            return abi::Pass::None;
+        }
+        abi::pass(&slot)
     }
 
     /// The declared types of a call's arguments, `this` first, with the
@@ -1327,8 +1656,33 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// register for an indirect one, whose inputs Ghidra orders itself.
     fn arg_slots(&mut self, o: OpId, types: &[Ty]) -> R<Vec<i32>> {
         let op = self.op(o);
-        if op.code() != OpCode::Callind {
-            return Ok((1..=types.len() as i32).collect());
+        let fixed = self.fixed_calls.contains(&op.get_addr().get_offset());
+        if op.code() != OpCode::Callind || fixed {
+            let hidden = if fixed {
+                match self.call_params(op)? {
+                    Some((m, _)) => {
+                        let owner = match self.sem(op.get_in(0))? {
+                            Sem::VSlot { object, slot, .. } => {
+                                self.virtual_method(object, slot)?.map(|(_, o)| o)
+                            }
+                            _ => None,
+                        };
+                        let ret = match owner {
+                            Some(o) => self.return_type(m, &o),
+                            None => Ty::Primitive(kind::VOID),
+                        };
+                        self.passes(&ret) == abi::Pass::Indirect
+                    }
+                    None => false,
+                }
+            } else {
+                match self.callee(op) {
+                    Ok(Some(c)) => self.passes(&c.ret) == abi::Pass::Indirect,
+                    _ => false,
+                }
+            };
+            let first = 1 + i32::from(hidden);
+            return Ok((first..first + types.len() as i32).collect());
         }
         // The registers the call's prototype assigns its inputs; the
         // inputs' own storage only says where the values came from.
@@ -1461,6 +1815,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     if slot >= op.num_input() {
                         break;
                     }
+                    // A struct's bytes come in pieces of other types.
+                    if self.is_struct(param) {
+                        continue;
+                    }
                     let arg = op.get_in(slot);
                     if self.f.vn(arg).is_constant() {
                         continue;
@@ -1534,6 +1892,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             Ty::Primitive(kind::R8) => self.asm.ldc_r8(0.0),
             Ty::Primitive(kind::I8 | kind::U8) => self.asm.ldc_i8(0),
             Ty::Ptr(_) => fail!("an unset by-reference argument"),
+            // A struct's default: a local nothing writes.
+            t if self.is_struct(t) => {
+                let l = self.temp(t);
+                self.asm.ldloc(l);
+            }
             _ => self.asm.ldc_i4(0),
         }
         Ok(())
@@ -1611,6 +1974,25 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     _ => Ok(None),
                 };
             }
+            // An or into an address's low bits, which the stack's 16-byte
+            // alignment keeps zero: an add.
+            OpCode::IntOr => {
+                let Some(c) = self.constant(op.get_in(1)) else {
+                    return Ok(None);
+                };
+                return Ok(match self.sem(op.get_in(0))? {
+                    Sem::Addr(Addr {
+                        base: Base::Stack(slot),
+                        offset,
+                        index: None,
+                    }) if c < 16 && (slot.wrapping_add(offset as u64) & c) == 0 => Some(Addr {
+                        base: Base::Stack(slot),
+                        offset: offset + c as i64,
+                        index: None,
+                    }),
+                    _ => None,
+                });
+            }
             _ => return Ok(None),
         };
         // Nested address arithmetic.
@@ -1641,8 +2023,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// The `ref` or `out` parameter `v` is, through copies and casts.
     fn byref_arg(&mut self, v: VarnodeId) -> R<Option<u16>> {
         let r = self.root(v);
-        if self.f.vn(r).is_input()
-            && self.space(r) == "register"
+        if self.is_reg_input(r)
             && let Some(a) = self.input_arg(r)?
             && self.sig.params[a as usize].ty.by_ref
         {
@@ -1906,6 +2287,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     fn compute_ty(&mut self, v: VarnodeId) -> R<Option<Ty>> {
         let n = self.f.vn(v);
+        if !n.is_constant() && matches!(self.sem(v)?, Sem::Packed | Sem::Wide(_)) {
+            let size = i64::from(n.get_size());
+            return Ok(match self.part(v, 0, size)? {
+                Some(p) => self.part_ty(&p)?,
+                None => None,
+            });
+        }
         if self.space(v) == "stack"
             && let Some(t) = self.stack_types.get(&n.get_offset())
         {
@@ -1915,7 +2303,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if n.is_constant() {
             return Ok(None);
         }
-        if n.is_input() && self.space(v) == "register" {
+        if self.is_reg_input(v) {
             return Ok(match self.input_arg(v)? {
                 Some(i) => {
                     let p = &self.sig.params[i as usize].ty;
@@ -1932,6 +2320,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return Ok(None);
         };
         let float = |s: i32| Some(Ty::Primitive(if s == 4 { kind::R4 } else { kind::R8 }));
+        // A constant put in a floating-point register is a float.
+        if op.code() == OpCode::Copy
+            && self.f.vn(op.get_in(0)).is_constant()
+            && matches!(size, 4 | 8)
+            && self
+                .register(v)
+                .is_some_and(|r| matches!(r.as_bytes().first(), Some(b's' | b'd')))
+        {
+            return Ok(float(size));
+        }
         Ok(match op.code() {
             OpCode::Copy | OpCode::Cast | OpCode::Indirect => self.ty(op.get_in(0))?,
             OpCode::Multiequal => {
@@ -1978,15 +2376,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             | OpCode::FloatInt2float
             | OpCode::FloatFloat2float => float(size),
             OpCode::Load => match self.place_of(op.get_in(1))? {
-                Some(
-                    Place::Field { ty, .. }
-                    | Place::Static { ty, .. }
-                    | Place::Pointee { ty, .. }
-                    | Place::Inner { ty, .. }
-                    | Place::Element { element: ty, .. },
-                ) => Some(ty),
                 Some(Place::Length(_)) => Some(Ty::Primitive(kind::I4)),
-                Some(Place::Stack(_)) | None => None,
+                Some(p) => self.place_ty(&p),
+                None => None,
             },
             OpCode::Call => {
                 let target = self.target(op);
@@ -2146,7 +2538,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return Ok(Some(Place::Pointee { arg: a, ty }));
         }
         Ok(match self.sem(v)? {
-            Sem::Addr(a) if !matches!(a.base, Base::Stack(_)) => self.place_at_any(a)?,
+            Sem::Addr(a) => match self.place_at_any(a)? {
+                Some(Place::Stack(_)) => None,
+                p => p,
+            },
             _ => None,
         })
     }
@@ -2191,6 +2586,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             | Place::Static { ty, .. }
             | Place::Pointee { ty, .. }
             | Place::Inner { ty, .. }
+            | Place::Slot { ty, .. }
+            | Place::Value { ty, .. }
+            | Place::Local { ty, .. }
+            | Place::Result { ty }
             | Place::Element { element: ty, .. } => Some(ty.clone()),
             _ => None,
         }
@@ -2230,6 +2629,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let token = self.e.type_def_or_ref(&element);
                 self.asm.ldelema(token);
             }
+            // A struct passed by value lives in the argument itself.
+            Place::Pointee { arg, .. } if !self.sig.params[usize::from(arg)].ty.by_ref => {
+                self.asm.ldarga(arg)
+            }
             Place::Pointee { arg, .. } => self.asm.ldarg(arg),
             Place::Inner {
                 outer,
@@ -2242,7 +2645,313 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let token = self.field_token(owner, field, &owner_ty)?;
                 self.asm.ldflda(token);
             }
+            Place::Slot { start, ty } => {
+                let l = self.struct_slot_local(start, &ty);
+                self.asm.ldloca(l);
+            }
+            Place::Local { local, .. } => self.asm.ldloca(local),
+            Place::Result { ty } => {
+                let l = self.result_local(&ty);
+                self.asm.ldloca(l);
+            }
+            Place::Value { v, .. } => match self.snaps.get(&v) {
+                Some(&l) => self.asm.ldloca(l),
+                None => match self.slot_of(v)? {
+                    Holder::Arg(a) => self.asm.ldarga(a),
+                    Holder::Local(l) => self.asm.ldloca(l),
+                },
+            },
             _ => fail!("the address of a struct not understood"),
+        }
+        Ok(())
+    }
+
+    /// The struct-typed field of a property (its backing field) that `p`
+    /// lies within, below `p` itself.
+    fn backing_outer(&self, p: &Place) -> Option<Place> {
+        let Place::Inner { outer, .. } = p else {
+            return None;
+        };
+        let mut current: &Place = outer;
+        loop {
+            let (owner, field) = match current {
+                Place::Field { owner, field, .. } | Place::Static { owner, field, .. } => {
+                    (*owner, *field)
+                }
+                Place::Inner { owner, field, .. } => (*owner, *field),
+                _ => return None,
+            };
+            if self.is_backing_field(owner, field) {
+                return Some(current.clone());
+            }
+            match current {
+                Place::Inner { outer, .. } => current = outer,
+                _ => return None,
+            }
+        }
+    }
+
+    fn is_backing_field(&self, owner: u32, field: u32) -> bool {
+        self.rt
+            .metadata
+            .type_def(owner)
+            .and_then(|d| self.rt.metadata.field(d.field_start + field))
+            .is_some_and(|f| f.name.starts_with('<') && f.name.ends_with(">k__BackingField"))
+    }
+
+    /// Lets code write the fields `p` goes through: a read-only one
+    /// written outside its type's constructors loses `initonly` (C# would
+    /// not take the write; IL does, and makes no copy).
+    fn writable(&mut self, p: &Place) -> R<()> {
+        let mut current = p;
+        loop {
+            let (owner, field, is_static) = match current {
+                Place::Field { owner, field, .. } => (*owner, *field, false),
+                Place::Static { owner, field, .. } => (*owner, *field, true),
+                Place::Inner {
+                    owner,
+                    field,
+                    outer,
+                    ..
+                } => {
+                    self.writable_field(*owner, *field, false)?;
+                    current = outer;
+                    continue;
+                }
+                _ => return Ok(()),
+            };
+            return self.writable_field(owner, field, is_static);
+        }
+    }
+
+    fn writable_field(&mut self, owner: u32, field: u32, is_static: bool) -> R<()> {
+        let index = self
+            .rt
+            .metadata
+            .type_def(owner)
+            .map_or(0, |d| d.field_start)
+            + field;
+        let attrs = self
+            .rt
+            .metadata
+            .field(index)
+            .map_or(0, |f| self.rt.registration.type_use(f.type_index).attrs);
+        if attrs & 0x20 == 0 {
+            return Ok(());
+        }
+        let own_constructor = self.owner == owner
+            && if is_static {
+                self.sig.class_constructor
+            } else {
+                self.sig.constructor
+            };
+        if own_constructor {
+            return Ok(());
+        }
+        let (image, rid) = self.e.layout.fields[index as usize];
+        if image != self.e.image {
+            fail!("a write to a read-only field of another assembly");
+        }
+        if rid <= self.e.builder.row_count(TableId::Field) {
+            let token = Token::new(TableId::Field, rid);
+            let flags = self.e.builder.get(token, 0);
+            self.e.builder.set(token, 0, flags & !0x20);
+        } else {
+            self.e.writable_fields.insert(rid);
+        }
+        Ok(())
+    }
+
+    /// Pushes the value kept at `p`.
+    fn load_place(&mut self, p: &Place) -> R<()> {
+        match p.clone() {
+            Place::Field {
+                owner,
+                field,
+                owner_ty,
+                object,
+                ..
+            } => {
+                self.load(object, Some(&owner_ty))?;
+                match self.trivial_getter(owner, field) {
+                    Some(getter)
+                        if !self.field_visible(owner, field)
+                            && !matches!(owner_ty, Ty::GenericInst { .. }) =>
+                    {
+                        let token = self.method_token(getter, None);
+                        self.asm.call(token, false, 1, true);
+                    }
+                    _ => {
+                        let token = self.field_token(owner, field, &owner_ty)?;
+                        self.asm.ldfld(token);
+                    }
+                }
+            }
+            Place::Static {
+                owner,
+                field,
+                owner_ty,
+                ..
+            } => {
+                let token = self.field_token(owner, field, &owner_ty)?;
+                self.asm.ldsfld(token);
+            }
+            Place::Length(array) => {
+                self.load(array, None)?;
+                self.asm.ldlen();
+                self.asm.unary(0x69); // conv.i4
+            }
+            Place::Stack(slot) => {
+                let local = self.stack_local(slot, None)?;
+                self.asm.ldloc(local);
+            }
+            Place::Element {
+                array,
+                index,
+                constant,
+                element,
+            } => {
+                self.load(array, None)?;
+                self.element_index(index, constant)?;
+                let token = self.e.type_def_or_ref(&element);
+                self.asm.ldelem(token);
+            }
+            Place::Pointee { arg, .. } if !self.sig.params[usize::from(arg)].ty.by_ref => {
+                self.asm.ldarg(arg)
+            }
+            Place::Pointee { arg, ty } => {
+                self.asm.ldarg(arg);
+                let token = self.e.type_def_or_ref(&ty);
+                self.asm.ldobj(token);
+            }
+            Place::Inner {
+                outer,
+                owner,
+                field,
+                owner_ty,
+                ..
+            } => {
+                self.place_address(&outer)?;
+                let token = self.field_token(owner, field, &owner_ty)?;
+                self.asm.ldfld(token);
+            }
+            p @ (Place::Slot { .. }
+            | Place::Local { .. }
+            | Place::Result { .. }
+            | Place::Value { .. }) => {
+                let ty = self.place_ty(&p).ok_or("a struct")?;
+                self.load_struct(&p, &ty)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stores what `value` pushes at `p`.
+    fn store_place(&mut self, p: &Place, value: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
+        let mut value = Some(value);
+        self.store_place_dyn(p, &mut |t| match value.take() {
+            Some(f) => f(t),
+            None => Err("a value pushed twice".into()),
+        })
+    }
+
+    fn store_place_dyn(&mut self, p: &Place, value: &mut dyn FnMut(&mut Self) -> R<()>) -> R<()> {
+        // Through a property's backing field, which C# names only as the
+        // property: a copy changed and written back.
+        if let Some(backing) = self.backing_outer(p) {
+            let ty = self.place_ty(&backing).ok_or("a backing field")?;
+            let tmp = self.temp(&ty);
+            self.load_struct(&backing, &ty)?;
+            self.asm.stloc(tmp);
+            let inner = replace_outer(
+                p,
+                &backing,
+                &Place::Local {
+                    local: tmp,
+                    ty: ty.clone(),
+                },
+            );
+            self.store_place_dyn(&inner, value)?;
+            return self.store_place_dyn(&backing, &mut |t| {
+                t.asm.ldloc(tmp);
+                Ok(())
+            });
+        }
+        self.writable(p)?;
+        match p.clone() {
+            Place::Field {
+                owner,
+                field,
+                owner_ty,
+                object,
+                ..
+            } => {
+                self.load(object, Some(&owner_ty))?;
+                value(self)?;
+                let token = self.field_token(owner, field, &owner_ty)?;
+                self.asm.stfld(token);
+            }
+            Place::Static {
+                owner,
+                field,
+                owner_ty,
+                ..
+            } => {
+                value(self)?;
+                let token = self.field_token(owner, field, &owner_ty)?;
+                self.asm.stsfld(token);
+            }
+            Place::Element {
+                array,
+                index,
+                constant,
+                element,
+            } => {
+                self.load(array, None)?;
+                self.element_index(index, constant)?;
+                value(self)?;
+                let token = self.e.type_def_or_ref(&element);
+                self.asm.stelem(token);
+            }
+            Place::Pointee { arg, .. } if !self.sig.params[usize::from(arg)].ty.by_ref => {
+                value(self)?;
+                self.asm.starg(arg);
+            }
+            Place::Pointee { arg, ty } => {
+                self.asm.ldarg(arg);
+                value(self)?;
+                let token = self.e.type_def_or_ref(&ty);
+                self.asm.stobj(token);
+            }
+            Place::Inner {
+                outer,
+                owner,
+                field,
+                owner_ty,
+                ..
+            } => {
+                self.place_address(&outer)?;
+                value(self)?;
+                let token = self.field_token(owner, field, &owner_ty)?;
+                self.asm.stfld(token);
+            }
+            Place::Slot { start, ty } => {
+                let l = self.struct_slot_local(start, &ty);
+                value(self)?;
+                self.asm.stloc(l);
+            }
+            Place::Local { local, .. } => {
+                value(self)?;
+                self.asm.stloc(local);
+            }
+            Place::Result { ty } => {
+                let l = self.result_local(&ty);
+                value(self)?;
+                self.asm.stloc(l);
+            }
+            Place::Value { .. } | Place::Length(_) | Place::Stack(_) => {
+                fail!("a store to a place not understood")
+            }
         }
         Ok(())
     }
@@ -2268,6 +2977,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     fn place_of(&mut self, ptr: VarnodeId) -> R<Option<Place>> {
+        match self.addr_of(ptr)? {
+            Some(a) => self.place_at(a),
+            None => Ok(None),
+        }
+    }
+
+    /// The address a pointer value is.
+    fn addr_of(&mut self, ptr: VarnodeId) -> R<Option<Addr>> {
         let addr = match self.sem(ptr)? {
             Sem::Addr(a) => a,
             Sem::Statics(t) => Addr {
@@ -2285,7 +3002,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             },
             _ => return Ok(None),
         };
-        self.place_at(addr)
+        Ok(Some(addr))
     }
 
     /// What address `addr` is; a struct-typed field or element is not
@@ -2294,9 +3011,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let place = self.place_at_any(addr)?;
         // A struct's first field shares the struct's address.
         let place = match place {
-            Some(p @ (Place::Field { .. } | Place::Static { .. } | Place::Element { .. }))
-                if self.place_ty(&p).is_some_and(|t| self.is_struct(&t)) =>
-            {
+            Some(
+                p @ (Place::Field { .. }
+                | Place::Static { .. }
+                | Place::Element { .. }
+                | Place::Slot { .. }
+                | Place::Result { .. }
+                | Place::Local { .. }
+                | Place::Pointee { .. }
+                | Place::Value { .. }),
+            ) if self.place_ty(&p).is_some_and(|t| self.is_struct(&t)) => {
                 let t = self.place_ty(&p).unwrap();
                 self.inside(p, &t, 0)
             }
@@ -2315,7 +3039,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     fn place_at_any(&mut self, addr: Addr) -> R<Option<Place>> {
         Ok(match &addr.base {
             Base::Stack(slot) if addr.index.is_none() => {
-                Some(Place::Stack(slot.wrapping_add(addr.offset as u64)))
+                let at = slot.wrapping_add(addr.offset as u64);
+                match self.struct_slot_at(at) {
+                    Some((start, ty)) if start == at => Some(Place::Slot { start, ty }),
+                    Some((start, ty)) => self.inside(
+                        Place::Slot {
+                            start,
+                            ty: ty.clone(),
+                        },
+                        &ty,
+                        at.wrapping_sub(start) as i64,
+                    ),
+                    None => Some(Place::Stack(at)),
+                }
+            }
+            Base::Result if addr.index.is_none() => {
+                let ty = self.sig.ret.ty.clone();
+                let at = Place::Result { ty: ty.clone() };
+                if addr.offset == 0 {
+                    Some(at)
+                } else {
+                    self.inside(at, &ty, addr.offset)
+                }
             }
             Base::Object(o) => {
                 let Some(ty) = self.ty(*o)? else {
@@ -2407,7 +3152,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     arg: *a,
                     ty: ty.clone(),
                 };
-                if self.is_struct(&ty) {
+                if self.is_struct(&ty) && addr.offset == 0 {
+                    Some(at)
+                } else if self.is_struct(&ty) {
                     // A struct method's `this`, or a struct passed by
                     // reference: its fields.
                     self.inside(at, &ty, addr.offset)
@@ -3106,8 +3853,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 None => int_ty(self.f.vn(v).get_size()),
             },
         };
-        if self.is_struct(&ty) {
-            fail!("a struct value in a variable");
+        if self.is_struct(&ty) && !matches!(ty, Ty::Def { .. }) {
+            fail!("a generic struct value in a variable");
         }
         let sig = self.sig_of(&ty);
         self.locals.push(sig);
@@ -3154,6 +3901,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return Ok(());
         }
         match self.sem(v)? {
+            // One field of a struct's bytes.
+            Sem::Packed | Sem::Wide(_) => {
+                let size = i64::from(n.get_size());
+                let part = self
+                    .part(v, 0, size)?
+                    .ok_or("a struct's bytes used as one value")?;
+                return self.emit_part(&part, want);
+            }
+            // A struct of one field used as that field.
+            Sem::Value
+                if want.is_none_or(|w| !self.is_struct(w) && !has_generic(w))
+                    && self.struct_value(v)?.is_some() =>
+            {
+                let size = i64::from(n.get_size());
+                let part = self.part(v, 0, size)?.ok_or("a struct used as a number")?;
+                return self.emit_part(&part, want);
+            }
             Sem::Value => {}
             // A new object, once its constructor ran: in the variable the
             // constructor call stored it in.
@@ -3166,6 +3930,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     return Ok(());
                 }
+            }
+            // The address of a struct, as the type a `ref` wants.
+            s @ (Sem::Addr(_) | Sem::Statics(_))
+                if let Some(Ty::Ptr(inner)) = want
+                    && self.is_struct(inner) =>
+            {
+                let a = match s {
+                    Sem::Addr(a) => a,
+                    Sem::Statics(t) => Addr {
+                        base: Base::Statics(t),
+                        offset: 0,
+                        index: None,
+                    },
+                    _ => unreachable!(),
+                };
+                let place = self
+                    .place_at_any(a)?
+                    .and_then(|p| self.place_of_type(p, inner))
+                    .ok_or("the address of a struct of another type")?;
+                return self.place_address(&place);
             }
             // The address of a field or element: a managed pointer.
             Sem::Addr(_) | Sem::Statics(_) => {
@@ -3209,7 +3993,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         self.asm.ldelema(token);
                         Ok(())
                     }
-                    Some(p @ Place::Inner { .. }) => self.place_address(&p),
+                    Some(
+                        p @ (Place::Inner { .. }
+                        | Place::Slot { .. }
+                        | Place::Local { .. }
+                        | Place::Result { .. }
+                        | Place::Value { .. }),
+                    ) => self.place_address(&p),
                     _ => fail!("an address not understood used as a value"),
                 };
             }
@@ -3237,7 +4027,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             other => fail!("a value standing for {other:?} used as a value"),
         }
-        if n.is_input() && self.space(v) == "register" {
+        if self.is_reg_input(v) {
             match self.input_arg(v)? {
                 Some(a) => {
                     self.asm.ldarg(a);
@@ -3648,8 +4438,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return Ok(false);
         }
         for _ in 0..8 {
-            let n = self.f.vn(v);
-            if n.is_input() && self.space(v) == "register" {
+            if self.is_reg_input(v) {
                 return Ok(self.input_arg(v)? == Some(0));
             }
             match self.def(v) {
@@ -3660,13 +4449,45 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(false)
     }
 
+    /// Whether nothing reads `v` but calls, as their hidden MethodInfo
+    /// argument: a register a call left and the next call passes on in
+    /// the MethodInfo's place without reading it.
+    fn only_method_info(&self, v: VarnodeId) -> bool {
+        let mut work = vec![v];
+        let mut seen = HashSet::new();
+        while let Some(x) = work.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            for &o in self.f.vn(x).descend() {
+                let op = self.f.op(o);
+                match op.code() {
+                    OpCode::Copy | OpCode::Cast | OpCode::Multiequal | OpCode::Indirect => {
+                        if let Some(out) = op.get_out() {
+                            work.push(out);
+                        }
+                    }
+                    OpCode::Call | OpCode::Callind
+                        if op.num_input() > 1 && op.get_in(op.num_input() - 1) == x =>
+                    {
+                        let mut i = 0;
+                        while i < op.num_input() - 1 {
+                            if op.get_in(i) == x {
+                                return false;
+                            }
+                            i += 1;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
     /// A call that initialises metadata usage variables.
     fn is_metadata_init(&mut self, op: &PcodeOp) -> R<bool> {
-        if op.num_input() != 2
-            || op
-                .get_out()
-                .is_some_and(|o| !self.f.vn(o).descend().is_empty())
-        {
+        if op.num_input() != 2 || op.get_out().is_some_and(|o| !self.only_method_info(o)) {
             return Ok(false);
         }
         let arg = op.get_in(1);
@@ -3709,7 +4530,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let op = f.op(o);
             for i in 0..op.num_input() {
                 let v = op.get_in(i);
-                if f.vn(v).is_input() && self.space(v) == "register" {
+                if self.is_reg_input(v) {
                     inputs.push(v);
                 }
             }
@@ -3898,6 +4719,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     OpCode::Store | OpCode::Return | OpCode::Branchind => {
                         work.extend((0..op.num_input()).map(|i| op.get_in(i)));
                     }
+                    // A stack slot may be read through its address: what
+                    // it is given is kept.
+                    OpCode::Copy | OpCode::Subpiece | OpCode::Piece | OpCode::Cast
+                        if op.get_out().is_some_and(|v| self.space(v) == "stack") =>
+                    {
+                        work.extend((0..op.num_input()).map(|i| op.get_in(i)));
+                    }
                     OpCode::Callind if matches!(self.delegate_invoke(o), Ok(Some(_))) => {
                         if let Ok(Some((d, _, _, args))) = self.delegate_invoke(o) {
                             work.push(d);
@@ -4072,8 +4900,41 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             {
                 return Ok(false);
             }
-            if self.sem(v)? != Sem::Value {
+            // The bytes of a struct kept on the stack: its fields.
+            if self.space(v) == "stack" && self.struct_slot_at(self.f.vn(v).get_offset()).is_some()
+            {
+                match code {
+                    OpCode::Indirect if self.folded_stack_store(op) => {
+                        self.store_slot_fields(v, op)?
+                    }
+                    OpCode::Indirect | OpCode::Multiequal => {}
+                    _ => self.store_slot_fields(v, op)?,
+                }
                 return Ok(false);
+            }
+            match self.sem(v)? {
+                Sem::Value => {}
+                // Read field by field where used; what it is made of is
+                // kept as it is now.
+                Sem::Packed => {
+                    if self.is_needed(v) {
+                        self.snapshot_inputs(op)?;
+                        // A struct variable (a parameter, say) given new
+                        // bytes.
+                        if let Some(t) = self.struct_variable(v)? {
+                            self.build_struct(v, &t)?;
+                            self.store(v)?;
+                        }
+                    }
+                    return Ok(false);
+                }
+                Sem::Wide(a) => {
+                    if self.is_needed(v) {
+                        self.copy_wide(v, &a)?;
+                    }
+                    return Ok(false);
+                }
+                _ => return Ok(false),
             }
         }
         match code {
@@ -4106,156 +4967,58 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Some(t) => Some(t),
                     None => self.use_type(v, 0)?,
                 };
-                self.load(src, want.as_ref())?;
+                match want {
+                    // A struct variable given the bytes of a struct.
+                    Some(t)
+                        if self.is_struct(&t) && self.struct_value(src)?.as_ref() != Some(&t) =>
+                    {
+                        self.build_struct(src, &t)?
+                    }
+                    _ => self.load(src, want.as_ref())?,
+                }
                 self.store(v)?;
             }
             OpCode::Load => {
                 let v = out.unwrap();
                 match self.place_of(op.get_in(1))? {
-                    Some(Place::Field {
-                        owner,
-                        field,
-                        owner_ty,
-                        object,
-                        ..
-                    }) => {
-                        self.load(object, Some(&owner_ty))?;
-                        match self.trivial_getter(owner, field) {
-                            Some(getter)
-                                if !self.field_visible(owner, field)
-                                    && !matches!(owner_ty, Ty::GenericInst { .. }) =>
-                            {
-                                let token = self.method_token(getter, None);
-                                self.asm.call(token, false, 1, true);
-                            }
-                            _ => {
-                                let token = self.field_token(owner, field, &owner_ty)?;
-                                self.asm.ldfld(token);
-                            }
-                        }
-                    }
-                    Some(Place::Static {
-                        owner,
-                        field,
-                        owner_ty,
-                        ..
-                    }) => {
-                        let token = self.field_token(owner, field, &owner_ty)?;
-                        self.asm.ldsfld(token);
-                    }
-                    Some(Place::Length(array)) => {
-                        self.load(array, None)?;
-                        self.asm.ldlen();
-                        self.asm.unary(0x69); // conv.i4
-                    }
                     Some(Place::Stack(slot)) => {
                         let want = self.ty(v)?;
                         let local = self.stack_local(slot, want.as_ref())?;
                         self.asm.ldloc(local);
                     }
-                    Some(Place::Element {
-                        array,
-                        index,
-                        constant,
-                        element,
-                    }) => {
-                        self.load(array, None)?;
-                        self.element_index(index, constant)?;
-                        let token = self.e.type_def_or_ref(&element);
-                        self.asm.ldelem(token);
-                    }
-                    Some(Place::Pointee { arg, ty }) => {
-                        self.asm.ldarg(arg);
-                        let token = self.e.type_def_or_ref(&ty);
-                        self.asm.ldobj(token);
-                    }
-                    Some(Place::Inner {
-                        outer,
-                        owner,
-                        field,
-                        owner_ty,
-                        ..
-                    }) => {
-                        self.place_address(&outer)?;
-                        let token = self.field_token(owner, field, &owner_ty)?;
-                        self.asm.ldfld(token);
-                    }
+                    Some(p) => self.load_place(&p)?,
                     None => fail!("a load from an address not understood"),
                 }
                 self.store(v)?;
             }
             OpCode::Store => {
                 let value = op.get_in(2);
-                if let Some(
-                    Place::Field { ty, .. }
-                    | Place::Static { ty, .. }
-                    | Place::Pointee { ty, .. }
-                    | Place::Inner { ty, .. },
-                ) = self.place_of(op.get_in(1))?
-                    && i64::from(self.f.vn(value).get_size()) > self.size_of(&ty)
-                {
-                    fail!("a store of several fields at once");
+                let place = self.place_of(op.get_in(1))?;
+                // Several fields at once, or a struct's bytes.
+                let wide = match &place {
+                    Some(Place::Stack(_)) | None => false,
+                    Some(p) => self
+                        .place_ty(p)
+                        .is_some_and(|t| i64::from(self.f.vn(value).get_size()) > self.size_of(&t)),
+                };
+                if wide || (place.is_some() && self.structy(value)?) {
+                    let a = self
+                        .addr_of(op.get_in(1))?
+                        .ok_or("a store of several fields")?;
+                    return self.store_fields(&a, value).map(|_| false);
                 }
-                match self.place_of(op.get_in(1))? {
-                    Some(Place::Field {
-                        owner,
-                        field,
-                        owner_ty,
-                        object,
-                        ty,
-                    }) => {
-                        self.load(object, Some(&owner_ty))?;
-                        self.load(value, Some(&ty))?;
-                        let token = self.field_token(owner, field, &owner_ty)?;
-                        self.asm.stfld(token);
-                    }
-                    Some(Place::Static {
-                        owner,
-                        field,
-                        owner_ty,
-                        ty,
-                    }) => {
-                        self.load(value, Some(&ty))?;
-                        let token = self.field_token(owner, field, &owner_ty)?;
-                        self.asm.stsfld(token);
-                    }
-                    Some(Place::Element {
-                        array,
-                        index,
-                        constant,
-                        element,
-                    }) => {
-                        self.load(array, None)?;
-                        self.element_index(index, constant)?;
-                        self.load(value, Some(&element))?;
-                        let token = self.e.type_def_or_ref(&element);
-                        self.asm.stelem(token);
-                    }
+                match place {
                     Some(Place::Stack(slot)) => {
                         let want = self.ty(value)?;
                         let local = self.stack_local(slot, want.as_ref())?;
                         self.load(value, want.as_ref())?;
                         self.asm.stloc(local);
                     }
-                    Some(Place::Pointee { arg, ty }) => {
-                        self.asm.ldarg(arg);
-                        self.load(value, Some(&ty))?;
-                        let token = self.e.type_def_or_ref(&ty);
-                        self.asm.stobj(token);
+                    Some(p) => {
+                        let ty = self.place_ty(&p);
+                        self.store_place(&p, |t| t.load(value, ty.as_ref()))?;
                     }
-                    Some(Place::Inner {
-                        outer,
-                        owner,
-                        field,
-                        owner_ty,
-                        ty,
-                    }) => {
-                        self.place_address(&outer)?;
-                        self.load(value, Some(&ty))?;
-                        let token = self.field_token(owner, field, &owner_ty)?;
-                        self.asm.stfld(token);
-                    }
-                    _ => fail!("a store to an address not understood"),
+                    None => fail!("a store to an address not understood"),
                 }
             }
             OpCode::Call => return self.call(op).map(|_| false),
@@ -4288,8 +5051,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 return Ok(true);
             }
             OpCode::Return => {
-                if op.num_input() > 1 {
-                    let ret = self.sig.ret.ty.clone();
+                let ret = self.sig.ret.ty.clone();
+                if self.returns_indirect() {
+                    let l = self.result_local(&ret);
+                    self.asm.ldloc(l);
+                    self.asm.ret(true);
+                } else if op.num_input() > 1 && self.is_struct(&ret) {
+                    self.build_struct(op.get_in(1), &ret)?;
+                    self.asm.ret(true);
+                } else if op.num_input() > 1 {
                     self.load(op.get_in(1), Some(&ret))?;
                     self.asm.ret(true);
                 } else {
@@ -4387,7 +5157,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // Operand type: what the inputs are, so `x == null` loads null.
         let operand = |t: &mut Self| -> R<Option<Ty>> {
             for i in 0..op.num_input() {
-                if let Some(ty) = t.ty(op.get_in(i))? {
+                // A struct of one field takes part as its field.
+                if let Some(ty) = t.ty(op.get_in(i))?
+                    && !t.is_struct(&ty)
+                {
                     return Ok(Some(ty));
                 }
             }
@@ -4487,37 +5260,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             OpCode::Subpiece => {
                 let shift = self.constant(op.get_in(1)).unwrap_or(0);
-                // One field of a load of several.
-                if let Sem::Wide(wide) = self.sem(a)? {
-                    let part = Addr {
-                        offset: wide.offset + shift as i64,
-                        ..wide
-                    };
-                    match self.place_at(part)? {
-                        Some(Place::Field {
-                            owner,
-                            field,
-                            owner_ty,
-                            object,
-                            ..
-                        }) => {
-                            self.load(object, Some(&owner_ty))?;
-                            let token = self.field_token(owner, field, &owner_ty)?;
-                            self.asm.ldfld(token);
-                        }
-                        Some(Place::Static {
-                            owner,
-                            field,
-                            owner_ty,
-                            ..
-                        }) => {
-                            let token = self.field_token(owner, field, &owner_ty)?;
-                            self.asm.ldsfld(token);
-                        }
-                        _ => fail!("a part of a wide load that is no field"),
-                    }
-                    return self.store(v);
-                }
                 self.load(a, None)?;
                 if shift != 0 {
                     self.asm.ldc_i4((shift * 8) as i32);
@@ -4542,6 +5284,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.load(a, None)?;
                 self.asm.unary(if size == 8 { 0x6a } else { 0x69 });
             }
+            OpCode::Callother => fail!("p-code Callother {}", self.userop(op)),
             other => fail!("p-code {other:?}"),
         }
         // Narrow results keep their width.
@@ -4650,7 +5393,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             fail!("a call to unknown code at {target:#x}")
         };
         let m = self.rt.metadata.method(callee.method).ok_or("method")?;
-        let mut args: Vec<VarnodeId> = (1..op.num_input()).map(|i| op.get_in(i)).collect();
+        // A struct result too big for registers goes to memory the first
+        // argument points to.
+        let hidden = self.passes(&callee.ret) == abi::Pass::Indirect;
+        let first = 1 + i32::from(hidden);
+        let mut args: Vec<VarnodeId> = (first..op.num_input()).map(|i| op.get_in(i)).collect();
         // The hidden MethodInfo argument.
         if !args.is_empty() {
             args.pop();
@@ -4665,8 +5412,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             );
         }
         let mut param_types = Vec::new();
+        // Which arguments go by reference.
+        let mut by_ref = Vec::new();
         if !callee.is_static {
             param_types.push(None);
+            by_ref.push(true);
         }
         for p in 0..u32::from(m.parameter_count) {
             let param = self
@@ -4674,6 +5424,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .metadata
                 .parameter(m.parameter_start + p)
                 .ok_or("parameter")?;
+            by_ref.push(self.rt.registration.type_use(param.type_index).by_ref);
             let (class, generic) = callee.spec.as_ref().map_or((Vec::new(), Vec::new()), |s| {
                 (s.class_args.clone(), s.method_args.clone())
             });
@@ -4683,8 +5434,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 &generic,
             )));
         }
-        if self.is_struct(&callee.ret) || param_types.iter().flatten().any(|t| self.is_struct(t)) {
-            fail!("a call that passes or returns a struct");
+        for (k, t) in param_types.iter().enumerate() {
+            if let Some(t) = t
+                && !by_ref[k]
+                && self.is_struct(t)
+                && self.passes(t) == abi::Pass::None
+            {
+                fail!("a call that passes a struct of unknown layout");
+            }
+        }
+        for t in [&callee.ret] {
+            if self.is_struct(t) && self.passes(t) == abi::Pass::None {
+                fail!("a call that passes or returns a struct of unknown layout");
+            }
         }
         // An instance method of a struct takes `this` by reference: the
         // address of a struct the code keeps somewhere. A field, element
@@ -4706,9 +5468,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let receiver = args.first().copied().ok_or("receiver")?;
             let addressable = self.byref_arg(receiver)?.is_some()
                 || match self.sem(receiver)? {
-                    Sem::Addr(a) => matches!(
+                    Sem::Addr(a) => !matches!(
                         self.place_at_any(a)?,
-                        Some(Place::Field { .. } | Place::Static { .. } | Place::Element { .. })
+                        None | Some(Place::Stack(_) | Place::Length(_))
                     ),
                     _ => false,
                 };
@@ -4742,11 +5504,29 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return Ok(());
         }
         let declared = self.call_params(op)?.map(|(_, t)| t).unwrap_or_default();
+        // Structs put together field by field, before any argument is
+        // pushed (as the code computes them before the call).
+        let mut filled: HashMap<usize, u16> = HashMap::new();
+        for (k, &arg) in args.iter().enumerate() {
+            if let Some(t) = param_types[k].clone()
+                && !by_ref[k]
+                && self.is_struct(&t)
+                && self.passes(&t) != abi::Pass::Indirect
+                && let parts::StructOf::Fields(parts) = self.struct_of(arg, &t)?
+            {
+                let local = self.fill(&t, &parts)?;
+                filled.insert(k, local);
+            }
+        }
         for (k, &arg) in args.iter().enumerate() {
             let want = param_types[k].clone();
+            if let Some(&local) = filled.get(&k) {
+                self.asm.ldloc(local);
+                continue;
+            }
             if self
                 .current
-                .is_some_and(|c| self.dead_args.contains(&(c, k as i32 + 1)))
+                .is_some_and(|c| self.dead_args.contains(&(c, k as i32 + first)))
             {
                 let param = declared.get(k).cloned().ok_or("parameter")?;
                 if k == 0 && !callee.is_static {
@@ -4771,12 +5551,45 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let place = self
                     .place_of_type(place, &owner)
                     .ok_or("a value receiver of another type")?;
+                if self.is_struct(&owner) {
+                    self.writable(&place)?;
+                }
                 self.place_address(&place)?;
+                continue;
+            }
+            // The address of a struct, which a field of it shares.
+            if let Some(t) = want.as_ref()
+                && by_ref[k]
+                && self.is_struct(t)
+            {
+                self.load(arg, Some(&Ty::Ptr(Box::new(t.clone()))))?;
+                continue;
+            }
+            // A struct: in registers, or the address of a copy.
+            if let Some(t) = want.as_ref()
+                && !by_ref[k]
+                && self.is_struct(t)
+            {
+                if self.passes(t) == abi::Pass::Indirect {
+                    self.struct_at(arg, t)?;
+                } else {
+                    self.build_struct(arg, t)?;
+                }
                 continue;
             }
             self.load(arg, want.as_ref())?;
         }
         self.asm.call(token, false, args.len() as i32, returns);
+        if hidden {
+            let ret = callee.ret.clone();
+            let place = match self.addr_of(op.get_in(1))? {
+                Some(a) => self.place_at_any(a)?,
+                None => None,
+            }
+            .and_then(|p| self.place_of_type(p, &ret))
+            .ok_or("where a struct result goes")?;
+            return self.store_struct(&place, &ret);
+        }
         if returns {
             match op.get_out() {
                 Some(v) if self.is_needed(v) => self.store(v)?,
@@ -4969,7 +5782,34 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 method.name
             );
         }
+        // Structs pass in ways only the method's prototype tells: the
+        // call is analysed again with it.
+        let ret_ty = self.return_type(m, &_owner);
+        let callpoint = op.get_addr().get_offset();
+        let fixed = self.fixed_calls.contains(&callpoint);
+        if !fixed
+            && declared
+                .iter()
+                .skip(1)
+                .chain([&ret_ty])
+                .any(|t| self.is_struct(t))
+        {
+            let owner = self.e.layout.method_owner[m as usize];
+            if self
+                .rt
+                .metadata
+                .type_def(owner)
+                .is_some_and(|d| d.generic_container != NONE)
+            {
+                fail!("a virtual call of a generic class's method that passes a struct");
+            }
+            fail!("NEEDCALLPROTO:{callpoint}:{m}");
+        }
+        let hidden = fixed && self.passes(&ret_ty) == abi::Pass::Indirect;
         let slots = self.arg_slots(self.current.ok_or("no current op")?, &declared)?;
+        if slots.iter().any(|&s| s >= op.num_input()) {
+            fail!("a virtual call with fewer inputs than parameters");
+        }
         let args: Vec<VarnodeId> = slots.iter().map(|&s| op.get_in(s)).collect();
         if self
             .current
@@ -4989,9 +5829,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .class_args(&_owner, self.e.layout.method_owner[m as usize])
                 .unwrap_or_default();
             let ty = subst(&self.rt.registration.ty(param.type_index), &class, &[]);
-            if self.is_struct(&ty) {
-                fail!("a virtual call that passes a struct");
-            }
+            let by_ref = self.rt.registration.type_use(param.type_index).by_ref;
             if self
                 .current
                 .is_some_and(|c| self.dead_args.contains(&(c, slots[p as usize + 1])))
@@ -4999,16 +5837,37 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.unset_arg(&ty, false)?;
                 continue;
             }
-            self.load(args[p as usize + 1], Some(&ty))?;
+            let arg = args[p as usize + 1];
+            if self.is_struct(&ty) {
+                if by_ref {
+                    self.load(arg, Some(&Ty::Ptr(Box::new(ty.clone()))))?;
+                } else if self.passes(&ty) == abi::Pass::Indirect {
+                    self.struct_at(arg, &ty)?;
+                } else if self.passes(&ty) == abi::Pass::None {
+                    fail!("a virtual call that passes a struct of unknown layout");
+                } else {
+                    self.build_struct(arg, &ty)?;
+                }
+                continue;
+            }
+            self.load(arg, Some(&ty))?;
         }
         self.widen_method(m)?;
         let token = self.e.method_ref(m, None);
-        let ret_ty = self.return_type(m, &_owner);
-        if self.is_struct(&ret_ty) {
-            fail!("a virtual call that returns a struct");
+        if self.is_struct(&ret_ty) && self.passes(&ret_ty) == abi::Pass::None {
+            fail!("a virtual call that returns a struct of unknown layout");
         }
         let returns = ret_ty != Ty::Primitive(kind::VOID);
         self.asm.call(token, true, args.len() as i32, returns);
+        if hidden {
+            let place = match self.addr_of(op.get_in(1))? {
+                Some(a) => self.place_at_any(a)?,
+                None => None,
+            }
+            .and_then(|p| self.place_of_type(p, &ret_ty))
+            .ok_or("where a struct result goes")?;
+            return self.store_struct(&place, &ret_ty);
+        }
         if returns {
             match op.get_out() {
                 Some(v) if self.is_needed(v) => self.store(v)?,

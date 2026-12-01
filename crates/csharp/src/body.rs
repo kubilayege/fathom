@@ -745,21 +745,13 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 self.lines.push(format!("    {declaration}"));
             }
         }
-        // `out` parameters need not be written before return in IL.
+        // `out` parameters need not be written before return in IL. C#
+        // code never reads one first, so a default value reads the same
+        // (and needs no `Unsafe`, which not every target has).
         for (index, mode) in self.cx.arg_modes.iter().enumerate() {
             if *mode == "out" && self.returns_before_use(index as u16) {
                 let name = self.cx.arg_names[index].clone();
-                // A pointer cannot be a type argument; giving it a value
-                // reads the same where the IL wrote it first.
-                let pointer = matches!(
-                    self.cx.arg_sigs.get(index).map(unmodified),
-                    Some(TypeSig::ByRef(inner)) if matches!(unmodified(inner), TypeSig::Ptr(_) | TypeSig::FnPtr(_))
-                );
-                self.line(if pointer {
-                    format!("{name} = default;")
-                } else {
-                    format!("global::System.Runtime.CompilerServices.Unsafe.SkipInit(out {name});")
-                });
+                self.line(format!("{name} = default;"));
             }
         }
         let mut stmts = self.structure_region(None, BlockId(0))?;

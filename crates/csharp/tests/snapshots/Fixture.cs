@@ -132,7 +132,7 @@ namespace Fixture
             ref string text2 = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<string>();
             ref string text3 = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<string>();
             string text4 = default;
-            global::System.Runtime.CompilerServices.Unsafe.SkipInit(out label);
+            label = default;
             label = (string)null;
             if (value > 2)
             {

@@ -2,6 +2,7 @@
 //! the prototypes the metadata gives it and its callees, and
 //! [`translate`] reads the result back as IL.
 
+pub mod abi;
 pub mod ctors;
 pub mod dump;
 pub mod ghidra;
@@ -39,6 +40,13 @@ pub struct Lifter<'a> {
     shared: HashSet<u64>,
 }
 
+/// The number a retry request's field starts with (debugging appends
+/// where the request came from).
+fn leading_number<T: std::str::FromStr>(text: &str) -> Option<T> {
+    let digits: String = text.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
 /// How a value of `t` travels in a call.
 pub fn slot(metadata: &Metadata, registration: &Registration, t: &TypeUse) -> Slot {
     if t.by_ref {
@@ -64,7 +72,11 @@ pub fn slot(metadata: &Metadata, registration: &Registration, t: &TypeUse) -> Sl
                 };
                 slot(metadata, registration, &underlying)
             }
-            _ => Slot::Struct(format!("t{def}"), Vec::new(), 0),
+            _ => struct_slot(metadata, registration, *def).unwrap_or(Slot::Struct(
+                format!("t{def}"),
+                Vec::new(),
+                0,
+            )),
         },
         Ty::GenericInst {
             value_type: true,
@@ -72,6 +84,52 @@ pub fn slot(metadata: &Metadata, registration: &Registration, t: &TypeUse) -> Sl
             ..
         } => Slot::Struct(format!("g{def}"), Vec::new(), 0),
         _ => Slot::Pointer,
+    }
+}
+
+/// A struct with its instance fields where the registration puts them, or
+/// None when they overlap or its size is unknown.
+fn struct_slot(metadata: &Metadata, registration: &Registration, def: u32) -> Option<Slot> {
+    let d = metadata.type_def(def)?;
+    let (instance, ..) = registration.type_size(def)?;
+    // Offsets and sizes of value types count the boxed object's header.
+    let size = instance.checked_sub(0x10)?;
+    let mut fields = Vec::new();
+    for i in 0..u32::from(d.field_count) {
+        let field = metadata.field(d.field_start + i)?;
+        let use_ = registration.type_use(field.type_index);
+        if use_.attrs & 0x10 != 0 {
+            continue;
+        }
+        let offset = u32::try_from(registration.field_offset(def, i)? - 0x10).ok()?;
+        let s = slot(metadata, registration, &use_);
+        let width = slot_size(&s)?;
+        if offset + width > size {
+            return None;
+        }
+        fields.push((offset, s));
+    }
+    fields.sort_by_key(|f| f.0);
+    let mut end = 0;
+    for (offset, s) in &fields {
+        if *offset < end {
+            return None;
+        }
+        end = offset + slot_size(s)?;
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    Some(Slot::Struct(format!("t{def}"), fields, size))
+}
+
+/// The bytes a value of slot `s` takes.
+pub fn slot_size(s: &Slot) -> Option<u32> {
+    match s {
+        Slot::Int(n) | Slot::Float(n) => Some(u32::from(*n)),
+        Slot::Pointer => Some(8),
+        Slot::Struct(_, fields, size) if !fields.is_empty() => Some(*size),
+        _ => None,
     }
 }
 
@@ -136,6 +194,7 @@ impl<'a> Lifter<'a> {
             ret: registration.type_use(m.return_type),
             is_static,
             constructor: m.name == ".ctor" && !is_static,
+            class_constructor: m.name == ".cctor",
         })
     }
 
@@ -204,18 +263,17 @@ impl<'a> Lifter<'a> {
                     None => None,
                 },
             };
-            if proto.as_ref().is_some_and(|p| {
+            // A struct whose layout is unknown leaves the callee's
+            // prototype to Ghidra.
+            let known = |p: &Proto| {
                 p.params
                     .iter()
                     .chain([&p.ret])
-                    .any(|s| matches!(s, Slot::Struct(..)))
-            }) {
-                self.session
-                    .define(target, &format!("f_{target:x}"), None)?;
-            } else {
-                self.session
-                    .define(target, &format!("f_{target:x}"), proto.as_ref())?;
-            }
+                    .all(|s| !matches!(s, Slot::Struct(..)) || slot_size(s).is_some())
+            };
+            let proto = proto.filter(known);
+            self.session
+                .define(target, &format!("f_{target:x}"), proto.as_ref())?;
             if self.runtime.is_noreturn(target) {
                 self.session.set_no_return(target)?;
             }
@@ -243,15 +301,13 @@ impl<'a> Lifter<'a> {
         if sig
             .params
             .iter()
-            .any(|p| matches!(p.slot, Slot::Struct(..)))
+            .any(|p| matches!(p.slot, Slot::Struct(..)) && slot_size(&p.slot).is_none())
         {
-            return Err("a struct parameter".into());
+            return Err("a struct parameter of unknown layout".into());
         }
-        if matches!(
-            slot(metadata, self.runtime.registration, &sig.ret),
-            Slot::Struct(..)
-        ) {
-            return Err("a struct return".into());
+        let ret = slot(metadata, self.runtime.registration, &sig.ret);
+        if matches!(ret, Slot::Struct(..)) && slot_size(&ret).is_none() {
+            return Err("a struct return of unknown layout".into());
         }
         let (targets, tails) = self.runtime.calls(address);
         self.define_callees(targets)?;
@@ -260,7 +316,8 @@ impl<'a> Lifter<'a> {
             .define(address, &format!("m{method}"), Some(&proto))?;
         self.defined.insert(address);
         let length = self.runtime.extent(address);
-        for _ in 0..8 {
+        for _ in 0..16 {
+            let fixed = self.session.fixed_calls(address);
             let runtime = &self.runtime;
             let layout = self.layout;
             let templates = &self.templates;
@@ -275,6 +332,7 @@ impl<'a> Lifter<'a> {
                     }
                     Translator::new(
                         f, arch, e, runtime, &sig, layout, templates, owner, calls, shared, &rgctx,
+                        &fixed,
                     )
                     .run()
                 })?;
@@ -285,15 +343,44 @@ impl<'a> Lifter<'a> {
                         .map_err(|_| "class index")?;
                     self.constructor_templates(class)?;
                 }
+                Err(reason) if reason.starts_with("NEEDCALLPROTO:") => {
+                    let mut parts = reason["NEEDCALLPROTO:".len()..].split(':');
+                    let callpoint: u64 = parts
+                        .next()
+                        .and_then(leading_number)
+                        .ok_or("call address")?;
+                    let callee: u32 = parts
+                        .next()
+                        .and_then(leading_number)
+                        .ok_or("virtual method")?;
+                    if fixed.contains(&callpoint) {
+                        return Err("a virtual call's prototype did not settle".into());
+                    }
+                    let proto = self.proto(callee).ok_or("prototype")?;
+                    if proto
+                        .params
+                        .iter()
+                        .chain([&proto.ret])
+                        .any(|s| matches!(s, Slot::Struct(..)) && slot_size(s).is_none())
+                    {
+                        return Err("a virtual call that passes a struct of unknown layout".into());
+                    }
+                    if std::env::var_os("FATHOM_LIFT_DEBUG").is_some() {
+                        eprintln!(
+                            "  call {callpoint:#x} given the prototype of {callee}: {proto:?}"
+                        );
+                    }
+                    self.session.call_proto(address, callpoint, &proto);
+                }
                 Err(reason) if reason.starts_with("NEEDPROTO:") => {
                     let mut parts = reason["NEEDPROTO:".len()..].split(':');
                     let target: u64 = parts
                         .next()
-                        .and_then(|t| t.parse().ok())
+                        .and_then(leading_number)
                         .ok_or("shared code address")?;
                     let callee: u32 = parts
                         .next()
-                        .and_then(|t| t.parse().ok())
+                        .and_then(leading_number)
                         .ok_or("shared code method")?;
                     let proto = self.proto(callee).ok_or("prototype")?;
                     self.session

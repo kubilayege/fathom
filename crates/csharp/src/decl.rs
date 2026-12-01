@@ -861,6 +861,28 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         }
     }
 
+    /// Whether a struct is written `readonly`: marked so, with every
+    /// instance field still read-only (code outside a constructor may
+    /// write one; its declaration then drops the flag).
+    fn readonly_struct(&self, token: Token) -> bool {
+        if !self.has_attribute(
+            token,
+            "System.Runtime.CompilerServices",
+            "IsReadOnlyAttribute",
+        ) {
+            return false;
+        }
+        let metadata = self.universe.module(self.module).metadata();
+        metadata
+            .type_fields(token.rid())
+            .unwrap_or_default()
+            .into_iter()
+            .all(|f| {
+                FieldRow::read(self.tables(), f)
+                    .is_ok_and(|r| r.flags & 0x10 != 0 || r.flags & 0x20 != 0)
+            })
+    }
+
     fn has_attribute(&self, parent: Token, namespace: &str, name: &str) -> bool {
         has_attribute_in(self.universe, self.module, parent, namespace, name)
     }
@@ -1169,11 +1191,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         let kind = if interface {
             "interface"
         } else if value_type {
-            if self.has_attribute(
-                token,
-                "System.Runtime.CompilerServices",
-                "IsReadOnlyAttribute",
-            ) {
+            if self.readonly_struct(token) {
                 modifiers.push("readonly".into());
             }
             if self.has_attribute(
@@ -1380,7 +1398,13 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     }
                     let before = text[..at].trim_end();
                     let after = text[after_at..].trim_start();
-                    let by_reference = before.ends_with(" ref")
+                    // What comes before the whole access (`ref this.X`).
+                    let receiver = before
+                        .trim_end_matches(|c: char| c.is_alphanumeric() || "_@.:".contains(c));
+                    let by_reference = [" ref", "(ref", " out", "(out", " in", "&"]
+                        .iter()
+                        .any(|k| receiver.trim_end().ends_with(k))
+                        || before.ends_with(" ref")
                         || before.ends_with("(ref")
                         || before.ends_with(" out")
                         || before.ends_with("(out")
@@ -2884,6 +2908,11 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         let body = self.expand_lambdas(&translated.text, depth + 1, &reserved);
         let mut body = crate::lambda::rename(&body, &prefix);
         if context.arg_names.first().is_some_and(|n| n == "this") {
+            // `base.M()` calls M of the receiver's base class without a
+            // virtual call; on another object C# has no such call.
+            if receiver != "this" && crate::lambda::mentions(&body, "base") {
+                return None;
+            }
             body = crate::lambda::substitute_this(&body, receiver);
         }
         let body = crate::closures::merge_declarations(&crate::closures::inline(
@@ -3579,11 +3608,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     .method_owner
                     .get(&accessor)
                     .is_some_and(|&owner| {
-                        self.has_attribute(
-                            Token::new(TableId::TypeDef, owner),
-                            "System.Runtime.CompilerServices",
-                            "IsReadOnlyAttribute",
-                        )
+                        self.readonly_struct(Token::new(TableId::TypeDef, owner))
                     });
             let keyword = if setter_flag
                 && readonly_owner

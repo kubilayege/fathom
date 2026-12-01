@@ -6,7 +6,7 @@ use ghidra_decompiler::address::Address;
 use ghidra_decompiler::architecture::Architecture;
 use ghidra_decompiler::database::{Database, SymbolId};
 use ghidra_decompiler::flow::{ERROR_BADDATA, ERROR_UNIMPLEMENTED};
-use ghidra_decompiler::fspec::PrototypePieces;
+use ghidra_decompiler::fspec::{FuncProto, PrototypePieces};
 use ghidra_decompiler::funcdata::Funcdata;
 use ghidra_decompiler::op::OpId;
 use ghidra_decompiler::program::Program;
@@ -70,6 +70,8 @@ pub struct Session {
     program: Program,
     defined: HashMap<u64, SymbolId>,
     types: HashMap<Slot, TypeId>,
+    /// Prototypes for indirect calls, by function and call address.
+    call_protos: HashMap<u64, Vec<(u64, Proto)>>,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -87,6 +89,7 @@ impl Session {
             program,
             defined: HashMap::new(),
             types: HashMap::new(),
+            call_protos: HashMap::new(),
         })
     }
 
@@ -140,7 +143,9 @@ impl Session {
                     types
                         .assign_raw_fields_struct(layout, &mut list, &mut [])
                         .map_err(err)?;
-                    let _ = size;
+                }
+                if types.get(layout).get_size() != *size as i32 {
+                    return Err(format!("struct {name} laid out to another size"));
                 }
                 layout
             }
@@ -199,6 +204,22 @@ impl Session {
         Ok(symbol)
     }
 
+    /// Fixes the prototype of the indirect call at `callpoint` in the
+    /// function at `function` (a virtual call whose method is known).
+    pub fn call_proto(&mut self, function: u64, callpoint: u64, proto: &Proto) {
+        let list = self.call_protos.entry(function).or_default();
+        list.retain(|(c, _)| *c != callpoint);
+        list.push((callpoint, proto.clone()));
+    }
+
+    /// The calls in `function` with a fixed prototype.
+    pub fn fixed_calls(&self, function: u64) -> std::collections::HashSet<u64> {
+        self.call_protos
+            .get(&function)
+            .map(|l| l.iter().map(|(c, _)| *c).collect())
+            .unwrap_or_default()
+    }
+
     /// Marks the function at `address` as never returning.
     pub fn set_no_return(&mut self, address: u64) -> Result<()> {
         let symbol = self.define(address, &format!("noreturn_{address:x}"), None)?;
@@ -222,6 +243,28 @@ impl Session {
         read: impl FnOnce(&Funcdata, &Architecture, &CallRegisters) -> R,
     ) -> Result<R> {
         let symbol = *self.defined.get(&address).ok_or("function not defined")?;
+        // The fixed prototypes of indirect calls.
+        let mut call_pieces = Vec::new();
+        for (callpoint, proto) in self.call_protos.get(&address).cloned().unwrap_or_default() {
+            let outtype = self.ty(&proto.ret)?;
+            let intypes = proto
+                .params
+                .iter()
+                .map(|p| self.ty(p))
+                .collect::<Result<Vec<_>>>()?;
+            let model = self.program.architecture().defaultfp;
+            call_pieces.push((
+                callpoint,
+                PrototypePieces {
+                    model,
+                    name: format!("call_{callpoint:x}"),
+                    outtype: Some(outtype),
+                    innames: (0..intypes.len()).map(|i| format!("a{i}")).collect(),
+                    intypes,
+                    first_var_arg_slot: -1,
+                },
+            ));
+        }
         let architecture = self.program.architecture();
         let space = architecture
             .manager
@@ -246,6 +289,17 @@ impl Session {
                     function
                         .get_override()
                         .insert_flow_override(site, "callreturn")?;
+                }
+                for (callpoint, pieces) in &call_pieces {
+                    let Some(model) = pieces.model else { continue };
+                    let mut proto = FuncProto::new();
+                    let void = architecture.types_mut()?.get_type_void()?;
+                    proto.set_internal(model, void, architecture);
+                    proto.set_pieces(pieces, architecture)?;
+                    let at = Address::new(space.clone(), *callpoint);
+                    function
+                        .get_override()
+                        .insert_proto_override(&at, Box::new(proto));
                 }
                 if length > 0 {
                     function.follow_flow(&first, &first.add(length as i64 - 1), architecture)?;

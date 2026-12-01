@@ -156,6 +156,9 @@ pub struct Emitter<'a> {
     pub widen_fields: std::collections::HashSet<u32>,
     /// The same for method rows.
     pub widen_methods: std::collections::HashSet<u32>,
+    /// Read-only field rows lifted code writes outside a constructor, to
+    /// be written without `initonly`.
+    pub writable_fields: std::collections::HashSet<u32>,
 }
 
 impl<'a> Emitter<'a> {
@@ -179,6 +182,7 @@ impl<'a> Emitter<'a> {
             module_ref: None,
             named_refs: HashMap::new(),
             widen_fields: std::collections::HashSet::new(),
+            writable_fields: std::collections::HashSet::new(),
             widen_methods: std::collections::HashSet::new(),
         }
     }
@@ -735,6 +739,10 @@ pub fn write(
                     other => other,
                 };
                 e.builder.set(token, 0, u32::from(flags & !7 | wider));
+            }
+            if e.writable_fields.contains(&token.rid()) {
+                let flags = e.builder.get(token, 0);
+                e.builder.set(token, 0, flags & !0x20);
             }
             debug_assert_eq!(token.rid(), layout.fields[index as usize].1);
             owners.insert(field.token, token);

@@ -131,36 +131,59 @@ method's `this` among them) is `ldflda`/`ldelema` and the field. A struct
 and its first field share an address; the callee's type says which one a
 call's receiver is.
 
+Structs passed and returned by value follow AAPCS64 (`lift/abi.rs`). Ghidra
+is given each struct's fields, so its prototypes place a struct of up to
+four floats of one size in float registers, any other struct of up to 16
+bytes in one or two integer registers, and a bigger one in memory: a copy
+the caller makes for a parameter, and memory the caller passes in `x8` for
+a result. A virtual call that passes or returns a struct is analysed again
+with its method's prototype on the call. What the code then does with a
+struct's bytes is taken apart field by field (`translate/parts.rs`):
+
+- A register or load that holds several fields is *packed*. Its shifts,
+  masks, ors and pieces are followed back to the field, value or constant
+  each byte range is, and only whole fields are read.
+- A store of several fields is a store per field. A struct passed, returned
+  or given to a variable is the struct its fields come from when they all
+  come from one, or a new local with its fields set.
+- A stack area is a struct local when a struct method's receiver, a `ref`
+  or copied argument, a result's memory or a struct value's bytes are kept
+  there.
+- Readonly fields this code writes outside a constructor lose `initonly`,
+  as IL allows: C# would make copies the code does not. A field of a
+  struct behind an auto-property is changed through a copy of the
+  property's value, which is then written back.
+
 A method that uses something the lifter does not model fails and keeps
-`throw null`, rather than being written with code that guesses. Structs
-passed or returned by value, or kept on the stack, are the main such
-thing: Ghidra cannot place them in registers here, and their register
-assignment is not written yet.
+`throw null`, rather than being written with code that guesses.
 
 `roundtrip/roundtrip.sh` builds the programs in `roundtrip/tests` into an
 Android IL2CPP player with Unity, lifts them back, and compares what the
 recompiled C# prints with the original.
 
-Status on November 30, 2026:
+Status on December 1, 2026:
 
 - **`Basics.cs`**, **`Objects.cs`** (type tests, casts, `out` parameters),
-  **`Delegates.cs`** and **`Generics.cs`** (generic methods lifted from
-  shared code): the recompiled programs print the same as the originals.
-  **`Structs.cs`** does not yet, for the reason above.
+  **`Delegates.cs`**, **`Generics.cs`** (generic methods lifted from shared
+  code), **`Structs.cs`** (structs of floats, of ints and too big for
+  registers, as parameters, results, locals and fields) and
+  **`StructUses.cs`** (a readonly struct, a struct auto-property changed
+  through a copy, an `out` struct, a virtual call with structs, an array of
+  structs): the recompiled programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 2,180 | 5,007 |
-  | Gift Sort | 5,418 | 8,940 |
-  | Color Grass | 7,969 | 16,143 |
-  | Cat Block Jam | 22,254 | 32,536 |
-  | Tap Arrow | 128 | 237 |
+  | Bee Colony | 2,539 | 5,007 |
+  | Gift Sort | 5,703 | 8,940 |
+  | Color Grass | 8,940 | 16,143 |
+  | Cat Block Jam | 24,042 | 32,536 |
+  | Tap Arrow | 145 | 237 |
 
-  Most of the rest use structs, read addresses the lifter does not follow
-  yet (generic instance fields among them), or are generic code shared
-  between instances.
+  Most of the rest read addresses the lifter does not follow yet (generic
+  instance fields among them), call stubs of fully shared generic code,
+  use private fields of other assemblies, or box values.
 
 ## Limits
 

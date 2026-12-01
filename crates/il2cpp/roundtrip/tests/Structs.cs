@@ -1,7 +1,10 @@
 // IL2CPP round-trip test: structs as locals, fields, parameters and
 // results: one of floats (passed in floating-point registers), one of
-// ints (in one integer register), and one too big for registers.
+// ints (in one integer register), one of two integer registers, one with
+// a reference, and one too big for registers (passed by address). The
+// helpers are kept out of line so the values cross calls.
 using System;
+using System.Runtime.CompilerServices;
 
 public struct Vec3
 {
@@ -45,6 +48,24 @@ public struct Big
     public long C;
 }
 
+public struct Pair
+{
+    public long A;
+    public long B;
+}
+
+public struct Named
+{
+    public string Name;
+    public int Id;
+}
+
+public struct Line
+{
+    public Vec3 From;
+    public Vec3 To;
+}
+
 public class Body
 {
     public Vec3 Position;
@@ -53,6 +74,89 @@ public class Body
     public void Move(Vec3 by)
     {
         Position = Vec3.Add(Position, by);
+    }
+}
+
+public static class Calls
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static Vec3 Scale(Vec3 v, float k)
+    {
+        return new Vec3(v.X * k, v.Y * k, v.Z * k);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static Point Flip(Point p)
+    {
+        Point q;
+        q.X = p.Y;
+        q.Y = p.X;
+        return q;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static Pair Twice(Pair p)
+    {
+        Pair q;
+        q.A = p.A * 2;
+        q.B = p.B + p.A;
+        return q;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static Named Rename(Named n, string name)
+    {
+        n.Name = name + n.Id;
+        return n;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static Big Grow(Big b, long by)
+    {
+        b.A += by;
+        b.C -= by;
+        return b;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static float Length(Line l)
+    {
+        return l.To.X - l.From.X + l.To.Y - l.From.Y + l.To.Z - l.From.Z;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static Vec3 Sum(Vec3[] items)
+    {
+        var total = new Vec3(0, 0, 0);
+        for (int i = 0; i < items.Length; i++)
+            total = Vec3.Add(total, items[i]);
+        return total;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void Shift(Vec3[] items, Vec3 by)
+    {
+        for (int i = 0; i < items.Length; i++)
+            items[i] = Vec3.Add(items[i], by);
+    }
+
+    public static void Run()
+    {
+        var v = Scale(new Vec3(1, 2, 3), 2);
+        Console.WriteLine(v.ToString());
+        var p = Flip(new Point { X = 3, Y = 4 });
+        Console.WriteLine(p.X + " " + p.Y);
+        var q = Twice(new Pair { A = 5, B = 6 });
+        Console.WriteLine(q.A + " " + q.B);
+        var n = Rename(new Named { Name = "a", Id = 7 }, "b");
+        Console.WriteLine(n.Name + " " + n.Id);
+        var g = Grow(new Big { A = 1, B = 2, C = 3 }, 10);
+        Console.WriteLine(g.A + " " + g.B + " " + g.C);
+        var line = new Line { From = new Vec3(1, 1, 1), To = v };
+        Console.WriteLine(Length(line));
+        var items = new[] { new Vec3(1, 0, 0), new Vec3(0, 1, 0), v };
+        Shift(items, new Vec3(1, 1, 1));
+        Console.WriteLine(Sum(items).ToString());
     }
 }
 
@@ -91,6 +195,7 @@ public static class Program
         body.Cell = p;
         Console.WriteLine(body.Cell.X + " " + body.Cell.Y);
         Console.WriteLine(Sum(Make(5)));
+        Calls.Run();
         return 0;
     }
 }
