@@ -22,12 +22,19 @@ use runtime::{Helper, Runtime};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use translate::{ClassLayout, Param, Signature, Translator};
 
+/// The longest code (in bytes) whose body is lifted, unless
+/// `FATHOM_LIFT_MAX_CODE` says otherwise.
+pub const MAX_CODE: u64 = 24 * 1024;
+
 #[derive(Debug, Default)]
 pub struct Stats {
     pub lifted: usize,
     pub failed: usize,
     /// Why methods failed, with how many failed so.
     pub reasons: BTreeMap<String, usize>,
+    /// Ghidra analyses run, by why: a method's body, an analysis again
+    /// with a prototype it asked for, a constructor read as a template.
+    pub analyses: BTreeMap<&'static str, (usize, std::time::Duration)>,
 }
 
 pub struct Lifter<'a> {
@@ -40,6 +47,8 @@ pub struct Lifter<'a> {
     templates: HashMap<u32, Option<ctors::Template>>,
     /// Shared generic code given the prototype of a method it is.
     shared: HashSet<u64>,
+    /// Methods already known not to lift, with why.
+    known_failures: HashMap<u32, String>,
 }
 
 /// The number a retry request's field starts with (debugging appends
@@ -170,6 +179,7 @@ impl<'a> Lifter<'a> {
             stats: Stats::default(),
             templates: HashMap::new(),
             shared: HashSet::new(),
+            known_failures: HashMap::new(),
         })
     }
 
@@ -365,6 +375,15 @@ impl<'a> Lifter<'a> {
                 .or_else(|| self.runtime.class_method_code.get(&method))
                 .ok_or("no code")?,
         };
+        // The decompiler's time grows faster than the code: past this, one
+        // body can take minutes.
+        let max = std::env::var("FATHOM_LIFT_MAX_CODE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(MAX_CODE);
+        if self.runtime.extent(address) > max {
+            return Err("code too long to analyse".into());
+        }
         let rgctx = self.runtime.registration.rgctx(image.name, m.token);
         let sig = self.signature(method).ok_or("signature")?;
         if sig
@@ -401,6 +420,7 @@ impl<'a> Lifter<'a> {
                         .type_def(owner)
                         .is_some_and(|d| n == format!("{}.{}", d.name, m.name))
             });
+            let started = std::time::Instant::now();
             let result = self
                 .session
                 .analyze(address, length, &tails, |f, arch, calls| {
@@ -413,6 +433,24 @@ impl<'a> Lifter<'a> {
                     )
                     .run()
                 })?;
+            let kind = match &result {
+                Err(r) if r.starts_with("NEEDCTOR:") => "asked for constructor templates",
+                Err(r) if r.starts_with("NEEDCALLPROTO:") => "asked for a virtual call's prototype",
+                Err(r) if r.starts_with("NEEDPROTO:") => "asked for shared code's prototype",
+                Ok(_) => "lifted",
+                Err(_) => "failed",
+            };
+            let entry = self.stats.analyses.entry(kind).or_default();
+            entry.0 += 1;
+            entry.1 += started.elapsed();
+            if std::env::var_os("FATHOM_LIFT_TIMES").is_some() {
+                eprintln!(
+                    "time {:.3} {method} {} {kind} {}",
+                    started.elapsed().as_secs_f64(),
+                    m.name,
+                    self.runtime.extent(address)
+                );
+            }
             match result {
                 Err(reason) if reason.starts_with("NEEDCTOR:") => {
                     let class: u32 = reason["NEEDCTOR:".len()..]
@@ -510,14 +548,54 @@ impl<'a> Lifter<'a> {
         self.defined.insert(address);
         let length = self.runtime.extent(address);
         let runtime = &self.runtime;
-        self.session.analyze(address, length, &tails, |f, arch, _| {
+        let started = std::time::Instant::now();
+        let template = self.session.analyze(address, length, &tails, |f, arch, _| {
             ctors::extract(f, arch, &sig, runtime)
-        })
+        });
+        let entry = self
+            .stats
+            .analyses
+            .entry("constructor templates")
+            .or_default();
+        entry.0 += 1;
+        entry.1 += started.elapsed();
+        template
+    }
+
+    /// The size of `method`'s code in bytes (0 when it has none): how long
+    /// analysing it takes, roughly.
+    pub fn code_size(&self, image: u32, method: u32) -> u64 {
+        let metadata = self.runtime.metadata;
+        let (Some(m), Some(info)) = (metadata.method(method), metadata.image(image)) else {
+            return 0;
+        };
+        self.runtime
+            .registration
+            .method_pointer(info.name, m.token)
+            .or_else(|| self.runtime.shared_bodies.get(&method).copied())
+            .or_else(|| self.runtime.class_method_code.get(&method).copied())
+            .map_or(0, |a| self.runtime.extent(a))
+    }
+
+    /// Whether `method`'s body lifts, or why not, without keeping it: for
+    /// finding out ahead, in parallel, which bodies to lift.
+    pub fn screen(&mut self, e: &mut Emitter, method: u32) -> Result<(), String> {
+        self.try_body(e, method).map(|_| ())
+    }
+
+    /// Records that `method` failed to lift for `reason` (found by
+    /// [`Self::screen`]), so [`Self::body`] does not analyse it again.
+    pub fn known_failure(&mut self, method: u32, reason: String) {
+        self.known_failures.insert(method, reason);
     }
 
     /// The lifted body of `method`, or None (and the reason counted).
     pub fn body(&mut self, e: &mut Emitter, method: u32) -> Option<Body> {
-        match self.try_body(e, method) {
+        let result = match self.known_failures.remove(&method) {
+            Some(reason) => Err(reason),
+            None => self.try_body(e, method),
+        };
+        match result {
             Ok(body) => {
                 self.stats.lifted += 1;
                 Some(body)

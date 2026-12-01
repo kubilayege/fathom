@@ -185,6 +185,14 @@ between, gets the value stored after all, at the place it was computed, so
 the evaluation order is the machine code's (`Translator::store`). A bool
 kept as its low bit (`b & 1`) is the bool.
 
+Lifting runs in two passes. Worker threads, one decompiler each, first
+find out in parallel which bodies lift, taking the longest code first;
+then the assemblies are written in order and only those bodies are
+analysed again. Bodies whose code is longer than 24 KiB
+(`FATHOM_LIFT_MAX_CODE`) are not analysed: the decompiler's time grows
+faster than the code, to minutes for one body. `FATHOM_LIFT_TIMES=1`
+prints where the time goes.
+
 A method that uses something the lifter does not model fails and keeps
 `throw null`, rather than being written with code that guesses.
 

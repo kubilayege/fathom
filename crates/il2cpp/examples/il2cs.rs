@@ -35,6 +35,9 @@ fn main() {
             for (reason, count) in reasons.iter().take(25) {
                 eprintln!("  {count:5} {reason}");
             }
+            for (kind, (count, time)) in &stats.analyses {
+                eprintln!("analyses {kind}: {count} in {time:.1?}");
+            }
             written
         })
     }
