@@ -135,14 +135,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     self.asm.ldnull();
                 }
-                // Code shared by reference-type instances: zero is null.
+                // Zero of a type parameter: default(T). `initobj` works for
+                // both reference and value types, whereas `ldnull; unbox.any T`
+                // throws NullReferenceException when T is a value type.
                 Some(t @ (Ty::Var(_) | Ty::MVar(_))) => {
                     if value != 0 {
                         fail!("a non-null constant of a type parameter");
                     }
-                    self.asm.ldnull();
+                    let tmp = self.temp(t);
+                    self.asm.ldloca(tmp);
                     let token = self.e.type_def_or_ref(t);
-                    self.asm.unbox_any(token);
+                    self.asm.initobj(token);
+                    self.asm.ldloc(tmp);
                 }
                 Some(Ty::Primitive(kind::R4)) => self.asm.ldc_r4(f32::from_bits(value as u32)),
                 Some(Ty::Primitive(kind::R8)) => self.asm.ldc_r8(f64::from_bits(value)),
@@ -207,12 +211,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if !self.constructed.contains(&holder) {
                     fail!("an object used before its constructor ran");
                 }
+                if let Some(w) = want {
+                    if self.is_struct(w) && self.size_of(w) == i64::from(n.get_size()) {
+                        return self.build_struct(holder, w);
+                    }
+                    if !is_ref(w) && !matches!(w, Ty::Var(_) | Ty::MVar(_)) {
+                        fail!("a reference used as a number");
+                    }
+                }
                 if holder != v {
                     match self.slot_of(holder)? {
                         Holder::Arg(a) => self.asm.ldarg(a),
                         Holder::Local(l) => self.asm.ldloc(l),
                     }
-                    return Ok(());
+                    return self.downcast(holder, want);
                 }
             }
             // The address of a struct, as the type a `ref` wants.
@@ -410,6 +422,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             };
             if (is_ref(&d) && number(&t)) || (number(&d) && is_ref(&t)) {
                 fail!("one variable for a reference and a number");
+            }
+            if (is_ref(&d) && self.is_struct(&t)) || (self.is_struct(&d) && is_ref(&t)) {
+                fail!("one variable for a reference and a struct");
             }
         }
         Ok(holder)

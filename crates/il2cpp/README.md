@@ -109,11 +109,23 @@ metadata says how:
   tested class's depth compared with the class. A cast is an `IsInst` whose
   null result raises `InvalidCastException`. After a test, the object is
   read as the tested class.
-- Generic methods whose reference-type instances share one body are called
-  through it with the instance's MethodInfo, which names the method. That
-  body is also what the generic definition is lifted from: what it reads
-  from the MethodInfo's runtime generic context comes from the code
-  generator's RGCTX definitions for the method (`T`'s class, say).
+- Generic methods whose reference-type instances share one body (including
+  generic methods on generic classes) are called through it with the
+  instance's MethodInfo, which names the method. That body is also what the
+  generic definition is lifted from: what it reads from the MethodInfo's
+  (`MethodInfo->rgctx_data`) or declaring class's
+  (`MethodInfo->klass->rgctx_data`) runtime generic context comes from the
+  code generator's RGCTX definitions for the method and class (`T`'s class,
+  generic method specs, static fields of generic instances). Generic virtual
+  and generic interface calls (`Runtime::GetGenericVirtualMethod` and
+  `GetInterfaceInvokeDataFromVTableSlowPath`, discovered from
+  `il2cpp_object_get_virtual_method`) lift to `callvirt` of the generic
+  method spec, and receivers typed as constrained generic parameters follow
+  their base-class or interface constraints.
+- Inlined `Array.Empty<T>()` reads (`System.EmptyArray<T>.Value`, an internal
+  type of `mscorlib`) are rewritten to `System.Array.Empty<T>()`, and
+  external-assembly accessibility checks reject references to internal or
+  private types of other assemblies.
 - `il2cpp_value_box(klass, &value)` boxes a copy of what is kept at the
   address: `box` of the class's type, with the stack slot typed by it.
 - Absolute values, square roots and float rounding instructions (`frint*`,
@@ -266,23 +278,26 @@ Status on December 1, 2026:
   enumerator's `Current`, call-clobbered dead arguments) and
   **`EventsAndMath.cs`** (instance and static C# events,
   `Interlocked.CompareExchange`, `fmod`/`sincos`/`pow`/`atan2`/`modf`,
-  `Math.Floor`/`Ceiling`/`Round`): the recompiled
+  `Math.Floor`/`Ceiling`/`Round`) and **`GenericDispatch.cs`** (generic
+  virtual and generic interface dispatch, generic methods on generic
+  classes, class RGCTX static fields, constrained generic receivers,
+  `Array.Empty<T>()`, hoisted array loop indexing, inline metadata
+  initialisation): the recompiled
   programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 3,444 | 5,007 |
-  | Gift Sort | 6,798 | 8,940 |
-  | Color Grass | 11,481 | 16,143 |
-  | Cat Block Jam | 28,292 | 32,536 |
-  | Tap Arrow | 172 | 237 |
+  | Bee Colony | 3,642 | 5,007 |
+  | Gift Sort | 6,981 | 8,940 |
+  | Color Grass | 12,081 | 16,143 |
+  | Cat Block Jam | 28,363 | 32,536 |
+  | Tap Arrow | 197 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)
   that uses private fields, calls of fully shared generic
-  code, or generic class code that reads its class's runtime generic
-  context.
+  code, or exception-handling / `try` blocks.
 
 ## Limits
 

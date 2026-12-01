@@ -51,6 +51,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     None => return Ok(None),
                 },
+                Sem::GenericVirtual {
+                    spec,
+                    method: false,
+                    ..
+                } => match self.rt.registration.method_spec(spec) {
+                    Some(s) => (s.method, s.class_args, s.method_args),
+                    None => return Ok(None),
+                },
                 _ => return Ok(None),
             },
             _ => return Ok(None),
@@ -98,7 +106,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let hidden = if fixed {
                 match self.call_params(op)? {
                     Some((m, _)) => {
-                        let owner = match self.sem(op.get_in(0))? {
+                        let ret = match self.sem(op.get_in(0))? {
                             Sem::VSlot {
                                 object,
                                 slot,
@@ -106,12 +114,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 ..
                             } => self
                                 .virtual_method(object, slot, interface)?
-                                .map(|(_, o)| o),
-                            _ => None,
-                        };
-                        let ret = match owner {
-                            Some(o) => self.return_type(m, &o),
-                            None => Ty::Primitive(kind::VOID),
+                                .map(|(_, o)| self.return_type(m, &o))
+                                .unwrap_or(Ty::Primitive(kind::VOID)),
+                            Sem::GenericVirtual {
+                                spec,
+                                method: false,
+                                ..
+                            } => self
+                                .rt
+                                .registration
+                                .method_spec(spec)
+                                .and_then(|s| {
+                                    let md = self.rt.metadata.method(s.method)?;
+                                    Some(subst(
+                                        &self.rt.registration.ty(md.return_type),
+                                        &s.class_args,
+                                        &s.method_args,
+                                    ))
+                                })
+                                .unwrap_or(Ty::Primitive(kind::VOID)),
+                            _ => Ty::Primitive(kind::VOID),
                         };
                         self.passes(&ret) == abi::Pass::Indirect
                     }
@@ -263,6 +285,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// The managed method a direct call calls.
     pub(super) fn callee(&mut self, op: &PcodeOp) -> R<Option<Callee>> {
         let target = self.target(op);
+        if self.rt.helper(target).is_some() {
+            return Ok(None);
+        }
         let candidates = self.rt.methods.get(&target).cloned().unwrap_or_default();
         let specs = self.rt.specs.get(&target).cloned().unwrap_or_default();
         // The hidden MethodInfo argument names the method when given.
@@ -469,34 +494,51 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         &mut self,
         object: VarnodeId,
         slot: i64,
-        interface: Option<u32>,
+        interface: Option<InterfaceRef>,
     ) -> R<Option<(u32, Ty)>> {
         // An interface's slot: its method declared there.
-        if let Some(t) = interface {
-            let ty = self.rt.registration.ty(t);
-            let Some(def) = self.rt.layouts.def_of(&ty) else {
-                return Ok(None);
+        if let Some(iface) = interface {
+            return match iface {
+                InterfaceRef::Type(t) => {
+                    let ty = self.rt.registration.ty(t);
+                    let Some(def) = self.rt.layouts.def_of(&ty) else {
+                        return Ok(None);
+                    };
+                    let d = self.rt.metadata.type_def(def).ok_or("type")?;
+                    if d.flags & 0x20 == 0 {
+                        return Ok(None);
+                    }
+                    let found: Vec<u32> =
+                        (d.method_start..d.method_start + u32::from(d.method_count))
+                            .filter(|&mi| {
+                                self.rt.metadata.method(mi).is_some_and(|m| {
+                                    i64::from(m.slot) == slot && m.flags & 0x40 != 0
+                                })
+                            })
+                            .collect();
+                    Ok(match found.as_slice() {
+                        [m] => Some((*m, ty)),
+                        _ => None,
+                    })
+                }
+                InterfaceRef::Spec(spec_idx) => {
+                    let Some(spec) = self.rt.registration.method_spec(spec_idx) else {
+                        return Ok(None);
+                    };
+                    let owner = self.e.layout.method_owner[spec.method as usize];
+                    let Some(ty) = self.owner_ty(owner, &spec.class_args) else {
+                        return Ok(None);
+                    };
+                    Ok(Some((spec.method, ty)))
+                }
             };
-            let d = self.rt.metadata.type_def(def).ok_or("type")?;
-            if d.flags & 0x20 == 0 {
-                return Ok(None);
-            }
-            let found: Vec<u32> = (d.method_start..d.method_start + u32::from(d.method_count))
-                .filter(|&mi| {
-                    self.rt
-                        .metadata
-                        .method(mi)
-                        .is_some_and(|m| i64::from(m.slot) == slot && m.flags & 0x40 != 0)
-                })
-                .collect();
-            return Ok(match found.as_slice() {
-                [m] => Some((*m, ty)),
-                _ => None,
-            });
         }
         let Some(mut ty) = self.ty(object)? else {
             return Ok(None);
         };
+        if let Some(constraint) = self.generic_param_constraint(&ty) {
+            ty = constraint;
+        }
         // A slot past the static type's vtable: the class the code
         // tested the object for has it. The least derived of them names
         // the slot's method; tested classes off one line of descent do
@@ -800,10 +842,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         {
             return Ok(false);
         }
-        let Sem::Uninit(t) = self.sem(op.get_in(1))? else {
+        let Sem::Uninit(class) = self.sem(op.get_in(1))? else {
             return Ok(false);
         };
-        let class = self.rt.registration.ty(t);
         let (Ty::Def { def, .. } | Ty::GenericInst { def, .. }) = class else {
             return Ok(false);
         };
@@ -890,12 +931,59 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         })
     }
 
+    /// What entry `i` of this method's declaring class's runtime generic context holds.
+    pub(super) fn class_rgctx_entry(&self, i: usize) -> R<Sem> {
+        Ok(match self.class_rgctx.get(i) {
+            Some(&(2, t)) => Sem::Usage(Usage::Class(t)),
+            Some(&(1, t)) => Sem::Usage(Usage::Type(t)),
+            Some(&(3, s)) => Sem::Usage(Usage::MethodSpec(s)),
+            _ => fail!("a runtime generic context entry not understood"),
+        })
+    }
+
+    /// What entry `i` of a called `MethodSpec`'s runtime generic context holds,
+    /// with the spec's type arguments substituted.
+    pub(super) fn spec_rgctx_entry(&self, spec_idx: u32, i: usize) -> R<Sem> {
+        let Some(spec) = self.rt.registration.method_spec(spec_idx) else {
+            fail!("a runtime generic context entry not understood");
+        };
+        let Some(m) = self.rt.metadata.method(spec.method) else {
+            fail!("a runtime generic context entry not understood");
+        };
+        let Some(&owner) = self.e.layout.method_owner.get(spec.method as usize) else {
+            fail!("a runtime generic context entry not understood");
+        };
+        let image = (0..self.rt.metadata.image_count())
+            .filter_map(|idx| self.rt.metadata.image(idx))
+            .find(|im| (im.type_start..im.type_start + im.type_count).contains(&owner))
+            .ok_or("image")?;
+        let entries = self.rt.registration.rgctx(image.name, m.token);
+        Ok(match entries.get(i) {
+            Some(&(2, t)) => Sem::ClassTy(subst(
+                &self.rt.registration.ty(t),
+                &spec.class_args,
+                &spec.method_args,
+            )),
+            Some(&(1, t)) => {
+                let raw = self.rt.registration.ty(t);
+                let sub = subst(&raw, &spec.class_args, &spec.method_args);
+                if sub == raw {
+                    Sem::Usage(Usage::Type(t))
+                } else {
+                    fail!("a substituted Type RGCTX entry not understood")
+                }
+            }
+            Some(&(3, s)) => Sem::Usage(Usage::MethodSpec(s)),
+            _ => fail!("a runtime generic context entry not understood"),
+        })
+    }
+
     /// Runtime upkeep of generic code no table names: a call of unnamed
     /// code with the MethodInfo alone whose result nothing reads (it fills
     /// the runtime generic context), or with a class alone whose result
     /// only merges back with that class (it initialises the class and
-    /// returns it). Gives the class for the latter.
-    pub(super) fn upkeep(&mut self, op: &PcodeOp) -> R<Option<Option<u32>>> {
+    /// returns it). Gives the class semantic for the latter.
+    pub(super) fn upkeep(&mut self, op: &PcodeOp) -> R<Option<Option<Sem>>> {
         if op.code() != OpCode::Call || op.num_input() != 2 {
             return Ok(None);
         }
@@ -911,9 +999,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             Sem::MethodInfo if out.is_none_or(|o| self.f.vn(o).descend().is_empty()) => {
                 Ok(Some(None))
             }
-            Sem::Usage(Usage::Class(t)) => {
+            cls @ (Sem::Usage(Usage::Class(_)) | Sem::ClassTy(_) | Sem::MethodOwnerClass) => {
                 let Some(o) = out else {
-                    return Ok(Some(Some(t)));
+                    return Ok(Some(Some(cls)));
                 };
                 // Through copies and casts to merges with the class read
                 // from the context.
@@ -950,7 +1038,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         }
                     }
                 }
-                Ok(Some(Some(t)))
+                Ok(Some(Some(cls)))
             }
             _ => Ok(None),
         }
@@ -1142,24 +1230,35 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     pub(super) fn call(&mut self, op: &PcodeOp) -> R<()> {
         let target = self.target(op);
-        if self.is_metadata_init(op)? || self.upkeep(op)?.is_some() {
+        if self.is_metadata_init(op)? {
+            if let Some(v) = op.get_out()
+                && let Sem::Usage(Usage::String(index)) = self.sem(v)?
+            {
+                self.emit_merged_string(v, index)?;
+            }
+            return Ok(());
+        }
+        if self.upkeep(op)?.is_some() {
             return Ok(());
         }
         if let Some(helper) = self.rt.helper(target) {
             return match helper {
-                Helper::ClassInit | Helper::ObjectNew | Helper::WriteBarrier => Ok(()),
+                Helper::ClassInit
+                | Helper::ObjectNew
+                | Helper::WriteBarrier
+                | Helper::MethodRgctxInit
+                | Helper::ClassInitReturn
+                | Helper::GetGenericVirtualMethod => Ok(()),
                 Helper::Raise => {
                     self.load(op.get_in(1), Some(&Ty::Primitive(kind::OBJECT)))?;
                     self.asm.throw();
                     Ok(())
                 }
                 Helper::NewArray => {
-                    let element = match self.sem(op.get_in(1))? {
-                        Sem::Usage(Usage::Class(t)) => match self.rt.registration.ty(t) {
-                            Ty::SzArray(element) => *element,
-                            _ => fail!("newarr of a class that is not an array"),
-                        },
-                        _ => fail!("newarr of an unknown class"),
+                    let element = match self.class_ty_of(op.get_in(1))? {
+                        Some(Ty::SzArray(element)) => *element,
+                        Some(_) => fail!("newarr of a class that is not an array"),
+                        None => fail!("newarr of an unknown class"),
                     };
                     self.load(op.get_in(2), Some(&Ty::Primitive(kind::I4)))?;
                     let token = self.e.type_def_or_ref(&element);
@@ -1173,6 +1272,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 Helper::IsInst => {
                     let ty = match self.sem(op.get_in(2))? {
                         Sem::Usage(Usage::Class(t)) => self.rt.registration.ty(t),
+                        Sem::ClassTy(ty) => ty,
                         // An array store's check of the value against the
                         // array's element class, which `stelem` makes
                         // itself: only the dropped raise reads it.
@@ -1210,9 +1310,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Ok(())
                 }
                 Helper::Box => {
-                    let ty = match self.sem(op.get_in(1))? {
-                        Sem::Usage(Usage::Class(t)) => self.rt.registration.ty(t),
-                        _ => fail!("box of an unknown class"),
+                    let Some(ty) = self.class_ty_of(op.get_in(1))? else {
+                        fail!("box of an unknown class");
                     };
                     if is_ref(&ty) || op.num_input() < 3 {
                         fail!("box of a reference type");
@@ -1726,17 +1825,41 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             return Ok(());
         }
-        let Sem::VSlot {
-            object,
-            slot,
-            method: false,
-            interface,
-        } = self.sem(op.get_in(0))?
-        else {
-            fail!("an indirect call not through a vtable");
-        };
-        let Some((m, _owner)) = self.virtual_method(object, slot, interface)? else {
-            fail!("vtable slot {slot}")
+        let (m, class_args, method_args, ret_ty, spec_id) = match self.sem(op.get_in(0))? {
+            Sem::VSlot {
+                object,
+                slot,
+                method: false,
+                interface,
+            } => {
+                let Some((m, owner)) = self.virtual_method(object, slot, interface)? else {
+                    fail!("vtable slot {slot}")
+                };
+                let class = self
+                    .class_args(&owner, self.e.layout.method_owner[m as usize])
+                    .unwrap_or_default();
+                let ret_ty = self.return_type(m, &owner);
+                (m, class, Vec::new(), ret_ty, None)
+            }
+            Sem::GenericVirtual {
+                spec,
+                method: false,
+                ..
+            } => {
+                let s = self
+                    .rt
+                    .registration
+                    .method_spec(spec)
+                    .ok_or("method spec")?;
+                let md = self.rt.metadata.method(s.method).ok_or("method")?;
+                let ret_ty = subst(
+                    &self.rt.registration.ty(md.return_type),
+                    &s.class_args,
+                    &s.method_args,
+                );
+                (s.method, s.class_args, s.method_args, ret_ty, Some(spec))
+            }
+            _ => fail!("an indirect call not through a vtable"),
         };
         let method = self.rt.metadata.method(m).ok_or("method")?;
         let declared = self.call_params(op)?.map(|(_, t)| t).unwrap_or_default();
@@ -1748,7 +1871,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         // Structs pass in ways only the method's prototype tells: the
         // call is analysed again with it.
-        let ret_ty = self.return_type(m, &_owner);
         let callpoint = op.get_addr().get_offset();
         let fixed = self.fixed_calls.contains(&callpoint);
         if !fixed
@@ -1758,6 +1880,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .chain([&ret_ty])
                 .any(|t| self.is_struct(t))
         {
+            if let Some(spec) = spec_id {
+                fail!("NEEDCALLSPEC:{callpoint}:{spec}");
+            }
             let owner = self.e.layout.method_owner[m as usize];
             if self
                 .rt
@@ -1789,10 +1914,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .metadata
                 .parameter(method.parameter_start + p)
                 .ok_or("parameter")?;
-            let class = self
-                .class_args(&_owner, self.e.layout.method_owner[m as usize])
-                .unwrap_or_default();
-            let ty = subst(&self.rt.registration.ty(param.type_index), &class, &[]);
+            let ty = subst(
+                &self.rt.registration.ty(param.type_index),
+                &class_args,
+                &method_args,
+            );
             let by_ref = self.rt.registration.type_use(param.type_index).by_ref;
             if self
                 .current
@@ -1817,17 +1943,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.load(arg, Some(&ty))?;
         }
         self.widen_method(m)?;
-        // A generic class's method as a member of the instance.
-        let class = self
-            .class_args(&_owner, self.e.layout.method_owner[m as usize])
-            .unwrap_or_default();
-        let token = if class.is_empty() {
+        let token = if class_args.is_empty() && method_args.is_empty() {
             self.e.method_ref(m, None)
         } else {
             let spec = crate::registration::MethodSpec {
                 method: m,
-                class_args: class,
-                method_args: Vec::new(),
+                class_args,
+                method_args,
             };
             self.method_token(m, Some(&spec))
         };

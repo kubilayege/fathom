@@ -115,6 +115,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(match op.code() {
             // A register a call clobbers holds nothing.
             OpCode::Indirect if self.f.vn(input(0)).is_constant() => Sem::Ignore,
+            // A stack slot modified across a call (e.g. passed by `ref`) no
+            // longer holds its previous compile-time constant or literal.
+            OpCode::Indirect if self.space(v) == "stack" && !self.folded_stack_store(op) => {
+                Sem::Value
+            }
             OpCode::Copy | OpCode::Cast | OpCode::Indirect => match self.sem(input(0))? {
                 Sem::Value => Sem::Value,
                 other => other,
@@ -232,6 +237,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Sem::UsageAddr(at) => Sem::Usage(self.rt.usage(at).ok_or("usage")?),
                     Sem::StringAddr => Sem::Value,
                     Sem::Rgctx => self.rgctx_entry(0)?,
+                    Sem::SpecRgctx(s) => self.spec_rgctx_entry(s, 0)?,
+                    Sem::ClassRgctx => self.class_rgctx_entry(0)?,
+                    Sem::GenericVirtual {
+                        object,
+                        spec,
+                        method: true,
+                    } => Sem::GenericVirtual {
+                        object,
+                        spec,
+                        method: false,
+                    },
                     Sem::Value | Sem::Uninit(_) | Sem::Packed if self.is_object(ptr)? => {
                         Sem::Klass(ptr)
                     }
@@ -286,24 +302,83 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             method: a.offset == 8,
                             interface: Some(*interface),
                         },
+                        (Base::Klass(o), None)
+                            if a.offset == self.layout.static_fields + 8
+                                && !self.class_rgctx.is_empty()
+                                && !self.sig.is_static
+                                && self.input_arg(self.root(*o)).ok().flatten() == Some(0) =>
+                        {
+                            Sem::ClassRgctx
+                        }
                         (Base::Klass(o), None) => Sem::ClassField {
                             of: ClassOf::Object(*o),
                             offset: a.offset,
                         },
                         (Base::Class(t), None) if a.offset == self.layout.static_fields => {
-                            Sem::Statics(*t)
+                            Sem::Statics(self.rt.registration.ty(*t))
                         }
                         (Base::Class(t), None) => Sem::ClassField {
                             of: ClassOf::Type(*t),
                             offset: a.offset,
                         },
                         (Base::Class(_), _) => Sem::Ignore,
+                        (Base::ClassTy(ty), None) if a.offset == self.layout.static_fields => {
+                            Sem::Statics(ty.clone())
+                        }
+                        (Base::ClassTy(_), _) => Sem::Ignore,
+                        (Base::MethodInfo, None) if a.offset == METHOD_KLASS => {
+                            Sem::MethodOwnerClass
+                        }
                         (Base::MethodInfo, None) if a.offset == METHOD_RGCTX => Sem::Rgctx,
+                        (Base::MethodOwnerClass, None)
+                            if a.offset == self.layout.static_fields + 8
+                                && !self.class_rgctx.is_empty() =>
+                        {
+                            Sem::ClassRgctx
+                        }
+                        (Base::MethodOwnerClass, None) => Sem::Ignore,
+                        (Base::MethodSpec(s), None) if a.offset == METHOD_KLASS => {
+                            Sem::MethodClass(*s)
+                        }
+                        (Base::MethodSpec(s), None) if a.offset == METHOD_SLOT => {
+                            Sem::MethodSlot(*s)
+                        }
+                        (Base::MethodSpec(s), None) if a.offset == METHOD_RGCTX => {
+                            Sem::SpecRgctx(*s)
+                        }
+                        (Base::MethodDef(m), None) if a.offset == METHOD_KLASS => {
+                            match self
+                                .e
+                                .layout
+                                .method_owner
+                                .get(*m as usize)
+                                .and_then(|&d| self.rt.metadata.type_def(d))
+                            {
+                                Some(d) => Sem::Usage(Usage::Class(d.byval_type)),
+                                None => Sem::Ignore,
+                            }
+                        }
+                        (Base::MethodDef(_), None) if a.offset == METHOD_RGCTX => Sem::Ignore,
+                        (Base::GenericVirtual { object, spec }, None)
+                            if a.offset == 0 || a.offset == 8 =>
+                        {
+                            Sem::GenericVirtual {
+                                object: *object,
+                                spec: *spec,
+                                method: false,
+                            }
+                        }
                         // An entry of the runtime generic context: what
                         // the generic definition's code names by type
                         // parameter.
                         (Base::Rgctx, None) if a.offset % 8 == 0 && a.offset >= 0 => {
                             self.rgctx_entry((a.offset / 8) as usize)?
+                        }
+                        (Base::SpecRgctx(s), None) if a.offset % 8 == 0 && a.offset >= 0 => {
+                            self.spec_rgctx_entry(*s, (a.offset / 8) as usize)?
+                        }
+                        (Base::ClassRgctx, None) if a.offset % 8 == 0 && a.offset >= 0 => {
+                            self.class_rgctx_entry((a.offset / 8) as usize)?
                         }
                         // A base library class the runtime keeps.
                         (Base::Defaults, None) => {
@@ -336,27 +411,65 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     _ => Sem::Value,
                 }
             }
-            // A class's byte field widened for indexing.
-            OpCode::IntZext => match self.sem(input(0))? {
-                s @ Sem::ClassField { .. } => s,
+            // A class's byte field or MethodInfo's 16-bit slot widened for indexing.
+            OpCode::IntZext | OpCode::IntSext => match self.sem(input(0))? {
+                s @ (Sem::ClassField { .. } | Sem::MethodSlot(_)) => s,
                 _ => Sem::Value,
             },
             OpCode::Call if matches!(self.upkeep(op)?, Some(Some(_))) => {
-                let Some(Some(t)) = self.upkeep(op)? else {
+                let Some(Some(s)) = self.upkeep(op)? else {
                     unreachable!()
                 };
-                Sem::Usage(Usage::Class(t))
+                s
             }
             OpCode::Call => {
                 let target = self.target(op);
                 match self.rt.helper(target) {
-                    Some(Helper::ObjectNew) => match self.sem(input(1))? {
-                        Sem::Usage(Usage::Class(t)) => Sem::Uninit(t),
-                        _ => fail!("object_new of an unknown class"),
+                    Some(Helper::ObjectNew) => match self.class_ty_of(input(1))? {
+                        Some(ty) => Sem::Uninit(ty),
+                        None => fail!("object_new of an unknown class"),
                     },
+                    Some(Helper::MetadataInit | Helper::MetadataInitInline)
+                        if op.num_input() >= 2 =>
+                    {
+                        let arg = input(1);
+                        let usage = match self.sem(arg)? {
+                            Sem::UsageAddr(g) => self.rt.usage(g),
+                            _ => self.constant(arg).and_then(|g| self.rt.usage(g)),
+                        };
+                        usage.map_or(Sem::Ignore, Sem::Usage)
+                    }
+                    Some(Helper::MethodRgctxInit | Helper::ClassInitReturn)
+                        if op.num_input() >= 2 =>
+                    {
+                        self.sem(input(1))?
+                    }
+                    Some(Helper::GetGenericVirtualMethod) if op.num_input() >= 3 => {
+                        match (self.sem(input(1))?, self.sem(input(2))?) {
+                            (
+                                Sem::VSlot {
+                                    object,
+                                    method: true,
+                                    ..
+                                },
+                                Sem::Usage(Usage::MethodSpec(spec)),
+                            ) => Sem::GenericVirtual {
+                                object,
+                                spec,
+                                method: true,
+                            },
+                            _ => Sem::Value,
+                        }
+                    }
                     _ => Sem::Value,
                 }
             }
+            // Scaling a MethodInfo->slot index for vtable lookup is folded into
+            // `address()` and produces no C# value of its own.
+            OpCode::IntMult | OpCode::IntLeft => match self.sem(input(0))? {
+                Sem::MethodSlot(_) => Sem::Ignore,
+                _ => Sem::Value,
+            },
             _ => Sem::Value,
         })
     }
@@ -459,9 +572,61 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         c
     }
 
+    /// If `ty` is a generic type parameter (`Ty::Var` / `Ty::MVar`), returns
+    /// its base-class constraint when one exists, or `System.Object` otherwise
+    /// (lifted generic bodies are always reference-type shared, never fully
+    /// shared, so a dereferenced type parameter is an object reference).
+    pub(super) fn generic_param_constraint(&self, ty: &Ty) -> Option<Ty> {
+        let (container, index) = match *ty {
+            Ty::Var(n) => (
+                self.rt.metadata.type_def(self.owner)?.generic_container,
+                u32::from(n),
+            ),
+            Ty::MVar(n) => (
+                self.rt.metadata.method(self.method)?.generic_container,
+                u32::from(n),
+            ),
+            _ => return None,
+        };
+        if container == NONE {
+            return None;
+        }
+        let gc = self.rt.metadata.generic_container(container)?;
+        if index >= u32::from(gc.count) {
+            return None;
+        }
+        let gp = self
+            .rt
+            .metadata
+            .generic_parameter(gc.parameter_start + index)?;
+        // Reject explicit `where T : struct` (`NotNullableValueTypeConstraint = 0x08`).
+        if gp.flags & 0x08 != 0 {
+            return None;
+        }
+        for c in 0..u32::from(gp.constraint_count) {
+            if let Some(ti) = self
+                .rt
+                .metadata
+                .generic_constraint(u32::from(gp.constraint_start) + c)
+            {
+                let cty = self.rt.registration.ty(ti);
+                if let Some(def) = self.rt.layouts.def_of(&cty)
+                    && let Some(d) = self.rt.metadata.type_def(def)
+                    && d.flags & 0x20 == 0
+                    && !d.is_value_type()
+                {
+                    return Some(cty);
+                }
+            }
+        }
+        Some(Ty::Primitive(kind::OBJECT))
+    }
+
     /// Whether `v` is an object reference.
     pub(super) fn is_object(&mut self, v: VarnodeId) -> R<bool> {
-        Ok(self.ty(v)?.is_some_and(|t| is_ref(&t)))
+        Ok(self
+            .ty(v)?
+            .is_some_and(|t| is_ref(&t) || self.generic_param_constraint(&t).is_some()))
     }
 
     /// The address `v` computes, when its base is an object, a class or
@@ -505,11 +670,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     (Some(c), _) => (b, c as i64, None),
                     _ => {
                         // base + index * scale + offset
-                        let (base, scaled) = if self.base_of(a)?.is_some() {
-                            (a, b)
-                        } else {
-                            (b, a)
-                        };
+                        let (base, scaled) =
+                            if matches!(self.sem(a)?, Sem::Addr(_)) || self.base_of(a)?.is_some() {
+                                (a, b)
+                            } else {
+                                (b, a)
+                            };
                         let (index, offset) = self.linear(scaled);
                         (base, offset, index.map(|(i, s)| (Index::Value(i), s)))
                     }
@@ -542,6 +708,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             _ => return Ok(None),
         };
+        // A generic virtual method's `MethodSpec->slot` is a known constant.
+        if let Some((Index::Value(i), s)) = index
+            && let Sem::MethodSlot(spec) = self.sem(i)?
+            && let Some(slot) = self
+                .rt
+                .registration
+                .method_spec(spec)
+                .and_then(|sp| self.rt.metadata.method(sp.method))
+                .map(|m| i64::from(m.slot))
+        {
+            offset += slot * s;
+            index = None;
+        }
         // Nested address arithmetic.
         if let Sem::Addr(inner) = self.sem(base)? {
             offset += inner.offset;
@@ -579,6 +758,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(None)
     }
 
+    /// The C# type represented by an `Il2CppClass*` varnode (either from a
+    /// metadata usage or a substituted RGCTX entry).
+    pub(super) fn class_ty_of(&mut self, v: VarnodeId) -> R<Option<Ty>> {
+        Ok(match self.sem(v)? {
+            Sem::Usage(Usage::Class(t)) => Some(self.rt.registration.ty(t)),
+            Sem::ClassTy(ty) => Some(ty),
+            _ => None,
+        })
+    }
+
     pub(super) fn base_of(&mut self, v: VarnodeId) -> R<Option<Base>> {
         if let Some(a) = self.byref_arg(v)? {
             return Ok(Some(Base::ArgPointee(a)));
@@ -589,16 +778,27 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             Sem::Value | Sem::Uninit(_) | Sem::Packed if self.is_object(v)? => {
                 Some(Base::Object(v))
             }
-            Sem::Statics(t) => Some(Base::Statics(t)),
+            Sem::Statics(ty) => Some(Base::Statics(ty)),
             Sem::Klass(o) => Some(Base::Klass(o)),
             Sem::Usage(Usage::Class(t)) => Some(Base::Class(t)),
+            Sem::ClassTy(ty) => Some(Base::ClassTy(ty)),
             Sem::Global(g)
                 if self.rt.defaults.is_some() && self.rt.image.pointer(g) == self.rt.defaults =>
             {
                 Some(Base::Defaults)
             }
             Sem::MethodInfo => Some(Base::MethodInfo),
+            Sem::MethodOwnerClass => Some(Base::MethodOwnerClass),
+            Sem::Usage(Usage::MethodSpec(s)) => Some(Base::MethodSpec(s)),
+            Sem::Usage(Usage::Method(m)) => Some(Base::MethodDef(m)),
+            Sem::GenericVirtual {
+                object,
+                spec,
+                method: true,
+            } => Some(Base::GenericVirtual { object, spec }),
             Sem::Rgctx => Some(Base::Rgctx),
+            Sem::SpecRgctx(s) => Some(Base::SpecRgctx(s)),
+            Sem::ClassRgctx => Some(Base::ClassRgctx),
             Sem::ClassField {
                 of: ClassOf::Object(o),
                 offset,
@@ -841,7 +1041,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 Sem::Usage(Usage::String(_)) | Sem::StringAddr => {
                     return Ok(Some(Ty::Primitive(kind::STRING)));
                 }
-                Sem::Uninit(t) => return Ok(Some(self.rt.registration.ty(t))),
+                Sem::Uninit(ty) => return Ok(Some(ty)),
                 Sem::Packed | Sem::Wide(_) => {
                     let size = i64::from(n.get_size());
                     return Ok(match self.part(v, 0, size)? {
@@ -954,15 +1154,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Some(c) => Some(c.ret.clone()),
                     None => match self.rt.helper(target) {
                         Some(Helper::Box) => Some(Ty::Primitive(kind::OBJECT)),
-                        Some(Helper::IsInst) => match self.sem(op.get_in(2))? {
-                            Sem::Usage(Usage::Class(t)) => Some(self.rt.registration.ty(t)),
-                            _ => None,
-                        },
+                        Some(Helper::IsInst) => self.class_ty_of(op.get_in(2))?,
                         Some(Helper::ObjectNew | Helper::NewArray) => {
-                            match self.sem(op.get_in(1))? {
-                                Sem::Usage(Usage::Class(t)) => Some(self.rt.registration.ty(t)),
-                                _ => None,
-                            }
+                            self.class_ty_of(op.get_in(1))?
                         }
                         Some(Helper::CompareExchange64) if op.num_input() > 3 => {
                             match self.place_of(op.get_in(1))? {
@@ -996,6 +1190,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 } => self
                     .virtual_method(object, slot, interface)?
                     .map(|(m, owner)| self.return_type(m, &owner)),
+                Sem::GenericVirtual {
+                    spec,
+                    method: false,
+                    ..
+                } => self.rt.registration.method_spec(spec).and_then(|s| {
+                    let m = self.rt.metadata.method(s.method)?;
+                    Some(subst(
+                        &self.rt.registration.ty(m.return_type),
+                        &s.class_args,
+                        &s.method_args,
+                    ))
+                }),
                 _ => match self.f.vn(v).get_def() {
                     Some(d) => match self.delegate_invoke(d).ok().flatten() {
                         Some((_, invoke, dty, _)) => {

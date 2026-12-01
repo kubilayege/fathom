@@ -407,6 +407,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 owner_ty,
                 ..
             } => {
+                if self.empty_array_call(owner, field, &owner_ty) {
+                    return Ok(());
+                }
                 if !self.static_getter_call(owner, field) {
                     let token = self.field_token(owner, field, &owner_ty)?;
                     self.asm.ldsfld(token);
@@ -597,9 +600,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// The struct-typed static field of class `t` (Il2CppType index) whose
     /// value covers `offset` past its start: (owner, field, owner type,
     /// field type, field offset).
-    pub(super) fn containing_static(&self, t: u32, offset: i64) -> Option<(u32, u32, Ty, Ty, i64)> {
-        let ty = self.rt.registration.ty(t);
-        let Ty::Def { def, .. } = ty else {
+    pub(super) fn containing_static(
+        &self,
+        ty: &Ty,
+        offset: i64,
+    ) -> Option<(u32, u32, Ty, Ty, i64)> {
+        let Ty::Def { def, .. } = *ty else {
             return None;
         };
         let d = self.rt.metadata.type_def(def)?;
@@ -620,28 +626,51 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         None
     }
 
-    pub(super) fn static_field(&self, t: u32, offset: i64) -> Option<(u32, u32, Ty, Ty)> {
-        let ty = self.rt.registration.ty(t);
-        let def = match &ty {
-            Ty::Def { def, .. } => *def,
-            _ => return None,
-        };
-        let d = self.rt.metadata.type_def(def)?;
-        // The registration has no offsets for a generic type's statics.
-        if d.generic_container != NONE {
-            return None;
-        }
-        for i in 0..u32::from(d.field_count) {
-            let field = self.rt.metadata.field(d.field_start + i)?;
-            let use_ = self.rt.registration.type_use(field.type_index);
-            if use_.attrs & 0x10 == 0 || use_.attrs & 0x40 != 0 {
-                continue;
+    pub(super) fn static_field(&self, ty: &Ty, offset: i64) -> Option<(u32, u32, Ty, Ty)> {
+        match ty {
+            Ty::Def { def, .. } => {
+                let d = self.rt.metadata.type_def(*def)?;
+                // The registration has no offsets for a generic type's statics.
+                if d.generic_container != NONE {
+                    return None;
+                }
+                for i in 0..u32::from(d.field_count) {
+                    let field = self.rt.metadata.field(d.field_start + i)?;
+                    let use_ = self.rt.registration.type_use(field.type_index);
+                    if use_.attrs & 0x10 == 0 || use_.attrs & 0x40 != 0 {
+                        continue;
+                    }
+                    if self.rt.registration.field_offset(*def, i) == Some(offset as i32) {
+                        return Some((*def, i, ty.clone(), use_.ty));
+                    }
+                }
+                None
             }
-            if self.rt.registration.field_offset(def, i) == Some(offset as i32) {
-                return Some((def, i, ty.clone(), use_.ty));
+            Ty::GenericInst { def, args, .. } => {
+                let d = self.rt.metadata.type_def(*def)?;
+                let mut cur = 0i64;
+                for i in 0..u32::from(d.field_count) {
+                    let field = self.rt.metadata.field(d.field_start + i)?;
+                    let use_ = self.rt.registration.type_use(field.type_index);
+                    if use_.attrs & 0x10 == 0 || use_.attrs & 0x40 != 0 {
+                        continue;
+                    }
+                    if self.rt.registration.field_offset(*def, i) == Some(-1) {
+                        continue;
+                    }
+                    let fty = subst(&use_.ty, args, &[]);
+                    let (size, align) = self.rt.layouts.size_align(&fty)?;
+                    let align = i64::from(align.max(1));
+                    cur = (cur + align - 1) & !(align - 1);
+                    if cur == offset {
+                        return Some((*def, i, ty.clone(), fty));
+                    }
+                    cur += i64::from(size);
+                }
+                None
             }
+            _ => None,
         }
-        None
     }
 
     pub(super) fn place_of(&mut self, ptr: VarnodeId) -> R<Option<Place>> {
@@ -735,9 +764,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
             Base::Object(o) => {
-                let Some(ty) = self.ty(*o)? else {
+                let Some(raw_ty) = self.ty(*o)? else {
                     return Ok(None);
                 };
+                let ty = self.generic_param_constraint(&raw_ty).unwrap_or(raw_ty);
                 match &ty {
                     Ty::SzArray(element) => {
                         if addr.offset == 0x18 && addr.index.is_none() {
@@ -834,8 +864,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     (addr.offset == 0).then_some(at)
                 }
             }
-            Base::Statics(t) if addr.index.is_none() => {
-                match self.static_field(*t, addr.offset) {
+            Base::Statics(ty) if addr.index.is_none() => {
+                match self.static_field(ty, addr.offset) {
                     Some((owner, field, owner_ty, ty)) => Some(Place::Static {
                         owner,
                         field,
@@ -843,7 +873,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         ty,
                     }),
                     // Inside a static struct.
-                    None => self.containing_static(*t, addr.offset).and_then(
+                    None => self.containing_static(ty, addr.offset).and_then(
                         |(owner, field, owner_ty, ty, start)| {
                             let at = Place::Static {
                                 owner,
@@ -864,6 +894,64 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.size_of(element)
     }
 
+    /// Emits `System.Array.Empty<T>()` when inlined code reads the internal
+    /// `System.EmptyArray<T>.Value` backing field.
+    fn empty_array_call(&mut self, owner: u32, field: u32, owner_ty: &Ty) -> bool {
+        let Ty::GenericInst { args, .. } = owner_ty else {
+            return false;
+        };
+        let [elem] = args.as_slice() else {
+            return false;
+        };
+        let Some(d) = self.rt.metadata.type_def(owner) else {
+            return false;
+        };
+        if d.namespace != "System" || d.name != "EmptyArray`1" {
+            return false;
+        }
+        if !self
+            .rt
+            .metadata
+            .field(d.field_start + field)
+            .is_some_and(|f| f.name == "Value")
+        {
+            return false;
+        }
+        let Some(empty) = self.rt.library_method("Array", "Empty", &[]) else {
+            return false;
+        };
+        let spec = crate::registration::MethodSpec {
+            method: empty,
+            class_args: Vec::new(),
+            method_args: vec![elem.clone()],
+        };
+        let token = self.method_token(empty, Some(&spec));
+        self.asm.call(token, false, 0, true);
+        true
+    }
+
+    /// Whether type `def` (and every enclosing type) is visible from another
+    /// assembly.
+    fn type_visible_external(&self, mut def: u32) -> bool {
+        for _ in 0..16 {
+            let Some(d) = self.rt.metadata.type_def(def) else {
+                return false;
+            };
+            let outer = self.e.layout.enclosing.get(def as usize).copied();
+            match d.flags & 7 {
+                1 => return true, // Public top-level
+                2 => {}           // NestedPublic: check enclosing
+                4 | 7 if outer.is_some_and(|o| o != NONE && self.derives_from(o)) => {}
+                _ => return false,
+            }
+            match outer {
+                Some(o) if o != NONE => def = o,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Whether code of the method's type may use a member of `owner` with
     /// access `access` (the low three bits of its flags).
     pub(super) fn accessible(&self, owner: u32, access: u32) -> bool {
@@ -878,6 +966,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         let same_image = self.e.layout.types[owner as usize].0 == self.e.image;
+        if !same_image && !self.type_visible_external(owner) {
+            return false;
+        }
         match access {
             6 => true,
             3 | 5 => same_image || access == 5 && self.derives_from(owner),
@@ -1151,8 +1242,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if is_class {
                     this_class(var) && self.rt.helper(target) == Some(Helper::ClassInit)
                 } else {
-                    matches!(self.rt.helper(target), None | Some(Helper::MetadataInit))
-                        && !self.rt.methods.contains_key(&target)
+                    matches!(
+                        self.rt.helper(target),
+                        None | Some(Helper::MetadataInit | Helper::MetadataInitInline)
+                    ) && !self.rt.methods.contains_key(&target)
                 }
             });
             if this_class(getter.class) && calls_fit && getter.loads == expected {

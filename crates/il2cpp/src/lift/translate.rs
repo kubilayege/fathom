@@ -145,9 +145,20 @@ pub struct Signature {
     pub class_constructor: bool,
 }
 
-/// Where `MethodInfo` keeps `rgctx_data`: after the method pointers, the
-/// invoker, the name, the class, the return type and the parameters.
+/// `MethodInfo` field offsets in IL2CPP's 64-bit runtime layout.
+const METHOD_KLASS: i64 = 0x20;
 const METHOD_RGCTX: i64 = 0x38;
+const METHOD_SLOT: i64 = 0x50;
+
+/// How an interface dispatch names its interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InterfaceRef {
+    /// An `Il2CppType` index (regular interface dispatch).
+    Type(u32),
+    /// A `MethodSpec` index whose declaring interface is being dispatched
+    /// (generic virtual/interface call).
+    Spec(u32),
+}
 
 /// What a p-code value stands for.
 #[derive(Clone, Debug, PartialEq)]
@@ -167,19 +178,34 @@ enum Sem {
     /// `obj->klass`.
     Klass(VarnodeId),
     /// `obj->klass->vtable[slot].methodPtr` (or `.method`); for an
-    /// interface's slot, the interface (Il2CppType index).
+    /// interface's slot, the interface reference.
     VSlot {
         object: VarnodeId,
         slot: i64,
         method: bool,
-        interface: Option<u32>,
+        interface: Option<InterfaceRef>,
     },
-    /// The static fields of a class (Il2CppType index).
-    Statics(u32),
+    /// Inflated `MethodInfo*` (`method: true`) or its virtual method pointer
+    /// (`method: false`) from `Runtime::GetGenericVirtualMethod(slot, spec)`.
+    GenericVirtual {
+        object: VarnodeId,
+        spec: u32,
+        method: bool,
+    },
+    /// `MethodSpec->klass`: the declaring class/interface of a generic method spec.
+    MethodClass(u32),
+    /// `MethodSpec->slot`: the virtual/interface slot of a generic method spec.
+    MethodSlot(u32),
+    /// `MethodInfo->klass`: this method's declaring `Il2CppClass*`.
+    MethodOwnerClass,
+    /// A substituted `Il2CppClass*` from a `MethodSpec`'s RGCTX.
+    ClassTy(Ty),
+    /// The static fields of a class.
+    Statics(Ty),
     /// An address within something.
     Addr(Addr),
-    /// A new object before its constructor ran (Il2CppType index).
-    Uninit(u32),
+    /// A new object before its constructor ran.
+    Uninit(Ty),
     /// The hidden `MethodInfo*` argument.
     MethodInfo,
     /// One load of several adjacent fields, which `Subpiece` takes apart.
@@ -194,6 +220,10 @@ enum Sem {
     ClassField { of: ClassOf, offset: i64 },
     /// `MethodInfo->rgctx_data`: this method's runtime generic context.
     Rgctx,
+    /// `MethodSpec(s)->rgctx_data`: a called generic method spec's runtime generic context.
+    SpecRgctx(u32),
+    /// `Il2CppClass->rgctx_data`: this method's declaring class's runtime generic context.
+    ClassRgctx,
     /// `obj->klass->typeHierarchy[K->typeHierarchyDepth - 1]`: the
     /// ancestor of the object's class at the depth of class `K` (an
     /// Il2CppType index), which is `K` when the object is a `K`.
@@ -215,9 +245,11 @@ enum Base {
     Object(VarnodeId),
     /// A stack slot, by its offset from the incoming stack pointer.
     Stack(u64),
-    Statics(u32),
+    Statics(Ty),
     Klass(VarnodeId),
     Class(u32),
+    /// A substituted `Il2CppClass*` from a `MethodSpec`'s RGCTX.
+    ClassTy(Ty),
     /// A table an object's class points to, at this offset in the class
     /// (its type hierarchy).
     ClassTable(VarnodeId, i64),
@@ -228,16 +260,31 @@ enum Base {
     Defaults,
     /// The hidden MethodInfo argument.
     MethodInfo,
-    /// The runtime generic context.
+    /// `MethodInfo->klass`: this method's declaring `Il2CppClass*`.
+    MethodOwnerClass,
+    /// A `MethodInfo*` from a metadata usage `Usage::MethodSpec`.
+    MethodSpec(u32),
+    /// A `MethodInfo*` from a metadata usage `Usage::Method`.
+    MethodDef(u32),
+    /// The inflated `MethodInfo*` returned by `Runtime::GetGenericVirtualMethod`.
+    GenericVirtual {
+        object: VarnodeId,
+        spec: u32,
+    },
+    /// This method's runtime generic context (`MethodInfo->rgctx_data`).
     Rgctx,
+    /// A `MethodSpec`'s runtime generic context (`MethodSpec(s)->rgctx_data`).
+    SpecRgctx(u32),
+    /// This class's runtime generic context (`Il2CppClass->rgctx_data`).
+    ClassRgctx,
     /// The memory a struct result goes to, which the caller passes in
     /// `x8`.
     Result,
     /// The `VirtualInvokeData` of slot `slot` of interface `interface`
-    /// (Il2CppType index) in `object`'s class.
+    /// in `object`'s class.
     Interface {
         object: VarnodeId,
-        interface: u32,
+        interface: InterfaceRef,
         slot: i64,
     },
 }
@@ -495,8 +542,12 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     shared: &'x HashSet<u64>,
     /// This method's runtime generic context entries (kind, index).
     rgctx: &'x [(i32, u32)],
+    /// This method's declaring class's runtime generic context entries (kind, index).
+    class_rgctx: &'x [(i32, u32)],
     /// The type definition the method belongs to.
     owner: u32,
+    /// The method definition being lifted.
+    method: u32,
     /// Inlined constructors: the base constructor call to write as `new`.
     plans: HashMap<OpId, (u32, Vec<VarnodeId>)>,
     /// Base constructor calls on `this` that stand for an inlined
@@ -539,9 +590,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         layout: ClassLayout,
         templates: &'x HashMap<u32, Option<Template>>,
         owner: u32,
+        method: u32,
         calls: &'x CallRegisters,
         shared: &'x HashSet<u64>,
         rgctx: &'x [(i32, u32)],
+        class_rgctx: &'x [(i32, u32)],
         fixed_calls: &'x HashSet<u64>,
     ) -> Self {
         Self {
@@ -592,7 +645,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             calls,
             shared,
             rgctx,
+            class_rgctx,
             owner,
+            method,
             plans: HashMap::new(),
             base_plans: HashMap::new(),
             dropped: HashSet::new(),

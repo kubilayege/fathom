@@ -320,13 +320,25 @@ impl<'a> Lifter<'a> {
                 (Some(m), _) => self.proto(m),
                 (None, Some(instance)) => instance,
                 (None, None) => match self.runtime.helper(target) {
-                    Some(Helper::ObjectNew | Helper::Unbox) => Some(Proto {
+                    Some(
+                        Helper::ObjectNew
+                        | Helper::Unbox
+                        | Helper::MetadataInitInline
+                        | Helper::MethodRgctxInit
+                        | Helper::ClassInitReturn,
+                    ) => Some(Proto {
                         ret: Slot::Pointer,
                         params: vec![Slot::Pointer],
                     }),
-                    Some(Helper::Box | Helper::IsInst) => Some(Proto {
+                    Some(Helper::Box | Helper::IsInst | Helper::GetGenericVirtualMethod) => {
+                        Some(Proto {
+                            ret: Slot::Pointer,
+                            params: vec![Slot::Pointer, Slot::Pointer],
+                        })
+                    }
+                    Some(Helper::InterfaceInvokeSlowPath) => Some(Proto {
                         ret: Slot::Pointer,
-                        params: vec![Slot::Pointer, Slot::Pointer],
+                        params: vec![Slot::Pointer, Slot::Pointer, Slot::Int(4)],
                     }),
                     Some(Helper::NewArray) => Some(Proto {
                         ret: Slot::Pointer,
@@ -434,6 +446,11 @@ impl<'a> Lifter<'a> {
             return Err("code too long to analyse".into());
         }
         let rgctx = self.runtime.registration.rgctx(image.name, m.token);
+        let owner = e.layout.method_owner[method as usize];
+        let class_rgctx = metadata
+            .type_def(owner)
+            .map(|d| self.runtime.registration.rgctx(image.name, d.token))
+            .unwrap_or_default();
         let sig = self.signature(method).ok_or("signature")?;
         if sig
             .params
@@ -459,7 +476,6 @@ impl<'a> Lifter<'a> {
             let layout = self.layout;
             let templates = &self.templates;
             let shared = &self.shared;
-            let owner = e.layout.method_owner[method as usize];
             // FATHOM_LIFT_DUMP=Method, Type.Method or the method's number
             // prints the p-code.
             let dump = std::env::var("FATHOM_LIFT_DUMP").is_ok_and(|n| {
@@ -477,14 +493,28 @@ impl<'a> Lifter<'a> {
                         eprintln!("== {} at {address:#x}\n{}", m.name, dump::function(f, arch));
                     }
                     Translator::new(
-                        f, arch, e, runtime, &sig, layout, templates, owner, calls, shared, &rgctx,
+                        f,
+                        arch,
+                        e,
+                        runtime,
+                        &sig,
+                        layout,
+                        templates,
+                        owner,
+                        method,
+                        calls,
+                        shared,
+                        &rgctx,
+                        &class_rgctx,
                         &fixed,
                     )
                     .run()
                 })?;
             let kind = match &result {
                 Err(r) if r.starts_with("NEEDCTOR:") => "asked for constructor templates",
-                Err(r) if r.starts_with("NEEDCALLPROTO:") => "asked for a virtual call's prototype",
+                Err(r) if r.starts_with("NEEDCALLPROTO:") || r.starts_with("NEEDCALLSPEC:") => {
+                    "asked for a virtual call's prototype"
+                }
                 Err(r) if r.starts_with("NEEDPROTO:") => "asked for shared code's prototype",
                 Ok(_) => "lifted",
                 Err(_) => "failed",
@@ -533,6 +563,27 @@ impl<'a> Lifter<'a> {
                         eprintln!(
                             "  call {callpoint:#x} given the prototype of {callee}: {proto:?}"
                         );
+                    }
+                    self.session.call_proto(address, callpoint, &proto);
+                }
+                Err(reason) if reason.starts_with("NEEDCALLSPEC:") => {
+                    let mut parts = reason["NEEDCALLSPEC:".len()..].split(':');
+                    let callpoint: u64 = parts
+                        .next()
+                        .and_then(leading_number)
+                        .ok_or("call address")?;
+                    let spec: u32 = parts.next().and_then(leading_number).ok_or("method spec")?;
+                    if fixed.contains(&callpoint) {
+                        return Err("a virtual call's prototype did not settle".into());
+                    }
+                    let proto = self.spec_proto(spec).ok_or("prototype")?;
+                    if proto
+                        .params
+                        .iter()
+                        .chain([&proto.ret])
+                        .any(|s| matches!(s, Slot::Struct(..)) && slot_size(s).is_none())
+                    {
+                        return Err("a virtual call that passes a struct of unknown layout".into());
                     }
                     self.session.call_proto(address, callpoint, &proto);
                 }

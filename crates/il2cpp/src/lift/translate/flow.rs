@@ -9,10 +9,46 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// Whether a block does nothing C# shows: metadata initialisation,
-    /// class initialisation, flag updates.
-    pub(super) fn skippable(&mut self, ops: &[OpId]) -> R<bool> {
+    /// class initialisation, flag updates (including a block whose trailing
+    /// branch was already forced to skip an inner skippable init block).
+    pub(super) fn skippable(&mut self, ops: &[OpId], is_forced: bool) -> R<bool> {
+        // When the block's trailing Cbranch is already forced, comparisons
+        // feeding only that Cbranch are part of the dropped init check.
+        let mut cond_ops: HashSet<OpId> = HashSet::new();
+        if is_forced
+            && let Some(&last) = ops.last()
+            && self.op(last).code() == OpCode::Cbranch
+        {
+            cond_ops.insert(last);
+            let mut work = vec![self.op(last).get_in(1)];
+            while let Some(v) = work.pop() {
+                if let Some(d) = self.f.vn(v).get_def()
+                    && ops.contains(&d)
+                    && self.f.vn(v).descend().iter().all(|u| cond_ops.contains(u))
+                    && matches!(
+                        self.op(d).code(),
+                        OpCode::IntEqual
+                            | OpCode::IntNotequal
+                            | OpCode::IntAnd
+                            | OpCode::BoolNegate
+                            | OpCode::Copy
+                            | OpCode::Cast
+                            | OpCode::IntZext
+                    )
+                    && cond_ops.insert(d)
+                {
+                    let dop = self.op(d);
+                    for i in 0..dop.num_input() {
+                        work.push(dop.get_in(i));
+                    }
+                }
+            }
+        }
         let mut init = false;
         for &o in ops {
+            if cond_ops.contains(&o) {
+                continue;
+            }
             let op = self.op(o);
             match op.code() {
                 OpCode::Indirect | OpCode::Multiequal | OpCode::Branch => {}
@@ -21,9 +57,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 OpCode::Call => {
                     let target = self.target(op);
-                    if self.is_metadata_init(op)?
+                    let helper = self.rt.helper(target);
+                    let metadata_value = helper == Some(Helper::MetadataInitInline)
+                        && op.get_out().is_some_and(|o| {
+                            !self.f.vn(o).descend().is_empty()
+                                && !self.only_method_info(o)
+                                && matches!(
+                                    self.sem(o),
+                                    Ok(Sem::Usage(Usage::String(_) | Usage::Field(..)))
+                                )
+                        });
+                    if (!metadata_value && self.is_metadata_init(op)?)
                         || self.upkeep(op)?.is_some()
-                        || self.rt.helper(target) == Some(Helper::ClassInit)
+                        || matches!(
+                            helper,
+                            Some(
+                                Helper::ClassInit
+                                    | Helper::MethodRgctxInit
+                                    | Helper::ClassInitReturn
+                            )
+                        )
                     {
                         init = true;
                     } else {
@@ -151,7 +204,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// A call that initialises metadata usage variables.
     pub(super) fn is_metadata_init(&mut self, op: &PcodeOp) -> R<bool> {
-        if self.rt.helper(self.target(op)) == Some(Helper::MetadataInit) {
+        if matches!(
+            self.rt.helper(self.target(op)),
+            Some(Helper::MetadataInit | Helper::MetadataInitInline)
+        ) {
             return Ok(true);
         }
         if op.num_input() != 2 || op.get_out().is_some_and(|o| !self.only_method_info(o)) {
@@ -312,9 +368,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let empty = Vec::new();
                 for (keep, drop) in [(outs[0], outs[1]), (outs[1], outs[0])] {
                     let dropped = by_block.get(&drop).unwrap_or(&empty).clone();
-                    let skip_to_keep = self.skippable(&dropped)?
-                        && f.block(by_index[&drop]).size_out() == 1
-                        && self.block_index(f.block(by_index[&drop]).get_out(0)) == keep;
+                    let drop_forced = forced.contains_key(&drop);
+                    let drop_next = forced.get(&drop).copied().or_else(|| {
+                        let fb = f.block(by_index[&drop]);
+                        (fb.size_out() == 1).then(|| self.block_index(fb.get_out(0)))
+                    });
+                    let skip_to_keep =
+                        drop_next == Some(keep) && self.skippable(&dropped, drop_forced)?;
                     if self.raises(&dropped) || skip_to_keep {
                         forced.insert(index, keep);
                         // A cast: an `isinst` whose null result raises
@@ -354,6 +414,51 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                 }
             }
+        }
+        // Collapse nested skippable init blocks (e.g. metadata init followed
+        // by an RGCTX init guard inside the same outer guard).
+        for _ in 0..4 {
+            let mut changed = false;
+            let empty = Vec::new();
+            for &b in &blocks {
+                let index = self.block_index(b);
+                if forced.contains_key(&index) {
+                    continue;
+                }
+                let fb = f.block(b);
+                if fb.size_out() != 2 {
+                    continue;
+                }
+                let outs = [
+                    self.block_index(fb.get_out(0)),
+                    self.block_index(fb.get_out(1)),
+                ];
+                for (keep, drop) in [(outs[0], outs[1]), (outs[1], outs[0])] {
+                    let drop_forced = forced.contains_key(&drop);
+                    let drop_next = forced.get(&drop).copied().or_else(|| {
+                        let dfb = f.block(by_index[&drop]);
+                        (dfb.size_out() == 1).then(|| self.block_index(dfb.get_out(0)))
+                    });
+                    if drop_next == Some(keep) {
+                        let dropped = by_block.get(&drop).unwrap_or(&empty).clone();
+                        if self.skippable(&dropped, drop_forced)? {
+                            forced.insert(index, keep);
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for &b in &blocks {
+            let index = self.block_index(b);
+            let fb = f.block(b);
+            let outs: Vec<i32> = (0..fb.size_out())
+                .map(|i| self.block_index(fb.get_out(i)))
+                .collect();
             successors.insert(
                 index,
                 match forced.get(&index) {
@@ -688,21 +793,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             match self.sem(v)? {
                 Sem::Value => {}
                 Sem::Usage(Usage::String(index)) => {
-                    let h = self.key(v);
-                    let mut feeds_merge = false;
-                    let descends: Vec<OpId> = self.f.vn(v).descend().to_vec();
-                    for d in descends {
-                        let dop = self.f.op(d);
-                        if dop.code() == OpCode::Multiequal
-                            && let Some(m) = dop.get_out()
-                            && self.key(m) == h
-                            && self.sem(m)? == Sem::Value
-                        {
-                            feeds_merge = true;
-                            break;
-                        }
-                    }
-                    if feeds_merge {
+                    if self.space(v) == "stack"
+                        && code != OpCode::Multiequal
+                        && (code != OpCode::Indirect || self.folded_stack_store(op))
+                    {
                         let text = self
                             .rt
                             .metadata
@@ -710,8 +804,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             .ok_or("string literal")?
                             .to_string();
                         let token = self.e.builder.user_string(&text);
+                        let slot = self.f.vn(v).get_offset();
+                        let local = self.stack_local(slot, Some(&Ty::Primitive(kind::STRING)))?;
                         self.asm.ldstr(token);
-                        self.store_direct(v)?;
+                        self.asm.stloc(local);
+                    } else {
+                        self.emit_merged_string(v, index)?;
                     }
                     return Ok(false);
                 }
@@ -751,8 +849,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         if matches!(code, OpCode::Copy | OpCode::Cast)
                             && self.key(v) != self.key(holder)
                         {
-                            self.load(holder, None)?;
-                            self.store_direct(v)?;
+                            if let Holder::Local(l) = self.holder_of(v)?
+                                && let Some(t) = self.local_types.get(&l).cloned()
+                                && self.is_struct(&t)
+                            {
+                                self.build_struct(holder, &t)?;
+                                self.asm.stloc(l);
+                            } else {
+                                self.load(holder, None)?;
+                                self.store_direct(v)?;
+                            }
                             self.written_uninits.insert(v);
                         } else if code == OpCode::Indirect {
                             if self.folded_stack_store(op) && self.key(v) != self.key(op.get_in(0))
@@ -1110,8 +1216,29 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             } else {
                 (op.get_in(0), op.get_in(1))
             };
-            t.load(x, ty.as_ref())?;
-            t.load(y, ty.as_ref())?;
+            // Comparing a type parameter against null (or another value of
+            // the same type parameter): box to `object` so CIL `ceq` is valid
+            // for both reference and value type instantiations (`(object)x == null`
+            // is false for `int 0`, unlike comparing against `default(T)`).
+            if matches!(op.code(), OpCode::IntEqual | OpCode::IntNotequal)
+                && let Some(ref tp @ (Ty::Var(_) | Ty::MVar(_))) = ty
+            {
+                let token = t.e.type_def_or_ref(tp);
+                for v in [x, y] {
+                    if t.f.vn(v).is_constant() {
+                        if t.f.vn(v).get_offset() != 0 {
+                            fail!("a non-null constant of a type parameter");
+                        }
+                        t.asm.ldnull();
+                    } else {
+                        t.load(v, Some(tp))?;
+                        t.asm.box_(token);
+                    }
+                }
+            } else {
+                t.load(x, ty.as_ref())?;
+                t.load(y, ty.as_ref())?;
+            }
             t.asm.compare(il);
             if negate {
                 t.asm.ldc_i4(0);
@@ -1413,6 +1540,37 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         if out_single {
             self.asm.unary(0x6b); // conv.r4
+        }
+        Ok(())
+    }
+
+    /// Emits `ldstr` into `v`'s variable when `v` (a string literal usage)
+    /// feeds a `Multiequal` merge of the same high variable.
+    pub(super) fn emit_merged_string(&mut self, v: VarnodeId, index: u32) -> R<()> {
+        let h = self.key(v);
+        let mut feeds_merge = false;
+        let descends: Vec<OpId> = self.f.vn(v).descend().to_vec();
+        for d in descends {
+            let dop = self.f.op(d);
+            if dop.code() == OpCode::Multiequal
+                && let Some(m) = dop.get_out()
+                && self.key(m) == h
+                && self.sem(m)? == Sem::Value
+            {
+                feeds_merge = true;
+                break;
+            }
+        }
+        if feeds_merge {
+            let text = self
+                .rt
+                .metadata
+                .string_literal(index)
+                .ok_or("string literal")?
+                .to_string();
+            let token = self.e.builder.user_string(&text);
+            self.asm.ldstr(token);
+            self.store_direct(v)?;
         }
         Ok(())
     }

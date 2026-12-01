@@ -122,7 +122,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 // constructor's base call when the base class's
                 // constructor was inlined into it.
                 let (class, on_this) = match self.sem(object)? {
-                    Sem::Uninit(t) => (self.rt.registration.ty(t), false),
+                    Sem::Uninit(ty) => (ty, false),
                     _ if self.sig.constructor && self.is_this(object)? => {
                         let own = self.rt.metadata.type_def(self.owner).ok_or("type")?;
                         if own.parent == NONE {
@@ -421,21 +421,38 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         Ok(Some(c)) => (c.method, c.ret),
                         _ => continue,
                     },
-                    OpCode::Callind => {
-                        let Ok(Sem::VSlot {
+                    OpCode::Callind => match self.sem(op.get_in(0)) {
+                        Ok(Sem::VSlot {
                             object,
                             slot,
                             interface,
                             ..
-                        }) = self.sem(op.get_in(0))
-                        else {
-                            continue;
-                        };
-                        match self.virtual_method(object, slot, interface) {
+                        }) => match self.virtual_method(object, slot, interface) {
                             Ok(Some((m, owner))) => (m, self.return_type(m, &owner)),
                             _ => continue,
+                        },
+                        Ok(Sem::GenericVirtual {
+                            spec,
+                            method: false,
+                            ..
+                        }) => {
+                            let Some(s) = self.rt.registration.method_spec(spec) else {
+                                continue;
+                            };
+                            let Some(md) = self.rt.metadata.method(s.method) else {
+                                continue;
+                            };
+                            (
+                                s.method,
+                                subst(
+                                    &self.rt.registration.ty(md.return_type),
+                                    &s.class_args,
+                                    &s.method_args,
+                                ),
+                            )
                         }
-                    }
+                        _ => continue,
+                    },
                     _ => continue,
                 };
                 let Some(m) = self.rt.metadata.method(method) else {

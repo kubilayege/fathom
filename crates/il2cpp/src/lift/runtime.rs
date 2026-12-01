@@ -30,8 +30,18 @@ pub enum Helper {
     /// `Object::IsInst(object, klass)`: the object when it is an instance
     /// of the class, else null.
     IsInst,
-    /// `il2cpp_codegen_initialize_runtime_metadata(uintptr_t* metadataPointer)`.
+    /// `il2cpp_codegen_initialize_runtime_metadata(uintptr_t* metadataPointer)` (void).
     MetadataInit,
+    /// `il2cpp_codegen_initialize_runtime_metadata_inline(uintptr_t* metadataPointer) -> void*`.
+    MetadataInitInline,
+    /// `il2cpp_codegen_initialize_method_rgctx(MethodInfo*) -> MethodInfo*`.
+    MethodRgctxInit,
+    /// `il2cpp_codegen_class_init(Il2CppClass*) -> Il2CppClass*`.
+    ClassInitReturn,
+    /// `Runtime::GetGenericVirtualMethod(MethodInfo* virtualMethod, MethodInfo* genericMethod) -> MethodInfo*`.
+    GetGenericVirtualMethod,
+    /// `GetInterfaceInvokeDataFromVTableSlowPath(Il2CppObject*, Il2CppClass* iface, uint32_t slot) -> VirtualInvokeData*`.
+    InterfaceInvokeSlowPath,
     /// 64-bit atomic compare-exchange `(location, value, comparand) -> prev`
     /// (`il2cpp_codegen_atomic_compare_exchange_pointer` and `long` CAS).
     CompareExchange64,
@@ -280,6 +290,8 @@ pub struct Runtime<'a> {
     /// The internal `Class::IsAssignableFrom` that
     /// `il2cpp_class_is_assignable_from` wraps.
     assignable: Option<u64>,
+    /// The internal `Exception::Raise` that `il2cpp_raise_exception` wraps.
+    raise: Option<u64>,
     /// The outline `__aarch64_cas8_acq_rel` helper called by
     /// `Interlocked.CompareExchange`, when built with outline atomics.
     cas8: Option<u64>,
@@ -375,9 +387,13 @@ impl<'a> Runtime<'a> {
                 fully_shared.insert(address);
             }
             if let Some(s) = registration.method_spec(spec)
-                && s.class_args.is_empty()
                 && !s.method_args.is_empty()
-                && s.method_args.iter().all(reference)
+                && s.class_args.iter().chain(&s.method_args).all(reference)
+                && !s
+                    .class_args
+                    .iter()
+                    .chain(&s.method_args)
+                    .any(|t| mentions(t, &placeholders))
             {
                 shared_bodies.entry(s.method).or_insert(address);
             }
@@ -385,7 +401,9 @@ impl<'a> Runtime<'a> {
                 && s.method_args.is_empty()
                 && !s.class_args.is_empty()
             {
-                if s.class_args.iter().all(reference) {
+                if s.class_args.iter().all(reference)
+                    && !s.class_args.iter().any(|t| mentions(t, &placeholders))
+                {
                     class_method_code.entry(s.method).or_insert(address);
                 }
                 instance_code
@@ -439,6 +457,7 @@ impl<'a> Runtime<'a> {
             internals: HashMap::new(),
             helpers: RefCell::new(HashMap::new()),
             assignable: None,
+            raise: None,
             cas8: None,
             defaults: None,
             noreturn: RefCell::new(HashMap::new()),
@@ -449,6 +468,26 @@ impl<'a> Runtime<'a> {
         for (&export, &helper) in &internals {
             resolved.insert(runtime.unwrap(export), helper);
         }
+        if let Some(&(_, a)) = runtime_symbols
+            .iter()
+            .find(|(n, _)| *n == "il2cpp_object_get_virtual_method")
+        {
+            let vstart = runtime.unwrap(a);
+            if let Some(gvm) = runtime.arch.generic_virtual_method(runtime.image, vstart) {
+                resolved.insert(gvm, Helper::GetGenericVirtualMethod);
+                resolved.insert(runtime.unwrap(gvm), Helper::GetGenericVirtualMethod);
+                if let Err(pos) = runtime.starts.binary_search(&gvm) {
+                    runtime.starts.insert(pos, gvm);
+                }
+            }
+            if let Some(slow) = runtime.arch.interface_slow_path(runtime.image, vstart) {
+                resolved.insert(slow, Helper::InterfaceInvokeSlowPath);
+                resolved.insert(runtime.unwrap(slow), Helper::InterfaceInvokeSlowPath);
+                if let Err(pos) = runtime.starts.binary_search(&slow) {
+                    runtime.starts.insert(pos, slow);
+                }
+            }
+        }
         runtime.internals = resolved;
         runtime.defaults = runtime_symbols
             .iter()
@@ -457,6 +496,10 @@ impl<'a> Runtime<'a> {
         runtime.assignable = runtime_symbols
             .iter()
             .find(|(n, _)| *n == "il2cpp_class_is_assignable_from")
+            .map(|&(_, a)| runtime.unwrap(a));
+        runtime.raise = runtime_symbols
+            .iter()
+            .find(|(n, _)| *n == "il2cpp_raise_exception")
             .map(|&(_, a)| runtime.unwrap(a));
         runtime.cas8 = runtime.find_cas8();
         runtime
@@ -542,7 +585,18 @@ impl<'a> Runtime<'a> {
                 if self.is_isinst(inner) {
                     Some(Helper::IsInst)
                 } else if self.arch.is_metadata_init(self.image, inner) {
-                    Some(Helper::MetadataInit)
+                    if self.arch.is_void_metadata_init_wrapper(self.image, target) {
+                        Some(Helper::MetadataInit)
+                    } else {
+                        Some(Helper::MetadataInitInline)
+                    }
+                } else if self.arch.is_method_rgctx_init(self.image, inner) {
+                    Some(Helper::MethodRgctxInit)
+                } else if self
+                    .raise
+                    .is_some_and(|r| self.arch.is_class_init_return(self.image, inner, r))
+                {
+                    Some(Helper::ClassInitReturn)
                 } else if self
                     .arch
                     .is_compare_exchange64(self.image, inner, self.cas8)

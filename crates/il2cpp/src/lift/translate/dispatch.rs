@@ -125,37 +125,63 @@ impl Translator<'_, '_, '_, '_> {
     }
 
     /// The (object, interface, slot) of a call of the runtime's interface
-    /// lookup: unnamed code given an object, a class from the metadata and
-    /// a constant slot, and nothing else.
-    fn slow_path(&mut self, op: &PcodeOp) -> R<Option<(VarnodeId, u32, i64)>> {
+    /// lookup: unnamed code given an object, an interface class (from metadata
+    /// or `MethodSpec->klass`) and a constant or `MethodSpec->slot` slot.
+    fn slow_path(&mut self, op: &PcodeOp) -> R<Option<(VarnodeId, InterfaceRef, i64)>> {
         if op.code() != OpCode::Call || op.num_input() != 4 || op.get_out().is_none() {
             return Ok(None);
         }
         let target = self.target(op);
+        let helper = self.rt.helper(target);
         if self.rt.methods.contains_key(&target)
             || self.rt.specs.contains_key(&target)
-            || self.rt.helper(target).is_some()
+            || !matches!(helper, None | Some(Helper::InterfaceInvokeSlowPath))
         {
             return Ok(None);
         }
-        let Sem::Usage(Usage::Class(interface)) = self.sem(op.get_in(2))? else {
-            return Ok(None);
-        };
-        let Some(slot) = self.constant(op.get_in(3)) else {
-            return Ok(None);
-        };
         let object = op.get_in(1);
         if !self.is_object(object)? {
             return Ok(None);
         }
-        // Only an interface is looked up this way.
-        let is_interface = self
-            .rt
-            .layouts
-            .def_of(&self.rt.registration.ty(interface))
-            .and_then(|d| self.rt.metadata.type_def(d))
-            .is_some_and(|d| d.flags & 0x20 != 0);
-        Ok(is_interface.then_some((object, interface, slot as i64)))
+        match self.sem(op.get_in(2))? {
+            Sem::Usage(Usage::Class(interface)) => {
+                let Some(slot) = self.constant(op.get_in(3)) else {
+                    return Ok(None);
+                };
+                // Only an interface is looked up this way.
+                let is_interface = self
+                    .rt
+                    .layouts
+                    .def_of(&self.rt.registration.ty(interface))
+                    .and_then(|d| self.rt.metadata.type_def(d))
+                    .is_some_and(|d| d.flags & 0x20 != 0);
+                Ok(is_interface.then_some((object, InterfaceRef::Type(interface), slot as i64)))
+            }
+            Sem::MethodClass(spec_idx) => {
+                let Some(spec) = self.rt.registration.method_spec(spec_idx) else {
+                    return Ok(None);
+                };
+                let Some(m) = self.rt.metadata.method(spec.method) else {
+                    return Ok(None);
+                };
+                let owner = self
+                    .e
+                    .layout
+                    .method_owner
+                    .get(spec.method as usize)
+                    .copied();
+                let is_interface = owner
+                    .and_then(|d| self.rt.metadata.type_def(d))
+                    .is_some_and(|d| d.flags & 0x20 != 0);
+                if !is_interface {
+                    return Ok(None);
+                }
+                let slot_ok = matches!(self.sem(op.get_in(3))?, Sem::MethodSlot(s) if s == spec_idx)
+                    || self.constant(op.get_in(3)) == Some(u64::from(m.slot));
+                Ok(slot_ok.then_some((object, InterfaceRef::Spec(spec_idx), i64::from(m.slot))))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Whether `v` comes only from class metadata (an object's class, the
@@ -167,7 +193,11 @@ impl Translator<'_, '_, '_, '_> {
         }
         if matches!(
             self.sem(v),
-            Ok(Sem::Klass(_) | Sem::Usage(Usage::Class(_)) | Sem::ClassField { .. })
+            Ok(Sem::Klass(_)
+                | Sem::Usage(Usage::Class(_) | Usage::MethodSpec(_) | Usage::Method(_))
+                | Sem::MethodClass(_)
+                | Sem::MethodSlot(_)
+                | Sem::ClassField { .. })
         ) {
             return true;
         }

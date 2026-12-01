@@ -51,6 +51,27 @@ pub trait Arch: Sync {
     /// Whether the code at `address` is `MetadataCache::InitializeRuntimeMetadata`.
     fn is_metadata_init(&self, image: &Image, address: u64) -> bool;
 
+    /// Whether `address` is the void `il2cpp_codegen_initialize_runtime_metadata`
+    /// wrapper (`str x30; bl ...; dmb ish; ldr x30; ret`), as opposed to the
+    /// inline variant that tail-branches and returns the resolved pointer in `x0`.
+    fn is_void_metadata_init_wrapper(&self, image: &Image, address: u64) -> bool;
+
+    /// Whether the code at `address` is `il2cpp_codegen_initialize_method_rgctx`
+    /// or `InitMethodRgctx` (loads `[x0, #0x38]`, `dmb`, `cbnz`).
+    fn is_method_rgctx_init(&self, image: &Image, address: u64) -> bool;
+
+    /// Whether the code at `address` is `il2cpp_codegen_class_init(Il2CppClass*) -> Il2CppClass*`
+    /// (saves `x0`, calls class init, raises via `raise` on init exception, returns `x0`).
+    fn is_class_init_return(&self, image: &Image, address: u64, raise: u64) -> bool;
+
+    /// The `Runtime::GetGenericVirtualMethod` target that
+    /// `Object::GetVirtualMethod` (at `start`) tail-branches to.
+    fn generic_virtual_method(&self, image: &Image, start: u64) -> Option<u64>;
+
+    /// The `GetInterfaceInvokeDataFromVTableSlowPath` target called inside
+    /// `Object::GetVirtualMethod` (at `start`).
+    fn interface_slow_path(&self, image: &Image, start: u64) -> Option<u64>;
+
     /// The first direct call target (`bl`) near the start of `address`.
     fn first_call(&self, image: &Image, address: u64) -> Option<u64>;
 
@@ -407,6 +428,183 @@ impl Arch for Arm64 {
             }
         }
         false
+    }
+
+    fn is_void_metadata_init_wrapper(&self, image: &Image, address: u64) -> bool {
+        // `str x30, [sp, #-16]!; bl target; dmb ish; ldr x30, [sp], #16; ret`
+        code_word(image, address) == Some(0xf81f_0ffe)
+            && code_word(image, address + 4).is_some_and(is_bl)
+            && code_word(image, address + 8).is_some_and(|w| w & 0xffff_f0ff == 0xd503_30bf)
+    }
+
+    fn is_method_rgctx_init(&self, image: &Image, address: u64) -> bool {
+        let check_body = |addr: u64| -> bool {
+            let mut loaded_reg: Option<u32> = None;
+            let mut saw_dmb = false;
+            for i in 0..8u64 {
+                let Some(word) = code_word(image, addr + 4 * i) else {
+                    break;
+                };
+                // ldr xD, [x0, #0x38]
+                if word & 0xffff_ffe0 == 0xf940_1c00 {
+                    loaded_reg = Some(word & 0x1f);
+                } else if loaded_reg.is_some() && word & 0xffff_f0ff == 0xd503_30bf {
+                    saw_dmb = true;
+                } else if let Some(rd) = loaded_reg
+                    && saw_dmb
+                    && word & 0xff00_001f == 0xb500_0000 | rd
+                {
+                    return true;
+                } else if word == 0xd65f_03c0 {
+                    break;
+                }
+            }
+            false
+        };
+        if check_body(address) {
+            return true;
+        }
+        // Wrapper: saves x0 in a callee-saved register, calls InitMethodRgctx(x0),
+        // restores x0 and returns it.
+        let mut saved_reg: Option<u32> = None;
+        let mut called_target: Option<u64> = None;
+        let mut restored = false;
+        for i in 0..10u64 {
+            let at = address + 4 * i;
+            let Some(word) = code_word(image, at) else {
+                break;
+            };
+            if word == 0xd65f_03c0 {
+                return restored && called_target.is_some_and(check_body);
+            }
+            // mov xD, xS (orr xD, xzr, xS)
+            if word & 0xffe0_ffe0 == 0xaa00_03e0 {
+                let rd = word & 0x1f;
+                let rm = (word >> 16) & 0x1f;
+                if called_target.is_none() && rm == 0 && rd >= 19 && rd <= 28 {
+                    saved_reg = Some(rd);
+                } else if called_target.is_some() && rd == 0 && saved_reg == Some(rm) {
+                    restored = true;
+                }
+            } else if is_bl(word) && called_target.is_none() {
+                called_target = Some(branch_target(word, at));
+            } else if is_b(word) {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn is_class_init_return(&self, image: &Image, address: u64, raise: u64) -> bool {
+        let mut saved_reg: Option<u32> = None;
+        let mut saw_call = false;
+        let mut loaded_exc = false;
+        let mut raise_block: Option<u64> = None;
+        let mut restored = false;
+        for i in 0..14u64 {
+            let at = address + 4 * i;
+            let Some(word) = code_word(image, at) else {
+                break;
+            };
+            if word == 0xd65f_03c0 {
+                let Some(rb) = raise_block else {
+                    return false;
+                };
+                if !restored {
+                    return false;
+                }
+                for j in 0..6u64 {
+                    let rat = rb + 4 * j;
+                    let Some(rw) = code_word(image, rat) else {
+                        break;
+                    };
+                    if (is_bl(rw) || is_b(rw))
+                        && self.unwrap(image, branch_target(rw, rat)) == raise
+                    {
+                        return true;
+                    }
+                    if rw == 0xd65f_03c0 {
+                        break;
+                    }
+                }
+                return false;
+            }
+            if word & 0xffe0_ffe0 == 0xaa00_03e0 {
+                let rd = word & 0x1f;
+                let rm = (word >> 16) & 0x1f;
+                if !saw_call && rm == 0 && (19..=28).contains(&rd) {
+                    saved_reg = Some(rd);
+                } else if saw_call && rd == 0 && saved_reg == Some(rm) {
+                    restored = true;
+                }
+            } else if is_bl(word) && !saw_call && saved_reg.is_some() {
+                saw_call = true;
+            } else if let Some(sr) = saved_reg
+                && saw_call
+                && !loaded_exc
+                && word & 0xffc0_03ff == 0xf940_0000 | (sr << 5)
+            {
+                loaded_exc = true;
+            } else if loaded_exc && raise_block.is_none() && word & 0xff00_001f == 0xb500_0000 {
+                let imm19 = (i64::from((word >> 5) & 0x7_ffff) << 45) >> 45;
+                raise_block = at.checked_add_signed(imm19 * 4);
+            }
+        }
+        false
+    }
+
+    fn generic_virtual_method(&self, image: &Image, start: u64) -> Option<u64> {
+        let mut found = None;
+        for i in 0..96u64 {
+            let at = start + 4 * i;
+            let word = code_word(image, at)?;
+            if word == 0xd65f_03c0 {
+                break;
+            }
+            if is_b(word) {
+                let target = branch_target(word, at);
+                if !(start..start + 0x200).contains(&target) {
+                    if found.is_some() && found != Some(target) {
+                        return None;
+                    }
+                    found = Some(target);
+                }
+            }
+        }
+        found
+    }
+
+    fn interface_slow_path(&self, image: &Image, start: u64) -> Option<u64> {
+        for i in 0..96u64 {
+            let at = start + 4 * i;
+            let word = code_word(image, at)?;
+            if word == 0xd65f_03c0 {
+                break;
+            }
+            // cbz xR, target (forward, inside Object::GetVirtualMethod)
+            if word & 0xff00_0000 == 0xb400_0000 {
+                let imm19 = (i64::from((word >> 5) & 0x7_ffff) << 45) >> 45;
+                let Some(target) = at.checked_add_signed(imm19 * 4) else {
+                    continue;
+                };
+                if target <= at || target >= start + 0x180 {
+                    continue;
+                }
+                for j in 0..4u64 {
+                    let call_at = target + 4 * j;
+                    let Some(w) = code_word(image, call_at) else {
+                        break;
+                    };
+                    if is_bl(w) && code_word(image, call_at + 4).is_some_and(is_b) {
+                        return Some(branch_target(w, call_at));
+                    }
+                    if w == 0xd65f_03c0 || is_b(w) {
+                        break;
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn first_call(&self, image: &Image, address: u64) -> Option<u64> {
