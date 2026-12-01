@@ -193,6 +193,17 @@ analysed again. Bodies whose code is longer than 24 KiB
 faster than the code, to minutes for one body. `FATHOM_LIFT_TIMES=1`
 prints where the time goes.
 
+Version 39 metadata (Unity 6000.1 and later) gives each section a row
+count and writes type, type definition, generic container and parameter
+indices as narrow as their tables allow (1, 2 or 4 bytes; a type index as
+wide as a parameter row beyond its name and token). It drops a type
+definition's element type (an enum keeps its underlying type where its base
+type would be, System.Enum then being the base), a string literal's length
+(the next one's start ends it), and adds a module token to an assembly. The
+row sizes are checked for every table of every sample game. The code
+registration has two fields fewer before the generic method pointers in
+some builds; the generic method table says which layout fits.
+
 A method that uses something the lifter does not model fails and keeps
 `throw null`, rather than being written with code that guesses.
 
@@ -234,11 +245,14 @@ Status on December 1, 2026:
 
 ## Limits
 
-- Metadata version 31 only. Of the 65 Android games in the sample:
+- Metadata versions 31 and 39. Of the 65 Android games in the sample:
   - 22 are version 31.
   - 25 are version 39 (Unity 6000.1 and later).
   - 1 is version 29.
   - The rest have encrypted metadata or keep it elsewhere.
+- In version 39 builds some class usage variables hold values the
+  runtime does not decode as they are in the file (something rewrites them
+  before use); calls that allocate or test such classes do not lift.
 - Method bodies are lifted only on request (`FATHOM_LIFT`), and only
   where the lifter models everything the method does.
 - Attributes on generic parameters and return values are not written yet.

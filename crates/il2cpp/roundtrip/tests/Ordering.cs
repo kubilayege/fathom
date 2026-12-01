@@ -117,6 +117,29 @@ public static class Program
         return a[i] * 10 + a[i + 1];
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void Measure(int k, out int w, out int h, out int d, out int e)
+    {
+        w = k;
+        h = k * 2;
+        d = k * 3;
+        e = k * 4;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int Pick(int a, int b)
+    {
+        return a * 10 + b;
+    }
+
+    // Out variables the compiler keeps side by side in one stack word.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int Outs(int k)
+    {
+        Measure(k, out int w, out int h, out int d, out int e);
+        return Pick(w, h) * 1000 + Pick(e, d);
+    }
+
     public static int Main()
     {
         var c = new Counter { Value = 1 };
@@ -132,6 +155,7 @@ public static class Program
         Console.WriteLine(Chain(new Counter { Value = 3 }));
         Console.WriteLine(Linked(new Counter { Next = new Counter { Value = 7 } }));
         Console.WriteLine(Elements(new[] { 1, 2, 3 }, 1));
+        Console.WriteLine(Outs(2));
         return 0;
     }
 }

@@ -192,7 +192,20 @@ impl<'a> Lifter<'a> {
         if !is_static {
             let owner = self.owner(method)?;
             let d = metadata.type_def(owner)?;
-            let ty = registration.ty(d.byval_type);
+            // A generic class's own code sees `this` as the class over its
+            // own type parameters.
+            let ty = if d.generic_container == crate::metadata::NONE {
+                registration.ty(d.byval_type)
+            } else {
+                let count = metadata
+                    .generic_container(d.generic_container)
+                    .map_or(0, |c| c.count);
+                Ty::GenericInst {
+                    def: owner,
+                    value_type: d.is_value_type(),
+                    args: (0..count).map(|n| Ty::Var(n as u16)).collect(),
+                }
+            };
             params.push(Param {
                 ty: TypeUse {
                     ty,

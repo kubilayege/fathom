@@ -56,7 +56,13 @@ pub fn write_assemblies_lifted(
             )
         })
         .collect();
-    let failures = screen(library, &image, &metadata, &registration, &layout, &chosen)?;
+    // FATHOM_LIFT_SEQUENTIAL=1 lifts every body in order, without the
+    // parallel pass: to compare with it.
+    let failures = if std::env::var_os("FATHOM_LIFT_SEQUENTIAL").is_some() {
+        Vec::new()
+    } else {
+        screen(library, &image, &metadata, &registration, &layout, &chosen)?
+    };
     let mut lifter = lift::Lifter::new(library, &image, &metadata, &registration)?;
     for (method, reason) in failures {
         lifter.known_failure(method, reason);

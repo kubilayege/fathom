@@ -362,12 +362,28 @@ impl Attributes<'_, '_, '_> {
             args.push(self.value(&mut r, &elem)?);
         }
         let named = u16::from_le_bytes(r.bytes(2)?.try_into().ok()?);
+        // Named arguments whose field or property setter the referenced
+        // assembly lacks (a linker stripped it) cannot be written; they are
+        // kept as a comment.
+        let mut stripped = Vec::new();
         for _ in 0..named {
-            let _field_or_property = r.byte()?;
+            let field_or_property = r.byte()?;
             let elem = self.field_or_prop_type(&mut r)?;
             let member = r.ser_string()??;
             let value = self.value(&mut r, &elem)?;
-            args.push(format!("{} = {value}", ident(&member)));
+            let text = format!("{} = {value}", ident(&member));
+            if definition.is_none_or(|id| self.settable(id, field_or_property == 0x53, &member)) {
+                args.push(text);
+            } else {
+                stripped.push(text);
+            }
+        }
+        if !stripped.is_empty() {
+            let note = format!("/* {} */", stripped.join(", ").replace("*/", "* /"));
+            match args.last_mut() {
+                Some(last) => *last = format!("{last} {note}"),
+                None => args.push(note),
+            }
         }
         // The compiler marks what older compilers must not use (ref structs,
         // required members) obsolete with an error.
@@ -384,6 +400,66 @@ impl Attributes<'_, '_, '_> {
         } else {
             format!("{name}({})", args.join(", "))
         })
+    }
+
+    /// Whether attribute class `id` (or a base) has a writable field (or a
+    /// property with a getter and a setter) named `name`.
+    fn settable(&self, id: TypeDefId, field: bool, name: &str) -> bool {
+        let mut current = Some(id);
+        for _ in 0..32 {
+            let Some(c) = current else { return false };
+            let module = self.universe().module(c.module);
+            let metadata = module.metadata();
+            let named = |index: StringIndex| metadata.strings.get(index.0).is_ok_and(|n| n == name);
+            let found = if field {
+                metadata
+                    .type_fields(c.rid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|f| FieldRow::read(&metadata.tables, f).ok())
+                    // Not static, init-only or literal.
+                    .any(|row| named(row.name) && row.flags & 0x70 == 0)
+            } else {
+                let properties: Vec<u32> = metadata
+                    .type_properties(c.rid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|&p| {
+                        PropertyRow::read(&metadata.tables, p).is_ok_and(|r| named(r.name))
+                    })
+                    .collect();
+                // C# wants a property it can read and write.
+                let accessors = |bit: u16| {
+                    metadata
+                        .type_methods(c.rid)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .any(|m| {
+                            module
+                                .relations
+                                .method_semantics
+                                .get(&m)
+                                .is_some_and(|rows| {
+                                    rows.iter().any(|(association, semantics)| {
+                                        association.table_id() == Some(TableId::Property)
+                                            && properties.contains(&association.rid())
+                                            && MethodSemanticsRow::read(
+                                                &metadata.tables,
+                                                *semantics,
+                                            )
+                                            .is_ok_and(|s| s.semantics & bit != 0)
+                                    })
+                                })
+                        })
+                };
+                !properties.is_empty() && accessors(0x1) && accessors(0x2)
+            };
+            if found {
+                return true;
+            }
+            current = self.universe().base_type(c).ok().flatten();
+        }
+        false
     }
 
     /// How a constructor parameter of type `sig` is stored.

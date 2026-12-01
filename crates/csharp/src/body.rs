@@ -4573,6 +4573,16 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 )?,
                 None => owner_text.clone(),
             };
+            // A base class's event on `this`, as for properties: `base.`
+            // reaches it when this class hides the name.
+            let base_access = (kind == CallKind::Call || !callee.is_virtual)
+                && receiver.is_some_and(|r| r.text == "this")
+                && owner.as_deref() != Some(&self.declaring_type_text()?);
+            let target = if base_access {
+                "base".to_string()
+            } else {
+                target
+            };
             let handler = texts
                 .first()
                 .cloned()

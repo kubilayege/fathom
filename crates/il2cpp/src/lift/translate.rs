@@ -1730,6 +1730,44 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(Some((method, types)))
     }
 
+    /// Whether no value can be of both reference types `a` and `b`: two
+    /// classes (not interfaces) neither derives from, or an array and a
+    /// class other than its bases.
+    fn unrelated(&self, a: &Ty, b: &Ty) -> bool {
+        let class = |t: &Ty| match t {
+            Ty::Def {
+                def,
+                value_type: false,
+            }
+            | Ty::GenericInst {
+                def,
+                value_type: false,
+                ..
+            } => self
+                .rt
+                .metadata
+                .type_def(*def)
+                .filter(|d| d.flags & 0x20 == 0)
+                .map(|_| *def),
+            _ => None,
+        };
+        let array_base = |def: u32| {
+            self.rt
+                .metadata
+                .type_def(def)
+                .is_some_and(|d| d.namespace == "System" && matches!(d.name, "Array" | "Object"))
+        };
+        match (a, b) {
+            (Ty::SzArray(_) | Ty::Array(..), other) | (other, Ty::SzArray(_) | Ty::Array(..)) => {
+                class(other).is_some_and(|d| !array_base(d))
+            }
+            _ => match (class(a), class(b)) {
+                (Some(x), Some(y)) => !self.derives(x, y) && !self.derives(y, x),
+                _ => false,
+            },
+        }
+    }
+
     /// Type definition `def` as the type a member belongs to: an instance
     /// with type arguments `class` when it is generic.
     fn owner_ty(&self, def: u32, class: &[Ty]) -> Option<Ty> {
@@ -3066,6 +3104,32 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(())
     }
 
+    /// The struct-typed static field of class `t` (Il2CppType index) whose
+    /// value covers `offset` past its start: (owner, field, owner type,
+    /// field type, field offset).
+    fn containing_static(&self, t: u32, offset: i64) -> Option<(u32, u32, Ty, Ty, i64)> {
+        let ty = self.rt.registration.ty(t);
+        let Ty::Def { def, .. } = ty else {
+            return None;
+        };
+        let d = self.rt.metadata.type_def(def)?;
+        if d.generic_container != NONE {
+            return None;
+        }
+        for i in 0..u32::from(d.field_count) {
+            let field = self.rt.metadata.field(d.field_start + i)?;
+            let use_ = self.rt.registration.type_use(field.type_index);
+            if use_.attrs & 0x10 == 0 || use_.attrs & 0x40 != 0 || !self.is_struct(&use_.ty) {
+                continue;
+            }
+            let start = i64::from(self.rt.registration.field_offset(def, i)?);
+            if start < offset && offset < start + self.size_of(&use_.ty) {
+                return Some((def, i, ty.clone(), use_.ty, start));
+            }
+        }
+        None
+    }
+
     fn static_field(&self, t: u32, offset: i64) -> Option<(u32, u32, Ty, Ty)> {
         let ty = self.rt.registration.ty(t);
         let def = match &ty {
@@ -3277,13 +3341,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
             Base::Statics(t) if addr.index.is_none() => {
-                self.static_field(*t, addr.offset)
-                    .map(|(owner, field, owner_ty, ty)| Place::Static {
+                match self.static_field(*t, addr.offset) {
+                    Some((owner, field, owner_ty, ty)) => Some(Place::Static {
                         owner,
                         field,
                         owner_ty,
                         ty,
-                    })
+                    }),
+                    // Inside a static struct.
+                    None => self.containing_static(*t, addr.offset).and_then(
+                        |(owner, field, owner_ty, ty, start)| {
+                            let at = Place::Static {
+                                owner,
+                                field,
+                                owner_ty,
+                                ty: ty.clone(),
+                            };
+                            self.inside(at, &ty, addr.offset - start)
+                        },
+                    ),
+                }
             }
             _ => None,
         })
@@ -4031,6 +4108,40 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         self.widen_method_row(rid);
+        // A virtual method's overrides must have its access (and it
+        // theirs): widen the slot's methods up and down the hierarchy in
+        // this assembly too.
+        if let Some(m) = self.rt.metadata.method(method)
+            && m.flags & 0x40 != 0
+        {
+            let (name, slot) = (m.name, m.slot);
+            let image_types = self.e.layout.types.clone();
+            for (t, &(image, _)) in image_types.iter().enumerate() {
+                let t = t as u32;
+                if image != self.e.image || t == owner {
+                    continue;
+                }
+                if !self.derives(t, owner) && !self.derives(owner, t) {
+                    continue;
+                }
+                let Some(d) = self.rt.metadata.type_def(t) else {
+                    continue;
+                };
+                for mi in d.method_start..d.method_start + u32::from(d.method_count) {
+                    if self
+                        .rt
+                        .metadata
+                        .method(mi)
+                        .is_some_and(|x| x.flags & 0x40 != 0 && x.slot == slot && x.name == name)
+                    {
+                        let (img, r) = self.e.layout.methods[mi as usize];
+                        if img == self.e.image {
+                            self.widen_method_row(r);
+                        }
+                    }
+                }
+            }
+        }
         // An event's accessors share its visibility, which C# reads from
         // the adder: widen them together.
         if let Some(d) = self.rt.metadata.type_def(owner) {
@@ -4117,6 +4228,25 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if let Some(&l) = self.local_of.get(&h) {
             return Ok(Holder::Local(l));
         }
+        // A variable kept in a struct on the stack (a value the decompiler
+        // merged with the struct's bytes there): the struct's local, which
+        // the code also reads through the address.
+        let slot = self.members.get(&h).and_then(|ms| {
+            ms.iter().find_map(|&m| {
+                let n = self.f.vn(m);
+                (self.space(m) == "stack")
+                    .then(|| self.struct_slot_at(n.get_offset()))
+                    .flatten()
+                    .filter(|(start, ty)| {
+                        *start == n.get_offset() && self.size_of(ty) == i64::from(n.get_size())
+                    })
+            })
+        });
+        if let Some((start, ty)) = slot {
+            let l = self.struct_slot_local(start, &ty);
+            self.local_of.insert(h, l);
+            return Ok(Holder::Local(l));
+        }
         let ty = match self.ty(v)? {
             Some(t) => t,
             // A variable only constants flow into takes its type from
@@ -4171,6 +4301,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return Ok(());
         }
         match self.sem(v)? {
+            // A whole struct where one is wanted.
+            Sem::Packed | Sem::Wide(_)
+                if want.is_some_and(|w| {
+                    self.is_struct(w) && self.size_of(w) == i64::from(n.get_size())
+                }) =>
+            {
+                return self.build_struct(v, want.expect("checked"));
+            }
             // One field of a struct's bytes.
             Sem::Packed | Sem::Wide(_) => {
                 let size = i64::from(n.get_size());
@@ -4187,6 +4325,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let size = i64::from(n.get_size());
                 let part = self.part(v, 0, size)?.ok_or("a struct used as a number")?;
                 return self.emit_part(&part, want);
+            }
+            // A struct's only field read where the struct is wanted (a
+            // struct of one field kept as that field): the struct.
+            Sem::Value
+                if let Some(w) = want
+                    && self.is_struct(w)
+                    && self.size_of(w) == i64::from(n.get_size())
+                    && self
+                        .ty(v)?
+                        .is_some_and(|t| !self.is_struct(&t) && !is_ref(&t)) =>
+            {
+                return self.build_struct(v, w);
             }
             Sem::Value => {}
             // A new object, once its constructor ran: in the variable the
@@ -4338,12 +4488,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// The local a stack slot lives in: the high variable Ghidra made of
     /// it, or a new local of the type the use wants.
     fn stack_local(&mut self, slot: u64, want: Option<&Ty>) -> R<u16> {
+        // The first written varnode there (several variables may share the
+        // slot: the choice must not depend on hashing).
         let found = self
             .members
             .values()
             .flatten()
             .copied()
-            .find(|&m| self.space(m) == "stack" && self.f.vn(m).get_offset() == slot);
+            .filter(|&m| self.space(m) == "stack" && self.f.vn(m).get_offset() == slot)
+            .min_by_key(|&m| m.0);
         if let Some(m) = found
             && let Holder::Local(l) = self.slot_of(m)?
         {
@@ -4438,6 +4591,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// never changes.
     fn store(&mut self, v: VarnodeId) -> R<()> {
         let holder = self.holder_of(v)?;
+        // One register reused for references of unrelated classes: one C#
+        // variable cannot hold both.
+        let declared = match holder {
+            Holder::Arg(a) => {
+                let p = &self.sig.params[usize::from(a)];
+                (!p.ty.by_ref).then(|| p.ty.ty.clone())
+            }
+            Holder::Local(l) => self.local_types.get(&l).cloned(),
+        };
+        if let (Some(d), Some(t)) = (declared, self.ty(v)?)
+            && self.unrelated(&d, &t)
+        {
+            fail!("one variable for references of unrelated classes");
+        }
         if let Some(user) = self.inlinable(v)? {
             self.pushes += 1;
             self.pending.push(Pending {
@@ -5493,7 +5660,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         let local = self.stack_local(slot, want.as_ref())?;
                         self.asm.ldloc(local);
                     }
-                    Some(p) => self.load_place(&p)?,
+                    Some(p) => {
+                        // The first field of a struct, loaded into the
+                        // variable of that struct (one field the size of the
+                        // struct): the struct.
+                        let wanted = match self.holder_of(v)? {
+                            Holder::Local(l) => self.local_types.get(&l).cloned(),
+                            Holder::Arg(_) => None,
+                        };
+                        let whole = wanted.filter(|w| self.is_struct(w)).and_then(|w| {
+                            let (outer, ty, at) = self.outermost_struct(&p)?;
+                            (ty == w
+                                && at == 0
+                                && self.size_of(&w) == i64::from(self.f.vn(v).get_size()))
+                            .then_some((outer, ty))
+                        });
+                        match whole {
+                            Some((outer, ty)) => self.load_struct(&outer, &ty)?,
+                            None => self.load_place(&p)?,
+                        }
+                    }
                     None => fail!("a load from an address not understood"),
                 }
                 self.store(v)?;
@@ -5831,12 +6017,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         if !fits {
                             fail!("part of a stack variable that holds several");
                         }
-                        // Already where the result goes.
-                        if self.space(v) == "stack" && self.f.vn(v).get_offset() == at {
-                            return Ok(());
-                        }
                         let ty = self.stack_types.get(&at).cloned();
                         let local = self.stack_local(at, ty.as_ref())?;
+                        // Already in the variable the result goes to.
+                        if matches!(self.holder_of(v)?, Holder::Local(l) if l == local) {
+                            return Ok(());
+                        }
                         self.asm.ldloc(local);
                         return self.store(v);
                     }
@@ -6087,9 +6273,35 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if m.name == ".ctor"
             && let Sem::Uninit(_) = self.sem(args[0])?
         {
+            // Structs put together field by field first, as below.
+            let mut filled: HashMap<usize, u16> = HashMap::new();
+            for (k, &arg) in args.iter().enumerate().skip(1) {
+                if let Some(t) = param_types[k].clone()
+                    && !by_ref[k]
+                    && self.is_struct(&t)
+                    && self.passes(&t) != abi::Pass::Indirect
+                    && let parts::StructOf::Fields(parts) = self.struct_of(arg, &t)?
+                {
+                    let local = self.fill(&t, &parts)?;
+                    filled.insert(k, local);
+                }
+            }
             for (k, &arg) in args.iter().enumerate().skip(1) {
                 let want = param_types[k].clone();
-                self.load(arg, want.as_ref())?;
+                match want {
+                    _ if filled.contains_key(&k) => self.asm.ldloc(filled[&k]),
+                    Some(t) if by_ref[k] && self.is_struct(&t) => {
+                        self.load(arg, Some(&Ty::Ptr(Box::new(t))))?
+                    }
+                    Some(t) if self.is_struct(&t) => {
+                        if self.passes(&t) == abi::Pass::Indirect {
+                            self.struct_at(arg, &t)?;
+                        } else {
+                            self.build_struct(arg, &t)?;
+                        }
+                    }
+                    want => self.load(arg, want.as_ref())?,
+                }
             }
             self.asm.newobj(token, args.len() as i32 - 1);
             // The object lives in the allocation's variable.
