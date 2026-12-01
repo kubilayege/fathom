@@ -1,0 +1,579 @@
+//! Variables and the IL stack: the local or argument a value lives in,
+//! loading and storing values, and values left on the stack for the one
+//! op that reads them.
+
+use super::*;
+
+impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
+    /// Whether no value can be of both reference types `a` and `b`: two
+    /// classes (not interfaces) neither derives from, or an array and a
+    /// class other than its bases.
+    pub(super) fn unrelated(&self, a: &Ty, b: &Ty) -> bool {
+        let class = |t: &Ty| match t {
+            Ty::Def {
+                def,
+                value_type: false,
+            }
+            | Ty::GenericInst {
+                def,
+                value_type: false,
+                ..
+            } => self
+                .rt
+                .metadata
+                .type_def(*def)
+                .filter(|d| d.flags & 0x20 == 0)
+                .map(|_| *def),
+            _ => None,
+        };
+        let array_base = |def: u32| {
+            self.rt
+                .metadata
+                .type_def(def)
+                .is_some_and(|d| d.namespace == "System" && matches!(d.name, "Array" | "Object"))
+        };
+        match (a, b) {
+            (Ty::SzArray(_) | Ty::Array(..), other) | (other, Ty::SzArray(_) | Ty::Array(..)) => {
+                class(other).is_some_and(|d| !array_base(d))
+            }
+            _ => match (class(a), class(b)) {
+                (Some(x), Some(y)) => !self.derives(x, y) && !self.derives(y, x),
+                _ => false,
+            },
+        }
+    }
+
+    pub(super) fn sig_of(&mut self, ty: &Ty) -> TypeSig {
+        self.e.sig(ty)
+    }
+
+    /// The local or argument holding `v`, for code that reads or takes the
+    /// address of the variable itself.
+    pub(super) fn slot_of(&mut self, v: VarnodeId) -> R<Holder> {
+        if !self.keep_copy(v)? && self.taken.contains(&v) {
+            fail!("a value taken from the stack read again");
+        }
+        if let Some(i) = self.pending.iter().position(|p| p.v == v) {
+            self.spill_some(&[i]);
+        }
+        self.holder_of(v)
+    }
+
+    /// The local or argument holding the value of high variable `h`.
+    pub(super) fn holder_of(&mut self, v: VarnodeId) -> R<Holder> {
+        let h = self.key(v).ok_or("a value without a high variable")?;
+        if let Some(&a) = self.arg_of_high.get(&h) {
+            return Ok(Holder::Arg(a));
+        }
+        if let Some(&l) = self.local_of.get(&h) {
+            return Ok(Holder::Local(l));
+        }
+        // A variable kept in a struct on the stack (a value the decompiler
+        // merged with the struct's bytes there): the struct's local, which
+        // the code also reads through the address.
+        let slot = self.members.get(&h).and_then(|ms| {
+            ms.iter().find_map(|&m| {
+                let n = self.f.vn(m);
+                (self.space(m) == "stack")
+                    .then(|| self.struct_slot_at(n.get_offset()))
+                    .flatten()
+                    .filter(|(start, ty)| {
+                        *start == n.get_offset() && self.size_of(ty) == i64::from(n.get_size())
+                    })
+            })
+        });
+        if let Some((start, ty)) = slot {
+            let l = self.struct_slot_local(start, &ty);
+            self.local_of.insert(h, l);
+            return Ok(Holder::Local(l));
+        }
+        let ty = match self.ty(v)? {
+            Some(t) => t,
+            // A variable only constants flow into takes its type from
+            // where it goes: `return null` must not be a long.
+            None => match self.use_type(v, 0)? {
+                Some(t) => t,
+                None => int_ty(self.f.vn(v).get_size()),
+            },
+        };
+        let sig = self.sig_of(&ty);
+        self.locals.push(sig);
+        let l = (self.locals.len() - 1) as u16;
+        self.local_of.insert(h, l);
+        self.local_types.insert(l, ty);
+        Ok(Holder::Local(l))
+    }
+
+    /// Pushes the value of `v`, as type `want` when known.
+    pub(super) fn load(&mut self, v: VarnodeId, want: Option<&Ty>) -> R<()> {
+        if !self.f.vn(v).is_input()
+            && let Some(a) = self.byref_arg(v)?
+        {
+            self.asm.ldarg(a);
+            return Ok(());
+        }
+        let n = self.f.vn(v);
+        if n.is_constant() {
+            let value = n.get_offset();
+            let size = n.get_size();
+            match want {
+                Some(t) if is_ref(t) => {
+                    if value != 0 {
+                        fail!("a non-null constant reference");
+                    }
+                    self.asm.ldnull();
+                }
+                // Code shared by reference-type instances: zero is null.
+                Some(t @ (Ty::Var(_) | Ty::MVar(_))) => {
+                    if value != 0 {
+                        fail!("a non-null constant of a type parameter");
+                    }
+                    self.asm.ldnull();
+                    let token = self.e.type_def_or_ref(t);
+                    self.asm.unbox_any(token);
+                }
+                Some(Ty::Primitive(kind::R4)) => self.asm.ldc_r4(f32::from_bits(value as u32)),
+                Some(Ty::Primitive(kind::R8)) => self.asm.ldc_r8(f64::from_bits(value)),
+                Some(Ty::Primitive(kind::I8 | kind::U8)) => self.asm.ldc_i8(value as i64),
+                _ if size == 8 => self.asm.ldc_i8(value as i64),
+                _ => self.asm.ldc_i4(value as i32),
+            }
+            return Ok(());
+        }
+        match self.sem(v)? {
+            // A whole struct where one is wanted.
+            Sem::Packed | Sem::Wide(_)
+                if want.is_some_and(|w| {
+                    self.is_struct(w) && self.size_of(w) == i64::from(n.get_size())
+                }) =>
+            {
+                return self.build_struct(v, want.expect("checked"));
+            }
+            // One field of a struct's bytes.
+            Sem::Packed | Sem::Wide(_) => {
+                let size = i64::from(n.get_size());
+                let part = self
+                    .part(v, 0, size)?
+                    .ok_or("a struct's bytes used as one value")?;
+                return self.emit_part(&part, want);
+            }
+            // A struct of one field used as that field.
+            Sem::Value
+                if want.is_none_or(|w| !self.is_struct(w) && !has_generic(w))
+                    && self.struct_value(v)?.is_some() =>
+            {
+                let size = i64::from(n.get_size());
+                let part = self.part(v, 0, size)?.ok_or("a struct used as a number")?;
+                return self.emit_part(&part, want);
+            }
+            // A struct's only field read where the struct is wanted (a
+            // struct of one field kept as that field): the struct.
+            Sem::Value
+                if let Some(w) = want
+                    && self.is_struct(w)
+                    && self.size_of(w) == i64::from(n.get_size())
+                    && self
+                        .ty(v)?
+                        .is_some_and(|t| !self.is_struct(&t) && !is_ref(&t)) =>
+            {
+                return self.build_struct(v, w);
+            }
+            Sem::Value => {}
+            // A new object, once its constructor ran: in the variable the
+            // constructor call stored it in.
+            Sem::Uninit(_) => {
+                let holder = self.uninit_holder(v)?;
+                if holder != v {
+                    match self.slot_of(holder)? {
+                        Holder::Arg(a) => self.asm.ldarg(a),
+                        Holder::Local(l) => self.asm.ldloc(l),
+                    }
+                    return Ok(());
+                }
+            }
+            // The address of a struct, as the type a `ref` wants.
+            s @ (Sem::Addr(_) | Sem::Statics(_))
+                if let Some(Ty::Ptr(inner)) = want
+                    && self.is_struct(inner) =>
+            {
+                let a = match s {
+                    Sem::Addr(a) => a,
+                    Sem::Statics(t) => Addr {
+                        base: Base::Statics(t),
+                        offset: 0,
+                        index: None,
+                    },
+                    _ => unreachable!(),
+                };
+                let place = self
+                    .place_at_any(a)?
+                    .and_then(|p| self.place_of_type(p, inner))
+                    .ok_or("the address of a struct of another type")?;
+                return self.place_address(&place);
+            }
+            // The address of a field or element: a managed pointer.
+            Sem::Addr(_) | Sem::Statics(_) => {
+                return match self.place_of(v)? {
+                    Some(Place::Stack(slot)) => {
+                        let local = self.stack_local(slot, want)?;
+                        self.asm.ldloca(local);
+                        Ok(())
+                    }
+                    Some(Place::Field {
+                        owner,
+                        field,
+                        owner_ty,
+                        object,
+                        ..
+                    }) => {
+                        self.load(object, Some(&owner_ty))?;
+                        let token = self.field_token(owner, field, &owner_ty)?;
+                        self.asm.ldflda(token);
+                        Ok(())
+                    }
+                    Some(Place::Static {
+                        owner,
+                        field,
+                        owner_ty,
+                        ..
+                    }) => {
+                        let token = self.field_token(owner, field, &owner_ty)?;
+                        self.asm.ldsflda(token);
+                        Ok(())
+                    }
+                    Some(Place::Element {
+                        array,
+                        index,
+                        constant,
+                        element,
+                    }) => {
+                        self.load(array, None)?;
+                        self.element_index(index, constant)?;
+                        let token = self.e.type_def_or_ref(&element);
+                        self.asm.ldelema(token);
+                        Ok(())
+                    }
+                    Some(
+                        p @ (Place::Inner { .. }
+                        | Place::Slot { .. }
+                        | Place::Local { .. }
+                        | Place::Result { .. }
+                        | Place::Value { .. }),
+                    ) => self.place_address(&p),
+                    _ => fail!("an address not understood used as a value"),
+                };
+            }
+            // A field handle: `ldtoken` of the field.
+            Sem::Usage(Usage::Field(type_index, field)) => {
+                let owner = match self.rt.registration.ty(type_index) {
+                    Ty::Def { def, .. } => def,
+                    _ => fail!("a field handle of a generic type"),
+                };
+                let index = self.rt.metadata.type_def(owner).ok_or("type")?.field_start + field;
+                let token = self.e.field_ref(owner, index, None);
+                self.asm.ldtoken(token);
+                return Ok(());
+            }
+            Sem::Usage(Usage::String(index)) => {
+                let text = self
+                    .rt
+                    .metadata
+                    .string_literal(index)
+                    .ok_or("string literal")?
+                    .to_string();
+                let token = self.e.builder.user_string(&text);
+                self.asm.ldstr(token);
+                return Ok(());
+            }
+            other => fail!("a value standing for {other:?} used as a value"),
+        }
+        if self.is_reg_input(v) {
+            match self.input_arg(v)? {
+                Some(a) => {
+                    self.asm.ldarg(a);
+                    return self.downcast(v, want);
+                }
+                None => fail!("the MethodInfo argument used as a value"),
+            }
+        }
+        // A stack slot read before anything wrote it: an incoming stack
+        // argument above the frame, or a local the code reads unset (its
+        // IL local starts zeroed).
+        if n.is_input() && self.space(v) == "stack" && (n.get_offset() as i64) >= 0 {
+            fail!("a parameter passed on the stack");
+        }
+        if self.take(v) {
+            if want.is_some_and(is_ref) && self.ty(v)?.is_some_and(|t| !is_ref(&t)) {
+                fail!("a number used as a reference");
+            }
+            return self.downcast(v, want);
+        }
+        match self.slot_of(v)? {
+            Holder::Arg(a) => self.asm.ldarg(a),
+            Holder::Local(l) => {
+                if want.is_some_and(is_ref)
+                    && self
+                        .local_types
+                        .get(&l)
+                        .is_some_and(|t| !is_ref(t) && !matches!(t, Ty::Ptr(_)))
+                {
+                    fail!("a number used as a reference");
+                }
+                self.asm.ldloc(l)
+            }
+        }
+        self.downcast(v, want)
+    }
+
+    /// The local a stack slot lives in: the high variable Ghidra made of
+    /// it, or a new local of the type the use wants.
+    pub(super) fn stack_local(&mut self, slot: u64, want: Option<&Ty>) -> R<u16> {
+        // The first written varnode there (several variables may share the
+        // slot: the choice must not depend on hashing).
+        let found = self
+            .members
+            .values()
+            .flatten()
+            .copied()
+            .filter(|&m| self.space(m) == "stack" && self.f.vn(m).get_offset() == slot)
+            .min_by_key(|&m| m.0);
+        if let Some(m) = found
+            && let Holder::Local(l) = self.slot_of(m)?
+        {
+            return Ok(l);
+        }
+        let key = u32::MAX - (slot as u32 & 0xffff);
+        if let Some(&l) = self.local_of.get(&key) {
+            return Ok(l);
+        }
+        let ty = self
+            .stack_types
+            .get(&slot)
+            .cloned()
+            .or_else(|| want.cloned())
+            .ok_or("a stack slot of unknown type")?;
+        let sig = self.sig_of(&ty);
+        self.locals.push(sig);
+        let l = (self.locals.len() - 1) as u16;
+        self.local_of.insert(key, l);
+        Ok(l)
+    }
+
+    /// Pops into the holder of `v`.
+    /// Stores the value on the stack in `v`'s variable; or, for a value
+    /// its op computes for one later op in the same block, leaves it on
+    /// the stack. If that op takes it first thing, with nothing emitted
+    /// since, the two make one expression, as compiled C# does; otherwise
+    /// the store goes in after all ([`Self::spill`]), so evaluation order
+    /// never changes.
+    pub(super) fn store(&mut self, v: VarnodeId) -> R<()> {
+        let holder = self.holder_of(v)?;
+        // One register reused for references of unrelated classes: one C#
+        // variable cannot hold both.
+        let declared = match holder {
+            Holder::Arg(a) => {
+                let p = &self.sig.params[usize::from(a)];
+                (!p.ty.by_ref).then(|| p.ty.ty.clone())
+            }
+            Holder::Local(l) => self.local_types.get(&l).cloned(),
+        };
+        if let (Some(d), Some(t)) = (declared, self.ty(v)?)
+            && self.unrelated(&d, &t)
+        {
+            fail!("one variable for references of unrelated classes");
+        }
+        if let Some(user) = self.inlinable(v)? {
+            self.pushes += 1;
+            self.pending.push(Pending {
+                v,
+                def: self.current.ok_or("no current op")?,
+                user,
+                seq: self.pushes,
+                end: self.asm.position(),
+                holder,
+                taken: false,
+            });
+            return Ok(());
+        }
+        match holder {
+            Holder::Arg(a) => self.asm.starg(a),
+            Holder::Local(l) => self.asm.stloc(l),
+        }
+        Ok(())
+    }
+
+    /// The op that reads `v`, when `v` may stay on the stack for it: a
+    /// register value that the op being emitted computes, read once, later
+    /// in the same block, by something other than a merge. Narrow integers
+    /// are left out (a store truncates them).
+    pub(super) fn inlinable(&mut self, v: VarnodeId) -> R<Option<OpId>> {
+        let n = self.f.vn(v);
+        if n.is_input() || !matches!(self.space(v).as_str(), "register" | "unique" | "join") {
+            return Ok(None);
+        }
+        let (Some(def), [user]) = (n.get_def(), n.descend()) else {
+            return Ok(None);
+        };
+        let user = *user;
+        if self.current != Some(def)
+            || self.f.op(user).get_parent() != self.f.op(def).get_parent()
+            || matches!(
+                self.f.op(user).code(),
+                OpCode::Multiequal | OpCode::Indirect
+            )
+            || self.snaps.contains_key(&v)
+        {
+            return Ok(None);
+        }
+        // Other instances of the variable need not see this one: the
+        // decompiler merges only instances whose lives do not overlap, so
+        // nothing reads the variable for this value but its one use.
+        let Some(h) = self.key(v) else {
+            return Ok(None);
+        };
+        if self.arg_of_high.contains_key(&h) {
+            return Ok(None);
+        }
+        if self.sem(v)? != Sem::Value {
+            return Ok(None);
+        }
+        let narrow = |t: &Ty| {
+            matches!(
+                t,
+                Ty::Primitive(kind::I1 | kind::U1 | kind::I2 | kind::U2 | kind::CHAR)
+            )
+        };
+        Ok(match self.ty(v)? {
+            Some(t) if !narrow(&t) && !self.is_struct(&t) => Some(user),
+            _ => None,
+        })
+    }
+
+    /// Puts a store of `p`'s value where its code ended (keeping it on the
+    /// stack with `keep`), moving the recorded positions after it.
+    pub(super) fn insert_store(&mut self, p: &Pending, keep: bool) {
+        let before = self.asm.position();
+        match p.holder {
+            Holder::Arg(a) => self.asm.insert_store(p.end, a, true, keep),
+            Holder::Local(l) => self.asm.insert_store(p.end, l, false, keep),
+        }
+        let moved = self.asm.position() - before;
+        for q in self.pending.iter_mut().chain(self.inlined.iter_mut()) {
+            if q.end > p.end || q.end == p.end && q.seq > p.seq {
+                q.end += moved;
+            }
+        }
+    }
+
+    /// Stores every value still waiting on the stack where its code
+    /// ended, and forgets the ones taken.
+    pub(super) fn spill(&mut self) {
+        let all: Vec<usize> = (0..self.pending.len()).collect();
+        self.spill_some(&all);
+        self.pending.clear();
+    }
+
+    /// Stores the untaken values at `indices` of the waiting ones, which
+    /// leave the stack.
+    pub(super) fn spill_some(&mut self, indices: &[usize]) {
+        let mut chosen: Vec<Pending> = Vec::new();
+        let mut keep = Vec::new();
+        for (i, p) in std::mem::take(&mut self.pending).into_iter().enumerate() {
+            if indices.contains(&i) && !p.taken {
+                chosen.push(p);
+            } else {
+                keep.push(p);
+            }
+        }
+        self.pending = keep;
+        // Latest first: a store only moves what comes after it.
+        chosen.sort_by_key(|p| std::cmp::Reverse((p.end, p.seq)));
+        for p in &chosen {
+            self.insert_store(p, false);
+        }
+    }
+
+    /// Keeps a copy of `v`, which an op already took from the stack, in its
+    /// variable from where it was computed: something reads it again.
+    pub(super) fn keep_copy(&mut self, v: VarnodeId) -> R<bool> {
+        let Some(i) = self.inlined.iter().position(|p| p.v == v) else {
+            return Ok(false);
+        };
+        let p = self.inlined.remove(i);
+        self.insert_store(&p, true);
+        // Its variable holds it from now on.
+        self.taken.remove(&v);
+        Ok(true)
+    }
+
+    /// Takes `v` from the stack for the op being emitted, as its next
+    /// operand: the op must not have emitted code yet, and must take its
+    /// operands in the order they were pushed. Values waiting between its
+    /// operands are not its operands and are stored; ones under its first
+    /// operand stay for their own ops. Otherwise `v` is stored, and is read
+    /// from its variable. Whether it took it.
+    pub(super) fn take(&mut self, v: VarnodeId) -> bool {
+        let Some(i) = self.pending.iter().position(|p| p.v == v) else {
+            return false;
+        };
+        let ready = self.current == Some(self.pending[i].user)
+            && self.asm.position() == self.op_start
+            && self.pending[i + 1..].iter().all(|p| !p.taken);
+        if !ready {
+            self.spill_some(&[i]);
+            return false;
+        }
+        if let Some(first) = self.pending.iter().position(|p| p.taken) {
+            let between: Vec<usize> = (first + 1..i).collect();
+            self.spill_some(&between);
+        }
+        let i = self
+            .pending
+            .iter()
+            .position(|p| p.v == v)
+            .expect("still waiting");
+        self.pending[i].taken = true;
+        self.taken.insert(v);
+        let p = &self.pending[i];
+        self.inlined.push(Pending {
+            v: p.v,
+            def: p.def,
+            user: p.user,
+            seq: p.seq,
+            end: p.end,
+            holder: p.holder,
+            taken: true,
+        });
+        true
+    }
+
+    /// After op `o` is emitted: what it was to take and did not, what sat
+    /// above its operands, and what waits under code it emitted, is
+    /// stored.
+    pub(super) fn settle(&mut self, o: OpId, start: usize) {
+        // Code that only computes a value left waiting itself (the next
+        // operand of the same expression) leaves the older ones in place.
+        let pushed = self
+            .pending
+            .last()
+            .is_some_and(|p| p.def == o && !p.taken && p.end == self.asm.position());
+        let emitted = self.asm.position() != start && !pushed;
+        let top_taken = self.pending.iter().rposition(|p| p.taken);
+        let stale: Vec<usize> = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|&(i, p)| {
+                !p.taken
+                    && p.def != o
+                    && (p.user == o
+                        || top_taken.is_some_and(|t| i > t)
+                        // A statement leaves nothing waiting under it.
+                        || (p.end <= start && emitted))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        self.spill_some(&stale);
+        self.pending.retain(|p| !p.taken);
+    }
+}

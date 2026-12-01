@@ -1,0 +1,1091 @@
+//! Places: fields, statics, array elements, stack slots and struct
+//! variables an address stands for, and reading and writing them as C#
+//! can (through getters, wider access or copies where it cannot name them).
+
+use super::*;
+
+impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
+    /// The instance field of `ty` (or a base) at `offset`.
+    pub(super) fn instance_field(&self, ty: &Ty, offset: i64) -> Option<(u32, u32, Ty, Ty)> {
+        let mut current = match ty {
+            Ty::Def { .. } | Ty::GenericInst { .. } | Ty::Primitive(kind::STRING) => ty.clone(),
+            _ => return None,
+        };
+        for _ in 0..32 {
+            let def = self.rt.layouts.def_of(&current)?;
+            let l = self.rt.layouts.of(&current)?;
+            if let Some((i, _, fty)) = l.fields.iter().find(|f| i64::from(f.1) == offset) {
+                return Some((def, *i, current.clone(), fty.clone()));
+            }
+            current = self.rt.layouts.parent(&current)?;
+        }
+        None
+    }
+
+    /// The struct-typed instance field of `ty` whose value covers
+    /// `offset` past its start: (owner, field, owner type, field type,
+    /// field offset).
+    pub(super) fn containing_field(&self, ty: &Ty, offset: i64) -> Option<(u32, u32, Ty, Ty, i64)> {
+        let mut current = match ty {
+            Ty::Def { .. } | Ty::GenericInst { .. } => ty.clone(),
+            _ => return None,
+        };
+        for _ in 0..32 {
+            let def = self.rt.layouts.def_of(&current)?;
+            let l = self.rt.layouts.of(&current)?;
+            for (i, start, fty) in &l.fields {
+                let start = i64::from(*start);
+                if self.is_struct(fty) && start < offset && offset < start + self.size_of(fty) {
+                    return Some((def, *i, current.clone(), fty.clone(), start));
+                }
+            }
+            current = self.rt.layouts.parent(&current)?;
+        }
+        None
+    }
+
+    /// The instance fields of value type `st`: (definition, field number,
+    /// offset in a value, type).
+    pub(super) fn struct_fields(&self, st: &Ty) -> Option<(u32, Vec<StructField>)> {
+        if !self.is_struct(st) {
+            return None;
+        }
+        let def = self.rt.layouts.def_of(st)?;
+        let l = self.rt.layouts.of(st)?;
+        // Offsets of a value type's fields count the object header the
+        // boxed value has.
+        let fields = l
+            .fields
+            .iter()
+            .map(|(i, offset, ty)| (*i, i64::from(*offset) - 0x10, ty.clone()))
+            .collect();
+        Some((def, fields))
+    }
+
+    /// The scalar field `offset` bytes into a struct of type `st` kept at
+    /// `outer`, through nested structs.
+    pub(super) fn inside(&self, outer: Place, st: &Ty, offset: i64) -> Option<Place> {
+        let (def, fields) = self.struct_fields(st)?;
+        for (i, start, fty) in fields {
+            let here = Place::Inner {
+                outer: Box::new(outer.clone()),
+                owner: def,
+                field: i,
+                owner_ty: st.clone(),
+                ty: fty.clone(),
+            };
+            if self.is_struct(&fty) {
+                if start <= offset && offset < start + self.size_of(&fty) {
+                    return self.inside(here, &fty, offset - start);
+                }
+            } else if start == offset {
+                return Some(here);
+            }
+        }
+        None
+    }
+
+    /// Where a value-type receiver lives, when it is a `ref` parameter or
+    /// an address within an object, a static or an array (a stack slot is
+    /// loaded as before).
+    pub(super) fn receiver_place(&mut self, v: VarnodeId) -> R<Option<Place>> {
+        if let Some(a) = self.byref_arg(v)? {
+            let ty = self.sig.params[usize::from(a)].ty.ty.clone();
+            return Ok(Some(Place::Pointee { arg: a, ty }));
+        }
+        Ok(match self.sem(v)? {
+            Sem::Addr(a) => match self.place_at_any(a)? {
+                Some(Place::Stack(_)) => None,
+                p => p,
+            },
+            _ => None,
+        })
+    }
+
+    /// `p`, or the field at its start (through nested structs), whose type
+    /// is `want`.
+    pub(super) fn place_of_type(&self, p: Place, want: &Ty) -> Option<Place> {
+        let mut p = p;
+        for _ in 0..8 {
+            let ty = self.place_ty(&p)?;
+            if ty == *want {
+                return Some(p);
+            }
+            let (def, fields) = self.struct_fields(&ty)?;
+            let (first, _, fty) = fields.into_iter().find(|f| f.1 == 0)?;
+            p = Place::Inner {
+                outer: Box::new(p),
+                owner: def,
+                field: first,
+                owner_ty: ty.clone(),
+                ty: fty,
+            };
+        }
+        None
+    }
+
+    pub(super) fn place_ty(&self, p: &Place) -> Option<Ty> {
+        match p {
+            Place::Field { ty, .. }
+            | Place::Static { ty, .. }
+            | Place::Pointee { ty, .. }
+            | Place::Inner { ty, .. }
+            | Place::Slot { ty, .. }
+            | Place::Value { ty, .. }
+            | Place::Local { ty, .. }
+            | Place::Result { ty }
+            | Place::Element { element: ty, .. } => Some(ty.clone()),
+            _ => None,
+        }
+    }
+
+    /// Pushes the address of the struct kept at `p` to read from it: of a
+    /// copy its getter returns when this assembly cannot name the field.
+    pub(super) fn read_address(&mut self, p: &Place) -> R<()> {
+        let (owner, field, owner_ty, ty) = match p {
+            Place::Field {
+                owner,
+                field,
+                owner_ty,
+                ty,
+                ..
+            }
+            | Place::Inner {
+                owner,
+                field,
+                owner_ty,
+                ty,
+                ..
+            } => (*owner, *field, owner_ty.clone(), ty.clone()),
+            _ => return self.place_address(p),
+        };
+        if self.field_visible(owner, field)
+            || self.trivial_getter(owner, field, &owner_ty).is_none()
+        {
+            return self.place_address(p);
+        }
+        match p {
+            Place::Field { object, .. } => self.load(*object, Some(&owner_ty))?,
+            Place::Inner { outer, .. } => self.read_address(outer)?,
+            _ => unreachable!(),
+        }
+        self.getter_call(owner, field, &owner_ty);
+        let copy = self.temp(&ty);
+        self.asm.stloc(copy);
+        self.asm.ldloca(copy);
+        Ok(())
+    }
+
+    /// Pushes the address of a struct kept at `p`.
+    pub(super) fn place_address(&mut self, p: &Place) -> R<()> {
+        match p.clone() {
+            Place::Field {
+                owner,
+                field,
+                owner_ty,
+                object,
+                ..
+            } => {
+                self.load(object, Some(&owner_ty))?;
+                let token = self.field_token(owner, field, &owner_ty)?;
+                self.asm.ldflda(token);
+            }
+            Place::Static {
+                owner,
+                field,
+                owner_ty,
+                ..
+            } => {
+                let token = self.field_token(owner, field, &owner_ty)?;
+                self.asm.ldsflda(token);
+            }
+            Place::Element {
+                array,
+                index,
+                constant,
+                element,
+            } => {
+                self.load(array, None)?;
+                self.element_index(index, constant)?;
+                let token = self.e.type_def_or_ref(&element);
+                self.asm.ldelema(token);
+            }
+            // A struct passed by value lives in the argument itself.
+            Place::Pointee { arg, .. } if !self.sig.params[usize::from(arg)].ty.by_ref => {
+                self.asm.ldarga(arg)
+            }
+            Place::Pointee { arg, .. } => self.asm.ldarg(arg),
+            Place::Inner {
+                outer,
+                owner,
+                field,
+                owner_ty,
+                ..
+            } => {
+                self.place_address(&outer)?;
+                let token = self.field_token(owner, field, &owner_ty)?;
+                self.asm.ldflda(token);
+            }
+            Place::Slot { start, ty } => {
+                let l = self.struct_slot_local(start, &ty);
+                self.asm.ldloca(l);
+            }
+            Place::Local { local, .. } => self.asm.ldloca(local),
+            Place::Result { ty } => {
+                let l = self.result_local(&ty);
+                self.asm.ldloca(l);
+            }
+            Place::Value { v, .. } => match self.snaps.get(&v) {
+                Some(&l) => self.asm.ldloca(l),
+                None => match self.slot_of(v)? {
+                    Holder::Arg(a) => self.asm.ldarga(a),
+                    Holder::Local(l) => self.asm.ldloca(l),
+                },
+            },
+            _ => fail!("the address of a struct not understood"),
+        }
+        Ok(())
+    }
+
+    /// The struct-typed field of a property (its backing field) that `p`
+    /// lies within, below `p` itself.
+    pub(super) fn backing_outer(&self, p: &Place) -> Option<Place> {
+        let Place::Inner { outer, .. } = p else {
+            return None;
+        };
+        let mut current: &Place = outer;
+        loop {
+            let (owner, field) = match current {
+                Place::Field { owner, field, .. } | Place::Static { owner, field, .. } => {
+                    (*owner, *field)
+                }
+                Place::Inner { owner, field, .. } => (*owner, *field),
+                _ => return None,
+            };
+            if self.is_backing_field(owner, field) {
+                return Some(current.clone());
+            }
+            match current {
+                Place::Inner { outer, .. } => current = outer,
+                _ => return None,
+            }
+        }
+    }
+
+    pub(super) fn is_backing_field(&self, owner: u32, field: u32) -> bool {
+        self.rt
+            .metadata
+            .type_def(owner)
+            .and_then(|d| self.rt.metadata.field(d.field_start + field))
+            .is_some_and(|f| f.name.starts_with('<') && f.name.ends_with(">k__BackingField"))
+    }
+
+    /// Lets code write the fields `p` goes through: a read-only one
+    /// written outside its type's constructors loses `initonly` (C# would
+    /// not take the write; IL does, and makes no copy).
+    pub(super) fn writable(&mut self, p: &Place) -> R<()> {
+        let mut current = p;
+        loop {
+            let (owner, field, is_static) = match current {
+                Place::Field { owner, field, .. } => (*owner, *field, false),
+                Place::Static { owner, field, .. } => (*owner, *field, true),
+                Place::Inner {
+                    owner,
+                    field,
+                    outer,
+                    ..
+                } => {
+                    self.writable_field(*owner, *field, false)?;
+                    current = outer;
+                    continue;
+                }
+                _ => return Ok(()),
+            };
+            return self.writable_field(owner, field, is_static);
+        }
+    }
+
+    pub(super) fn writable_field(&mut self, owner: u32, field: u32, is_static: bool) -> R<()> {
+        let index = self
+            .rt
+            .metadata
+            .type_def(owner)
+            .map_or(0, |d| d.field_start)
+            + field;
+        let attrs = self
+            .rt
+            .metadata
+            .field(index)
+            .map_or(0, |f| self.rt.registration.type_use(f.type_index).attrs);
+        if attrs & 0x20 == 0 {
+            return Ok(());
+        }
+        let own_constructor = self.owner == owner
+            && if is_static {
+                self.sig.class_constructor
+            } else {
+                self.sig.constructor
+            };
+        if own_constructor {
+            return Ok(());
+        }
+        let (image, rid) = self.e.layout.fields[index as usize];
+        if image != self.e.image {
+            fail!("a write to a read-only field of another assembly");
+        }
+        if rid <= self.e.builder.row_count(TableId::Field) {
+            let token = Token::new(TableId::Field, rid);
+            let flags = self.e.builder.get(token, 0);
+            self.e.builder.set(token, 0, flags & !0x20);
+        } else {
+            self.e.writable_fields.insert(rid);
+        }
+        Ok(())
+    }
+
+    /// Pushes the value kept at `p`.
+    pub(super) fn load_place(&mut self, p: &Place) -> R<()> {
+        match p.clone() {
+            Place::Field {
+                owner,
+                field,
+                owner_ty,
+                object,
+                ..
+            } => {
+                self.load(object, Some(&owner_ty))?;
+                if !self.getter_call(owner, field, &owner_ty) {
+                    let token = self.field_token(owner, field, &owner_ty)?;
+                    self.asm.ldfld(token);
+                }
+            }
+            Place::Static {
+                owner,
+                field,
+                owner_ty,
+                ..
+            } => {
+                let token = self.field_token(owner, field, &owner_ty)?;
+                self.asm.ldsfld(token);
+            }
+            Place::Length(array) => {
+                self.load(array, None)?;
+                self.asm.ldlen();
+                self.asm.unary(0x69); // conv.i4
+            }
+            Place::Stack(slot) => {
+                let local = self.stack_local(slot, None)?;
+                self.asm.ldloc(local);
+            }
+            Place::Element {
+                array,
+                index,
+                constant,
+                element,
+            } => {
+                self.load(array, None)?;
+                self.element_index(index, constant)?;
+                let token = self.e.type_def_or_ref(&element);
+                self.asm.ldelem(token);
+            }
+            Place::Pointee { arg, .. } if !self.sig.params[usize::from(arg)].ty.by_ref => {
+                self.asm.ldarg(arg)
+            }
+            Place::Pointee { arg, ty } => {
+                self.asm.ldarg(arg);
+                let token = self.e.type_def_or_ref(&ty);
+                self.asm.ldobj(token);
+            }
+            Place::Inner {
+                outer,
+                owner,
+                field,
+                owner_ty,
+                ..
+            } => {
+                self.read_address(&outer)?;
+                if !self.getter_call(owner, field, &owner_ty) {
+                    let token = self.field_token(owner, field, &owner_ty)?;
+                    self.asm.ldfld(token);
+                }
+            }
+            p @ (Place::Slot { .. }
+            | Place::Local { .. }
+            | Place::Result { .. }
+            | Place::Value { .. }) => {
+                let ty = self.place_ty(&p).ok_or("a struct")?;
+                self.load_struct(&p, &ty)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stores what `value` pushes at `p`.
+    pub(super) fn store_place(
+        &mut self,
+        p: &Place,
+        value: impl FnOnce(&mut Self) -> R<()>,
+    ) -> R<()> {
+        let mut value = Some(value);
+        self.store_place_dyn(p, &mut |t| match value.take() {
+            Some(f) => f(t),
+            None => Err("a value pushed twice".into()),
+        })
+    }
+
+    pub(super) fn store_place_dyn(
+        &mut self,
+        p: &Place,
+        value: &mut dyn FnMut(&mut Self) -> R<()>,
+    ) -> R<()> {
+        // Through a property's backing field, which C# names only as the
+        // property: a copy changed and written back.
+        if let Some(backing) = self.backing_outer(p) {
+            let ty = self.place_ty(&backing).ok_or("a backing field")?;
+            let tmp = self.temp(&ty);
+            self.load_struct(&backing, &ty)?;
+            self.asm.stloc(tmp);
+            let inner = replace_outer(
+                p,
+                &backing,
+                &Place::Local {
+                    local: tmp,
+                    ty: ty.clone(),
+                },
+            );
+            self.store_place_dyn(&inner, value)?;
+            return self.store_place_dyn(&backing, &mut |t| {
+                t.asm.ldloc(tmp);
+                Ok(())
+            });
+        }
+        self.writable(p)?;
+        match p.clone() {
+            Place::Field {
+                owner,
+                field,
+                owner_ty,
+                object,
+                ..
+            } => {
+                self.load(object, Some(&owner_ty))?;
+                value(self)?;
+                let token = self.field_token(owner, field, &owner_ty)?;
+                self.asm.stfld(token);
+            }
+            Place::Static {
+                owner,
+                field,
+                owner_ty,
+                ..
+            } => {
+                value(self)?;
+                let token = self.field_token(owner, field, &owner_ty)?;
+                self.asm.stsfld(token);
+            }
+            Place::Element {
+                array,
+                index,
+                constant,
+                element,
+            } => {
+                self.load(array, None)?;
+                self.element_index(index, constant)?;
+                value(self)?;
+                let token = self.e.type_def_or_ref(&element);
+                self.asm.stelem(token);
+            }
+            Place::Pointee { arg, .. } if !self.sig.params[usize::from(arg)].ty.by_ref => {
+                value(self)?;
+                self.asm.starg(arg);
+            }
+            Place::Pointee { arg, ty } => {
+                self.asm.ldarg(arg);
+                value(self)?;
+                let token = self.e.type_def_or_ref(&ty);
+                self.asm.stobj(token);
+            }
+            Place::Inner {
+                outer,
+                owner,
+                field,
+                owner_ty,
+                ..
+            } => {
+                self.place_address(&outer)?;
+                value(self)?;
+                let token = self.field_token(owner, field, &owner_ty)?;
+                self.asm.stfld(token);
+            }
+            Place::Slot { start, ty } => {
+                let l = self.struct_slot_local(start, &ty);
+                value(self)?;
+                self.asm.stloc(l);
+            }
+            Place::Local { local, .. } => {
+                value(self)?;
+                self.asm.stloc(local);
+            }
+            Place::Result { ty } => {
+                let l = self.result_local(&ty);
+                value(self)?;
+                self.asm.stloc(l);
+            }
+            Place::Value { .. } | Place::Length(_) | Place::Stack(_) => {
+                fail!("a store to a place not understood")
+            }
+        }
+        Ok(())
+    }
+
+    /// The struct-typed static field of class `t` (Il2CppType index) whose
+    /// value covers `offset` past its start: (owner, field, owner type,
+    /// field type, field offset).
+    pub(super) fn containing_static(&self, t: u32, offset: i64) -> Option<(u32, u32, Ty, Ty, i64)> {
+        let ty = self.rt.registration.ty(t);
+        let Ty::Def { def, .. } = ty else {
+            return None;
+        };
+        let d = self.rt.metadata.type_def(def)?;
+        if d.generic_container != NONE {
+            return None;
+        }
+        for i in 0..u32::from(d.field_count) {
+            let field = self.rt.metadata.field(d.field_start + i)?;
+            let use_ = self.rt.registration.type_use(field.type_index);
+            if use_.attrs & 0x10 == 0 || use_.attrs & 0x40 != 0 || !self.is_struct(&use_.ty) {
+                continue;
+            }
+            let start = i64::from(self.rt.registration.field_offset(def, i)?);
+            if start < offset && offset < start + self.size_of(&use_.ty) {
+                return Some((def, i, ty.clone(), use_.ty, start));
+            }
+        }
+        None
+    }
+
+    pub(super) fn static_field(&self, t: u32, offset: i64) -> Option<(u32, u32, Ty, Ty)> {
+        let ty = self.rt.registration.ty(t);
+        let def = match &ty {
+            Ty::Def { def, .. } => *def,
+            _ => return None,
+        };
+        let d = self.rt.metadata.type_def(def)?;
+        // The registration has no offsets for a generic type's statics.
+        if d.generic_container != NONE {
+            return None;
+        }
+        for i in 0..u32::from(d.field_count) {
+            let field = self.rt.metadata.field(d.field_start + i)?;
+            let use_ = self.rt.registration.type_use(field.type_index);
+            if use_.attrs & 0x10 == 0 || use_.attrs & 0x40 != 0 {
+                continue;
+            }
+            if self.rt.registration.field_offset(def, i) == Some(offset as i32) {
+                return Some((def, i, ty.clone(), use_.ty));
+            }
+        }
+        None
+    }
+
+    pub(super) fn place_of(&mut self, ptr: VarnodeId) -> R<Option<Place>> {
+        match self.addr_of(ptr)? {
+            Some(a) => self.place_at(a),
+            None => Ok(None),
+        }
+    }
+
+    /// The address a pointer value is.
+    pub(super) fn addr_of(&mut self, ptr: VarnodeId) -> R<Option<Addr>> {
+        let addr = match self.sem(ptr)? {
+            Sem::Addr(a) => a,
+            Sem::Statics(t) => Addr {
+                base: Base::Statics(t),
+                offset: 0,
+                index: None,
+            },
+            Sem::Value => match self.base_of(ptr)? {
+                Some(base @ (Base::Object(_) | Base::ArgPointee(_))) => Addr {
+                    base,
+                    offset: 0,
+                    index: None,
+                },
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        Ok(Some(addr))
+    }
+
+    /// What address `addr` is; a struct-typed field or element is not
+    /// followed yet.
+    pub(super) fn place_at(&mut self, addr: Addr) -> R<Option<Place>> {
+        let place = self.place_at_any(addr)?;
+        // A struct's first field shares the struct's address.
+        let place = match place {
+            Some(
+                p @ (Place::Field { .. }
+                | Place::Static { .. }
+                | Place::Element { .. }
+                | Place::Slot { .. }
+                | Place::Result { .. }
+                | Place::Local { .. }
+                | Place::Pointee { .. }
+                | Place::Value { .. }),
+            ) if self.place_ty(&p).is_some_and(|t| self.is_struct(&t)) => {
+                let t = self.place_ty(&p).unwrap();
+                self.inside(p, &t, 0)
+            }
+            other => other,
+        };
+        if let Some(
+            Place::Field { ty, .. } | Place::Static { ty, .. } | Place::Element { element: ty, .. },
+        ) = &place
+            && self.is_struct(ty)
+        {
+            fail!("a struct field or element");
+        }
+        Ok(place)
+    }
+
+    pub(super) fn place_at_any(&mut self, addr: Addr) -> R<Option<Place>> {
+        Ok(match &addr.base {
+            Base::Stack(slot) if addr.index.is_none() => {
+                let at = slot.wrapping_add(addr.offset as u64);
+                match self.struct_slot_at(at) {
+                    Some((start, ty)) if start == at => Some(Place::Slot { start, ty }),
+                    Some((start, ty)) => self.inside(
+                        Place::Slot {
+                            start,
+                            ty: ty.clone(),
+                        },
+                        &ty,
+                        at.wrapping_sub(start) as i64,
+                    ),
+                    None => Some(Place::Stack(at)),
+                }
+            }
+            Base::Result if addr.index.is_none() => {
+                let ty = self.sig.ret.ty.clone();
+                let at = Place::Result { ty: ty.clone() };
+                if addr.offset == 0 {
+                    Some(at)
+                } else {
+                    self.inside(at, &ty, addr.offset)
+                }
+            }
+            Base::Object(o) => {
+                let Some(ty) = self.ty(*o)? else {
+                    return Ok(None);
+                };
+                match &ty {
+                    Ty::SzArray(element) => {
+                        if addr.offset == 0x18 && addr.index.is_none() {
+                            Some(Place::Length(*o))
+                        } else if addr.offset >= 0x20 {
+                            let size = self.element_size(element);
+                            let (index, scale) = match addr.index {
+                                Some((i, s)) => (Some(i), s),
+                                None => (None, size),
+                            };
+                            if scale != size {
+                                return Ok(None);
+                            }
+                            let element = (**element).clone();
+                            let at = Place::Element {
+                                array: *o,
+                                index,
+                                constant: (addr.offset - 0x20) / size,
+                                element: element.clone(),
+                            };
+                            let rest = (addr.offset - 0x20) % size;
+                            if rest == 0 {
+                                Some(at)
+                            } else if self.is_struct(&element) {
+                                self.inside(at, &element, rest)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ if addr.index.is_none()
+                        && let Some((owner, field, owner_ty, fty, start)) =
+                            self.containing_field(&ty, addr.offset) =>
+                    {
+                        let at = Place::Field {
+                            owner,
+                            field,
+                            owner_ty,
+                            ty: fty.clone(),
+                            object: *o,
+                        };
+                        self.inside(at, &fty, addr.offset - start)
+                    }
+                    _ if addr.index.is_none() => {
+                        let mut found = self.instance_field(&ty, addr.offset);
+                        // A field of a class the code tested the object
+                        // for: the same field whichever it is.
+                        if found.is_none() && is_ref(&ty) {
+                            let mut seen = None;
+                            for k in self.tested(*o) {
+                                let f =
+                                    self.instance_field(&self.rt.registration.ty(k), addr.offset);
+                                match (&seen, f) {
+                                    (_, None) => {
+                                        seen = None;
+                                        break;
+                                    }
+                                    (None, Some(f)) => seen = Some(f),
+                                    (Some(s), Some(f)) if (s.0, s.1) == (f.0, f.1) => {}
+                                    (Some(_), Some(_)) => {
+                                        seen = None;
+                                        break;
+                                    }
+                                }
+                            }
+                            found = seen;
+                        }
+                        found.map(|(owner, field, owner_ty, ty)| Place::Field {
+                            owner,
+                            field,
+                            owner_ty,
+                            ty,
+                            object: *o,
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            Base::ArgPointee(a) if addr.index.is_none() => {
+                let ty = self.sig.params[usize::from(*a)].ty.ty.clone();
+                let at = Place::Pointee {
+                    arg: *a,
+                    ty: ty.clone(),
+                };
+                if self.is_struct(&ty) && addr.offset == 0 {
+                    Some(at)
+                } else if self.is_struct(&ty) {
+                    // A struct method's `this`, or a struct passed by
+                    // reference: its fields.
+                    self.inside(at, &ty, addr.offset)
+                } else {
+                    (addr.offset == 0).then_some(at)
+                }
+            }
+            Base::Statics(t) if addr.index.is_none() => {
+                match self.static_field(*t, addr.offset) {
+                    Some((owner, field, owner_ty, ty)) => Some(Place::Static {
+                        owner,
+                        field,
+                        owner_ty,
+                        ty,
+                    }),
+                    // Inside a static struct.
+                    None => self.containing_static(*t, addr.offset).and_then(
+                        |(owner, field, owner_ty, ty, start)| {
+                            let at = Place::Static {
+                                owner,
+                                field,
+                                owner_ty,
+                                ty: ty.clone(),
+                            };
+                            self.inside(at, &ty, addr.offset - start)
+                        },
+                    ),
+                }
+            }
+            _ => None,
+        })
+    }
+
+    pub(super) fn element_size(&self, element: &Ty) -> i64 {
+        self.size_of(element)
+    }
+
+    /// Whether code of the method's type may use a member of `owner` with
+    /// access `access` (the low three bits of its flags).
+    pub(super) fn accessible(&self, owner: u32, access: u32) -> bool {
+        let mut current = self.owner;
+        for _ in 0..16 {
+            if current == owner {
+                return true;
+            }
+            match self.e.layout.enclosing.get(current as usize) {
+                Some(&outer) if outer != NONE => current = outer,
+                _ => break,
+            }
+        }
+        let same_image = self.e.layout.types[owner as usize].0 == self.e.image;
+        match access {
+            6 => true,
+            3 | 5 => same_image || access == 5 && self.derives_from(owner),
+            4 => self.derives_from(owner),
+            _ => false,
+        }
+    }
+
+    pub(super) fn derives_from(&self, owner: u32) -> bool {
+        let mut current = self.owner;
+        for _ in 0..64 {
+            let Some(d) = self.rt.metadata.type_def(current) else {
+                return false;
+            };
+            if d.parent == NONE {
+                return false;
+            }
+            match self.rt.registration.ty(d.parent) {
+                Ty::Def { def, .. } | Ty::GenericInst { def, .. } => {
+                    if def == owner {
+                        return true;
+                    }
+                    current = def;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Makes a member of this assembly that inlined code uses visible to
+    /// the code it was inlined into: `private` becomes `internal`,
+    /// `protected` becomes `protected internal`. Nothing runs differently.
+    pub(super) fn widen(&mut self, token: Token, column: usize) {
+        if token.rid() > self.e.builder.row_count(TableId::Field)
+            && token.table_id() == Some(TableId::Field)
+        {
+            // The field's row comes later; it is widened when written.
+            self.e.widen_fields.insert(token.rid());
+            return;
+        }
+        let flags = self.e.builder.get(token, column);
+        let wider = match flags & 7 {
+            1 | 2 => 3,
+            4 => 5,
+            other => other,
+        };
+        self.e.builder.set(token, column, (flags & !7) | wider);
+    }
+
+    /// Reads instance field `field` of `owner` through the getter that
+    /// returns it, when this assembly cannot name the field (the object or
+    /// the struct's address pushed): whether it did.
+    pub(super) fn getter_call(&mut self, owner: u32, field: u32, owner_ty: &Ty) -> bool {
+        if self.field_visible(owner, field) {
+            return false;
+        }
+        let Some(getter) = self.trivial_getter(owner, field, owner_ty) else {
+            return false;
+        };
+        let spec = match owner_ty {
+            Ty::GenericInst { args, .. } => Some(crate::registration::MethodSpec {
+                method: getter,
+                class_args: args.clone(),
+                method_args: Vec::new(),
+            }),
+            _ => None,
+        };
+        let token = self.method_token(getter, spec.as_ref());
+        self.asm.call(token, false, 1, true);
+        true
+    }
+
+    /// A getter of `owner` whose whole code returns instance field
+    /// `field`, to read a field this assembly cannot name through: the
+    /// code had the getter inlined. Only one no virtual call can replace.
+    pub(super) fn trivial_getter(&self, owner: u32, field: u32, owner_ty: &Ty) -> Option<u32> {
+        let d = self.rt.metadata.type_def(owner)?;
+        // A generic class's instance as itself when given as its definition.
+        let instance = match owner_ty {
+            Ty::GenericInst { def, .. } if *def == owner => owner_ty.clone(),
+            _ => Ty::Def {
+                def: owner,
+                value_type: d.is_value_type(),
+            },
+        };
+        let class = match &instance {
+            Ty::GenericInst { args, .. } => args.clone(),
+            _ => Vec::new(),
+        };
+        let (_, mut offset, field_ty) = self
+            .rt
+            .layouts
+            .of(&instance)?
+            .fields
+            .iter()
+            .find(|f| f.0 == field)
+            .map(|(i, o, t)| (*i, i64::from(*o), t.clone()))?;
+        // A struct's method gets the address of the value, which has no
+        // object header.
+        if d.is_value_type() {
+            offset -= 0x10;
+        }
+        let declared =
+            self.rt
+                .registration
+                .ty(self.rt.metadata.field(d.field_start + field)?.type_index);
+        // The loads that return the field: its value's registers.
+        let size = self.size_of(&field_ty);
+        let mut expected: Vec<(bool, u32, i64, i32)> = match self.passes(&field_ty) {
+            abi::Pass::Int => vec![(false, 0, offset, size as i32)],
+            abi::Pass::Float => vec![(true, 0, offset, size as i32)],
+            abi::Pass::Floats(n) => {
+                let member = size / i64::from(n);
+                (0..n)
+                    .map(|k| (true, k, offset + i64::from(k) * member, member as i32))
+                    .collect()
+            }
+            abi::Pass::Ints(n) => (0..n)
+                .map(|k| {
+                    let at = i64::from(k) * 8;
+                    (false, k, offset + at, (size - at).min(8) as i32)
+                })
+                .collect(),
+            abi::Pass::Indirect | abi::Pass::None => return None,
+        };
+        expected.sort_unstable();
+        let mut found = None;
+        for mi in d.method_start..d.method_start + u32::from(d.method_count) {
+            let m = self.rt.metadata.method(mi)?;
+            if m.flags & 0x10 != 0
+                || m.parameter_count != 0
+                || (m.flags & 0x40 != 0 && m.flags & 0x20 == 0)
+                || m.flags & 7 != 6
+                || self.rt.registration.ty(m.return_type) != declared
+            {
+                continue;
+            }
+            // The getter's code for this instance (a generic class's has
+            // code per instance, references sharing one).
+            let address = if class.is_empty() {
+                self.rt.method_addresses.get(&mi)
+            } else {
+                // Reference type arguments share the code of `object`'s.
+                let canonical: Vec<Ty> = class
+                    .iter()
+                    .map(|t| {
+                        if is_ref(t) {
+                            Ty::Primitive(kind::OBJECT)
+                        } else {
+                            t.clone()
+                        }
+                    })
+                    .collect();
+                self.rt
+                    .instance_code
+                    .get(&(mi, class.clone()))
+                    .or_else(|| self.rt.instance_code.get(&(mi, canonical)))
+                    .or_else(|| {
+                        class
+                            .iter()
+                            .all(is_ref)
+                            .then(|| self.rt.class_method_code.get(&mi))
+                            .flatten()
+                    })
+            };
+            let Some(&address) = address else {
+                continue;
+            };
+            if self.rt.getter_loads(address).as_ref() == Some(&expected) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(mi);
+            }
+        }
+        found
+    }
+
+    /// Whether this assembly can name instance field `field` of `owner`.
+    pub(super) fn field_visible(&self, owner: u32, field: u32) -> bool {
+        let index = self
+            .rt
+            .metadata
+            .type_def(owner)
+            .map_or(0, |d| d.field_start)
+            + field;
+        let access = self.rt.metadata.field(index).map_or(6, |f| {
+            u32::from(self.rt.registration.type_use(f.type_index).attrs) & 7
+        });
+        self.accessible(owner, access) || self.e.layout.fields[index as usize].0 == self.e.image
+    }
+
+    pub(super) fn field_token(&mut self, owner: u32, field: u32, owner_ty: &Ty) -> R<Token> {
+        let index = self
+            .rt
+            .metadata
+            .type_def(owner)
+            .map_or(0, |d| d.field_start)
+            + field;
+        let access = self.rt.metadata.field(index).map_or(6, |f| {
+            u32::from(self.rt.registration.type_use(f.type_index).attrs) & 7
+        });
+        if !self.accessible(owner, access) {
+            let (image, rid) = self.e.layout.fields[index as usize];
+            if image != self.e.image {
+                if std::env::var_os("FATHOM_LIFT_DEBUG").is_some() {
+                    let d = self.rt.metadata.type_def(owner);
+                    let field = self.rt.metadata.field(index).map_or("?", |f| f.name);
+                    fail!(
+                        "inlined code uses a private field of another assembly: {}.{field}",
+                        d.map_or("?", |d| d.name)
+                    );
+                }
+                fail!("inlined code uses a private field of another assembly");
+            }
+            self.widen(Token::new(TableId::Field, rid), 0);
+            // The field's type must be as visible as the field now is.
+            if let Some(field_ty) = self
+                .rt
+                .metadata
+                .field(index)
+                .map(|f| self.rt.registration.ty(f.type_index))
+            {
+                self.widen_type(&field_ty);
+            }
+            // A field-like event's field: C# names it as the event, so the
+            // event's accessors widen too.
+            if let Some(name) = self.rt.metadata.field(index).map(|f| f.name)
+                && let Some(d) = self.rt.metadata.type_def(owner)
+            {
+                for e in d.event_start..d.event_start + u32::from(d.event_count) {
+                    if let Some(event) = self.rt.metadata.event(e)
+                        && event.name == name
+                    {
+                        for accessor in [event.add, event.remove] {
+                            if accessor < u32::from(d.method_count) {
+                                self.widen_method(d.method_start + accessor)?;
+                            }
+                        }
+                    }
+                }
+            }
+            // An auto-property's backing field: its accessors too, which
+            // code naming the property uses once the field is folded away.
+            if let Some(name) = self.rt.metadata.field(index).map(|f| f.name)
+                && let Some(property) = name
+                    .strip_prefix('<')
+                    .and_then(|n| n.strip_suffix(">k__BackingField"))
+                && let Some(d) = self.rt.metadata.type_def(owner)
+            {
+                for m in d.method_start..d.method_start + u32::from(d.method_count) {
+                    let accessor = self.rt.metadata.method(m).is_some_and(|mm| {
+                        mm.name
+                            .strip_prefix("get_")
+                            .or_else(|| mm.name.strip_prefix("set_"))
+                            == Some(property)
+                    });
+                    if accessor {
+                        self.widen_method(m)?;
+                    }
+                }
+            }
+        }
+        let parent = match owner_ty {
+            Ty::GenericInst { .. } => Some(self.e.type_def_or_ref(owner_ty)),
+            _ => None,
+        };
+        Ok(self.e.field_ref(owner, index, parent))
+    }
+}

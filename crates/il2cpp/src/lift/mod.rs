@@ -3,6 +3,7 @@
 //! [`translate`] reads the result back as IL.
 
 pub mod abi;
+pub mod arch;
 pub mod ctors;
 pub mod dump;
 pub mod ghidra;
@@ -159,14 +160,13 @@ impl<'a> Lifter<'a> {
         registration: &'a Registration<'a>,
     ) -> crate::Result<Self> {
         let runtime = Runtime::new(image, metadata, registration);
-        // `il2cpp_class_get_static_field_data` is `ldr x0, [x0, #static_fields]`.
+        // `il2cpp_class_get_static_field_data` reads the static fields.
         let static_fields = image
             .dynamic_symbols()
             .into_iter()
             .find(|(n, _)| *n == "il2cpp_class_get_static_field_data")
-            .and_then(|(_, a)| image.u32_at(a))
-            .filter(|w| w & 0xffc0_03ff == 0xf940_0000)
-            .map_or(0xb8, |w| i64::from((w >> 10) & 0xfff) * 8);
+            .and_then(|(_, a)| runtime.arch.static_fields_offset(image, a))
+            .unwrap_or(0xb8);
         let vtable = runtime.vtable_offset().unwrap_or(0x138);
         Ok(Self {
             session: Session::new(library.to_vec())?,

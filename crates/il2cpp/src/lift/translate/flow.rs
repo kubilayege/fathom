@@ -1,0 +1,1094 @@
+//! The function as a whole: blocks and their branches, the ops' code, and
+//! the conditions and arithmetic in it.
+
+use super::*;
+
+impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
+    pub(super) fn block_index(&self, b: BlockId) -> i32 {
+        self.f.block(b).get_index()
+    }
+
+    /// Whether a block does nothing C# shows: metadata initialisation,
+    /// class initialisation, flag updates.
+    pub(super) fn skippable(&mut self, ops: &[OpId]) -> R<bool> {
+        for &o in ops {
+            let op = self.op(o);
+            match op.code() {
+                OpCode::Indirect | OpCode::Multiequal | OpCode::Branch => {}
+                OpCode::Copy if op.get_out().is_some_and(|out| self.space(out) == "ram") => {}
+                // Register moves around the calls.
+                OpCode::Copy | OpCode::Cast if !self.f.vn(op.get_in(0)).is_constant() => {}
+                OpCode::Call => {
+                    let target = self.target(op);
+                    if !(self.is_metadata_init(op)?
+                        || self.upkeep(op)?.is_some()
+                        || self.rt.helper(target) == Some(Helper::ClassInit))
+                    {
+                        return Ok(false);
+                    }
+                }
+                _ => {
+                    if let Some(out) = op.get_out()
+                        && self.sem(out)? != Sem::Value
+                    {
+                        continue;
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether a block only raises one of the runtime's exceptions.
+    pub(super) fn raises(&mut self, ops: &[OpId]) -> bool {
+        ops.iter().any(|&o| {
+            let op = self.op(o);
+            op.code() == OpCode::Call
+                && matches!(self.rt.helper(self.target(op)), Some(Helper::RaiseNamed(_)))
+        })
+    }
+
+    pub(super) fn raises_named(&mut self, ops: &[OpId], name: &str) -> bool {
+        ops.iter().any(|&o| {
+            let op = self.op(o);
+            op.code() == OpCode::Call
+                && matches!(self.rt.helper(self.target(op)), Some(Helper::RaiseNamed(n)) if n == name)
+        })
+    }
+
+    /// The `IsInst` call whose result `v` is, through copies and casts.
+    pub(super) fn isinst_call(&self, mut v: VarnodeId) -> Option<OpId> {
+        for _ in 0..8 {
+            let d = self.f.vn(v).get_def()?;
+            let op = self.f.op(d);
+            match op.code() {
+                OpCode::Copy | OpCode::Cast => v = op.get_in(0),
+                OpCode::Call if self.rt.helper(self.target(op)) == Some(Helper::IsInst) => {
+                    return Some(d);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether an indirect effect on a stack slot carries a value stored
+    /// into the slot (not the slot's own earlier value).
+    pub(super) fn folded_stack_store(&self, op: &PcodeOp) -> bool {
+        let (Some(out), value) = (op.get_out(), op.get_in(0)) else {
+            return false;
+        };
+        self.space(out) == "stack"
+            && !self.f.vn(value).is_constant()
+            && (self.space(value) != "stack"
+                || self.f.vn(value).get_offset() != self.f.vn(out).get_offset())
+    }
+
+    /// Whether `v` is this method's `this`, through copies and casts.
+    pub(super) fn is_this(&mut self, mut v: VarnodeId) -> R<bool> {
+        if self.sig.is_static {
+            return Ok(false);
+        }
+        for _ in 0..8 {
+            if self.is_reg_input(v) {
+                return Ok(self.input_arg(v)? == Some(0));
+            }
+            match self.def(v) {
+                Some(op) if matches!(op.code(), OpCode::Copy | OpCode::Cast) => v = op.get_in(0),
+                _ => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether nothing reads `v` but calls, as their hidden MethodInfo
+    /// argument: a register a call left and the next call passes on in
+    /// the MethodInfo's place without reading it.
+    pub(super) fn only_method_info(&self, v: VarnodeId) -> bool {
+        let mut work = vec![v];
+        let mut seen = HashSet::new();
+        while let Some(x) = work.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            for &o in self.f.vn(x).descend() {
+                let op = self.f.op(o);
+                match op.code() {
+                    OpCode::Copy | OpCode::Cast | OpCode::Multiequal | OpCode::Indirect => {
+                        if let Some(out) = op.get_out() {
+                            work.push(out);
+                        }
+                    }
+                    OpCode::Call | OpCode::Callind
+                        if op.num_input() > 1 && op.get_in(op.num_input() - 1) == x =>
+                    {
+                        let mut i = 0;
+                        while i < op.num_input() - 1 {
+                            if op.get_in(i) == x {
+                                return false;
+                            }
+                            i += 1;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// A call that initialises metadata usage variables.
+    pub(super) fn is_metadata_init(&mut self, op: &PcodeOp) -> R<bool> {
+        if op.num_input() != 2 || op.get_out().is_some_and(|o| !self.only_method_info(o)) {
+            return Ok(false);
+        }
+        let arg = op.get_in(1);
+        if let Sem::UsageAddr(_) = self.sem(arg)? {
+            return Ok(true);
+        }
+        if !self.f.vn(arg).is_constant() {
+            return Ok(false);
+        }
+        Ok(self.rt.usage(self.f.vn(arg).get_offset()).is_some())
+    }
+
+    pub fn run(mut self) -> R<Body> {
+        let f = self.f;
+        let by_block = crate::lift::dump::ops_by_block(f);
+        self.build_classes();
+        // Written varnodes per high variable, for merged types.
+        for ops in by_block.values() {
+            for &o in ops {
+                if let Some(out) = f.op(o).get_out()
+                    && let Some(h) = self.key(out)
+                {
+                    self.members.entry(h).or_default().push(out);
+                }
+            }
+        }
+        let merges: Vec<OpId> = by_block
+            .values()
+            .flatten()
+            .copied()
+            .filter(|&o| {
+                f.op(o).code() == OpCode::Multiequal
+                    && f.op(o).get_out().is_some_and(|v| self.space(v) != "ram")
+            })
+            .collect();
+        // Parameters reassigned in the body keep their argument.
+        let mut inputs = Vec::new();
+        let mut id = f.begin_op_alive();
+        while let Some(o) = id {
+            let op = f.op(o);
+            for i in 0..op.num_input() {
+                let v = op.get_in(i);
+                if self.is_reg_input(v) {
+                    inputs.push(v);
+                }
+            }
+            id = f.obank.next_in_list(o, PcodeOp::INSERT_LIST);
+        }
+        for v in inputs {
+            if let Some(Some(a)) = self.input_arg(v).ok()
+                && let Some(h) = self.key(v)
+            {
+                // C# cannot assign `this` of a class: a variable it shares
+                // with values computed in the body is not it.
+                if a == 0 && !self.sig.is_static {
+                    for &m in self.members.get(&h).map(Vec::as_slice).unwrap_or(&[]) {
+                        if self.def(m).is_some_and(|d| {
+                            !matches!(
+                                d.code(),
+                                OpCode::Multiequal | OpCode::Copy | OpCode::Cast | OpCode::Indirect
+                            )
+                        }) {
+                            fail!("a merge of this with another value");
+                        }
+                    }
+                }
+                self.arg_of_high.insert(h, a);
+            }
+        }
+        self.find_inductions(&merges)?;
+        let graph = f.block(f.get_basic_blocks());
+        let blocks: Vec<BlockId> = (0..graph.get_size()).map(|i| graph.get_block(i)).collect();
+        let by_index: HashMap<i32, BlockId> =
+            blocks.iter().map(|&b| (self.block_index(b), b)).collect();
+        // Successors after dropping implied checks.
+        let mut successors: HashMap<i32, Vec<i32>> = HashMap::new();
+        let mut forced: HashMap<i32, i32> = self.find_dispatches(&blocks, &by_block)?;
+        for &b in &blocks {
+            let index = self.block_index(b);
+            let fb = f.block(b);
+            let outs: Vec<i32> = (0..fb.size_out())
+                .map(|i| self.block_index(fb.get_out(i)))
+                .collect();
+            // The depth guard of a type test goes on to the test, which
+            // fails where the guard would have.
+            if outs.len() == 2
+                && !forced.contains_key(&index)
+                && let Some(&last) = by_block.get(&index).and_then(|ops| ops.last())
+                && f.op(last).code() == OpCode::Cbranch
+                && let Some((object, class)) = self.depth_check(f.op(last).get_in(1))?
+            {
+                let mut keep = None;
+                for (k, d) in [(outs[0], outs[1]), (outs[1], outs[0])] {
+                    let Some(&test_last) = by_block.get(&k).and_then(|ops| ops.last()) else {
+                        continue;
+                    };
+                    let test_branch = f.op(test_last);
+                    if test_branch.code() != OpCode::Cbranch {
+                        continue;
+                    }
+                    let Some(cond) = self.def(test_branch.get_in(1)) else {
+                        continue;
+                    };
+                    let tb = f.block(by_index[&k]);
+                    let test_outs: Vec<i32> = (0..tb.size_out())
+                        .map(|i| self.block_index(tb.get_out(i)))
+                        .collect();
+                    if let Some((o, c)) = self.type_test(cond)?
+                        && c == class
+                        && self.key(o) == self.key(self.root(object))
+                        && test_outs.contains(&d)
+                    {
+                        keep = Some(k);
+                    }
+                }
+                let Some(keep) = keep else {
+                    fail!("a class hierarchy check not understood");
+                };
+                forced.insert(index, keep);
+            }
+            if outs.len() == 2 && !forced.contains_key(&index) {
+                let empty = Vec::new();
+                for (keep, drop) in [(outs[0], outs[1]), (outs[1], outs[0])] {
+                    let dropped = by_block.get(&drop).unwrap_or(&empty).clone();
+                    let skip_to_keep = self.skippable(&dropped)?
+                        && f.block(by_index[&drop]).size_out() == 1
+                        && self.block_index(f.block(by_index[&drop]).get_out(0)) == keep;
+                    if self.raises(&dropped) || skip_to_keep {
+                        forced.insert(index, keep);
+                        // A cast: an `isinst` whose null result raises
+                        // InvalidCastException.
+                        if self.raises_named(&dropped, "InvalidCastException")
+                            && let Some(&last) = by_block.get(&index).and_then(|ops| ops.last())
+                            && f.op(last).code() == OpCode::Cbranch
+                            && let Some(cond) = self.def(f.op(last).get_in(1))
+                            && matches!(cond.code(), OpCode::IntEqual | OpCode::IntNotequal)
+                        {
+                            for i in 0..2 {
+                                if let Some(call) = self.isinst_call(cond.get_in(i)) {
+                                    self.castclass.insert(call);
+                                }
+                            }
+                        }
+                        // A null check: the value is about to be a call's
+                        // receiver.
+                        if let Some(&last) = by_block.get(&index).and_then(|ops| ops.last())
+                            && f.op(last).code() == OpCode::Cbranch
+                            && let Some(cond) = self.def(f.op(last).get_in(1))
+                            && matches!(cond.code(), OpCode::IntEqual | OpCode::IntNotequal)
+                        {
+                            for (x, y) in [
+                                (cond.get_in(0), cond.get_in(1)),
+                                (cond.get_in(1), cond.get_in(0)),
+                            ] {
+                                if self.f.vn(y).is_constant()
+                                    && self.f.vn(y).get_offset() == 0
+                                    && !self.f.vn(x).is_constant()
+                                {
+                                    self.null_checked.push((index, x));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            successors.insert(
+                index,
+                match forced.get(&index) {
+                    Some(&k) => vec![k],
+                    None => outs,
+                },
+            );
+        }
+        // Blocks reached from the entry.
+        let entry = self.block_index(blocks[0]);
+        let mut reached = HashSet::new();
+        let mut work = vec![entry];
+        while let Some(b) = work.pop() {
+            if reached.insert(b) {
+                work.extend(successors.get(&b).cloned().unwrap_or_default());
+            }
+        }
+        let mut order: Vec<i32> = blocks
+            .iter()
+            .map(|&b| self.block_index(b))
+            .filter(|b| reached.contains(b))
+            .collect();
+        order.sort_unstable();
+        if order.first() != Some(&entry) {
+            order.retain(|&b| b != entry);
+            order.insert(0, entry);
+        }
+        for &b in &order {
+            let label = self.asm.label();
+            self.labels.insert(b, label);
+        }
+        self.plan_constructors(&order, &by_block)?;
+        self.find_stack_types(&order, &by_block)?;
+        self.find_zeroings(&order, &by_block);
+        for &b in &order {
+            for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+                let op = self.op(o);
+                if let Some((object, class)) = self.type_test(op)?
+                    && let Some(h) = self.key(object)
+                {
+                    let tests = self.tests.entry(h).or_default();
+                    if !tests.contains(&class) {
+                        tests.push(class);
+                    }
+                }
+            }
+        }
+        self.find_dead_args(&order, &by_block)?;
+        // Variables kept on the stack, which code may read through their
+        // address: every value given them is kept.
+        let stack_highs: HashSet<u32> = self
+            .members
+            .iter()
+            .filter(|(_, ms)| ms.iter().any(|&m| self.space(m) == "stack"))
+            .map(|(&h, _)| h)
+            .collect();
+        // What the kept effects read, transitively.
+        let mut work: Vec<VarnodeId> = Vec::new();
+        for &b in &order {
+            for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+                let op = f.op(o);
+                if self.dropped.contains(&o) {
+                    continue;
+                }
+                if let Some((_, args)) = self.plans.get(&o).or(self.base_plans.get(&o)) {
+                    work.extend(args.iter().copied());
+                    continue;
+                }
+                if let Some(&receiver) = self.receivers.get(&o) {
+                    work.push(receiver);
+                }
+                if let Some(out) = op.get_out()
+                    && op.code() != OpCode::Indirect
+                    && self.key(out).is_some_and(|h| stack_highs.contains(&h))
+                {
+                    work.push(out);
+                }
+                match op.code() {
+                    OpCode::Store | OpCode::Return | OpCode::Branchind => {
+                        work.extend((0..op.num_input()).map(|i| op.get_in(i)));
+                    }
+                    // A stack slot may be read through its address: what
+                    // it is given is kept.
+                    OpCode::Copy | OpCode::Subpiece | OpCode::Piece | OpCode::Cast
+                        if op.get_out().is_some_and(|v| self.space(v) == "stack") =>
+                    {
+                        work.extend((0..op.num_input()).map(|i| op.get_in(i)));
+                    }
+                    OpCode::Callind if matches!(self.delegate_invoke(o), Ok(Some(_))) => {
+                        if let Ok(Some((d, _, _, args))) = self.delegate_invoke(o) {
+                            work.push(d);
+                            work.extend(args);
+                        }
+                    }
+                    OpCode::Call | OpCode::Callind => {
+                        if op.code() == OpCode::Callind {
+                            work.push(op.get_in(0));
+                        }
+                        // A managed method's last input is its MethodInfo,
+                        // which the IL call does not pass: whatever the
+                        // register held then is not read.
+                        let end = if op.code() == OpCode::Call
+                            && op.num_input() > 1
+                            && matches!(self.callee(op), Ok(Some(_)))
+                        {
+                            op.num_input() - 1
+                        } else {
+                            op.num_input()
+                        };
+                        work.extend(
+                            (1..end)
+                                .filter(|&i| !self.dead_args.contains(&(o, i)))
+                                .map(|i| op.get_in(i)),
+                        )
+                    }
+                    OpCode::Cbranch if !forced.contains_key(&b) => work.push(op.get_in(1)),
+                    // A store into a stack slot right before a call, which
+                    // Ghidra folds into the call's effect on the slot: the
+                    // slot may be read through its address.
+                    OpCode::Indirect if self.folded_stack_store(op) => work.push(op.get_in(0)),
+                    _ => {}
+                }
+            }
+        }
+        while let Some(v) = work.pop() {
+            let Some(h) = self.key(v) else { continue };
+            if f.vn(v).is_constant() || !self.needed.insert(h) {
+                continue;
+            }
+            let mut members = self.members.get(&h).cloned().unwrap_or_default();
+            members.push(v);
+            for m in members {
+                if let Some(op) = self.def(m)
+                    && !matches!(op.code(), OpCode::Call | OpCode::Callind | OpCode::Indirect)
+                {
+                    // A type test reads only the object.
+                    if let Ok(Some((object, _))) = self.type_test(op) {
+                        work.push(object);
+                        continue;
+                    }
+                    work.extend((0..op.num_input()).map(|i| op.get_in(i)));
+                }
+            }
+        }
+        let empty = Vec::new();
+        for &b in &order {
+            self.asm.place(self.labels[&b]);
+            let ops = by_block.get(&b).unwrap_or(&empty).clone();
+            let mut ended = false;
+            for &o in &ops {
+                let start = self.asm.position();
+                self.op_start = start;
+                let result = self.emit(o, b, &successors, forced.contains_key(&b));
+                self.settle(o, start);
+                ended = result.map_err(|e| {
+                    if std::env::var_os("FATHOM_LIFT_DEBUG").is_some() {
+                        let op = f.op(o);
+                        format!("{e} (at {:#x} {:?})", op.get_addr().get_offset(), op.code())
+                    } else {
+                        e
+                    }
+                })?;
+            }
+            self.spill();
+            if !ended {
+                // Falls through to its single successor.
+                match successors.get(&b).map(Vec::as_slice) {
+                    Some([next]) => {
+                        let label = self.labels[next];
+                        self.asm.br(label);
+                    }
+                    _ => fail!("block {b} ends without a branch"),
+                }
+            }
+        }
+        let max_stack = self.asm.max_depth;
+        let (code, _) = std::mem::take(&mut self.asm).finish()?;
+        let locals = if self.locals.is_empty() {
+            0
+        } else {
+            let blob = write::locals_blob(&self.locals);
+            let at = self.e.builder.blob(&blob);
+            self.e.builder.add(TableId::StandAloneSig, &[at]).0
+        };
+        Ok(Body {
+            code,
+            max_stack: (max_stack + 2).clamp(8, 0xffff) as u16,
+            locals,
+            init_locals: true,
+            clauses: Vec::new(),
+        })
+    }
+
+    /// Emits one op; true when it ended the block.
+    pub(super) fn emit(
+        &mut self,
+        o: OpId,
+        block: i32,
+        successors: &HashMap<i32, Vec<i32>>,
+        forced: bool,
+    ) -> R<bool> {
+        let op = self.op(o);
+        self.current = Some(o);
+        let out = op.get_out();
+        let code = op.code();
+        if self.dropped.contains(&o) {
+            return Ok(false);
+        }
+        if let Some((ctor, args)) = self.base_plans.get(&o).cloned() {
+            let m = self.rt.metadata.method(ctor).ok_or("constructor")?;
+            self.asm.ldarg(0);
+            for (p, &arg) in args.iter().enumerate() {
+                let param = self
+                    .rt
+                    .metadata
+                    .parameter(m.parameter_start + p as u32)
+                    .ok_or("parameter")?;
+                let ty = self.rt.registration.ty(param.type_index);
+                self.load(arg, Some(&ty))?;
+            }
+            self.widen_method(ctor)?;
+            let token = self.e.method_ref(ctor, None);
+            self.asm.call(token, false, args.len() as i32 + 1, false);
+            return Ok(false);
+        }
+        if let Some((ctor, args)) = self.plans.get(&o).cloned() {
+            let m = self.rt.metadata.method(ctor).ok_or("constructor")?;
+            for (p, &arg) in args.iter().enumerate() {
+                let param = self
+                    .rt
+                    .metadata
+                    .parameter(m.parameter_start + p as u32)
+                    .ok_or("parameter")?;
+                let ty = self.rt.registration.ty(param.type_index);
+                self.load(arg, Some(&ty))?;
+            }
+            let token = self.e.method_ref(ctor, None);
+            self.asm.newobj(token, args.len() as i32);
+            let object = self.uninit_holder(op.get_in(1))?;
+            self.store(object)?;
+            return Ok(false);
+        }
+        // A stepping pointer starts or steps: its counter does.
+        if let Some(v) = out {
+            if let Some(&h) = self.induction_start.get(&v) {
+                let c = self.counter(h);
+                self.asm.ldc_i4(0);
+                self.asm.stloc(c);
+                return Ok(false);
+            }
+            if let Some(&h) = self.induction_step.get(&v) {
+                let c = self.counter(h);
+                self.asm.ldloc(c);
+                self.asm.ldc_i4(1);
+                self.asm.binary(0x58);
+                self.asm.stloc(c);
+                return Ok(false);
+            }
+        }
+        // Values of skipped computations, and ones nothing reads, need no
+        // code.
+        if let Some(v) = out
+            && !matches!(code, OpCode::Call | OpCode::Callind | OpCode::Store)
+        {
+            if self.space(v) == "ram" {
+                return Ok(false);
+            }
+            // A stack slot may be read through its address, which the
+            // varnodes do not show: its writes stay. Otherwise a value no
+            // op reads, or whose variable nothing needs, is dead.
+            if self.space(v) != "stack"
+                && (self.f.vn(v).descend().is_empty()
+                    || self.key(v).is_none_or(|h| !self.needed.contains(&h)))
+            {
+                return Ok(false);
+            }
+            // The bytes of a struct kept on the stack: its fields.
+            if self.space(v) == "stack" && self.struct_slot_at(self.f.vn(v).get_offset()).is_some()
+            {
+                if let Some(&zeroing) = self.current.and_then(|c| self.zeroings.get(&c)) {
+                    if let Some(start) = zeroing {
+                        self.zero_slot(start)?;
+                    }
+                    return Ok(false);
+                }
+                match code {
+                    OpCode::Indirect if self.folded_stack_store(op) => {
+                        self.store_slot_fields(v, op)?
+                    }
+                    OpCode::Indirect | OpCode::Multiequal => {}
+                    _ => self.store_slot_fields(v, op)?,
+                }
+                return Ok(false);
+            }
+            match self.sem(v)? {
+                Sem::Value => {}
+                // Read field by field where used; what it is made of is
+                // kept as it is now.
+                Sem::Packed => {
+                    if self.is_needed(v) {
+                        self.snapshot_inputs(op)?;
+                        // A struct variable (a parameter, say) given new
+                        // bytes.
+                        if let Some(t) = self.struct_variable(v)? {
+                            self.build_struct(v, &t)?;
+                            self.store(v)?;
+                        }
+                    }
+                    return Ok(false);
+                }
+                Sem::Wide(a) => {
+                    if self.is_needed(v) {
+                        self.copy_wide(v, &a)?;
+                    }
+                    return Ok(false);
+                }
+                _ => return Ok(false),
+            }
+        }
+        match code {
+            OpCode::Indirect if self.folded_stack_store(op) => {
+                let v = out.unwrap();
+                let value = op.get_in(0);
+                if self.key(value) != self.key(v) {
+                    let slot = self.f.vn(v).get_offset();
+                    let want = self.ty(value)?;
+                    let local = self.stack_local(slot, want.as_ref())?;
+                    self.load(value, want.as_ref())?;
+                    self.asm.stloc(local);
+                }
+            }
+            OpCode::Indirect | OpCode::Multiequal => {}
+            OpCode::Copy | OpCode::Cast => {
+                let v = out.unwrap();
+                let src = op.get_in(0);
+                // A `ref` parameter is read where it is used.
+                if self.byref_arg(src)?.is_some() {
+                    return Ok(false);
+                }
+                if !self.f.vn(src).is_constant()
+                    && self.key(src) == self.key(v)
+                    && !self.f.vn(src).is_input()
+                {
+                    return Ok(false);
+                }
+                let want = match self.ty(v)? {
+                    Some(t) => Some(t),
+                    None => self.use_type(v, 0)?,
+                };
+                match want {
+                    // A struct variable given the bytes of a struct.
+                    Some(t)
+                        if self.is_struct(&t) && self.struct_value(src)?.as_ref() != Some(&t) =>
+                    {
+                        self.build_struct(src, &t)?
+                    }
+                    _ => self.load(src, want.as_ref())?,
+                }
+                self.store(v)?;
+            }
+            OpCode::Load => {
+                let v = out.unwrap();
+                match self.place_of(op.get_in(1))? {
+                    Some(Place::Stack(slot)) => {
+                        let want = self.ty(v)?;
+                        let local = self.stack_local(slot, want.as_ref())?;
+                        self.asm.ldloc(local);
+                    }
+                    Some(p) => {
+                        // The first field of a struct, loaded into the
+                        // variable of that struct (one field the size of the
+                        // struct): the struct.
+                        let wanted = match self.holder_of(v)? {
+                            Holder::Local(l) => self.local_types.get(&l).cloned(),
+                            Holder::Arg(_) => None,
+                        };
+                        let whole = wanted.filter(|w| self.is_struct(w)).and_then(|w| {
+                            let (outer, ty, at) = self.outermost_struct(&p)?;
+                            (ty == w
+                                && at == 0
+                                && self.size_of(&w) == i64::from(self.f.vn(v).get_size()))
+                            .then_some((outer, ty))
+                        });
+                        match whole {
+                            Some((outer, ty)) => self.load_struct(&outer, &ty)?,
+                            None => self.load_place(&p)?,
+                        }
+                    }
+                    None => fail!("a load from an address not understood"),
+                }
+                self.store(v)?;
+            }
+            OpCode::Store => {
+                let value = op.get_in(2);
+                let place = self.place_of(op.get_in(1))?;
+                // Several fields at once, or a struct's bytes.
+                let wide = match &place {
+                    Some(Place::Stack(_)) | None => false,
+                    Some(p) => self
+                        .place_ty(p)
+                        .is_some_and(|t| i64::from(self.f.vn(value).get_size()) > self.size_of(&t)),
+                };
+                if wide || (place.is_some() && self.structy(value)?) {
+                    let a = self
+                        .addr_of(op.get_in(1))?
+                        .ok_or("a store of several fields")?;
+                    return self.store_fields(&a, value).map(|_| false);
+                }
+                match place {
+                    Some(Place::Stack(slot)) => {
+                        let want = self.ty(value)?;
+                        let local = self.stack_local(slot, want.as_ref())?;
+                        self.load(value, want.as_ref())?;
+                        self.asm.stloc(local);
+                    }
+                    Some(p) => {
+                        let ty = self.place_ty(&p);
+                        self.store_place(&p, |t| t.load(value, ty.as_ref()))?;
+                    }
+                    None => fail!("a store to an address not understood"),
+                }
+            }
+            OpCode::Call => return self.call(op).map(|_| false),
+            OpCode::Callind => return self.call_indirect(op).map(|_| false),
+            OpCode::Branch => {
+                let next = successors
+                    .get(&block)
+                    .and_then(|s| s.first())
+                    .ok_or("branch")?;
+                let label = self.labels[next];
+                self.asm.br(label);
+                return Ok(true);
+            }
+            OpCode::Cbranch => {
+                let outs = successors.get(&block).cloned().unwrap_or_default();
+                if forced || outs.len() == 1 {
+                    let label = self.labels[&outs[0]];
+                    self.asm.br(label);
+                    return Ok(true);
+                }
+                let (false_out, true_out) = (outs[0], outs[1]);
+                self.condition(op.get_in(1))?;
+                let (t, fl) = (self.labels[&true_out], self.labels[&false_out]);
+                if op.is_boolean_flip() {
+                    self.asm.brfalse(t);
+                } else {
+                    self.asm.brtrue(t);
+                }
+                self.asm.br(fl);
+                return Ok(true);
+            }
+            OpCode::Return => {
+                let ret = self.sig.ret.ty.clone();
+                if self.returns_indirect() {
+                    let l = self.result_local(&ret);
+                    self.asm.ldloc(l);
+                    self.asm.ret(true);
+                } else if op.num_input() > 1 && self.is_struct(&ret) {
+                    self.build_struct(op.get_in(1), &ret)?;
+                    self.asm.ret(true);
+                } else if op.num_input() > 1 {
+                    self.load(op.get_in(1), Some(&ret))?;
+                    self.asm.ret(true);
+                } else {
+                    self.asm.ret(false);
+                }
+                return Ok(true);
+            }
+            _ => self.arithmetic(op)?,
+        }
+        Ok(false)
+    }
+
+    pub(super) fn element_index(&mut self, index: Option<Index>, constant: i64) -> R<()> {
+        match index {
+            Some(Index::Counter(h)) => {
+                let counter = self.counter(h);
+                self.asm.ldloc(counter);
+                if constant != 0 {
+                    self.asm.ldc_i4(constant as i32);
+                    self.asm.binary(0x58);
+                }
+            }
+            Some(Index::Value(i)) => {
+                self.load(i, Some(&Ty::Primitive(kind::I4)))?;
+                if self.f.vn(i).get_size() == 8 {
+                    self.asm.unary(0x69);
+                }
+                if constant != 0 {
+                    self.asm.ldc_i4(constant as i32);
+                    self.asm.binary(0x58);
+                }
+            }
+            None => self.asm.ldc_i4(constant as i32),
+        }
+        Ok(())
+    }
+
+    /// Pushes a branch condition as 0 or 1.
+    pub(super) fn condition(&mut self, v: VarnodeId) -> R<()> {
+        self.load(v, Some(&Ty::Primitive(kind::BOOLEAN)))
+    }
+
+    /// The bool that `op`, an and with 1, keeps the low bit of (widened
+    /// first or not): a value C# has as that bool. Only a bool whose
+    /// variable keeps it (one assignment) is taken past the widening.
+    pub(super) fn masked_bool(&mut self, op: &PcodeOp) -> R<Option<VarnodeId>> {
+        if op.code() != OpCode::IntAnd {
+            return Ok(None);
+        }
+        let bool_ty = Some(Ty::Primitive(kind::BOOLEAN));
+        for (x, mask) in [(op.get_in(0), op.get_in(1)), (op.get_in(1), op.get_in(0))] {
+            if self.constant(mask) != Some(1) {
+                continue;
+            }
+            if self.ty(x)? == bool_ty {
+                return Ok(Some(x));
+            }
+            let mut inner = x;
+            for _ in 0..4 {
+                match self.def(inner) {
+                    Some(d)
+                        if matches!(d.code(), OpCode::IntZext | OpCode::Cast | OpCode::Copy) =>
+                    {
+                        inner = d.get_in(0)
+                    }
+                    _ => break,
+                }
+            }
+            let single = self.f.vn(inner).is_input()
+                || self
+                    .key(inner)
+                    .is_some_and(|h| self.members.get(&h).is_none_or(|m| m.len() == 1));
+            if inner != x && single && self.ty(inner)? == bool_ty && self.sem(inner)? == Sem::Value
+            {
+                return Ok(Some(inner));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn arithmetic(&mut self, op: &PcodeOp) -> R<()> {
+        let Some(v) = op.get_out() else {
+            fail!("{:?} without an output", op.code())
+        };
+        if let Some(b) = self.masked_bool(op)? {
+            self.load(b, Some(&Ty::Primitive(kind::BOOLEAN)))?;
+            return self.store(v);
+        }
+        if let Some((object, class)) = self.type_test(op)? {
+            let ty = self.rt.registration.ty(class);
+            self.load(object, Some(&Ty::Primitive(kind::OBJECT)))?;
+            let token = self.e.type_def_or_ref(&ty);
+            self.asm.isinst(token);
+            self.asm.ldnull();
+            // cgt.un: not null; ceq: null.
+            self.asm
+                .compare(if op.code() == OpCode::IntEqual { 3 } else { 1 });
+            return self.store(v);
+        }
+        // Integer operations on a float's bits (a sign flip by xor, an
+        // absolute value by and) have no C# form without reinterpreting.
+        if matches!(
+            op.code(),
+            OpCode::IntAnd
+                | OpCode::IntOr
+                | OpCode::IntXor
+                | OpCode::IntAdd
+                | OpCode::IntSub
+                | OpCode::IntMult
+                | OpCode::IntLeft
+                | OpCode::IntRight
+                | OpCode::IntSright
+                | OpCode::IntNegate
+                | OpCode::Int2comp
+        ) {
+            for i in 0..op.num_input() {
+                if self
+                    .ty(op.get_in(i))?
+                    .is_some_and(|t| matches!(t, Ty::Primitive(kind::R4 | kind::R8)))
+                {
+                    fail!("integer arithmetic on a float's bits");
+                }
+            }
+        }
+        // Only comparisons may take an object reference (with null or
+        // another reference).
+        if !matches!(op.code(), OpCode::IntEqual | OpCode::IntNotequal) {
+            for i in 0..op.num_input() {
+                if self.ty(op.get_in(i))?.is_some_and(|t| is_ref(&t)) {
+                    fail!("arithmetic on an object reference");
+                }
+            }
+        }
+        let size = self.f.vn(v).get_size();
+        let a = op.get_in(0);
+        let in_size = self.f.vn(a).get_size();
+        // Operand type: what the inputs are, so `x == null` loads null.
+        let operand = |t: &mut Self| -> R<Option<Ty>> {
+            for i in 0..op.num_input() {
+                // A struct of one field takes part as its field.
+                if let Some(ty) = t.ty(op.get_in(i))?
+                    && !t.is_struct(&ty)
+                {
+                    return Ok(Some(ty));
+                }
+            }
+            Ok(None)
+        };
+        let binary = |t: &mut Self, il: u8| -> R<()> {
+            let ty = operand(t)?;
+            t.load(op.get_in(0), ty.as_ref())?;
+            t.load(op.get_in(1), ty.as_ref())?;
+            t.asm.binary(il);
+            Ok(())
+        };
+        let compare = |t: &mut Self, il: u8, negate: bool, swap: bool| -> R<()> {
+            let ty = operand(t)?;
+            let (x, y) = if swap {
+                (op.get_in(1), op.get_in(0))
+            } else {
+                (op.get_in(0), op.get_in(1))
+            };
+            t.load(x, ty.as_ref())?;
+            t.load(y, ty.as_ref())?;
+            t.asm.compare(il);
+            if negate {
+                t.asm.ldc_i4(0);
+                t.asm.compare(1);
+            }
+            Ok(())
+        };
+        match op.code() {
+            OpCode::IntAdd | OpCode::FloatAdd => binary(self, 0x58)?,
+            OpCode::IntSub | OpCode::FloatSub => binary(self, 0x59)?,
+            OpCode::IntMult | OpCode::FloatMult => binary(self, 0x5a)?,
+            OpCode::IntSdiv | OpCode::FloatDiv => binary(self, 0x5b)?,
+            OpCode::IntDiv => binary(self, 0x5c)?,
+            OpCode::IntSrem => binary(self, 0x5d)?,
+            OpCode::IntRem => binary(self, 0x5e)?,
+            OpCode::IntAnd | OpCode::BoolAnd => binary(self, 0x5f)?,
+            OpCode::IntOr | OpCode::BoolOr => binary(self, 0x60)?,
+            OpCode::IntXor | OpCode::BoolXor => binary(self, 0x61)?,
+            OpCode::IntLeft | OpCode::IntRight | OpCode::IntSright => {
+                self.load(op.get_in(0), None)?;
+                self.load(op.get_in(1), Some(&Ty::Primitive(kind::I4)))?;
+                if self.f.vn(op.get_in(1)).get_size() == 8 {
+                    self.asm.unary(0x69);
+                }
+                self.asm.binary(match op.code() {
+                    OpCode::IntLeft => 0x62,
+                    OpCode::IntSright => 0x63,
+                    _ => 0x64,
+                });
+            }
+            OpCode::Int2comp | OpCode::FloatNeg => {
+                self.load(a, None)?;
+                self.asm.unary(0x65);
+            }
+            OpCode::IntNegate => {
+                self.load(a, None)?;
+                self.asm.unary(0x66);
+            }
+            OpCode::BoolNegate => {
+                self.load(a, None)?;
+                self.asm.ldc_i4(0);
+                self.asm.compare(1);
+            }
+            OpCode::IntEqual | OpCode::FloatEqual => compare(self, 1, false, false)?,
+            OpCode::IntNotequal | OpCode::FloatNotequal => compare(self, 1, true, false)?,
+            OpCode::IntSless => compare(self, 4, false, false)?,
+            OpCode::IntLess => compare(self, 5, false, false)?,
+            OpCode::FloatLess => compare(self, 4, false, false)?,
+            OpCode::IntSlessequal => compare(self, 2, true, false)?,
+            OpCode::IntLessequal => compare(self, 3, true, false)?,
+            OpCode::FloatLessequal => compare(self, 3, true, false)?,
+            OpCode::FloatNan => {
+                self.load(a, None)?;
+                self.load(a, None)?;
+                self.asm.compare(1);
+                self.asm.ldc_i4(0);
+                self.asm.compare(1);
+            }
+            OpCode::IntZext => {
+                self.load(a, None)?;
+                self.asm.unary(match (in_size, size) {
+                    (1, _) if size <= 4 => 0xd2, // conv.u1
+                    (2, _) if size <= 4 => 0xd1, // conv.u2
+                    (_, 8) => 0x6e,              // conv.u8
+                    _ => 0x6d,                   // conv.u4
+                });
+            }
+            OpCode::IntSext => {
+                self.load(a, None)?;
+                self.asm.unary(match (in_size, size) {
+                    (1, _) if size <= 4 => 0x67, // conv.i1
+                    (2, _) if size <= 4 => 0x68, // conv.i2
+                    (_, 8) => 0x6a,              // conv.i8
+                    _ => 0x69,                   // conv.i4
+                });
+            }
+            OpCode::Subpiece => {
+                let shift = self.constant(op.get_in(1)).unwrap_or(0);
+                // Bytes of a stack variable that are a variable of their own
+                // (an `out` argument's, say): that variable.
+                if self.space(a) == "stack" {
+                    let start = self.f.vn(a).get_offset();
+                    let inner: Vec<u64> = self
+                        .stack_types
+                        .keys()
+                        .copied()
+                        .filter(|&k| {
+                            k != start
+                                && k.wrapping_sub(start) < u64::from(self.f.vn(a).get_size() as u32)
+                        })
+                        .collect();
+                    if !inner.is_empty() {
+                        let at = start.wrapping_add(shift);
+                        let fits = self
+                            .stack_types
+                            .get(&at)
+                            .is_some_and(|t| self.size_of(t) == i64::from(size));
+                        if !fits {
+                            fail!("part of a stack variable that holds several");
+                        }
+                        let ty = self.stack_types.get(&at).cloned();
+                        let local = self.stack_local(at, ty.as_ref())?;
+                        // Already in the variable the result goes to.
+                        if matches!(self.holder_of(v)?, Holder::Local(l) if l == local) {
+                            return Ok(());
+                        }
+                        self.asm.ldloc(local);
+                        return self.store(v);
+                    }
+                }
+                self.load(a, None)?;
+                if shift != 0 {
+                    self.asm.ldc_i4((shift * 8) as i32);
+                    self.asm.binary(0x64);
+                }
+                self.asm.unary(match size {
+                    1 => 0xd2,
+                    2 => 0xd1,
+                    4 => 0x69,
+                    _ => 0x6a,
+                });
+            }
+            OpCode::FloatInt2float => {
+                self.load(a, None)?;
+                self.asm.unary(if size == 4 { 0x6b } else { 0x6c });
+            }
+            OpCode::FloatFloat2float => {
+                self.load(a, None)?;
+                self.asm.unary(if size == 4 { 0x6b } else { 0x6c });
+            }
+            OpCode::FloatTrunc => {
+                self.load(a, None)?;
+                self.asm.unary(if size == 8 { 0x6a } else { 0x69 });
+            }
+            OpCode::Callother => fail!("p-code Callother {}", self.userop(op)),
+            other => fail!("p-code {other:?}"),
+        }
+        // Narrow results keep their width.
+        if matches!(
+            op.code(),
+            OpCode::IntAdd
+                | OpCode::IntSub
+                | OpCode::IntMult
+                | OpCode::IntLeft
+                | OpCode::Int2comp
+                | OpCode::IntNegate
+        ) {
+            match size {
+                1 => self.asm.unary(0xd2),
+                2 => self.asm.unary(0xd1),
+                _ => {}
+            }
+        }
+        self.store(v)
+    }
+
+    pub(super) fn is_needed(&self, v: VarnodeId) -> bool {
+        self.space(v) != "ram" && self.key(v).is_some_and(|h| self.needed.contains(&h))
+    }
+}

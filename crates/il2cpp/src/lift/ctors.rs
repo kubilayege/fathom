@@ -9,6 +9,7 @@
 //! constants), and the inlined sequence is matched against the templates
 //! to recover which constructor ran with which arguments.
 
+use super::arch::Arch;
 use super::dump::ops_by_block;
 use super::runtime::{Helper, Runtime};
 use super::translate::{Signature, param_of_register};
@@ -67,7 +68,13 @@ fn root(f: &Funcdata, mut v: VarnodeId) -> VarnodeId {
     v
 }
 
-fn source(f: &Funcdata, arch: &Architecture, sig: &Signature, v: VarnodeId) -> Option<Source> {
+fn source(
+    f: &Funcdata,
+    arch: &Architecture,
+    machine: &dyn Arch,
+    sig: &Signature,
+    v: VarnodeId,
+) -> Option<Source> {
     let r = root(f, v);
     let n = f.vn(r);
     if n.is_constant() {
@@ -75,7 +82,7 @@ fn source(f: &Funcdata, arch: &Architecture, sig: &Signature, v: VarnodeId) -> O
     }
     if n.is_input() {
         let name = register_name(f, arch, r)?;
-        return param_of_register(sig, &name)
+        return param_of_register(machine, sig, &name)
             .ok()
             .flatten()
             .map(Source::Param);
@@ -84,9 +91,15 @@ fn source(f: &Funcdata, arch: &Architecture, sig: &Signature, v: VarnodeId) -> O
 }
 
 /// The field offset a store to `ptr` writes, when `ptr` is `this + offset`.
-fn this_offset(f: &Funcdata, arch: &Architecture, sig: &Signature, ptr: VarnodeId) -> Option<i64> {
+fn this_offset(
+    f: &Funcdata,
+    arch: &Architecture,
+    machine: &dyn Arch,
+    sig: &Signature,
+    ptr: VarnodeId,
+) -> Option<i64> {
     let r = root(f, ptr);
-    if source(f, arch, sig, r) == Some(Source::Param(0)) {
+    if source(f, arch, machine, sig, r) == Some(Source::Param(0)) {
         return Some(0);
     }
     let op = f.op(f.vn(r).get_def()?);
@@ -109,7 +122,7 @@ fn this_offset(f: &Funcdata, arch: &Architecture, sig: &Signature, ptr: VarnodeI
         }
         _ => return None,
     };
-    (source(f, arch, sig, base) == Some(Source::Param(0))).then_some(offset)
+    (source(f, arch, machine, sig, base) == Some(Source::Param(0))).then_some(offset)
 }
 
 /// The template of the constructor analysed in `f`, when it only stores
@@ -121,6 +134,7 @@ pub fn extract(
     sig: &Signature,
     rt: &Runtime,
 ) -> Option<Template> {
+    let machine = rt.arch;
     let mut before = Vec::new();
     let mut after = Vec::new();
     let mut base = None;
@@ -135,8 +149,8 @@ pub fn extract(
                     if f.vn(ptr).get_space().is_some_and(|s| s.get_name() == "ram") {
                         continue;
                     }
-                    let offset = this_offset(f, arch, sig, ptr)?;
-                    let value = source(f, arch, sig, op.get_in(2))?;
+                    let offset = this_offset(f, arch, machine, sig, ptr)?;
+                    let value = source(f, arch, machine, sig, op.get_in(2))?;
                     effects = true;
                     if base.is_none() {
                         before.push((offset, value));
@@ -160,13 +174,13 @@ pub fn extract(
                         if method.name != ".ctor" || base.is_some() || op.num_input() < 2 {
                             return None;
                         }
-                        if source(f, arch, sig, op.get_in(1)) != Some(Source::Param(0)) {
+                        if source(f, arch, machine, sig, op.get_in(1)) != Some(Source::Param(0)) {
                             return None;
                         }
                         let count = usize::from(method.parameter_count);
                         let mut args = Vec::new();
                         for i in 0..count {
-                            args.push(source(f, arch, sig, op.get_in(2 + i as i32))?);
+                            args.push(source(f, arch, machine, sig, op.get_in(2 + i as i32))?);
                         }
                         base = Some((m, args));
                         effects = true;

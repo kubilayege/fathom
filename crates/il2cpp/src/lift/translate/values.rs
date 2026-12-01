@@ -1,0 +1,993 @@
+//! What p-code values stand for: their meaning ([`Sem`]) and their C#
+//! types, and the address arithmetic behind both.
+
+use super::*;
+
+impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
+    pub(super) fn sem(&mut self, v: VarnodeId) -> R<Sem> {
+        if let Some(s) = self.sem_overrides.get(&v) {
+            return Ok(s.clone());
+        }
+        if let Some(s) = self.sem_memo.get(&v) {
+            return Ok(s.clone());
+        }
+        if !self.in_progress.insert(v) {
+            return Ok(Sem::Value);
+        }
+        let result = self.compute_sem(v);
+        self.in_progress.remove(&v);
+        let s = result?;
+        self.sem_memo.insert(v, s.clone());
+        Ok(s)
+    }
+
+    pub(super) fn compute_sem(&mut self, v: VarnodeId) -> R<Sem> {
+        let n = self.f.vn(v);
+        if n.is_constant() {
+            return Ok(Sem::Value);
+        }
+        if self.space(v) == "ram" {
+            let address = n.get_offset();
+            if let Some(u) = self.rt.usage(address) {
+                return Ok(Sem::Usage(u));
+            }
+            // A GOT slot holding a usage variable's address.
+            if n.get_size() == 8
+                && let Some(target) = self.rt.image.pointer(address)
+                && self.rt.usage(target).is_some()
+            {
+                return Ok(Sem::UsageAddr(target));
+            }
+            return Ok(Sem::Global(address));
+        }
+        if self.space(v) == "stack" && self.struct_slot_at(n.get_offset()).is_some() {
+            return Ok(Sem::Packed);
+        }
+        if self.is_reg_input(v) {
+            // The memory for a struct result, which the caller passes.
+            if self.register(v).as_deref() == Some(self.rt.arch.result_address_register())
+                && self.returns_indirect()
+            {
+                return Ok(Sem::Addr(Addr {
+                    base: Base::Result,
+                    offset: 0,
+                    index: None,
+                }));
+            }
+            return Ok(match self.input_arg(v)? {
+                // A struct too big for registers: the address of the
+                // caller's copy.
+                Some(a)
+                    if !self.sig.params[usize::from(a)].ty.by_ref
+                        && self.rt.arch.pass(&self.sig.params[usize::from(a)].slot)
+                            == abi::Pass::Indirect =>
+                {
+                    Sem::Addr(Addr {
+                        base: Base::ArgPointee(a),
+                        offset: 0,
+                        index: None,
+                    })
+                }
+                Some(_) => Sem::Value,
+                None => Sem::MethodInfo,
+            });
+        }
+        let Some(op) = self.def(v) else {
+            return Ok(Sem::Value);
+        };
+        let input = |i: i32| op.get_in(i);
+        // Bytes of a struct moved, shifted or put together in registers
+        // (a variable in memory keeps what it is given).
+        let in_register = matches!(self.space(v).as_str(), "register" | "unique" | "join");
+        match op.code() {
+            _ if !in_register => {}
+            OpCode::Piece => return Ok(Sem::Packed),
+            // A vector of one value in every lane.
+            OpCode::Callother if matches!(self.userop(op).as_str(), "NEON_fmov" | "NEON_dup") => {
+                return Ok(Sem::Packed);
+            }
+            OpCode::Copy
+            | OpCode::Cast
+            | OpCode::Subpiece
+            | OpCode::IntZext
+            | OpCode::IntRight
+            | OpCode::IntLeft
+            | OpCode::IntOr
+            | OpCode::IntXor
+            | OpCode::IntAnd
+            | OpCode::Indirect => {
+                // Wider than any number, or in several registers: a
+                // struct's bytes.
+                if op.code() != OpCode::Indirect && (n.get_size() > 8 || self.space(v) == "join") {
+                    return Ok(Sem::Packed);
+                }
+                for i in 0..op.num_input() {
+                    if op.code() == OpCode::Indirect && i > 0 {
+                        break;
+                    }
+                    if self.structy(input(i))? {
+                        return Ok(Sem::Packed);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(match op.code() {
+            // A register a call clobbers holds nothing.
+            OpCode::Indirect if self.f.vn(input(0)).is_constant() => Sem::Ignore,
+            OpCode::Copy | OpCode::Cast | OpCode::Indirect => match self.sem(input(0))? {
+                Sem::Value => Sem::Value,
+                other => other,
+            },
+            OpCode::Multiequal => {
+                let h = self.key(v);
+                if let Some(ind) = h.and_then(|h| self.inductions.get(&h).cloned()) {
+                    return Ok(Sem::Addr(Addr {
+                        base: ind.base,
+                        offset: ind.offset,
+                        index: Some((Index::Counter(h.unwrap()), ind.step)),
+                    }));
+                }
+                // Every path must bring the same kind of thing; a loop may
+                // only carry it along unchanged.
+                let mut kind: Option<Sem> = None;
+                let mut plain = Vec::new();
+                for i in 0..op.num_input() {
+                    let x = input(i);
+                    match self.sem(x)? {
+                        Sem::Value => plain.push(x),
+                        s => match &kind {
+                            None => kind = Some(s),
+                            Some(k) if *k == s => {}
+                            // Registers holding nothing C# reads, whatever
+                            // they held, merge into nothing.
+                            Some(
+                                Sem::MethodInfo
+                                | Sem::Ignore
+                                | Sem::Global(_)
+                                | Sem::ClassField {
+                                    of: ClassOf::Type(_),
+                                    ..
+                                },
+                            ) if matches!(
+                                s,
+                                Sem::MethodInfo
+                                    | Sem::Ignore
+                                    | Sem::Global(_)
+                                    | Sem::ClassField {
+                                        of: ClassOf::Type(_),
+                                        ..
+                                    }
+                            ) =>
+                            {
+                                kind = Some(Sem::Ignore)
+                            }
+                            Some(_) => fail!("a merge of different addresses or classes"),
+                        },
+                    }
+                }
+                match kind {
+                    None => Sem::Value,
+                    // Never read as values: a use as one fails on its own.
+                    Some(k @ (Sem::MethodInfo | Sem::Ignore | Sem::Global(_))) => k,
+                    Some(k) => {
+                        for x in plain {
+                            if !self.copies_of(x, h) {
+                                fail!("a merge of a value with {k:?}");
+                            }
+                        }
+                        k
+                    }
+                }
+            }
+            OpCode::IntOr if self.address(v)?.is_some() => Sem::Addr(self.address(v)?.unwrap()),
+            OpCode::IntAdd | OpCode::Ptradd | OpCode::Ptrsub => match self.address(v)? {
+                Some(a) => Sem::Addr(a),
+                None if op.code() == OpCode::IntAdd
+                    && (self.structy(input(0))? || self.structy(input(1))?) =>
+                {
+                    Sem::Packed
+                }
+                None => Sem::Value,
+            },
+            OpCode::Load => {
+                let ptr = input(1);
+                if let Some(c) = self.constant(ptr)
+                    && let Some(u) = self.rt.usage(c)
+                {
+                    return Ok(Sem::Usage(u));
+                }
+                match self.sem(ptr)? {
+                    Sem::UsageAddr(at) => Sem::Usage(self.rt.usage(at).ok_or("usage")?),
+                    Sem::Rgctx => self.rgctx_entry(0)?,
+                    Sem::Value | Sem::Uninit(_) if self.is_object(ptr)? => Sem::Klass(ptr),
+                    Sem::Addr(a) if self.wider_than_field(&a, n.get_size())? => Sem::Wide(a),
+                    Sem::Addr(a) => match (&a.base, a.index) {
+                        (Base::Object(o), None) if a.offset == 0 => Sem::Klass(*o),
+                        (Base::Klass(o), None) if a.offset >= self.layout.vtable => {
+                            let delta = a.offset - self.layout.vtable;
+                            Sem::VSlot {
+                                object: *o,
+                                slot: delta / 16,
+                                method: delta % 16 == 8,
+                                interface: None,
+                            }
+                        }
+                        // The invoke data the object's class has for an
+                        // interface method.
+                        (
+                            Base::Interface {
+                                object,
+                                interface,
+                                slot,
+                            },
+                            None,
+                        ) if a.offset == 0 || a.offset == 8 => Sem::VSlot {
+                            object: *object,
+                            slot: *slot,
+                            method: a.offset == 8,
+                            interface: Some(*interface),
+                        },
+                        (Base::Klass(o), None) => Sem::ClassField {
+                            of: ClassOf::Object(*o),
+                            offset: a.offset,
+                        },
+                        (Base::Class(t), None) if a.offset == self.layout.static_fields => {
+                            Sem::Statics(*t)
+                        }
+                        (Base::Class(t), None) => Sem::ClassField {
+                            of: ClassOf::Type(*t),
+                            offset: a.offset,
+                        },
+                        (Base::Class(_), _) => Sem::Ignore,
+                        (Base::MethodInfo, None) if a.offset == METHOD_RGCTX => Sem::Rgctx,
+                        // An entry of the runtime generic context: what
+                        // the generic definition's code names by type
+                        // parameter.
+                        (Base::Rgctx, None) if a.offset % 8 == 0 && a.offset >= 0 => {
+                            self.rgctx_entry((a.offset / 8) as usize)?
+                        }
+                        // A base library class the runtime keeps.
+                        (Base::Defaults, None) => {
+                            match Runtime::default_class(a.offset)
+                                .and_then(|k| self.e.layout.primitives.get(&k))
+                                .and_then(|&d| self.rt.metadata.type_def(d))
+                            {
+                                Some(d) => Sem::Usage(Usage::Class(d.byval_type)),
+                                None => Sem::Ignore,
+                            }
+                        }
+                        (Base::ClassTable(o, _), Some((Index::Value(x), 8))) if a.offset == -8 => {
+                            match self.sem(x)? {
+                                Sem::ClassField {
+                                    of: ClassOf::Type(t),
+                                    ..
+                                } => Sem::Ancestor {
+                                    object: *o,
+                                    class: t,
+                                },
+                                _ => Sem::Value,
+                            }
+                        }
+                        _ => Sem::Value,
+                    },
+                    Sem::Usage(Usage::Class(t)) => {
+                        let _ = t;
+                        Sem::Ignore
+                    }
+                    _ => Sem::Value,
+                }
+            }
+            // A class's byte field widened for indexing.
+            OpCode::IntZext => match self.sem(input(0))? {
+                s @ Sem::ClassField { .. } => s,
+                _ => Sem::Value,
+            },
+            OpCode::Call if matches!(self.upkeep(op)?, Some(Some(_))) => {
+                let Some(Some(t)) = self.upkeep(op)? else {
+                    unreachable!()
+                };
+                Sem::Usage(Usage::Class(t))
+            }
+            OpCode::Call => {
+                let target = self.target(op);
+                match self.rt.helper(target) {
+                    Some(Helper::ObjectNew) => match self.sem(input(1))? {
+                        Sem::Usage(Usage::Class(t)) => Sem::Uninit(t),
+                        _ => fail!("object_new of an unknown class"),
+                    },
+                    _ => Sem::Value,
+                }
+            }
+            _ => Sem::Value,
+        })
+    }
+
+    /// Whether `ty` is a struct (a value type that is neither a primitive
+    /// nor an enum), which moves through memory and registers in ways the
+    /// lifter does not follow yet.
+    pub(super) fn is_struct(&self, ty: &Ty) -> bool {
+        match ty {
+            // Handles come from `ldtoken` whole.
+            Ty::Def {
+                def,
+                value_type: true,
+            } if self.rt.metadata.type_def(*def).is_some_and(|d| {
+                d.namespace == "System"
+                    && matches!(
+                        d.name,
+                        "RuntimeFieldHandle" | "RuntimeTypeHandle" | "RuntimeMethodHandle"
+                    )
+            }) =>
+            {
+                false
+            }
+            Ty::Def {
+                def,
+                value_type: true,
+            } => self
+                .rt
+                .metadata
+                .type_def(*def)
+                .is_some_and(|d| !d.is_enum()),
+            Ty::GenericInst {
+                value_type: true, ..
+            } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether a load of `size` bytes at `a` reads more than the field
+    /// there.
+    pub(super) fn wider_than_field(&mut self, a: &Addr, size: i32) -> R<bool> {
+        Ok(match self.place_at(a.clone())? {
+            Some(
+                Place::Field { ty, .. }
+                | Place::Static { ty, .. }
+                | Place::Pointee { ty, .. }
+                | Place::Inner { ty, .. },
+            ) => self.size_of(&ty) < i64::from(size),
+            _ => false,
+        })
+    }
+
+    pub(super) fn size_of(&self, ty: &Ty) -> i64 {
+        self.rt
+            .layouts
+            .size_align(ty)
+            .map_or(8, |(size, _)| i64::from(size))
+    }
+
+    /// Whether `x` is only a copy of high variable `h` (a loop carrying a
+    /// value along).
+    pub(super) fn copies_of(&self, mut x: VarnodeId, h: Option<u32>) -> bool {
+        for _ in 0..16 {
+            if h.is_some()
+                && self.key(x) == h
+                && self.def(x).is_none_or(|d| d.code() == OpCode::Multiequal)
+            {
+                return true;
+            }
+            match self.def(x) {
+                Some(op) if matches!(op.code(), OpCode::Copy | OpCode::Cast | OpCode::Indirect) => {
+                    x = op.get_in(0)
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Follows copies back to the varnode a value is computed in.
+    pub(super) fn root(&self, mut x: VarnodeId) -> VarnodeId {
+        for _ in 0..16 {
+            match self.def(x) {
+                Some(op) if matches!(op.code(), OpCode::Copy | OpCode::Cast) => x = op.get_in(0),
+                _ => break,
+            }
+        }
+        x
+    }
+
+    /// The IL local counting a stepping pointer's steps.
+    pub(super) fn counter(&mut self, h: u32) -> u16 {
+        if let Some(&c) = self.counters.get(&h) {
+            return c;
+        }
+        self.locals
+            .push(TypeSig::Primitive(fathom_cil::sig::Primitive::I4));
+        let c = (self.locals.len() - 1) as u16;
+        self.counters.insert(h, c);
+        c
+    }
+
+    /// Whether `v` is an object reference.
+    pub(super) fn is_object(&mut self, v: VarnodeId) -> R<bool> {
+        Ok(self.ty(v)?.is_some_and(|t| is_ref(&t)))
+    }
+
+    /// The address `v` computes, when its base is an object, a class or
+    /// a class's statics.
+    pub(super) fn address(&mut self, v: VarnodeId) -> R<Option<Addr>> {
+        let Some(op) = self.def(v) else {
+            return Ok(None);
+        };
+        let (base, mut offset, mut index) = match op.code() {
+            OpCode::Ptrsub
+                if self.register(op.get_in(0)).as_deref() == Some(self.rt.arch.stack_pointer()) =>
+            {
+                return Ok(self.constant(op.get_in(1)).map(|c| Addr {
+                    base: Base::Stack(c),
+                    offset: 0,
+                    index: None,
+                }));
+            }
+            OpCode::Ptrsub => match self.constant(op.get_in(1)) {
+                Some(c) => (op.get_in(0), c as i64, None),
+                None => return Ok(None),
+            },
+            OpCode::Ptradd => {
+                let scale = self.constant(op.get_in(2)).unwrap_or(1) as i64;
+                match self.constant(op.get_in(1)) {
+                    Some(c) => (op.get_in(0), c as i64 * scale, None),
+                    None => {
+                        let (index, offset) = self.linear(op.get_in(1));
+                        (
+                            op.get_in(0),
+                            offset * scale,
+                            index.map(|(i, s)| (Index::Value(i), s * scale)),
+                        )
+                    }
+                }
+            }
+            OpCode::IntAdd => {
+                let (a, b) = (op.get_in(0), op.get_in(1));
+                match (self.constant(a), self.constant(b)) {
+                    (_, Some(c)) => (a, c as i64, None),
+                    (Some(c), _) => (b, c as i64, None),
+                    _ => {
+                        // base + index * scale + offset
+                        let (base, scaled) = if self.base_of(a)?.is_some() {
+                            (a, b)
+                        } else {
+                            (b, a)
+                        };
+                        let (index, offset) = self.linear(scaled);
+                        (base, offset, index.map(|(i, s)| (Index::Value(i), s)))
+                    }
+                }
+            }
+            OpCode::Copy | OpCode::Cast => {
+                return match self.sem(op.get_in(0))? {
+                    Sem::Addr(a) => Ok(Some(a)),
+                    _ => Ok(None),
+                };
+            }
+            // An or into an address's low bits, which the stack's 16-byte
+            // alignment keeps zero: an add.
+            OpCode::IntOr => {
+                let Some(c) = self.constant(op.get_in(1)) else {
+                    return Ok(None);
+                };
+                return Ok(match self.sem(op.get_in(0))? {
+                    Sem::Addr(Addr {
+                        base: Base::Stack(slot),
+                        offset,
+                        index: None,
+                    }) if c < 16 && (slot.wrapping_add(offset as u64) & c) == 0 => Some(Addr {
+                        base: Base::Stack(slot),
+                        offset: offset + c as i64,
+                        index: None,
+                    }),
+                    _ => None,
+                });
+            }
+            _ => return Ok(None),
+        };
+        // Nested address arithmetic.
+        if let Sem::Addr(inner) = self.sem(base)? {
+            offset += inner.offset;
+            if inner.index.is_some() {
+                if index.is_some() {
+                    return Ok(None);
+                }
+                index = inner.index;
+            }
+            return Ok(Some(Addr {
+                base: inner.base,
+                offset,
+                index,
+            }));
+        }
+        let Some(base) = self.base_of(base)? else {
+            return Ok(None);
+        };
+        Ok(Some(Addr {
+            base,
+            offset,
+            index,
+        }))
+    }
+
+    /// The `ref` or `out` parameter `v` is, through copies and casts.
+    pub(super) fn byref_arg(&mut self, v: VarnodeId) -> R<Option<u16>> {
+        let r = self.root(v);
+        if self.is_reg_input(r)
+            && let Some(a) = self.input_arg(r)?
+            && self.sig.params[a as usize].ty.by_ref
+        {
+            return Ok(Some(a));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn base_of(&mut self, v: VarnodeId) -> R<Option<Base>> {
+        if let Some(a) = self.byref_arg(v)? {
+            return Ok(Some(Base::ArgPointee(a)));
+        }
+        Ok(match self.sem(v)? {
+            // A reference among a struct's bytes (a field of a struct kept
+            // on the stack, say) is read as that field.
+            Sem::Value | Sem::Uninit(_) | Sem::Packed if self.is_object(v)? => {
+                Some(Base::Object(v))
+            }
+            Sem::Statics(t) => Some(Base::Statics(t)),
+            Sem::Klass(o) => Some(Base::Klass(o)),
+            Sem::Usage(Usage::Class(t)) => Some(Base::Class(t)),
+            Sem::Global(g)
+                if self.rt.defaults.is_some() && self.rt.image.pointer(g) == self.rt.defaults =>
+            {
+                Some(Base::Defaults)
+            }
+            Sem::MethodInfo => Some(Base::MethodInfo),
+            Sem::Rgctx => Some(Base::Rgctx),
+            Sem::ClassField {
+                of: ClassOf::Object(o),
+                offset,
+            } => Some(Base::ClassTable(o, offset)),
+            _ => None,
+        })
+    }
+
+    /// A type test `object is K` the code makes by comparing (as
+    /// `IsInstClass` inlines it) the ancestor of the object's class at
+    /// `K`'s depth with `K`, or, for a sealed `K`, the object's class
+    /// itself: (object, Il2CppType index of `K`).
+    pub(super) fn type_test(&mut self, op: &PcodeOp) -> R<Option<(VarnodeId, u32)>> {
+        if !matches!(op.code(), OpCode::IntEqual | OpCode::IntNotequal) {
+            return Ok(None);
+        }
+        for (x, y) in [(op.get_in(0), op.get_in(1)), (op.get_in(1), op.get_in(0))] {
+            let Sem::Usage(Usage::Class(k)) = self.sem(y)? else {
+                continue;
+            };
+            match self.sem(x)? {
+                Sem::Ancestor { object, class } if class == k => {
+                    return Ok(Some((self.root(object), k)));
+                }
+                Sem::Klass(object) => {
+                    let sealed_class = match self.rt.registration.ty(k) {
+                        Ty::Primitive(kind::STRING) => true,
+                        Ty::Def {
+                            def,
+                            value_type: false,
+                        } => self
+                            .rt
+                            .metadata
+                            .type_def(def)
+                            .is_some_and(|d| d.flags & 0x100 != 0 && d.flags & 0x20 == 0),
+                        _ => false,
+                    };
+                    if sealed_class {
+                        return Ok(Some((self.root(object), k)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether a branch only compares the depth of an object's class in
+    /// the type hierarchy with a class's, the guard of a type test:
+    /// (object, class field offset).
+    pub(super) fn depth_check(&mut self, cond: VarnodeId) -> R<Option<(VarnodeId, u32)>> {
+        let Some(op) = self.def(cond) else {
+            return Ok(None);
+        };
+        if !matches!(
+            op.code(),
+            OpCode::IntLess | OpCode::IntLessequal | OpCode::IntSless | OpCode::IntSlessequal
+        ) {
+            return Ok(None);
+        }
+        let (a, b) = (self.sem(op.get_in(0))?, self.sem(op.get_in(1))?);
+        Ok(match (a, b) {
+            (
+                Sem::ClassField {
+                    of: ClassOf::Object(o),
+                    offset: d1,
+                },
+                Sem::ClassField {
+                    of: ClassOf::Type(k),
+                    offset: d2,
+                },
+            )
+            | (
+                Sem::ClassField {
+                    of: ClassOf::Type(k),
+                    offset: d2,
+                },
+                Sem::ClassField {
+                    of: ClassOf::Object(o),
+                    offset: d1,
+                },
+            ) if d1 == d2 => Some((o, k)),
+            _ => None,
+        })
+    }
+
+    /// The classes the code tests the variable of `v` for.
+    pub(super) fn tested(&self, v: VarnodeId) -> Vec<u32> {
+        self.key(self.root(v))
+            .and_then(|h| self.tests.get(&h).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Whether class `want` is `have` or derives from it.
+    pub(super) fn derives(&self, want: u32, have: u32) -> bool {
+        let mut current = want;
+        for _ in 0..64 {
+            if current == have {
+                return true;
+            }
+            let Some(d) = self.rt.metadata.type_def(current) else {
+                return false;
+            };
+            if d.parent == NONE {
+                return false;
+            }
+            match self.rt.registration.ty(d.parent) {
+                Ty::Def { def, .. } | Ty::GenericInst { def, .. } => current = def,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// After pushing `v`, casts it down to `want` when `want` is a class
+    /// deriving from the type `v` has: the code reached here only with
+    /// such an object (it read a field or called a method of `want`
+    /// through it), so the cast never fails.
+    pub(super) fn downcast(&mut self, v: VarnodeId, want: Option<&Ty>) -> R<()> {
+        if let Some(want @ Ty::Primitive(kind::STRING)) = want {
+            if self.ty(v)? == Some(Ty::Primitive(kind::OBJECT)) {
+                let token = self.e.type_def_or_ref(want);
+                self.asm.castclass(token);
+            }
+            return Ok(());
+        }
+        let Some(
+            want @ (Ty::Def {
+                def: w,
+                value_type: false,
+            }
+            | Ty::GenericInst {
+                def: w,
+                value_type: false,
+                ..
+            }),
+        ) = want
+        else {
+            return Ok(());
+        };
+        let Some(have) = self.ty(v)? else {
+            return Ok(());
+        };
+        if have == *want {
+            return Ok(());
+        }
+        let below = match &have {
+            Ty::Primitive(kind::OBJECT) => true,
+            Ty::Def {
+                def,
+                value_type: false,
+            } => *def != *w && self.derives(*w, *def),
+            _ => false,
+        };
+        if below {
+            let token = self.e.type_def_or_ref(want);
+            self.asm.castclass(token);
+        }
+        Ok(())
+    }
+
+    /// `i * s + c` (or with `i << k`) as ((i, s), c).
+    pub(super) fn linear(&self, v: VarnodeId) -> (Option<(VarnodeId, i64)>, i64) {
+        if let Some(op) = self.def(v)
+            && op.code() == OpCode::IntAdd
+        {
+            if let Some(c) = self.constant(op.get_in(1)) {
+                let (index, offset) = self.linear(op.get_in(0));
+                return (index, offset + c as i64);
+            }
+            if let Some(c) = self.constant(op.get_in(0)) {
+                let (index, offset) = self.linear(op.get_in(1));
+                return (index, offset + c as i64);
+            }
+        }
+        if let Some(c) = self.constant(v) {
+            return (None, c as i64);
+        }
+        (Some(self.scaled(v)), 0)
+    }
+
+    /// `i * s` or `i << k` as (i, s).
+    pub(super) fn scaled(&self, v: VarnodeId) -> (VarnodeId, i64) {
+        if let Some(op) = self.def(v) {
+            match op.code() {
+                OpCode::IntMult => {
+                    if let Some(c) = self.constant(op.get_in(1)) {
+                        return (op.get_in(0), c as i64);
+                    }
+                }
+                OpCode::IntLeft => {
+                    if let Some(c) = self.constant(op.get_in(1)) {
+                        return (op.get_in(0), 1 << c);
+                    }
+                }
+                OpCode::IntSext | OpCode::IntZext | OpCode::Cast => {
+                    return self.scaled(op.get_in(0));
+                }
+                _ => {}
+            }
+        }
+        (v, 1)
+    }
+
+    pub(super) fn ty(&mut self, v: VarnodeId) -> R<Option<Ty>> {
+        if let Some(t) = self.ty_memo.get(&v) {
+            return Ok(t.clone());
+        }
+        if !self.ty_progress.insert(v) {
+            return Ok(None);
+        }
+        let result = self.compute_ty(v);
+        self.ty_progress.remove(&v);
+        let mut t = result?;
+        // A merged variable takes the type its other members have.
+        if t.is_none()
+            && let Some(h) = self.key(v)
+            && let Some(members) = self.members.get(&h).cloned()
+        {
+            for m in members {
+                if m != v && !self.ty_progress.contains(&m) {
+                    self.ty_progress.insert(v);
+                    let other = self.compute_ty(m);
+                    self.ty_progress.remove(&v);
+                    if let Ok(Some(found)) = other {
+                        t = Some(found);
+                        break;
+                    }
+                }
+            }
+        }
+        self.ty_memo.insert(v, t.clone());
+        Ok(t)
+    }
+
+    pub(super) fn compute_ty(&mut self, v: VarnodeId) -> R<Option<Ty>> {
+        let n = self.f.vn(v);
+        if !n.is_constant() && matches!(self.sem(v)?, Sem::Packed | Sem::Wide(_)) {
+            let size = i64::from(n.get_size());
+            return Ok(match self.part(v, 0, size)? {
+                Some(p) => self.part_ty(&p)?,
+                None => None,
+            });
+        }
+        if self.space(v) == "stack"
+            && let Some(t) = self.stack_types.get(&n.get_offset())
+        {
+            return Ok(Some(t.clone()));
+        }
+        let size = n.get_size();
+        if n.is_constant() {
+            return Ok(None);
+        }
+        if self.is_reg_input(v) {
+            return Ok(match self.input_arg(v)? {
+                Some(i) => {
+                    let p = &self.sig.params[i as usize].ty;
+                    Some(if p.by_ref {
+                        Ty::Ptr(Box::new(p.ty.clone()))
+                    } else {
+                        p.ty.clone()
+                    })
+                }
+                None => None,
+            });
+        }
+        let Some(op) = self.def(v) else {
+            return Ok(None);
+        };
+        let float = |s: i32| Some(Ty::Primitive(if s == 4 { kind::R4 } else { kind::R8 }));
+        // A constant put in a floating-point register is a float.
+        if op.code() == OpCode::Copy
+            && self.f.vn(op.get_in(0)).is_constant()
+            && matches!(size, 4 | 8)
+            && self
+                .register(v)
+                .is_some_and(|r| self.rt.arch.is_float_register(&r))
+        {
+            return Ok(float(size));
+        }
+        // `b & 1` of a bool (as code keeps a bool's low bit): the bool.
+        if op.code() == OpCode::IntAnd && self.masked_bool(op)?.is_some() {
+            return Ok(Some(Ty::Primitive(kind::BOOLEAN)));
+        }
+        Ok(match op.code() {
+            OpCode::Copy | OpCode::Cast | OpCode::Indirect => self.ty(op.get_in(0))?,
+            OpCode::Multiequal => {
+                let mut found: Option<Ty> = None;
+                for i in 0..op.num_input() {
+                    let Some(t) = self.ty(op.get_in(i))? else {
+                        continue;
+                    };
+                    match &found {
+                        None => found = Some(t),
+                        // The variable would need the type both derive
+                        // from, and the code before the merge may use
+                        // each as what it is.
+                        Some(f) if is_ref(f) && is_ref(&t) && *f != t => {
+                            fail!("a merge of values of different classes")
+                        }
+                        Some(_) => {}
+                    }
+                }
+                found
+            }
+            OpCode::IntEqual
+            | OpCode::IntNotequal
+            | OpCode::IntLess
+            | OpCode::IntLessequal
+            | OpCode::IntSless
+            | OpCode::IntSlessequal
+            | OpCode::FloatEqual
+            | OpCode::FloatNotequal
+            | OpCode::FloatLess
+            | OpCode::FloatLessequal
+            | OpCode::FloatNan
+            | OpCode::BoolNegate
+            | OpCode::BoolAnd
+            | OpCode::BoolOr
+            | OpCode::BoolXor => Some(Ty::Primitive(kind::BOOLEAN)),
+            OpCode::FloatAdd
+            | OpCode::FloatSub
+            | OpCode::FloatMult
+            | OpCode::FloatDiv
+            | OpCode::FloatNeg
+            | OpCode::FloatAbs
+            | OpCode::FloatSqrt
+            | OpCode::FloatInt2float
+            | OpCode::FloatFloat2float => float(size),
+            OpCode::Load => match self.place_of(op.get_in(1))? {
+                Some(Place::Length(_)) => Some(Ty::Primitive(kind::I4)),
+                Some(p) => self.place_ty(&p),
+                None => None,
+            },
+            OpCode::Call => {
+                let target = self.target(op);
+                match self.callee(op)? {
+                    Some(c) => Some(c.ret.clone()),
+                    None => match self.rt.helper(target) {
+                        Some(Helper::Box) => Some(Ty::Primitive(kind::OBJECT)),
+                        Some(Helper::IsInst) => match self.sem(op.get_in(2))? {
+                            Sem::Usage(Usage::Class(t)) => Some(self.rt.registration.ty(t)),
+                            _ => None,
+                        },
+                        Some(Helper::ObjectNew | Helper::NewArray) => {
+                            match self.sem(op.get_in(1))? {
+                                Sem::Usage(Usage::Class(t)) => Some(self.rt.registration.ty(t)),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    },
+                }
+            }
+            OpCode::Callind => match self.sem(op.get_in(0))? {
+                Sem::VSlot {
+                    object,
+                    slot,
+                    interface,
+                    ..
+                } => self
+                    .virtual_method(object, slot, interface)?
+                    .map(|(m, owner)| self.return_type(m, &owner)),
+                _ => match self.f.vn(v).get_def() {
+                    Some(d) => match self.delegate_invoke(d).ok().flatten() {
+                        Some((_, invoke, dty, _)) => {
+                            let class = match &dty {
+                                Ty::GenericInst { args, .. } => args.clone(),
+                                _ => Vec::new(),
+                            };
+                            self.rt.metadata.method(invoke).map(|m| {
+                                subst(&self.rt.registration.ty(m.return_type), &class, &[])
+                            })
+                        }
+                        None => None,
+                    },
+                    None => None,
+                },
+            },
+            OpCode::IntZext | OpCode::IntSext | OpCode::Subpiece | OpCode::FloatTrunc => {
+                Some(int_ty(size))
+            }
+            _ if size <= 8 => Some(int_ty(size)),
+            _ => None,
+        })
+    }
+
+    /// The type a variable's uses want: what it is returned as, passed
+    /// as, or stored into.
+    pub(super) fn use_type(&mut self, v: VarnodeId, depth: u32) -> R<Option<Ty>> {
+        if depth > 3 {
+            return Ok(None);
+        }
+        let mut members = self
+            .key(v)
+            .and_then(|h| self.members.get(&h).cloned())
+            .unwrap_or_default();
+        members.push(v);
+        for m in members {
+            for &use_op in self.f.vn(m).descend() {
+                let op = self.op(use_op);
+                match op.code() {
+                    OpCode::Return if op.num_input() > 1 && op.get_in(1) == m => {
+                        return Ok(Some(self.sig.ret.ty.clone()));
+                    }
+                    OpCode::Call | OpCode::Callind => {
+                        if let Some((_, types)) = self.call_params(op)?
+                            && let Ok(slots) = self.arg_slots(use_op, &types)
+                        {
+                            for (k, t) in types.iter().enumerate() {
+                                if slots[k] < op.num_input()
+                                    && op.get_in(slots[k]) == m
+                                    && !matches!(t, Ty::Ptr(_))
+                                {
+                                    return Ok(Some(t.clone()));
+                                }
+                            }
+                        }
+                    }
+                    OpCode::Store if op.get_in(2) == m => {
+                        if let Ok(Some(
+                            Place::Field { ty, .. }
+                            | Place::Static { ty, .. }
+                            | Place::Pointee { ty, .. }
+                            | Place::Inner { ty, .. }
+                            | Place::Element { element: ty, .. },
+                        )) = self.place_of(op.get_in(1))
+                        {
+                            return Ok(Some(ty));
+                        }
+                    }
+                    OpCode::Copy | OpCode::Cast | OpCode::Multiequal => {
+                        if let Some(out) = op.get_out()
+                            && self.key(out) != self.key(m)
+                        {
+                            if let Some(t) = self.ty(out)? {
+                                return Ok(Some(t));
+                            }
+                            if let Some(t) = self.use_type(out, depth + 1)? {
+                                return Ok(Some(t));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(None)
+    }
+}

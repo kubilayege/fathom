@@ -8,6 +8,7 @@
 //! generated code calls too, through wrappers of its own. Exception raisers
 //! are found by the exception class name they look up.
 
+use super::arch::{Arch, Arm64};
 use crate::image::Image;
 use crate::metadata::{Metadata, NONE};
 use crate::registration::{Registration, Ty, kind};
@@ -65,6 +66,8 @@ pub struct Runtime<'a> {
     pub image: &'a Image<'a>,
     pub metadata: &'a Metadata<'a>,
     pub registration: &'a Registration<'a>,
+    /// The target processor.
+    pub arch: &'static dyn Arch,
     /// Where the fields of types, generic instances among them, are.
     pub layouts: super::layout::Layouts<'a>,
     /// Managed method definitions by the address of their code.
@@ -109,20 +112,6 @@ fn mentions(ty: &Ty, defs: &HashSet<u32>) -> bool {
         Ty::SzArray(inner) | Ty::Array(inner, _) | Ty::Ptr(inner) => mentions(inner, defs),
         _ => false,
     }
-}
-
-/// The target of `b imm26` or `bl imm26`.
-fn branch_target(word: u32, at: u64) -> u64 {
-    let offset = ((word & 0x03ff_ffff) as i64) << 38 >> 36;
-    at.wrapping_add_signed(offset)
-}
-
-fn is_b(word: u32) -> bool {
-    word & 0xfc00_0000 == 0x1400_0000
-}
-
-fn is_bl(word: u32) -> bool {
-    word & 0xfc00_0000 == 0x9400_0000
 }
 
 impl<'a> Runtime<'a> {
@@ -240,6 +229,7 @@ impl<'a> Runtime<'a> {
             image,
             metadata,
             registration,
+            arch: &Arm64,
             layouts: super::layout::Layouts::new(metadata, registration),
             method_addresses,
             shared_bodies,
@@ -275,25 +265,7 @@ impl<'a> Runtime<'a> {
     /// The global a function returns the first word of: `adrp xN, page;
     /// add xN, xN, #lo; ldr x0, [xN]` or `adrp xN, page; ldr x0, [xN, #lo]`.
     fn global_read(&self, address: u64) -> Option<u64> {
-        let adrp = self.word(address)?;
-        if adrp & 0x9f00_0000 != 0x9000_0000 {
-            return None;
-        }
-        let register = adrp & 0x1f;
-        let imm = (((adrp >> 5) & 0x7_ffff) << 2) | ((adrp >> 29) & 3);
-        let imm = ((imm << 11) as i32 >> 11) as i64;
-        let page = (address & !0xfff).wrapping_add((imm << 12) as u64);
-        let next = self.word(address + 4)?;
-        let from = |w: u32| (w >> 5) & 0x1f;
-        if next & 0xffc0_0000 == 0x9100_0000 && from(next) == register {
-            let base = page + u64::from((next >> 10) & 0xfff);
-            let load = self.word(address + 8)?;
-            return (load & 0xffff_fc1f == 0xf940_0000 && from(load) == register).then_some(base);
-        }
-        if next & 0xffc0_001f == 0xf940_0000 && from(next) == register {
-            return Some(page + u64::from((next >> 10) & 0xfff) * 8);
-        }
-        None
+        self.arch.global_read(self.image, address)
     }
 
     /// The base library class `il2cpp_defaults` keeps at `offset`, by its
@@ -331,34 +303,8 @@ impl<'a> Runtime<'a> {
     /// `Class::IsAssignableFrom` (the function the exported
     /// `il2cpp_class_is_assignable_from` wraps) about it, near its start.
     fn is_isinst(&self, address: u64) -> bool {
-        let Some(assignable) = self.assignable else {
-            return false;
-        };
-        let (mut null_return, mut class_load, mut asks) = (false, false, false);
-        for i in 0..12u64 {
-            let at = address + 4 * i;
-            let Some(word) = self.word(at) else { break };
-            // cbz x0, ...
-            if word & 0xff00_001f == 0xb400_0000 {
-                null_return = true;
-            }
-            // ldr xN, [x0] / [x19] (the object kept in a callee-saved register)
-            if word & 0xffff_fc00 == 0xf940_0000 && matches!((word >> 5) & 0x1f, 0 | 19 | 20 | 21) {
-                class_load = true;
-            }
-            if word & 0xfc00_0000 == 0x9400_0000 {
-                let offset = (((word & 0x03ff_ffff) << 6) as i32 >> 6) as i64 * 4;
-                if at.wrapping_add(offset as u64) == assignable {
-                    asks = true;
-                    break;
-                }
-            }
-            if word == 0xd65f_03c0 {
-                // ret before asking
-                break;
-            }
-        }
-        null_return && class_load && asks
+        self.assignable
+            .is_some_and(|a| self.arch.is_isinst(self.image, address, a))
     }
 
     /// What a getter whose whole code reads its result from the object or
@@ -367,135 +313,13 @@ impl<'a> Runtime<'a> {
     /// `ldr` and `ldp` with an unsigned offset from `x0` (until `x0` is
     /// overwritten) and `mov` between integer registers, then `ret`.
     pub fn getter_loads(&self, address: u64) -> Option<Vec<(bool, u32, i64, i32)>> {
-        let mut regs: HashMap<(bool, u32), (i64, i32)> = HashMap::new();
-        let mut base = true;
-        for i in 0..6u64 {
-            let word = self.word(address + 4 * i)?;
-            if word == 0xd65f_03c0 {
-                let mut out: Vec<(bool, u32, i64, i32)> = regs
-                    .into_iter()
-                    .filter(|&((_, r), _)| r < 8)
-                    .map(|((f, r), (o, n))| (f, r, o, n))
-                    .collect();
-                out.sort_unstable();
-                return (!out.is_empty()).then_some(out);
-            }
-            // mov xd, xm / mov wd, wm (orr with the zero register).
-            if word & 0x7fe0_ffe0 == 0x2a00_03e0 {
-                let (d, m) = (word & 0x1f, (word >> 16) & 0x1f);
-                let value = *regs.get(&(false, m))?;
-                let wide = word >> 31 == 1;
-                if !wide && value.1 > 4 {
-                    return None;
-                }
-                regs.insert((false, d), value);
-                if d == 0 {
-                    base = false;
-                }
-                continue;
-            }
-            if (word >> 5) & 0x1f != 0 || !base {
-                return None;
-            }
-            let rt = word & 0x1f;
-            let imm = i64::from((word >> 10) & 0xfff);
-            // LDR (immediate, unsigned offset), integer and SIMD&FP.
-            let single = match word & 0xffc0_0000 {
-                0xf940_0000 => Some((false, 8)),
-                0xb940_0000 => Some((false, 4)),
-                0x7940_0000 => Some((false, 2)),
-                0x3940_0000 => Some((false, 1)),
-                0xfd40_0000 => Some((true, 8)),
-                0xbd40_0000 => Some((true, 4)),
-                _ => None,
-            };
-            let loaded: Vec<(bool, u32, i64, i32)> = match single {
-                Some((float, size)) => vec![(float, rt, imm * i64::from(size), size)],
-                None => {
-                    // LDP (signed offset): x, w, d and s pairs.
-                    let (float, size) = match word & 0xffc0_0000 {
-                        0xa940_0000 => (false, 8),
-                        0x2940_0000 => (false, 4),
-                        0x6d40_0000 => (true, 8),
-                        0x2d40_0000 => (true, 4),
-                        _ => return None,
-                    };
-                    let offset = (((word >> 15) & 0x7f) as i32) << 25 >> 25;
-                    let offset = i64::from(offset) * i64::from(size);
-                    let rt2 = (word >> 10) & 0x1f;
-                    vec![
-                        (float, rt, offset, size),
-                        (float, rt2, offset + i64::from(size), size),
-                    ]
-                }
-            };
-            for (float, r, offset, size) in loaded {
-                regs.insert((float, r), (offset, size));
-                if !float && r == 0 {
-                    base = false;
-                }
-            }
-        }
-        None
-    }
-
-    fn word(&self, address: u64) -> Option<u32> {
-        self.image
-            .is_code(address)
-            .then(|| self.image.u32_at(address))
-            .flatten()
+        self.arch.getter_loads(self.image, address)
     }
 
     /// Follows thin wrappers: `b X`, or `str x30, [sp, #-16]!` with at
     /// most two plain instructions (argument setup) before `bl X`.
-    fn unwrap(&self, mut address: u64) -> u64 {
-        'outer: for _ in 0..4 {
-            let Some(first) = self.word(address) else {
-                break;
-            };
-            if is_b(first) {
-                address = branch_target(first, address);
-                continue;
-            }
-            // `mov w1, w1; b X` and the like: argument fixes, then a jump.
-            for k in 1..=2u64 {
-                let Some(word) = self.word(address + 4 * k) else {
-                    break;
-                };
-                if is_b(word) {
-                    let plain = (0..k).all(|j| {
-                        self.word(address + 4 * j).is_some_and(|w| {
-                            w & 0x7c00_0000 != 0x1400_0000
-                                && w & 0xfe00_0000 != 0xd600_0000
-                                && w != 0xf81f_0ffe
-                        })
-                    });
-                    if plain {
-                        address = branch_target(word, address + 4 * k);
-                        continue 'outer;
-                    }
-                    break;
-                }
-            }
-            if first == 0xf81f_0ffe {
-                for k in 1..=3u64 {
-                    let at = address + 4 * k;
-                    let Some(word) = self.word(at) else {
-                        break 'outer;
-                    };
-                    if is_bl(word) {
-                        address = branch_target(word, at);
-                        continue 'outer;
-                    }
-                    // Any branch or return ends the wrapper shape.
-                    if word & 0x7c00_0000 == 0x1400_0000 || word & 0xfe00_0000 == 0xd600_0000 {
-                        break 'outer;
-                    }
-                }
-            }
-            break;
-        }
-        address
+    fn unwrap(&self, address: u64) -> u64 {
+        self.arch.unwrap(self.image, address)
     }
 
     /// The helper a call to `target` reaches.
@@ -538,34 +362,7 @@ impl<'a> Runtime<'a> {
         if depth > 3 || !visited.insert(address) {
             return None;
         }
-        let mut pages = [None::<u64>; 32];
-        let mut strings: Vec<&str> = Vec::new();
-        let mut callees = Vec::new();
-        for i in 0..16u64 {
-            let at = address + 4 * i;
-            let Some(word) = self.word(at) else { break };
-            if word & 0x9f00_0000 == 0x9000_0000 {
-                let rd = (word & 31) as usize;
-                let imm = i64::from((((word >> 5) & 0x7ffff) << 2) | ((word >> 29) & 3));
-                let page = (imm << 43) >> 43;
-                pages[rd] = (at & !0xfff).checked_add_signed(page * 4096);
-            } else if word & 0xffc0_0000 == 0x9100_0000 {
-                let rn = ((word >> 5) & 31) as usize;
-                let imm = u64::from((word >> 10) & 0xfff);
-                if let Some(base) = pages[rn]
-                    && let Some(text) = self.image.c_string(base + imm)
-                {
-                    strings.push(text);
-                }
-            } else if is_bl(word) {
-                callees.push(branch_target(word, at));
-            } else if is_b(word) {
-                callees.push(branch_target(word, at));
-                break;
-            } else if word & 0xffff_fc1f == 0xd65f_0000 {
-                break;
-            }
-        }
+        let (strings, callees) = self.arch.raiser_scan(self.image, address);
         if strings.contains(&"System") {
             for name in NAMED_EXCEPTIONS {
                 if strings.contains(name) {
@@ -587,26 +384,7 @@ impl<'a> Runtime<'a> {
             .into_iter()
             .find(|(n, _)| *n == "il2cpp_object_get_virtual_method")?;
         let start = self.unwrap(export);
-        let mut previous = 0u32;
-        let mut shifted = None;
-        for i in 0..96u64 {
-            let word = self.word(start + 4 * i)?;
-            // add xd, xn, #imm after an index scaled by 16.
-            if word & 0xffc0_0000 == 0x9100_0000 {
-                let imm = i64::from((word >> 10) & 0xfff);
-                let extended = previous & 0xffe0_0000 == 0x8b20_0000 && (previous >> 10) & 7 == 4;
-                let plain = previous & 0xff20_0000 == 0x8b00_0000 && (previous >> 10) & 0x3f == 4;
-                if extended {
-                    return Some(imm);
-                }
-                if plain && shifted.is_none() {
-                    // That one reads `.method`, 8 bytes in.
-                    shifted = Some(imm - 8);
-                }
-            }
-            previous = word;
-        }
-        shifted
+        self.arch.vtable_offset(self.image, start)
     }
 
     /// The start of the function after `address`.
@@ -636,21 +414,12 @@ impl<'a> Runtime<'a> {
                 // no tail branch or indirect jump out, and the last
                 // instruction calls one.
                 let end = target + self.extent(target);
-                let mut leaves = false;
-                let mut at = target;
-                while at < end && !leaves {
-                    if let Some(w) = self.word(at) {
-                        leaves = w & 0xffff_fc1f == 0xd65f_0000
-                            || w & 0xffff_fc1f == 0xd61f_0000
-                            || (is_b(w) && !(target..end).contains(&branch_target(w, at)));
-                    }
-                    at += 4;
-                }
-                !leaves
+                !self.arch.leaves(self.image, target, end)
                     && end >= target + 4
-                    && self.word(end - 4).is_some_and(|w| {
-                        is_bl(w) && self.noreturn_at(branch_target(w, end - 4), depth + 1)
-                    })
+                    && self
+                        .arch
+                        .last_call(self.image, end)
+                        .is_some_and(|callee| self.noreturn_at(callee, depth + 1))
             }
         };
         self.noreturn.borrow_mut().insert(target, result);
@@ -669,30 +438,7 @@ impl<'a> Runtime<'a> {
     /// tail branches out of it: (targets, tail branch sites).
     pub fn calls(&self, address: u64) -> (Vec<u64>, Vec<u64>) {
         let end = address + self.extent(address);
-        let mut targets = Vec::new();
-        let mut tails = Vec::new();
-        let mut at = address;
-        while at < end {
-            if let Some(word) = self.word(at) {
-                if is_bl(word) {
-                    targets.push(branch_target(word, at));
-                } else if is_b(word) {
-                    let target = branch_target(word, at);
-                    if !(address..end).contains(&target) {
-                        targets.push(target);
-                        tails.push(at);
-                    }
-                } else if word & 0xffff_fc1f == 0xd61f_0000 && at > address {
-                    // `br xN` after the frame is torn down: an indirect tail call.
-                    let previous = self.word(at - 4).unwrap_or(0);
-                    if previous & 0xffc0_0000 == 0xa8c0_0000 || previous == 0xf841_07fe {
-                        tails.push(at);
-                    }
-                }
-            }
-            at += 4;
-        }
-        (targets, tails)
+        self.arch.calls(self.image, address, end)
     }
 
     /// The usage a metadata usage variable at `global` holds before the
