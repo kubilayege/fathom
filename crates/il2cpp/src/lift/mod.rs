@@ -7,6 +7,7 @@ pub mod ctors;
 pub mod dump;
 pub mod ghidra;
 pub mod il;
+pub mod layout;
 pub mod runtime;
 pub mod translate;
 
@@ -16,6 +17,7 @@ use crate::metadata::Metadata;
 use crate::registration::{Registration, Ty, TypeUse, kind};
 use fathom_cil::write::Body;
 use ghidra::{Proto, Session, Slot};
+use layout::Layouts;
 use runtime::{Helper, Runtime};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use translate::{ClassLayout, Param, Signature, Translator};
@@ -48,7 +50,7 @@ fn leading_number<T: std::str::FromStr>(text: &str) -> Option<T> {
 }
 
 /// How a value of `t` travels in a call.
-pub fn slot(metadata: &Metadata, registration: &Registration, t: &TypeUse) -> Slot {
+pub fn slot(layouts: &Layouts, t: &TypeUse) -> Slot {
     if t.by_ref {
         return Slot::Pointer;
     }
@@ -63,16 +65,16 @@ pub fn slot(metadata: &Metadata, registration: &Registration, t: &TypeUse) -> Sl
         Ty::Def {
             def,
             value_type: true,
-        } => match metadata.type_def(*def) {
+        } => match layouts.metadata.type_def(*def) {
             Some(d) if d.is_enum() => {
                 let underlying = TypeUse {
-                    ty: registration.ty(d.element_type),
+                    ty: layouts.registration.ty(d.element_type),
                     by_ref: false,
                     attrs: 0,
                 };
-                slot(metadata, registration, &underlying)
+                slot(layouts, &underlying)
             }
-            _ => struct_slot(metadata, registration, *def).unwrap_or(Slot::Struct(
+            _ => struct_slot(layouts, &t.ty, format!("t{def}")).unwrap_or(Slot::Struct(
                 format!("t{def}"),
                 Vec::new(),
                 0,
@@ -82,29 +84,36 @@ pub fn slot(metadata: &Metadata, registration: &Registration, t: &TypeUse) -> Sl
             value_type: true,
             def,
             ..
-        } => Slot::Struct(format!("g{def}"), Vec::new(), 0),
+        } => {
+            // Instances of one definition differ by their arguments.
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            t.ty.hash(&mut h);
+            let name = format!("g{def}_{:x}", h.finish());
+            struct_slot(layouts, &t.ty, name.clone()).unwrap_or(Slot::Struct(name, Vec::new(), 0))
+        }
         _ => Slot::Pointer,
     }
 }
 
-/// A struct with its instance fields where the registration puts them, or
-/// None when they overlap or its size is unknown.
-fn struct_slot(metadata: &Metadata, registration: &Registration, def: u32) -> Option<Slot> {
-    let d = metadata.type_def(def)?;
-    let (instance, ..) = registration.type_size(def)?;
-    // Offsets and sizes of value types count the boxed object's header.
-    let size = instance.checked_sub(0x10)?;
+/// A struct with its instance fields where the runtime puts them, or None
+/// when they overlap or its layout is unknown.
+fn struct_slot(layouts: &Layouts, ty: &Ty, name: String) -> Option<Slot> {
+    let l = layouts.of(ty)?;
     let mut fields = Vec::new();
-    for i in 0..u32::from(d.field_count) {
-        let field = metadata.field(d.field_start + i)?;
-        let use_ = registration.type_use(field.type_index);
-        if use_.attrs & 0x10 != 0 {
-            continue;
-        }
-        let offset = u32::try_from(registration.field_offset(def, i)? - 0x10).ok()?;
-        let s = slot(metadata, registration, &use_);
+    for (_, offset, fty) in &l.fields {
+        // Offsets of value types' fields count the boxed object's header.
+        let offset = offset.checked_sub(0x10)?;
+        let s = slot(
+            layouts,
+            &TypeUse {
+                ty: fty.clone(),
+                by_ref: false,
+                attrs: 0,
+            },
+        );
         let width = slot_size(&s)?;
-        if offset + width > size {
+        if offset + width > l.size {
             return None;
         }
         fields.push((offset, s));
@@ -120,7 +129,7 @@ fn struct_slot(metadata: &Metadata, registration: &Registration, def: u32) -> Op
     if fields.is_empty() {
         return None;
     }
-    Some(Slot::Struct(format!("t{def}"), fields, size))
+    Some(Slot::Struct(name, fields, l.size))
 }
 
 /// The bytes a value of slot `s` takes.
@@ -186,7 +195,7 @@ impl<'a> Lifter<'a> {
         for p in 0..u32::from(m.parameter_count) {
             let param = metadata.parameter(m.parameter_start + p)?;
             let ty = registration.type_use(param.type_index);
-            let s = slot(metadata, registration, &ty);
+            let s = slot(&self.runtime.layouts, &ty);
             params.push(Param { ty, slot: s });
         }
         Some(Signature {
@@ -211,8 +220,37 @@ impl<'a> Lifter<'a> {
         let sig = self.signature(method)?;
         let mut params: Vec<Slot> = sig.params.iter().map(|p| p.slot.clone()).collect();
         params.push(Slot::Pointer);
-        let ret = slot(self.runtime.metadata, self.runtime.registration, &sig.ret);
+        let ret = slot(&self.runtime.layouts, &sig.ret);
         Some(Proto { ret, params })
+    }
+
+    /// The prototype of the code of generic method instance `spec`.
+    fn spec_proto(&self, spec: u32) -> Option<Proto> {
+        let s = self.runtime.registration.method_spec(spec)?;
+        let sig = self.signature(s.method)?;
+        let layouts = &self.runtime.layouts;
+        let at = |t: &TypeUse| TypeUse {
+            ty: layout::subst(&t.ty, &s.class_args, &s.method_args),
+            by_ref: t.by_ref,
+            attrs: t.attrs,
+        };
+        let mut params: Vec<Slot> = sig
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if i == 0 && !sig.is_static {
+                    p.slot.clone()
+                } else {
+                    slot(layouts, &at(&p.ty))
+                }
+            })
+            .collect();
+        params.push(Slot::Pointer);
+        Some(Proto {
+            ret: slot(layouts, &at(&sig.ret)),
+            params,
+        })
     }
 
     fn define_callees(&mut self, targets: Vec<u64>) -> crate::Result<()> {
@@ -224,14 +262,39 @@ impl<'a> Lifter<'a> {
                 .runtime
                 .methods
                 .get(&target)
-                .and_then(|m| m.first().copied())
-                .or_else(|| {
-                    let spec = *self.runtime.specs.get(&target)?.first()?;
-                    Some(self.runtime.registration.method_spec(spec)?.method)
+                .and_then(|m| m.first().copied());
+            // Generic instances compiled there: the prototype with their
+            // type arguments, when they agree (code of value-type
+            // instances passes them as their types say). Fully shared code
+            // takes every value of a type parameter by address, as the
+            // definition's prototype has it.
+            let shared = self.runtime.fully_shared.contains(&target);
+            let instances = first
+                .is_none()
+                .then(|| self.runtime.specs.get(&target))
+                .flatten()
+                .map(|specs| {
+                    let protos: HashSet<Option<Proto>> = specs
+                        .iter()
+                        .map(|&s| {
+                            if shared {
+                                let m = self.runtime.registration.method_spec(s)?.method;
+                                self.proto(m)
+                            } else {
+                                self.spec_proto(s)
+                            }
+                        })
+                        .collect();
+                    if protos.len() == 1 {
+                        protos.into_iter().next().flatten()
+                    } else {
+                        None
+                    }
                 });
-            let proto = match first {
-                Some(m) => self.proto(m),
-                None => match self.runtime.helper(target) {
+            let proto = match (first, instances) {
+                (Some(m), _) => self.proto(m),
+                (None, Some(instance)) => instance,
+                (None, None) => match self.runtime.helper(target) {
                     Some(Helper::ObjectNew | Helper::Unbox) => Some(Proto {
                         ret: Slot::Pointer,
                         params: vec![Slot::Pointer],
@@ -285,16 +348,22 @@ impl<'a> Lifter<'a> {
         let metadata = self.runtime.metadata;
         let m = metadata.method(method).ok_or("method")?;
         let image = metadata.image(e.image).ok_or("image")?;
-        // A generic method has code only per instance; the code its
-        // reference-type instances share stands for the definition, with
-        // its type arguments read from the runtime generic context.
+        // A generic method, or a method of a generic class, has code only
+        // per instance; the code its reference-type instances share stands
+        // for the definition, with its type arguments read from the runtime
+        // generic context.
         let address = match self
             .runtime
             .registration
             .method_pointer(image.name, m.token)
         {
             Some(a) => a,
-            None => *self.runtime.shared_bodies.get(&method).ok_or("no code")?,
+            None => *self
+                .runtime
+                .shared_bodies
+                .get(&method)
+                .or_else(|| self.runtime.class_method_code.get(&method))
+                .ok_or("no code")?,
         };
         let rgctx = self.runtime.registration.rgctx(image.name, m.token);
         let sig = self.signature(method).ok_or("signature")?;
@@ -305,7 +374,7 @@ impl<'a> Lifter<'a> {
         {
             return Err("a struct parameter of unknown layout".into());
         }
-        let ret = slot(metadata, self.runtime.registration, &sig.ret);
+        let ret = slot(&self.runtime.layouts, &sig.ret);
         if matches!(ret, Slot::Struct(..)) && slot_size(&ret).is_none() {
             return Err("a struct return of unknown layout".into());
         }
@@ -323,7 +392,13 @@ impl<'a> Lifter<'a> {
             let templates = &self.templates;
             let shared = &self.shared;
             let owner = e.layout.method_owner[method as usize];
-            let dump = std::env::var("FATHOM_LIFT_DUMP").is_ok_and(|n| n == m.name);
+            // FATHOM_LIFT_DUMP=Method or Type.Method prints the p-code.
+            let dump = std::env::var("FATHOM_LIFT_DUMP").is_ok_and(|n| {
+                n == m.name
+                    || metadata
+                        .type_def(owner)
+                        .is_some_and(|d| n == format!("{}.{}", d.name, m.name))
+            });
             let result = self
                 .session
                 .analyze(address, length, &tails, |f, arch, calls| {

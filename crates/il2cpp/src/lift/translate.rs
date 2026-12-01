@@ -54,6 +54,25 @@ pub struct ClassLayout {
 
 /// `ty` with a class's type parameters (`!n`) and a method's (`!!n`)
 /// replaced by the arguments given; ones without an argument stay.
+/// A field of a struct: (number in its definition, offset in a value,
+/// type).
+type StructField = (u32, i64, Ty);
+
+/// Whether a value of type `ty` holds a value of one of its type
+/// parameters bound to a value type (not behind a reference).
+fn value_parameter(ty: &Ty, class: &[Ty], method: &[Ty]) -> bool {
+    match ty {
+        Ty::Var(n) => class.get(usize::from(*n)).is_none_or(|t| !is_ref(t)),
+        Ty::MVar(n) => method.get(usize::from(*n)).is_none_or(|t| !is_ref(t)),
+        Ty::GenericInst {
+            value_type: true,
+            args,
+            ..
+        } => args.iter().any(|a| value_parameter(a, class, method)),
+        _ => false,
+    }
+}
+
 fn subst(ty: &Ty, class: &[Ty], method: &[Ty]) -> Ty {
     match ty {
         Ty::Var(n) => class
@@ -431,6 +450,10 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     struct_slots: std::collections::BTreeMap<u64, Ty>,
     /// The local of the struct returned through `x8`.
     result_local: Option<u16>,
+    /// Writes that together zero a whole struct kept on the stack: the
+    /// first sets it to `default` (Some, with the struct's start), the
+    /// others do nothing.
+    zeroings: HashMap<OpId, Option<u64>>,
     /// Pointers stepping through arrays, by high variable.
     inductions: HashMap<u32, Induction>,
     /// Varnodes that start (`counter = 0`) or step (`counter++`) one.
@@ -515,6 +538,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             wide_temps: HashMap::new(),
             struct_slots: Default::default(),
             result_local: None,
+            zeroings: HashMap::new(),
             dead_args: HashSet::new(),
             current: None,
             castclass: HashSet::new(),
@@ -695,7 +719,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Whether this method returns a struct through memory its caller
     /// passes in `x8`.
     fn returns_indirect(&self) -> bool {
-        let ret = super::slot(self.rt.metadata, self.rt.registration, &self.sig.ret);
+        let ret = super::slot(&self.rt.layouts, &self.sig.ret);
         abi::pass(&ret) == abi::Pass::Indirect
     }
 
@@ -1048,18 +1072,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     fn size_of(&self, ty: &Ty) -> i64 {
-        match ty {
-            Ty::Primitive(kind::BOOLEAN | kind::I1 | kind::U1) => 1,
-            Ty::Primitive(kind::CHAR | kind::I2 | kind::U2) => 2,
-            Ty::Primitive(kind::I4 | kind::U4 | kind::R4) => 4,
-            Ty::Def {
-                value_type: true, ..
-            }
-            | Ty::GenericInst {
-                value_type: true, ..
-            } => self.element_size(ty),
-            _ => 8,
-        }
+        self.rt
+            .layouts
+            .size_align(ty)
+            .map_or(8, |(size, _)| i64::from(size))
     }
 
     /// Whether `x` is only a copy of high variable `h` (a loop carrying a
@@ -1388,9 +1404,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let stack_at = |t: &mut Self, v: VarnodeId| match t.sem(v) {
             Ok(Sem::Addr(Addr {
                 base: Base::Stack(slot),
-                offset: 0,
+                offset,
                 index: None,
-            })) => Some(slot),
+            })) => Some(slot.wrapping_add(offset as u64)),
             _ => None,
         };
         let mut built: Vec<(VarnodeId, Ty)> = Vec::new();
@@ -1581,8 +1597,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// How a value of type `ty` travels in a call.
     fn passes(&self, ty: &Ty) -> abi::Pass {
         let slot = super::slot(
-            self.rt.metadata,
-            self.rt.registration,
+            &self.rt.layouts,
             &TypeUse {
                 ty: ty.clone(),
                 by_ref: false,
@@ -1632,11 +1647,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let mut types = Vec::new();
         if m.flags & 0x10 == 0 {
             let owner = self.e.layout.method_owner[method as usize];
-            let this =
-                self.rt
-                    .registration
-                    .ty(self.rt.metadata.type_def(owner).ok_or("type")?.byval_type);
-            types.push(subst(&this, &class, &generic));
+            types.push(self.owner_ty(owner, &class).ok_or("type")?);
         }
         for p in 0..u32::from(m.parameter_count) {
             let param = self
@@ -1649,6 +1660,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             types.push(if ty.by_ref { Ty::Ptr(Box::new(t)) } else { t });
         }
         Ok(Some((method, types)))
+    }
+
+    /// Type definition `def` as the type a member belongs to: an instance
+    /// with type arguments `class` when it is generic.
+    fn owner_ty(&self, def: u32, class: &[Ty]) -> Option<Ty> {
+        let d = self.rt.metadata.type_def(def)?;
+        if d.generic_container != NONE && !class.is_empty() {
+            return Some(Ty::GenericInst {
+                def,
+                value_type: d.is_value_type(),
+                args: class.to_vec(),
+            });
+        }
+        Some(self.rt.registration.ty(d.byval_type))
     }
 
     /// The input slot of each IL argument (`this` first) of a call: in
@@ -2037,7 +2062,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return Ok(Some(Base::ArgPointee(a)));
         }
         Ok(match self.sem(v)? {
-            Sem::Value | Sem::Uninit(_) if self.is_object(v)? => Some(Base::Object(v)),
+            // A reference among a struct's bytes (a field of a struct kept
+            // on the stack, say) is read as that field.
+            Sem::Value | Sem::Uninit(_) | Sem::Packed if self.is_object(v)? => {
+                Some(Base::Object(v))
+            }
             Sem::Statics(t) => Some(Base::Statics(t)),
             Sem::Klass(o) => Some(Base::Klass(o)),
             Sem::Usage(Usage::Class(t)) => Some(Base::Class(t)),
@@ -2432,31 +2461,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// The instance field of `ty` (or a base) at `offset`.
     fn instance_field(&self, ty: &Ty, offset: i64) -> Option<(u32, u32, Ty, Ty)> {
-        let mut current = ty.clone();
+        let mut current = match ty {
+            Ty::Def { .. } | Ty::GenericInst { .. } | Ty::Primitive(kind::STRING) => ty.clone(),
+            _ => return None,
+        };
         for _ in 0..32 {
-            let (def, args) = match &current {
-                Ty::Def { def, .. } => (*def, Vec::new()),
-                Ty::GenericInst { def, args, .. } => (*def, args.clone()),
-                Ty::Primitive(kind::STRING) => {
-                    (*self.e.layout.primitives.get(&kind::STRING)?, Vec::new())
-                }
-                _ => return None,
-            };
-            let d = self.rt.metadata.type_def(def)?;
-            for i in 0..u32::from(d.field_count) {
-                let field = self.rt.metadata.field(d.field_start + i)?;
-                let use_ = self.rt.registration.type_use(field.type_index);
-                if use_.attrs & 0x10 != 0 || !args.is_empty() {
-                    continue;
-                }
-                if self.rt.registration.field_offset(def, i) == Some(offset as i32) {
-                    return Some((def, i, current.clone(), use_.ty));
-                }
+            let def = self.rt.layouts.def_of(&current)?;
+            let l = self.rt.layouts.of(&current)?;
+            if let Some((i, _, fty)) = l.fields.iter().find(|f| i64::from(f.1) == offset) {
+                return Some((def, *i, current.clone(), fty.clone()));
             }
-            if d.parent == NONE {
-                return None;
-            }
-            current = self.rt.registration.ty(d.parent);
+            current = self.rt.layouts.parent(&current)?;
         }
         None
     }
@@ -2465,62 +2480,57 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// `offset` past its start: (owner, field, owner type, field type,
     /// field offset).
     fn containing_field(&self, ty: &Ty, offset: i64) -> Option<(u32, u32, Ty, Ty, i64)> {
-        let mut current = ty.clone();
+        let mut current = match ty {
+            Ty::Def { .. } | Ty::GenericInst { .. } => ty.clone(),
+            _ => return None,
+        };
         for _ in 0..32 {
-            let def = match &current {
-                Ty::Def { def, .. } => *def,
-                _ => return None,
-            };
-            let d = self.rt.metadata.type_def(def)?;
-            for i in 0..u32::from(d.field_count) {
-                let field = self.rt.metadata.field(d.field_start + i)?;
-                let use_ = self.rt.registration.type_use(field.type_index);
-                if use_.attrs & 0x10 != 0 || !self.is_struct(&use_.ty) {
-                    continue;
-                }
-                let start = i64::from(self.rt.registration.field_offset(def, i)?);
-                if start < offset && offset < start + self.size_of(&use_.ty) {
-                    return Some((def, i, current.clone(), use_.ty, start));
+            let def = self.rt.layouts.def_of(&current)?;
+            let l = self.rt.layouts.of(&current)?;
+            for (i, start, fty) in &l.fields {
+                let start = i64::from(*start);
+                if self.is_struct(fty) && start < offset && offset < start + self.size_of(fty) {
+                    return Some((def, *i, current.clone(), fty.clone(), start));
                 }
             }
-            if d.parent == NONE {
-                return None;
-            }
-            current = self.rt.registration.ty(d.parent);
+            current = self.rt.layouts.parent(&current)?;
         }
         None
+    }
+
+    /// The instance fields of value type `st`: (definition, field number,
+    /// offset in a value, type).
+    pub(super) fn struct_fields(&self, st: &Ty) -> Option<(u32, Vec<StructField>)> {
+        if !self.is_struct(st) {
+            return None;
+        }
+        let def = self.rt.layouts.def_of(st)?;
+        let l = self.rt.layouts.of(st)?;
+        // Offsets of a value type's fields count the object header the
+        // boxed value has.
+        let fields = l
+            .fields
+            .iter()
+            .map(|(i, offset, ty)| (*i, i64::from(*offset) - 0x10, ty.clone()))
+            .collect();
+        Some((def, fields))
     }
 
     /// The scalar field `offset` bytes into a struct of type `st` kept at
     /// `outer`, through nested structs.
     fn inside(&self, outer: Place, st: &Ty, offset: i64) -> Option<Place> {
-        let Ty::Def {
-            def,
-            value_type: true,
-        } = st
-        else {
-            return None;
-        };
-        let d = self.rt.metadata.type_def(*def)?;
-        for i in 0..u32::from(d.field_count) {
-            let field = self.rt.metadata.field(d.field_start + i)?;
-            let use_ = self.rt.registration.type_use(field.type_index);
-            if use_.attrs & 0x10 != 0 {
-                continue;
-            }
-            // Offsets of a value type's fields count the object header
-            // the boxed value has.
-            let start = i64::from(self.rt.registration.field_offset(*def, i)?) - 0x10;
+        let (def, fields) = self.struct_fields(st)?;
+        for (i, start, fty) in fields {
             let here = Place::Inner {
                 outer: Box::new(outer.clone()),
-                owner: *def,
+                owner: def,
                 field: i,
                 owner_ty: st.clone(),
-                ty: use_.ty.clone(),
+                ty: fty.clone(),
             };
-            if self.is_struct(&use_.ty) {
-                if start <= offset && offset < start + self.size_of(&use_.ty) {
-                    return self.inside(here, &use_.ty, offset - start);
+            if self.is_struct(&fty) {
+                if start <= offset && offset < start + self.size_of(&fty) {
+                    return self.inside(here, &fty, offset - start);
                 }
             } else if start == offset {
                 return Some(here);
@@ -2555,26 +2565,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if ty == *want {
                 return Some(p);
             }
-            if !self.is_struct(&ty) {
-                return None;
-            }
-            let Ty::Def { def, .. } = ty else {
-                return None;
-            };
-            let d = self.rt.metadata.type_def(def)?;
-            let first =
-                (0..u32::from(d.field_count)).find(|&i| {
-                    self.rt.metadata.field(d.field_start + i).is_some_and(|f| {
-                        self.rt.registration.type_use(f.type_index).attrs & 0x10 == 0
-                    }) && self.rt.registration.field_offset(def, i) == Some(0x10)
-                })?;
-            let field = self.rt.metadata.field(d.field_start + first)?;
+            let (def, fields) = self.struct_fields(&ty)?;
+            let (first, _, fty) = fields.into_iter().find(|f| f.1 == 0)?;
             p = Place::Inner {
                 outer: Box::new(p),
                 owner: def,
                 field: first,
                 owner_ty: ty.clone(),
-                ty: self.rt.registration.ty(field.type_index),
+                ty: fty,
             };
         }
         None
@@ -2593,6 +2591,43 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             | Place::Element { element: ty, .. } => Some(ty.clone()),
             _ => None,
         }
+    }
+
+    /// Pushes the address of the struct kept at `p` to read from it: of a
+    /// copy its getter returns when this assembly cannot name the field.
+    fn read_address(&mut self, p: &Place) -> R<()> {
+        let (owner, field, owner_ty, ty) = match p {
+            Place::Field {
+                owner,
+                field,
+                owner_ty,
+                ty,
+                ..
+            }
+            | Place::Inner {
+                owner,
+                field,
+                owner_ty,
+                ty,
+                ..
+            } => (*owner, *field, owner_ty.clone(), ty.clone()),
+            _ => return self.place_address(p),
+        };
+        if self.field_visible(owner, field)
+            || self.trivial_getter(owner, field, &owner_ty).is_none()
+        {
+            return self.place_address(p);
+        }
+        match p {
+            Place::Field { object, .. } => self.load(*object, Some(&owner_ty))?,
+            Place::Inner { outer, .. } => self.read_address(outer)?,
+            _ => unreachable!(),
+        }
+        self.getter_call(owner, field, &owner_ty);
+        let copy = self.temp(&ty);
+        self.asm.stloc(copy);
+        self.asm.ldloca(copy);
+        Ok(())
     }
 
     /// Pushes the address of a struct kept at `p`.
@@ -2773,18 +2808,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 ..
             } => {
                 self.load(object, Some(&owner_ty))?;
-                match self.trivial_getter(owner, field) {
-                    Some(getter)
-                        if !self.field_visible(owner, field)
-                            && !matches!(owner_ty, Ty::GenericInst { .. }) =>
-                    {
-                        let token = self.method_token(getter, None);
-                        self.asm.call(token, false, 1, true);
-                    }
-                    _ => {
-                        let token = self.field_token(owner, field, &owner_ty)?;
-                        self.asm.ldfld(token);
-                    }
+                if !self.getter_call(owner, field, &owner_ty) {
+                    let token = self.field_token(owner, field, &owner_ty)?;
+                    self.asm.ldfld(token);
                 }
             }
             Place::Static {
@@ -2831,9 +2857,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 owner_ty,
                 ..
             } => {
-                self.place_address(&outer)?;
-                let token = self.field_token(owner, field, &owner_ty)?;
-                self.asm.ldfld(token);
+                self.read_address(&outer)?;
+                if !self.getter_call(owner, field, &owner_ty) {
+                    let token = self.field_token(owner, field, &owner_ty)?;
+                    self.asm.ldfld(token);
+                }
             }
             p @ (Place::Slot { .. }
             | Place::Local { .. }
@@ -2963,6 +2991,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             _ => return None,
         };
         let d = self.rt.metadata.type_def(def)?;
+        // The registration has no offsets for a generic type's statics.
+        if d.generic_container != NONE {
+            return None;
+        }
         for i in 0..u32::from(d.field_count) {
             let field = self.rt.metadata.field(d.field_start + i)?;
             let use_ = self.rt.registration.type_use(field.type_index);
@@ -3176,25 +3208,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     fn element_size(&self, element: &Ty) -> i64 {
-        match element {
-            Ty::Primitive(kind::BOOLEAN | kind::I1 | kind::U1) => 1,
-            Ty::Primitive(kind::CHAR | kind::I2 | kind::U2) => 2,
-            Ty::Primitive(kind::I4 | kind::U4 | kind::R4) => 4,
-            Ty::Def {
-                def,
-                value_type: true,
-            } => {
-                if self.rt.metadata.type_def(*def).is_some_and(|d| d.is_enum()) {
-                    4
-                } else {
-                    self.rt
-                        .registration
-                        .type_size(*def)
-                        .map_or(8, |s| i64::from(s.0) - 16)
-                }
-            }
-            _ => 8,
-        }
+        self.size_of(element)
     }
 
     /// Whether code of the method's type may use a member of `owner` with
@@ -3261,17 +3275,83 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.e.builder.set(token, column, (flags & !7) | wider);
     }
 
+    /// Reads instance field `field` of `owner` through the getter that
+    /// returns it, when this assembly cannot name the field (the object or
+    /// the struct's address pushed): whether it did.
+    fn getter_call(&mut self, owner: u32, field: u32, owner_ty: &Ty) -> bool {
+        if self.field_visible(owner, field) {
+            return false;
+        }
+        let Some(getter) = self.trivial_getter(owner, field, owner_ty) else {
+            return false;
+        };
+        let spec = match owner_ty {
+            Ty::GenericInst { args, .. } => Some(crate::registration::MethodSpec {
+                method: getter,
+                class_args: args.clone(),
+                method_args: Vec::new(),
+            }),
+            _ => None,
+        };
+        let token = self.method_token(getter, spec.as_ref());
+        self.asm.call(token, false, 1, true);
+        true
+    }
+
     /// A getter of `owner` whose whole code returns instance field
     /// `field`, to read a field this assembly cannot name through: the
     /// code had the getter inlined. Only one no virtual call can replace.
-    fn trivial_getter(&self, owner: u32, field: u32) -> Option<u32> {
+    fn trivial_getter(&self, owner: u32, field: u32, owner_ty: &Ty) -> Option<u32> {
         let d = self.rt.metadata.type_def(owner)?;
-        let offset = i64::from(self.rt.registration.field_offset(owner, field)?);
-        let field_ty =
+        // A generic class's instance as itself when given as its definition.
+        let instance = match owner_ty {
+            Ty::GenericInst { def, .. } if *def == owner => owner_ty.clone(),
+            _ => Ty::Def {
+                def: owner,
+                value_type: d.is_value_type(),
+            },
+        };
+        let class = match &instance {
+            Ty::GenericInst { args, .. } => args.clone(),
+            _ => Vec::new(),
+        };
+        let (_, mut offset, field_ty) = self
+            .rt
+            .layouts
+            .of(&instance)?
+            .fields
+            .iter()
+            .find(|f| f.0 == field)
+            .map(|(i, o, t)| (*i, i64::from(*o), t.clone()))?;
+        // A struct's method gets the address of the value, which has no
+        // object header.
+        if d.is_value_type() {
+            offset -= 0x10;
+        }
+        let declared =
             self.rt
                 .registration
                 .ty(self.rt.metadata.field(d.field_start + field)?.type_index);
+        // The loads that return the field: its value's registers.
         let size = self.size_of(&field_ty);
+        let mut expected: Vec<(bool, u32, i64, i32)> = match self.passes(&field_ty) {
+            abi::Pass::Int => vec![(false, 0, offset, size as i32)],
+            abi::Pass::Float => vec![(true, 0, offset, size as i32)],
+            abi::Pass::Floats(n) => {
+                let member = size / i64::from(n);
+                (0..n)
+                    .map(|k| (true, k, offset + i64::from(k) * member, member as i32))
+                    .collect()
+            }
+            abi::Pass::Ints(n) => (0..n)
+                .map(|k| {
+                    let at = i64::from(k) * 8;
+                    (false, k, offset + at, (size - at).min(8) as i32)
+                })
+                .collect(),
+            abi::Pass::Indirect | abi::Pass::None => return None,
+        };
+        expected.sort_unstable();
         let mut found = None;
         for mi in d.method_start..d.method_start + u32::from(d.method_count) {
             let m = self.rt.metadata.method(mi)?;
@@ -3279,14 +3359,42 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 || m.parameter_count != 0
                 || (m.flags & 0x40 != 0 && m.flags & 0x20 == 0)
                 || m.flags & 7 != 6
-                || self.rt.registration.ty(m.return_type) != field_ty
+                || self.rt.registration.ty(m.return_type) != declared
             {
                 continue;
             }
-            let Some(&address) = self.rt.method_addresses.get(&mi) else {
+            // The getter's code for this instance (a generic class's has
+            // code per instance, references sharing one).
+            let address = if class.is_empty() {
+                self.rt.method_addresses.get(&mi)
+            } else {
+                // Reference type arguments share the code of `object`'s.
+                let canonical: Vec<Ty> = class
+                    .iter()
+                    .map(|t| {
+                        if is_ref(t) {
+                            Ty::Primitive(kind::OBJECT)
+                        } else {
+                            t.clone()
+                        }
+                    })
+                    .collect();
+                self.rt
+                    .instance_code
+                    .get(&(mi, class.clone()))
+                    .or_else(|| self.rt.instance_code.get(&(mi, canonical)))
+                    .or_else(|| {
+                        class
+                            .iter()
+                            .all(is_ref)
+                            .then(|| self.rt.class_method_code.get(&mi))
+                            .flatten()
+                    })
+            };
+            let Some(&address) = address else {
                 continue;
             };
-            if self.rt.trivial_getter(address) == Some((offset, size as i32)) {
+            if self.rt.getter_loads(address).as_ref() == Some(&expected) {
                 if found.is_some() {
                     return None;
                 }
@@ -3323,6 +3431,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if !self.accessible(owner, access) {
             let (image, rid) = self.e.layout.fields[index as usize];
             if image != self.e.image {
+                if std::env::var_os("FATHOM_LIFT_DEBUG").is_some() {
+                    let d = self.rt.metadata.type_def(owner);
+                    let field = self.rt.metadata.field(index).map_or("?", |f| f.name);
+                    fail!(
+                        "inlined code uses a private field of another assembly: {}.{field}",
+                        d.map_or("?", |d| d.name)
+                    );
+                }
                 fail!("inlined code uses a private field of another assembly");
             }
             self.widen(Token::new(TableId::Field, rid), 0);
@@ -3451,6 +3567,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             _ => Sem::Value,
         };
+        let named = matches!(hint, Sem::Usage(Usage::MethodSpec(_)));
         let (method, spec) = match hint {
             Sem::Usage(Usage::Method(m)) => (m, None),
             Sem::Usage(Usage::MethodSpec(s)) => {
@@ -3514,7 +3631,40 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         };
+        // Code a generic class's reference-type instances share calls the
+        // code of `object`'s instance where the class's own type arguments
+        // go: only the runtime generic context says which instance.
+        if !named
+            && self
+                .rt
+                .metadata
+                .type_def(self.owner)
+                .is_some_and(|d| d.generic_container != NONE)
+            && spec.as_ref().is_some_and(|s| {
+                s.class_args
+                    .iter()
+                    .chain(&s.method_args)
+                    .any(|t| *t == Ty::Primitive(kind::OBJECT))
+            })
+        {
+            fail!("a call shared generic code makes for its type arguments");
+        }
         let m = self.rt.metadata.method(method).ok_or("callee method")?;
+        // Fully shared code takes values of its type parameters by
+        // address: a call that passes or gets one as a value type differs.
+        if self.rt.fully_shared.contains(&target)
+            && let Some(s) = spec.as_ref()
+        {
+            let types = (0..u32::from(m.parameter_count))
+                .filter_map(|p| self.rt.metadata.parameter(m.parameter_start + p))
+                .map(|p| self.rt.registration.ty(p.type_index))
+                .chain([self.rt.registration.ty(m.return_type)]);
+            for t in types {
+                if value_parameter(&t, &s.class_args, &s.method_args) {
+                    fail!("a call of fully shared generic code at {target:#x}");
+                }
+            }
+        }
         let (class, generic) = spec.as_ref().map_or((Vec::new(), Vec::new()), |s| {
             (s.class_args.clone(), s.method_args.clone())
         });
@@ -3532,9 +3682,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// instance's MethodInfo, and the code reads its type arguments from
     /// it. Only instances whose type arguments are all references share
     /// code this way (value types get code of their own or fully shared
-    /// code that takes them by address), and Ghidra guessed the call's
-    /// inputs, so the call must have the method's shape in integer
-    /// registers.
+    /// code that takes them by address). Ghidra guessed the call's inputs
+    /// first, so it is given the method's prototype and the call must then
+    /// have its shape.
     fn shared_generic_call(&mut self, op: &PcodeOp, hint: &Sem) -> R<bool> {
         let Sem::Usage(Usage::MethodSpec(s)) = *hint else {
             return Ok(false);
@@ -3550,16 +3700,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let Some(m) = self.rt.metadata.method(spec.method) else {
             return Ok(false);
         };
-        let float = |t: &Ty| matches!(t, Ty::Primitive(kind::R4 | kind::R8));
         let ret = subst(
             &self.rt.registration.ty(m.return_type),
             &spec.class_args,
             &spec.method_args,
         );
-        if float(&ret) || self.is_struct(&ret) {
+        // Structs of unknown layout: where they travel is not known.
+        let unknown = |t: &Ty| self.is_struct(t) && self.passes(t) == abi::Pass::None;
+        if unknown(&ret) {
             return Ok(false);
         }
-        let plain = (0..u32::from(m.parameter_count)).all(|p| {
+        let known = (0..u32::from(m.parameter_count)).all(|p| {
             self.rt
                 .metadata
                 .parameter(m.parameter_start + p)
@@ -3569,20 +3720,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         &spec.class_args,
                         &spec.method_args,
                     );
-                    !float(&t) && !self.is_struct(&t)
+                    !unknown(&t)
                 })
         });
-        if !plain {
+        if !known {
             return Ok(false);
         }
-        // Ghidra guessed the inputs of code it had no prototype for: give
-        // it the method's and analyse again.
         let target = self.target(op);
         if !self.shared.contains(&target) {
             fail!("NEEDPROTO:{target}:{}", spec.method);
         }
         let instance = m.flags & 0x10 == 0;
-        Ok(op.num_input() as usize == usize::from(m.parameter_count) + usize::from(instance) + 2)
+        let hidden = self.passes(&ret) == abi::Pass::Indirect;
+        Ok(op.num_input() as usize
+            == usize::from(m.parameter_count) + usize::from(instance) + usize::from(hidden) + 2)
     }
 
     /// The method in `slot` of the vtable of `object`'s static type.
@@ -3853,9 +4004,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 None => int_ty(self.f.vn(v).get_size()),
             },
         };
-        if self.is_struct(&ty) && !matches!(ty, Ty::Def { .. }) {
-            fail!("a generic struct value in a variable");
-        }
         let sig = self.sig_of(&ty);
         self.locals.push(sig);
         let l = (self.locals.len() - 1) as u16;
@@ -4686,6 +4834,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         self.plan_constructors(&order, &by_block)?;
         self.find_stack_types(&order, &by_block)?;
+        self.find_zeroings(&order, &by_block);
         for &b in &order {
             for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
                 let op = self.op(o);
@@ -4736,8 +4885,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         if op.code() == OpCode::Callind {
                             work.push(op.get_in(0));
                         }
+                        // A managed method's last input is its MethodInfo,
+                        // which the IL call does not pass: whatever the
+                        // register held then is not read.
+                        let end = if op.code() == OpCode::Call
+                            && op.num_input() > 1
+                            && matches!(self.callee(op), Ok(Some(_)))
+                        {
+                            op.num_input() - 1
+                        } else {
+                            op.num_input()
+                        };
                         work.extend(
-                            (1..op.num_input())
+                            (1..end)
                                 .filter(|&i| !self.dead_args.contains(&(o, i)))
                                 .map(|i| op.get_in(i)),
                         )
@@ -4903,6 +5063,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             // The bytes of a struct kept on the stack: its fields.
             if self.space(v) == "stack" && self.struct_slot_at(self.f.vn(v).get_offset()).is_some()
             {
+                if let Some(&zeroing) = self.current.and_then(|c| self.zeroings.get(&c)) {
+                    if let Some(start) = zeroing {
+                        self.zero_slot(start)?;
+                    }
+                    return Ok(false);
+                }
                 match code {
                     OpCode::Indirect if self.folded_stack_store(op) => {
                         self.store_slot_fields(v, op)?
@@ -5260,6 +5426,38 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             OpCode::Subpiece => {
                 let shift = self.constant(op.get_in(1)).unwrap_or(0);
+                // Bytes of a stack variable that are a variable of their own
+                // (an `out` argument's, say): that variable.
+                if self.space(a) == "stack" {
+                    let start = self.f.vn(a).get_offset();
+                    let inner: Vec<u64> = self
+                        .stack_types
+                        .keys()
+                        .copied()
+                        .filter(|&k| {
+                            k != start
+                                && k.wrapping_sub(start) < u64::from(self.f.vn(a).get_size() as u32)
+                        })
+                        .collect();
+                    if !inner.is_empty() {
+                        let at = start.wrapping_add(shift);
+                        let fits = self
+                            .stack_types
+                            .get(&at)
+                            .is_some_and(|t| self.size_of(t) == i64::from(size));
+                        if !fits {
+                            fail!("part of a stack variable that holds several");
+                        }
+                        // Already where the result goes.
+                        if self.space(v) == "stack" && self.f.vn(v).get_offset() == at {
+                            return Ok(());
+                        }
+                        let ty = self.stack_types.get(&at).cloned();
+                        let local = self.stack_local(at, ty.as_ref())?;
+                        self.asm.ldloc(local);
+                        return self.store(v);
+                    }
+                }
                 self.load(a, None)?;
                 if shift != 0 {
                     self.asm.ldc_i4((shift * 8) as i32);
@@ -5390,6 +5588,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return Ok(());
         }
         let Some(callee) = self.callee(op)? else {
+            if std::env::var_os("FATHOM_LIFT_DEBUG").is_some() && op.num_input() > 1 {
+                let hint = self.sem(op.get_in(op.num_input() - 1))?;
+                if let Sem::Usage(Usage::MethodSpec(s)) = hint
+                    && let Some(spec) = self.rt.registration.method_spec(s)
+                {
+                    let name = self.rt.metadata.method(spec.method).map_or("?", |m| m.name);
+                    fail!(
+                        "a call to unknown code at {target:#x}: {name} {:?} {:?}",
+                        spec.class_args,
+                        spec.method_args
+                    )
+                }
+            }
             fail!("a call to unknown code at {target:#x}")
         };
         let m = self.rt.metadata.method(callee.method).ok_or("method")?;
@@ -5542,12 +5753,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 && value_receiver
                 && let Some(place) = self.receiver_place(arg)?
             {
-                let owner = self
-                    .rt
-                    .metadata
-                    .type_def(m.declaring_type)
-                    .map(|d| self.rt.registration.ty(d.byval_type))
-                    .ok_or("owner")?;
+                let class = callee.spec.as_ref().map_or(&[][..], |s| &s.class_args);
+                let owner = self.owner_ty(m.declaring_type, class).ok_or("owner")?;
                 let place = self
                     .place_of_type(place, &owner)
                     .ok_or("a value receiver of another type")?;

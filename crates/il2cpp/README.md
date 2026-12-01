@@ -154,6 +154,22 @@ struct's bytes is taken apart field by field (`translate/parts.rs`):
   struct behind an auto-property is changed through a copy of the
   property's value, which is then written back.
 
+Generic instances are laid out the way the runtime lays them out
+(`lift/layout.rs`), since the registration has offsets only for type
+definitions: fields in order, each aligned to its size (or the packing),
+after the base type's, the size rounded up to the largest alignment. For
+every non-generic type of the sample games this gives the registration's
+offsets, except fixed buffers and explicit layouts, which the registration
+has. Generic class methods are lifted from the code their reference-type
+instances share, and calls of generic instances get prototypes with their
+type arguments put in. Code shared by every instance, value types
+included, takes values of type parameters by address; calls of it that
+pass one fail.
+
+Private fields of other assemblies that inlined code reads are read
+through the public getter whose whole code loads the same field into the
+result registers. A struct the code zeroes whole is set to `default`.
+
 A method that uses something the lifter does not model fails and keeps
 `throw null`, rather than being written with code that guesses.
 
@@ -169,21 +185,25 @@ Status on December 1, 2026:
   registers, as parameters, results, locals and fields) and
   **`StructUses.cs`** (a readonly struct, a struct auto-property changed
   through a copy, an `out` struct, a virtual call with structs, an array of
-  structs): the recompiled programs print the same as the originals.
+  structs) and **`GenericLayouts.cs`** (fields of generic classes over
+  references, ints and longs, generic structs by value, `List<T>` and
+  `Dictionary<K, V>` enumerators): the recompiled programs print the same
+  as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 2,539 | 5,007 |
-  | Gift Sort | 5,703 | 8,940 |
-  | Color Grass | 8,940 | 16,143 |
-  | Cat Block Jam | 24,042 | 32,536 |
-  | Tap Arrow | 145 | 237 |
+  | Bee Colony | 2,642 | 5,007 |
+  | Gift Sort | 5,883 | 8,940 |
+  | Color Grass | 9,291 | 16,143 |
+  | Cat Block Jam | 25,563 | 32,536 |
+  | Tap Arrow | 154 | 237 |
 
-  Most of the rest read addresses the lifter does not follow yet (generic
-  instance fields among them), call stubs of fully shared generic code,
-  use private fields of other assemblies, or box values.
+  Most of the rest have inlined base library code (`List<T>.Add`, say)
+  that uses private fields, interface calls, calls of fully shared generic
+  code, generic class code that reads its class's runtime generic context,
+  or box values.
 
 ## Limits
 

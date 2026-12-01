@@ -259,6 +259,18 @@ impl<'a> Image<'a> {
     }
 
     /// Aligned slots in writable data whose stored word is `value`.
+    /// The places a relocation sets to `value`, sorted.
+    pub fn pointers_to(&self, value: u64) -> Vec<u64> {
+        let mut found: Vec<u64> = self
+            .relocated
+            .iter()
+            .filter(|(_, v)| **v == Some(value))
+            .map(|(&at, _)| at)
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
     pub fn words_equal(&self, value: u64) -> Vec<u64> {
         let needle = value.to_le_bytes();
         let mut found = Vec::new();

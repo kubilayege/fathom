@@ -358,35 +358,22 @@ impl Translator<'_, '_, '_, '_> {
     /// The scalar fields of a struct of type `ty` kept at `outer`, by
     /// offset.
     pub(super) fn leaves(&self, outer: Place, ty: &Ty) -> Option<Vec<(i64, Place, Ty)>> {
-        let Ty::Def {
-            def,
-            value_type: true,
-        } = ty
-        else {
-            return None;
-        };
-        let d = self.rt.metadata.type_def(*def)?;
+        let (def, fields) = self.struct_fields(ty)?;
         let mut out = Vec::new();
-        for i in 0..u32::from(d.field_count) {
-            let field = self.rt.metadata.field(d.field_start + i)?;
-            let use_ = self.rt.registration.type_use(field.type_index);
-            if use_.attrs & 0x10 != 0 {
-                continue;
-            }
-            let start = i64::from(self.rt.registration.field_offset(*def, i)?) - 0x10;
+        for (i, start, fty) in fields {
             let here = Place::Inner {
                 outer: Box::new(outer.clone()),
-                owner: *def,
+                owner: def,
                 field: i,
                 owner_ty: ty.clone(),
-                ty: use_.ty.clone(),
+                ty: fty.clone(),
             };
-            if self.is_struct(&use_.ty) {
-                for (o, p, t) in self.leaves(here, &use_.ty)? {
+            if self.is_struct(&fty) {
+                for (o, p, t) in self.leaves(here, &fty)? {
                     out.push((start + o, p, t));
                 }
             } else {
-                out.push((start, here, use_.ty.clone()));
+                out.push((start, here, fty));
             }
         }
         out.sort_by_key(|l| l.0);
@@ -765,5 +752,122 @@ impl Translator<'_, '_, '_, '_> {
             OpCode::Copy | OpCode::Indirect => self.store_fields(&a, op.get_in(0)),
             _ => self.store_fields_of(&a, out, Some(op)),
         }
+    }
+
+    /// Whether `v` is zero: a constant, or bytes put together from zeros.
+    fn is_zero(&self, v: VarnodeId) -> bool {
+        let n = self.f.vn(v);
+        if n.is_constant() {
+            return n.get_offset() == 0;
+        }
+        match self.def(v) {
+            Some(op) if matches!(op.code(), OpCode::Copy | OpCode::Cast | OpCode::IntZext) => {
+                self.is_zero(op.get_in(0))
+            }
+            Some(op) if op.code() == OpCode::Piece => {
+                self.is_zero(op.get_in(0)) && self.is_zero(op.get_in(1))
+            }
+            _ => false,
+        }
+    }
+
+    /// Finds runs of writes in one block that zero every field of a struct
+    /// kept on the stack with nothing reading it or calling out between
+    /// them (C# `x = default`), for [`Self::zeroings`].
+    pub(super) fn find_zeroings(
+        &mut self,
+        order: &[i32],
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+    ) {
+        let slots: Vec<(u64, Ty)> = self
+            .struct_slots
+            .iter()
+            .map(|(&s, t)| (s, t.clone()))
+            .collect();
+        for (start, ty) in slots {
+            let probe = Place::Local {
+                local: u16::MAX,
+                ty: ty.clone(),
+            };
+            let Some(leaves) = self.leaves(probe, &ty) else {
+                continue;
+            };
+            let size = self.size_of(&ty) as u64;
+            // Whether the stack bytes of `v` overlap the struct's.
+            let inside = |t: &Self, v: VarnodeId| {
+                let n = t.f.vn(v);
+                let (from, to) = (
+                    n.get_offset(),
+                    n.get_offset().wrapping_add(n.get_size() as u64),
+                );
+                t.space(v) == "stack" && from < start.wrapping_add(size) && to > start
+            };
+            for &b in order {
+                let mut run: Vec<OpId> = Vec::new();
+                let mut covered = vec![false; size as usize];
+                for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+                    let op = self.op(o);
+                    let writes_here = op.get_out().filter(|&v| inside(self, v));
+                    let zero = match (writes_here, op.code()) {
+                        (Some(_), OpCode::Copy) => self.is_zero(op.get_in(0)),
+                        (Some(_), OpCode::Piece) => {
+                            self.is_zero(op.get_in(0)) && self.is_zero(op.get_in(1))
+                        }
+                        _ => false,
+                    };
+                    if let (Some(v), true) = (writes_here, zero) {
+                        let n = self.f.vn(v);
+                        let from = n.get_offset().wrapping_sub(start);
+                        for k in 0..n.get_size() as u64 {
+                            if let Some(c) = covered.get_mut((from + k) as usize) {
+                                *c = true;
+                            }
+                        }
+                        run.push(o);
+                        let whole = leaves.iter().all(|(offset, _, t)| {
+                            (0..self.size_of(t)).all(|k| covered[(offset + k) as usize])
+                        });
+                        if whole {
+                            for (i, &r) in run.iter().enumerate() {
+                                self.zeroings.insert(r, (i == 0).then_some(start));
+                            }
+                            run.clear();
+                            covered.iter_mut().for_each(|c| *c = false);
+                        }
+                        continue;
+                    }
+                    // Anything that may read the struct ends a run.
+                    let reads = (0..op.num_input()).any(|i| inside(self, op.get_in(i)));
+                    let touches = writes_here.is_some()
+                        || reads
+                        || matches!(
+                            op.code(),
+                            OpCode::Call
+                                | OpCode::Callind
+                                | OpCode::Callother
+                                | OpCode::Load
+                                | OpCode::Store
+                        );
+                    if touches && !run.is_empty() {
+                        run.clear();
+                        covered.iter_mut().for_each(|c| *c = false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sets the struct kept on the stack at `start` to `default`.
+    pub(super) fn zero_slot(&mut self, start: u64) -> R<()> {
+        let ty = self
+            .struct_slots
+            .get(&start)
+            .cloned()
+            .ok_or("a struct on the stack")?;
+        let l = self.struct_slot_local(start, &ty);
+        self.asm.ldloca(l);
+        let token = self.e.type_def_or_ref(&ty);
+        self.asm.initobj(token);
+        Ok(())
     }
 }

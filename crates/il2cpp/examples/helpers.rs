@@ -6,7 +6,9 @@
 //!
 //! An argument `rgctx:IMAGE:Type.Method` prints that method's runtime
 //! generic context entries instead, and `fields:Type` the offsets of a
-//! type's fields.
+//! type's fields. `layouts` lays out every type definition the way
+//! generic instances are laid out and counts where that differs from the
+//! registration.
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -17,6 +19,48 @@ fn main() {
     let registration = fathom_il2cpp::registration::Registration::find(&image, &metadata).unwrap();
     let rt = fathom_il2cpp::lift::runtime::Runtime::new(&image, &metadata, &registration);
     for a in &args[2..] {
+        if let Some(value) = a.strip_prefix("refs:") {
+            let value = u64::from_str_radix(value.trim_start_matches("0x"), 16).unwrap();
+            let g = registration.generic_method_pointers;
+            for at in image.pointers_to(value) {
+                let index = at.checked_sub(g.0).map(|d| d / 8).filter(|&i| i < g.1);
+                println!("{value:#x} stored at {at:#x} (generic method pointer {index:?})");
+            }
+            continue;
+        }
+        if let Some(at) = a.strip_prefix("array:") {
+            // The array of pointers around an address, and what points at
+            // its start.
+            let at = u64::from_str_radix(at.trim_start_matches("0x"), 16).unwrap();
+            let mut start = at;
+            while image.pointer(start - 8).is_some_and(|p| p < 0x4000000)
+                && image.pointers_to(start).is_empty()
+            {
+                start -= 8;
+            }
+            let mut end = at;
+            while image.pointer(end).is_some_and(|p| p != 0 && p < 0x4000000) {
+                end += 8;
+            }
+            println!(
+                "array {start:#x}..{end:#x}: {} entries, index {}",
+                (end - start) / 8,
+                (at - start) / 8
+            );
+            for r in image.pointers_to(start) {
+                println!(
+                    "  start stored at {r:#x}; words before it: {:?}",
+                    (1..=4).map(|k| image.u64_at(r - 8 * k)).collect::<Vec<_>>()
+                );
+            }
+            let g = registration.generic_method_pointers;
+            println!("  generic method pointers: {:#x} count {}", g.0, g.1);
+            continue;
+        }
+        if a == "layouts" {
+            check_layouts(&metadata, &registration);
+            continue;
+        }
         if let Some(type_name) = a.strip_prefix("fields:") {
             for t in 0..metadata.type_count() {
                 let Some(d) = metadata.type_def(t) else {
@@ -84,4 +128,54 @@ fn main() {
             specs
         );
     }
+}
+
+fn check_layouts(
+    metadata: &fathom_il2cpp::metadata::Metadata,
+    registration: &fathom_il2cpp::registration::Registration,
+) {
+    let layouts = fathom_il2cpp::lift::layout::Layouts::new(metadata, registration);
+    let (mut same, mut differ, mut unknown) = (0, 0, 0);
+    for t in 0..metadata.type_count() {
+        let d = metadata.type_def(t).unwrap();
+        if d.flags & 0x20 != 0 || d.name == "<Module>" {
+            continue;
+        }
+        let Some(computed) = layouts.computed(t) else {
+            unknown += 1;
+            if std::env::var_os("SHOW_UNKNOWN").is_some() && d.generic_container == u32::MAX {
+                println!("unknown {}.{}", d.namespace, d.name);
+            }
+            continue;
+        };
+        let Some((instance, ..)) = registration.type_size(t) else {
+            unknown += 1;
+            continue;
+        };
+        let size = if d.is_value_type() {
+            instance - 0x10
+        } else {
+            instance
+        };
+        let mut bad = Vec::new();
+        if size != computed.size {
+            bad.push(format!("size {size} computed {}", computed.size));
+        }
+        for (i, offset, _) in &computed.fields {
+            let real = registration.field_offset(t, *i);
+            if real != Some(*offset as i32) {
+                let name = metadata.field(d.field_start + i).map_or("?", |f| f.name);
+                bad.push(format!("{name} at {real:?} computed {offset}"));
+            }
+        }
+        if bad.is_empty() {
+            same += 1;
+        } else {
+            differ += 1;
+            if differ <= 400 {
+                println!("{}.{}: {}", d.namespace, d.name, bad.join(", "));
+            }
+        }
+    }
+    println!("layouts: {same} same, {differ} differ, {unknown} not computed");
 }

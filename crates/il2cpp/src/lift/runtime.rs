@@ -12,7 +12,7 @@ use crate::image::Image;
 use crate::metadata::{Metadata, NONE};
 use crate::registration::{Registration, Ty, kind};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Helper {
@@ -65,6 +65,8 @@ pub struct Runtime<'a> {
     pub image: &'a Image<'a>,
     pub metadata: &'a Metadata<'a>,
     pub registration: &'a Registration<'a>,
+    /// Where the fields of types, generic instances among them, are.
+    pub layouts: super::layout::Layouts<'a>,
     /// Managed method definitions by the address of their code.
     pub methods: HashMap<u64, Vec<u32>>,
     /// The address of each method definition's code.
@@ -74,6 +76,16 @@ pub struct Runtime<'a> {
     pub shared_bodies: HashMap<u32, u64>,
     /// Method spec indices by the address of their code.
     pub specs: HashMap<u64, Vec<u32>>,
+    /// The code a generic class's method has for instances whose type
+    /// arguments are all references, by method definition.
+    pub class_method_code: HashMap<u32, u64>,
+    /// The code of each generic class instance's methods, by method
+    /// definition and the class's type arguments.
+    pub instance_code: HashMap<(u32, Vec<Ty>), u64>,
+    /// Code shared by every instance of a generic method, value types
+    /// included (full generic sharing): it takes values of its type
+    /// parameters by address, not the way the instance's signature says.
+    pub fully_shared: HashSet<u64>,
     /// Every known function start, sorted.
     starts: Vec<u64>,
     internals: HashMap<u64, Helper>,
@@ -85,6 +97,18 @@ pub struct Runtime<'a> {
     /// library's classes.
     pub defaults: Option<u64>,
     noreturn: RefCell<HashMap<u64, bool>>,
+}
+
+/// Whether `ty` is or has as a type argument one of type definitions `defs`.
+fn mentions(ty: &Ty, defs: &HashSet<u32>) -> bool {
+    match ty {
+        Ty::Def { def, .. } => defs.contains(def),
+        Ty::GenericInst { def, args, .. } => {
+            defs.contains(def) || args.iter().any(|a| mentions(a, defs))
+        }
+        Ty::SzArray(inner) | Ty::Array(inner, _) | Ty::Ptr(inner) => mentions(inner, defs),
+        _ => false,
+    }
 }
 
 /// The target of `b imm26` or `bl imm26`.
@@ -149,14 +173,45 @@ impl<'a> Runtime<'a> {
                     | Ty::Array(..)
             )
         };
+        // The placeholder types fully shared code is compiled for.
+        let placeholders: HashSet<u32> = (0..metadata.type_count())
+            .filter(|&t| {
+                metadata.type_def(t).is_some_and(|d| {
+                    d.namespace == "Unity.IL2CPP.Metadata"
+                        && d.name.starts_with("__Il2CppFullySharedGeneric")
+                })
+            })
+            .collect();
+        let mut fully_shared = HashSet::new();
+        let mut class_method_code = HashMap::new();
+        let mut instance_code = HashMap::new();
         for (spec, address) in registration.generic_method_bodies() {
             specs.entry(address).or_default().push(spec);
+            if let Some(s) = registration.method_spec(spec)
+                && s.class_args
+                    .iter()
+                    .chain(&s.method_args)
+                    .any(|t| mentions(t, &placeholders))
+            {
+                fully_shared.insert(address);
+            }
             if let Some(s) = registration.method_spec(spec)
                 && s.class_args.is_empty()
                 && !s.method_args.is_empty()
                 && s.method_args.iter().all(reference)
             {
                 shared_bodies.entry(s.method).or_insert(address);
+            }
+            if let Some(s) = registration.method_spec(spec)
+                && s.method_args.is_empty()
+                && !s.class_args.is_empty()
+            {
+                if s.class_args.iter().all(reference) {
+                    class_method_code.entry(s.method).or_insert(address);
+                }
+                instance_code
+                    .entry((s.method, s.class_args))
+                    .or_insert(address);
             }
         }
         let mut starts: BTreeSet<u64> = methods.keys().chain(specs.keys()).copied().collect();
@@ -185,10 +240,14 @@ impl<'a> Runtime<'a> {
             image,
             metadata,
             registration,
+            layouts: super::layout::Layouts::new(metadata, registration),
             method_addresses,
             shared_bodies,
             methods,
             specs,
+            class_method_code,
+            instance_code,
+            fully_shared,
             starts: starts.into_iter().collect(),
             internals: HashMap::new(),
             helpers: RefCell::new(HashMap::new()),
@@ -267,24 +326,6 @@ impl<'a> Runtime<'a> {
         ORDER.get(((offset - 0x10) / 8) as usize).copied()
     }
 
-    /// The field a method's code only returns: `ldr <x0|w0|s0|d0>, [x0,
-    /// #offset]; ret` gives (offset, size in bytes).
-    pub fn trivial_getter(&self, address: u64) -> Option<(i64, i32)> {
-        let load = self.word(address)?;
-        if self.word(address + 4)? != 0xd65f_03c0 || load & 0x3ff != 0 {
-            // Not `ret` next, or not from x0 into register 0.
-            return None;
-        }
-        let imm = i64::from((load >> 10) & 0xfff);
-        Some(match load & 0xffc0_0000 {
-            0xf940_0000 | 0xfd40_0000 => (imm * 8, 8),
-            0xb940_0000 | 0xbd40_0000 => (imm * 4, 4),
-            0x7940_0000 => (imm * 2, 2),
-            0x3940_0000 => (imm, 1),
-            _ => return None,
-        })
-    }
-
     /// Whether the code at `address` is `Object::IsInst`: it returns a
     /// null object at once, reads the object's class, and asks
     /// `Class::IsAssignableFrom` (the function the exported
@@ -318,6 +359,84 @@ impl<'a> Runtime<'a> {
             }
         }
         null_return && class_load && asks
+    }
+
+    /// What a getter whose whole code reads its result from the object or
+    /// struct `x0` points to leaves in the argument registers: (float
+    /// register, register number, offset, size) for each, sorted. It may
+    /// `ldr` and `ldp` with an unsigned offset from `x0` (until `x0` is
+    /// overwritten) and `mov` between integer registers, then `ret`.
+    pub fn getter_loads(&self, address: u64) -> Option<Vec<(bool, u32, i64, i32)>> {
+        let mut regs: HashMap<(bool, u32), (i64, i32)> = HashMap::new();
+        let mut base = true;
+        for i in 0..6u64 {
+            let word = self.word(address + 4 * i)?;
+            if word == 0xd65f_03c0 {
+                let mut out: Vec<(bool, u32, i64, i32)> = regs
+                    .into_iter()
+                    .filter(|&((_, r), _)| r < 8)
+                    .map(|((f, r), (o, n))| (f, r, o, n))
+                    .collect();
+                out.sort_unstable();
+                return (!out.is_empty()).then_some(out);
+            }
+            // mov xd, xm / mov wd, wm (orr with the zero register).
+            if word & 0x7fe0_ffe0 == 0x2a00_03e0 {
+                let (d, m) = (word & 0x1f, (word >> 16) & 0x1f);
+                let value = *regs.get(&(false, m))?;
+                let wide = word >> 31 == 1;
+                if !wide && value.1 > 4 {
+                    return None;
+                }
+                regs.insert((false, d), value);
+                if d == 0 {
+                    base = false;
+                }
+                continue;
+            }
+            if (word >> 5) & 0x1f != 0 || !base {
+                return None;
+            }
+            let rt = word & 0x1f;
+            let imm = i64::from((word >> 10) & 0xfff);
+            // LDR (immediate, unsigned offset), integer and SIMD&FP.
+            let single = match word & 0xffc0_0000 {
+                0xf940_0000 => Some((false, 8)),
+                0xb940_0000 => Some((false, 4)),
+                0x7940_0000 => Some((false, 2)),
+                0x3940_0000 => Some((false, 1)),
+                0xfd40_0000 => Some((true, 8)),
+                0xbd40_0000 => Some((true, 4)),
+                _ => None,
+            };
+            let loaded: Vec<(bool, u32, i64, i32)> = match single {
+                Some((float, size)) => vec![(float, rt, imm * i64::from(size), size)],
+                None => {
+                    // LDP (signed offset): x, w, d and s pairs.
+                    let (float, size) = match word & 0xffc0_0000 {
+                        0xa940_0000 => (false, 8),
+                        0x2940_0000 => (false, 4),
+                        0x6d40_0000 => (true, 8),
+                        0x2d40_0000 => (true, 4),
+                        _ => return None,
+                    };
+                    let offset = (((word >> 15) & 0x7f) as i32) << 25 >> 25;
+                    let offset = i64::from(offset) * i64::from(size);
+                    let rt2 = (word >> 10) & 0x1f;
+                    vec![
+                        (float, rt, offset, size),
+                        (float, rt2, offset + i64::from(size), size),
+                    ]
+                }
+            };
+            for (float, r, offset, size) in loaded {
+                regs.insert((float, r), (offset, size));
+                if !float && r == 0 {
+                    base = false;
+                }
+            }
+        }
+        None
     }
 
     fn word(&self, address: u64) -> Option<u32> {
