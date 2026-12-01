@@ -935,6 +935,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             | OpCode::FloatNeg
             | OpCode::FloatAbs
             | OpCode::FloatSqrt
+            | OpCode::FloatCeil
+            | OpCode::FloatFloor
+            | OpCode::FloatRound
             | OpCode::FloatInt2float
             | OpCode::FloatFloat2float => float(size),
             OpCode::Load => match self.sem(op.get_in(1))? {
@@ -961,6 +964,25 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 _ => None,
                             }
                         }
+                        Some(Helper::CompareExchange64) if op.num_input() > 3 => {
+                            match self.place_of(op.get_in(1))? {
+                                Some(Place::Stack(slot)) => self.stack_types.get(&slot).cloned(),
+                                Some(p) => self.place_ty(&p),
+                                None => None,
+                            }
+                            .or_else(|| self.ty(op.get_in(2)).ok().flatten())
+                            .or_else(|| self.ty(op.get_in(3)).ok().flatten())
+                        }
+                        Some(Helper::Libm(m)) => match m {
+                            MathFn::Rem { single }
+                            | MathFn::Abs { single }
+                            | MathFn::Unary { single, .. }
+                            | MathFn::Binary { single, .. }
+                            | MathFn::Modf { single } => {
+                                Some(Ty::Primitive(if single { kind::R4 } else { kind::R8 }))
+                            }
+                            MathFn::Sincos { .. } => None,
+                        },
                         _ => None,
                     },
                 }
@@ -990,9 +1012,27 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     None => None,
                 },
             },
-            OpCode::IntZext | OpCode::IntSext | OpCode::Subpiece | OpCode::FloatTrunc => {
-                Some(int_ty(size))
+            OpCode::FloatTrunc => {
+                match self
+                    .rt
+                    .arch
+                    .float_op(self.rt.image, op.get_addr().get_offset())
+                {
+                    Some(FloatOp::FloatToFloat { single, .. }) => {
+                        Some(Ty::Primitive(if single { kind::R4 } else { kind::R8 }))
+                    }
+                    Some(FloatOp::FloatToInt { unsigned, wide, .. }) => {
+                        Some(Ty::Primitive(match (unsigned, wide) {
+                            (false, false) => kind::I4,
+                            (false, true) => kind::I8,
+                            (true, false) => kind::U4,
+                            (true, true) => kind::U8,
+                        }))
+                    }
+                    None => Some(int_ty(size)),
+                }
             }
+            OpCode::IntZext | OpCode::IntSext | OpCode::Subpiece => Some(int_ty(size)),
             _ if size <= 8 => Some(int_ty(size)),
             _ => None,
         })

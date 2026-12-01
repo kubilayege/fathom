@@ -1243,8 +1243,36 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.asm.unary(if size == 4 { 0x6b } else { 0x6c });
             }
             OpCode::FloatTrunc => {
-                self.load(a, None)?;
-                self.asm.unary(if size == 8 { 0x6a } else { 0x69 });
+                match self
+                    .rt
+                    .arch
+                    .float_op(self.rt.image, op.get_addr().get_offset())
+                {
+                    Some(FloatOp::FloatToFloat { kind, single }) => {
+                        self.emit_float_round(a, in_size, kind, single)?;
+                    }
+                    Some(FloatOp::FloatToInt {
+                        kind,
+                        unsigned,
+                        wide,
+                    }) => {
+                        if kind == FloatRoundKind::Trunc {
+                            self.load(a, None)?;
+                        } else {
+                            self.emit_float_round(a, in_size, kind, false)?;
+                        }
+                        self.asm.unary(match (unsigned, wide) {
+                            (false, false) => 0x69, // conv.i4
+                            (false, true) => 0x6a,  // conv.i8
+                            (true, false) => 0x6d,  // conv.u4
+                            (true, true) => 0x6e,   // conv.u8
+                        });
+                    }
+                    None => {
+                        self.load(a, None)?;
+                        self.asm.unary(if size == 8 { 0x6a } else { 0x69 });
+                    }
+                }
             }
             // `Math.Abs`, which only clears the sign as the code does.
             OpCode::FloatAbs => {
@@ -1278,6 +1306,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     self.asm.unary(0x6b); // conv.r4
                 }
             }
+            OpCode::FloatCeil => {
+                self.emit_float_round(a, in_size, FloatRoundKind::Ceil, size == 4)?;
+            }
+            OpCode::FloatFloor => {
+                self.emit_float_round(a, in_size, FloatRoundKind::Floor, size == 4)?;
+            }
+            OpCode::FloatRound => {
+                self.emit_float_round(a, in_size, FloatRoundKind::NearestEven, size == 4)?;
+            }
             OpCode::Callother => fail!("p-code Callother {}", self.userop(op)),
             other => fail!("p-code {other:?}"),
         }
@@ -1298,6 +1335,86 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         self.store(v)
+    }
+
+    /// Emits a floating-point round-to-integral operation for `a` (`in_size`
+    /// bytes, 4 or 8), leaving a `float` (when `out_single`) or `double` on
+    /// the IL evaluation stack.
+    fn emit_float_round(
+        &mut self,
+        a: VarnodeId,
+        in_size: i32,
+        kind: FloatRoundKind,
+        out_single: bool,
+    ) -> R<()> {
+        let in_ty = Ty::Primitive(if in_size == 4 { kind::R4 } else { kind::R8 });
+        let double = Ty::Primitive(kind::R8);
+        match kind {
+            FloatRoundKind::Ceil | FloatRoundKind::Floor | FloatRoundKind::NearestEven => {
+                let name = match kind {
+                    FloatRoundKind::Ceil => "Ceiling",
+                    FloatRoundKind::Floor => "Floor",
+                    FloatRoundKind::NearestEven => "Round",
+                    _ => unreachable!(),
+                };
+                let m = self
+                    .rt
+                    .library_method("Math", name, std::slice::from_ref(&double))
+                    .ok_or(name)?;
+                self.load(a, Some(&in_ty))?;
+                if in_size == 4 {
+                    self.asm.unary(0x6c); // conv.r8
+                }
+                let token = self.method_token(m, None);
+                self.asm.call(token, false, 1, true);
+            }
+            FloatRoundKind::NearestAway => {
+                let mid = self
+                    .rt
+                    .library_type("MidpointRounding")
+                    .ok_or("MidpointRounding")?;
+                let mid_ty = Ty::Def {
+                    def: mid,
+                    value_type: true,
+                };
+                let m = self
+                    .rt
+                    .library_method("Math", "Round", &[double, mid_ty])
+                    .ok_or("Math.Round")?;
+                self.load(a, Some(&in_ty))?;
+                if in_size == 4 {
+                    self.asm.unary(0x6c); // conv.r8
+                }
+                self.asm.ldc_i4(1); // MidpointRounding.AwayFromZero
+                let token = self.method_token(m, None);
+                self.asm.call(token, false, 2, true);
+            }
+            FloatRoundKind::Trunc => {
+                self.load(a, Some(&in_ty))?;
+                if in_size == 4 {
+                    self.asm.unary(0x6c); // conv.r8
+                }
+                if let Some(m) =
+                    self.rt
+                        .library_method("Math", "Truncate", std::slice::from_ref(&double))
+                {
+                    let token = self.method_token(m, None);
+                    self.asm.call(token, false, 1, true);
+                } else {
+                    let tmp = self.temp(&double);
+                    self.asm.stloc(tmp);
+                    self.asm.ldloc(tmp);
+                    self.asm.ldloc(tmp);
+                    self.asm.ldc_r8(1.0);
+                    self.asm.binary(0x5d); // rem
+                    self.asm.binary(0x59); // sub
+                }
+            }
+        }
+        if out_single {
+            self.asm.unary(0x6b); // conv.r4
+        }
+        Ok(())
     }
 
     pub(super) fn is_needed(&self, v: VarnodeId) -> bool {

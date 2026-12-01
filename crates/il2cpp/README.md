@@ -116,9 +116,19 @@ metadata says how:
   generator's RGCTX definitions for the method (`T`'s class, say).
 - `il2cpp_value_box(klass, &value)` boxes a copy of what is kept at the
   address: `box` of the class's type, with the stack slot typed by it.
-- Absolute values and square roots the processor computes in one
-  instruction are `Math.Abs` and `Math.Sqrt` (a single's square root is
-  the double's rounded: the double has more than twice the precision).
+- Absolute values, square roots and float rounding instructions (`frint*`,
+  `fcvt*`) are decoded from the ARM64 instruction word (since Ghidra's
+  AArch64 SLEIGH lowers all of them to `FloatTrunc`) and lifted to
+  `Math.Abs`, `Math.Sqrt`, `Math.Floor`, `Math.Ceiling`, `Math.Round`,
+  `Math.Truncate` and signed/unsigned integer conversions (a single's square
+  root is the double's rounded: the double has more than twice the
+  precision). Calls to `libm` through ELF `.plt` stubs (`fmod`/`fmodf`,
+  trig, `pow`, `atan2`, `exp`, `log`, `log10`, `modf`/`modff`,
+  `sincos`/`sincosf`) become CIL `rem` and `System.Math` calls.
+- 64-bit atomic compare-exchange helpers (outline `__aarch64_cas8_acq_rel`
+  discovered from `Interlocked.CompareExchange`, inline LL/SC
+  `ldaxr`/`stlxr`, and LSE `casal`) lift to `Interlocked.CompareExchange`,
+  recovering C# `event` `add`/`remove` accessors and direct CAS calls.
 - `new D(obj.M)` is an allocation of a delegate class and a call of the
   runtime's delegate constructor with the target and M's MethodInfo:
   `ldftn M; newobj D::.ctor`. Invoking a delegate is inlined as a call of
@@ -251,19 +261,22 @@ Status on December 1, 2026:
   **`Accessors.cs`**, **`Floats.cs`**, **`Boxing.cs`**, **`Merges.cs`**
   (string literals and constructed objects merged across branches and loops,
   metadata initialisation with live floats, dead merges across class
-  initialisation) and **`NestedStructs.cs`** (nested struct receivers and
+  initialisation), **`NestedStructs.cs`** (nested struct receivers and
   returns, wide loads on struct `this`, interface dispatch on a stack
-  enumerator's `Current`, call-clobbered dead arguments): the recompiled
+  enumerator's `Current`, call-clobbered dead arguments) and
+  **`EventsAndMath.cs`** (instance and static C# events,
+  `Interlocked.CompareExchange`, `fmod`/`sincos`/`pow`/`atan2`/`modf`,
+  `Math.Floor`/`Ceiling`/`Round`): the recompiled
   programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 3,368 | 5,007 |
-  | Gift Sort | 6,702 | 8,940 |
-  | Color Grass | 11,325 | 16,143 |
-  | Cat Block Jam | 28,103 | 32,536 |
+  | Bee Colony | 3,444 | 5,007 |
+  | Gift Sort | 6,798 | 8,940 |
+  | Color Grass | 11,481 | 16,143 |
+  | Cat Block Jam | 28,292 | 32,536 |
   | Tap Arrow | 172 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)

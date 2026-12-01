@@ -32,6 +32,188 @@ pub enum Helper {
     IsInst,
     /// `il2cpp_codegen_initialize_runtime_metadata(uintptr_t* metadataPointer)`.
     MetadataInit,
+    /// 64-bit atomic compare-exchange `(location, value, comparand) -> prev`
+    /// (`il2cpp_codegen_atomic_compare_exchange_pointer` and `long` CAS).
+    CompareExchange64,
+    /// A C `libm` function reached through a PLT stub.
+    Libm(MathFn),
+}
+
+/// A C `libm` math function called through a PLT stub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MathFn {
+    /// `fmodf` / `fmod` (`rem`).
+    Rem { single: bool },
+    /// `fabsf` / `fabs` (`System.Math.Abs`).
+    Abs { single: bool },
+    /// `System.Math.<name>(double) -> double` (narrowed when `single`).
+    Unary { name: &'static str, single: bool },
+    /// `System.Math.<name>(double, double) -> double` (narrowed when `single`).
+    Binary { name: &'static str, single: bool },
+    /// `modff(float, float*) -> float` / `modf(double, double*) -> double`.
+    Modf { single: bool },
+    /// `sincosf(float, float*, float*)` / `sincos(double, double*, double*)`.
+    Sincos { single: bool },
+}
+
+impl MathFn {
+    fn from_symbol(name: &str) -> Option<Self> {
+        Some(match name {
+            "fmodf" => Self::Rem { single: true },
+            "fmod" => Self::Rem { single: false },
+            "fabsf" => Self::Abs { single: true },
+            "fabs" => Self::Abs { single: false },
+            "sinf" => Self::Unary {
+                name: "Sin",
+                single: true,
+            },
+            "sin" => Self::Unary {
+                name: "Sin",
+                single: false,
+            },
+            "cosf" => Self::Unary {
+                name: "Cos",
+                single: true,
+            },
+            "cos" => Self::Unary {
+                name: "Cos",
+                single: false,
+            },
+            "tanf" => Self::Unary {
+                name: "Tan",
+                single: true,
+            },
+            "tan" => Self::Unary {
+                name: "Tan",
+                single: false,
+            },
+            "asinf" => Self::Unary {
+                name: "Asin",
+                single: true,
+            },
+            "asin" => Self::Unary {
+                name: "Asin",
+                single: false,
+            },
+            "acosf" => Self::Unary {
+                name: "Acos",
+                single: true,
+            },
+            "acos" => Self::Unary {
+                name: "Acos",
+                single: false,
+            },
+            "atanf" => Self::Unary {
+                name: "Atan",
+                single: true,
+            },
+            "atan" => Self::Unary {
+                name: "Atan",
+                single: false,
+            },
+            "sinhf" => Self::Unary {
+                name: "Sinh",
+                single: true,
+            },
+            "sinh" => Self::Unary {
+                name: "Sinh",
+                single: false,
+            },
+            "coshf" => Self::Unary {
+                name: "Cosh",
+                single: true,
+            },
+            "cosh" => Self::Unary {
+                name: "Cosh",
+                single: false,
+            },
+            "tanhf" => Self::Unary {
+                name: "Tanh",
+                single: true,
+            },
+            "tanh" => Self::Unary {
+                name: "Tanh",
+                single: false,
+            },
+            "expf" => Self::Unary {
+                name: "Exp",
+                single: true,
+            },
+            "exp" => Self::Unary {
+                name: "Exp",
+                single: false,
+            },
+            "logf" => Self::Unary {
+                name: "Log",
+                single: true,
+            },
+            "log" => Self::Unary {
+                name: "Log",
+                single: false,
+            },
+            "log10f" => Self::Unary {
+                name: "Log10",
+                single: true,
+            },
+            "log10" => Self::Unary {
+                name: "Log10",
+                single: false,
+            },
+            "floorf" => Self::Unary {
+                name: "Floor",
+                single: true,
+            },
+            "floor" => Self::Unary {
+                name: "Floor",
+                single: false,
+            },
+            "ceilf" => Self::Unary {
+                name: "Ceiling",
+                single: true,
+            },
+            "ceil" => Self::Unary {
+                name: "Ceiling",
+                single: false,
+            },
+            "truncf" => Self::Unary {
+                name: "Truncate",
+                single: true,
+            },
+            "trunc" => Self::Unary {
+                name: "Truncate",
+                single: false,
+            },
+            "sqrtf" => Self::Unary {
+                name: "Sqrt",
+                single: true,
+            },
+            "sqrt" => Self::Unary {
+                name: "Sqrt",
+                single: false,
+            },
+            "powf" => Self::Binary {
+                name: "Pow",
+                single: true,
+            },
+            "pow" => Self::Binary {
+                name: "Pow",
+                single: false,
+            },
+            "atan2f" => Self::Binary {
+                name: "Atan2",
+                single: true,
+            },
+            "atan2" => Self::Binary {
+                name: "Atan2",
+                single: false,
+            },
+            "modff" => Self::Modf { single: true },
+            "modf" => Self::Modf { single: false },
+            "sincosf" => Self::Sincos { single: true },
+            "sincos" => Self::Sincos { single: false },
+            _ => return None,
+        })
+    }
 }
 
 /// What a metadata usage variable stands for.
@@ -98,6 +280,9 @@ pub struct Runtime<'a> {
     /// The internal `Class::IsAssignableFrom` that
     /// `il2cpp_class_is_assignable_from` wraps.
     assignable: Option<u64>,
+    /// The outline `__aarch64_cas8_acq_rel` helper called by
+    /// `Interlocked.CompareExchange`, when built with outline atomics.
+    cas8: Option<u64>,
     /// The address of `il2cpp_defaults`, the runtime's table of the base
     /// library's classes.
     pub defaults: Option<u64>,
@@ -226,6 +411,13 @@ impl<'a> Runtime<'a> {
                 internals.insert(address, *helper);
             }
         }
+        let mut plt_helpers = HashMap::new();
+        for (name, address) in image.plt_symbols() {
+            starts.insert(address);
+            if let Some(math) = MathFn::from_symbol(name) {
+                plt_helpers.insert(address, Helper::Libm(math));
+            }
+        }
         let method_addresses = methods
             .iter()
             .flat_map(|(&a, ms)| ms.iter().map(move |&m| (m, a)))
@@ -247,12 +439,13 @@ impl<'a> Runtime<'a> {
             internals: HashMap::new(),
             helpers: RefCell::new(HashMap::new()),
             assignable: None,
+            cas8: None,
             defaults: None,
             noreturn: RefCell::new(HashMap::new()),
             library: RefCell::new(HashMap::new()),
         };
         // The internal function each export wraps.
-        let mut resolved = HashMap::new();
+        let mut resolved = plt_helpers;
         for (&export, &helper) in &internals {
             resolved.insert(runtime.unwrap(export), helper);
         }
@@ -265,6 +458,7 @@ impl<'a> Runtime<'a> {
             .iter()
             .find(|(n, _)| *n == "il2cpp_class_is_assignable_from")
             .map(|&(_, a)| runtime.unwrap(a));
+        runtime.cas8 = runtime.find_cas8();
         runtime
     }
 
@@ -349,6 +543,11 @@ impl<'a> Runtime<'a> {
                     Some(Helper::IsInst)
                 } else if self.arch.is_metadata_init(self.image, inner) {
                     Some(Helper::MetadataInit)
+                } else if self
+                    .arch
+                    .is_compare_exchange64(self.image, inner, self.cas8)
+                {
+                    Some(Helper::CompareExchange64)
                 } else {
                     None
                 }
@@ -479,6 +678,19 @@ impl<'a> Runtime<'a> {
         })
     }
 
+    /// The type definition index of base library type `System.<name>`.
+    pub fn library_type(&self, name: &str) -> Option<u32> {
+        (0..self.metadata.image_count())
+            .filter_map(|i| self.metadata.image(i))
+            .filter(|image| matches!(image.name, "mscorlib.dll" | "System.Private.CoreLib.dll"))
+            .flat_map(|image| image.type_start..image.type_start + image.type_count)
+            .find(|&t| {
+                self.metadata
+                    .type_def(t)
+                    .is_some_and(|d| d.namespace == "System" && d.name == name)
+            })
+    }
+
     /// The static method `name` of base library type `System.<ty>` that
     /// takes `params`.
     pub fn library_method(&self, ty: &str, name: &str, params: &[Ty]) -> Option<u32> {
@@ -508,6 +720,99 @@ impl<'a> Runtime<'a> {
             });
         self.library.borrow_mut().insert(key, found);
         found
+    }
+
+    /// Finds the outline `__aarch64_cas8_acq_rel` helper called by
+    /// `System.Threading.Interlocked.CompareExchange`, when built with
+    /// outline atomics.
+    fn find_cas8(&self) -> Option<u64> {
+        let obj = Ty::Primitive(kind::OBJECT);
+        let i64_ty = Ty::Primitive(kind::I8);
+        // Prefer the 4-ref internal icall `CompareExchange(ref object, ref object, ref object, ref object)`.
+        let icall = (0..self.metadata.image_count())
+            .filter_map(|i| self.metadata.image(i))
+            .filter(|image| matches!(image.name, "mscorlib.dll" | "System.Private.CoreLib.dll"))
+            .flat_map(|image| image.type_start..image.type_start + image.type_count)
+            .filter_map(|t| self.metadata.type_def(t))
+            .filter(|d| d.namespace == "System.Threading" && d.name == "Interlocked")
+            .flat_map(|d| d.method_start..d.method_start + u32::from(d.method_count))
+            .find(|&mi| {
+                self.metadata.method(mi).is_some_and(|m| {
+                    m.name == "CompareExchange"
+                        && m.flags & 0x10 != 0
+                        && m.generic_container == NONE
+                        && m.parameter_count == 4
+                        && (0..4u32).all(|k| {
+                            self.metadata
+                                .parameter(m.parameter_start + k)
+                                .is_some_and(|p| {
+                                    let u = self.registration.type_use(p.type_index);
+                                    u.by_ref && u.ty == obj
+                                })
+                        })
+                })
+            });
+        let candidate = icall.or_else(|| self.interlocked_compare_exchange(&i64_ty))?;
+        let addr = *self.method_addresses.get(&candidate)?;
+        let inner = self.unwrap(addr);
+        self.arch.first_call(self.image, inner)
+    }
+
+    /// `System.Threading.Interlocked.CompareExchange(ref ty, ty, ty)`.
+    pub fn interlocked_compare_exchange(&self, ty: &Ty) -> Option<u32> {
+        (0..self.metadata.image_count())
+            .filter_map(|i| self.metadata.image(i))
+            .filter(|image| matches!(image.name, "mscorlib.dll" | "System.Private.CoreLib.dll"))
+            .flat_map(|image| image.type_start..image.type_start + image.type_count)
+            .filter_map(|t| self.metadata.type_def(t))
+            .filter(|d| d.namespace == "System.Threading" && d.name == "Interlocked")
+            .flat_map(|d| d.method_start..d.method_start + u32::from(d.method_count))
+            .find(|&mi| {
+                self.metadata.method(mi).is_some_and(|m| {
+                    m.name == "CompareExchange"
+                        && m.flags & 0x10 != 0
+                        && m.flags & 7 == 6
+                        && m.generic_container == NONE
+                        && m.parameter_count == 3
+                        && (0..3u32).all(|k| {
+                            self.metadata
+                                .parameter(m.parameter_start + k)
+                                .is_some_and(|p| {
+                                    let u = self.registration.type_use(p.type_index);
+                                    u.by_ref == (k == 0) && &u.ty == ty
+                                })
+                        })
+                })
+            })
+    }
+
+    /// `System.Threading.Interlocked.CompareExchange<T>(ref T, T, T)`.
+    pub fn interlocked_compare_exchange_generic(&self) -> Option<u32> {
+        let mvar0 = Ty::MVar(0);
+        (0..self.metadata.image_count())
+            .filter_map(|i| self.metadata.image(i))
+            .filter(|image| matches!(image.name, "mscorlib.dll" | "System.Private.CoreLib.dll"))
+            .flat_map(|image| image.type_start..image.type_start + image.type_count)
+            .filter_map(|t| self.metadata.type_def(t))
+            .filter(|d| d.namespace == "System.Threading" && d.name == "Interlocked")
+            .flat_map(|d| d.method_start..d.method_start + u32::from(d.method_count))
+            .find(|&mi| {
+                self.metadata.method(mi).is_some_and(|m| {
+                    m.name == "CompareExchange"
+                        && m.flags & 0x10 != 0
+                        && m.flags & 7 == 6
+                        && m.generic_container != NONE
+                        && m.parameter_count == 3
+                        && (0..3u32).all(|k| {
+                            self.metadata
+                                .parameter(m.parameter_start + k)
+                                .is_some_and(|p| {
+                                    let u = self.registration.type_use(p.type_index);
+                                    u.by_ref == (k == 0) && u.ty == mvar0
+                                })
+                        })
+                })
+            })
     }
 
     /// The type a class usage stands for.

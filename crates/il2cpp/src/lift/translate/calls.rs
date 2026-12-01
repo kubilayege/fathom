@@ -956,6 +956,190 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
     }
 
+    fn store_out_place(
+        &mut self,
+        ptr: VarnodeId,
+        ty: &Ty,
+        push: impl FnOnce(&mut Self) -> R<()>,
+    ) -> R<()> {
+        match self.place_of(ptr)? {
+            Some(Place::Stack(slot)) => {
+                let local = self.stack_local(slot, Some(ty))?;
+                push(self)?;
+                self.asm.stloc(local);
+                Ok(())
+            }
+            Some(place) => self.store_place(&place, push),
+            None => fail!("a math out pointer not understood"),
+        }
+    }
+
+    fn libm_call(&mut self, op: &PcodeOp, math: MathFn) -> R<()> {
+        let double = Ty::Primitive(kind::R8);
+        match math {
+            MathFn::Rem { single } => {
+                if op.num_input() < 3 {
+                    fail!("fmod with too few arguments");
+                }
+                let ty = Ty::Primitive(if single { kind::R4 } else { kind::R8 });
+                self.load(op.get_in(1), Some(&ty))?;
+                self.load(op.get_in(2), Some(&ty))?;
+                self.asm.binary(0x5d);
+                match op.get_out() {
+                    Some(v) if self.is_needed(v) => self.store(v)?,
+                    _ => self.asm.pop(),
+                }
+            }
+            MathFn::Abs { single } => {
+                if op.num_input() < 2 {
+                    fail!("fabs with too few arguments");
+                }
+                let ty = Ty::Primitive(if single { kind::R4 } else { kind::R8 });
+                let m = self
+                    .rt
+                    .library_method("Math", "Abs", std::slice::from_ref(&ty))
+                    .ok_or("Math.Abs")?;
+                self.load(op.get_in(1), Some(&ty))?;
+                let token = self.method_token(m, None);
+                self.asm.call(token, false, 1, true);
+                match op.get_out() {
+                    Some(v) if self.is_needed(v) => self.store(v)?,
+                    _ => self.asm.pop(),
+                }
+            }
+            MathFn::Unary { name, single } => {
+                if op.num_input() < 2 {
+                    fail!("{name} with too few arguments");
+                }
+                let ty = Ty::Primitive(if single { kind::R4 } else { kind::R8 });
+                let m = self
+                    .rt
+                    .library_method("Math", name, std::slice::from_ref(&double))
+                    .ok_or(name)?;
+                self.load(op.get_in(1), Some(&ty))?;
+                if single {
+                    self.asm.unary(0x6c);
+                }
+                let token = self.method_token(m, None);
+                self.asm.call(token, false, 1, true);
+                if single {
+                    self.asm.unary(0x6b);
+                }
+                match op.get_out() {
+                    Some(v) if self.is_needed(v) => self.store(v)?,
+                    _ => self.asm.pop(),
+                }
+            }
+            MathFn::Binary { name, single } => {
+                if op.num_input() < 3 {
+                    fail!("{name} with too few arguments");
+                }
+                let ty = Ty::Primitive(if single { kind::R4 } else { kind::R8 });
+                let m = self
+                    .rt
+                    .library_method("Math", name, &[double.clone(), double])
+                    .ok_or(name)?;
+                self.load(op.get_in(1), Some(&ty))?;
+                if single {
+                    self.asm.unary(0x6c);
+                }
+                self.load(op.get_in(2), Some(&ty))?;
+                if single {
+                    self.asm.unary(0x6c);
+                }
+                let token = self.method_token(m, None);
+                self.asm.call(token, false, 2, true);
+                if single {
+                    self.asm.unary(0x6b);
+                }
+                match op.get_out() {
+                    Some(v) if self.is_needed(v) => self.store(v)?,
+                    _ => self.asm.pop(),
+                }
+            }
+            MathFn::Modf { single } => {
+                if op.num_input() < 3 {
+                    fail!("modf with too few arguments");
+                }
+                let ty = Ty::Primitive(if single { kind::R4 } else { kind::R8 });
+                let trunc =
+                    self.rt
+                        .library_method("Math", "Truncate", std::slice::from_ref(&double));
+                let tx = self.temp(&ty);
+                self.load(op.get_in(1), Some(&ty))?;
+                self.asm.stloc(tx);
+                self.store_out_place(op.get_in(2), &ty, |t| {
+                    t.asm.ldloc(tx);
+                    if let Some(trunc) = trunc {
+                        if single {
+                            t.asm.unary(0x6c);
+                        }
+                        let token = t.method_token(trunc, None);
+                        t.asm.call(token, false, 1, true);
+                        if single {
+                            t.asm.unary(0x6b);
+                        }
+                    } else {
+                        // Math.Truncate was stripped by the linker: x - (x % 1).
+                        t.asm.ldloc(tx);
+                        if single {
+                            t.asm.ldc_r4(1.0);
+                        } else {
+                            t.asm.ldc_r8(1.0);
+                        }
+                        t.asm.binary(0x5d); // rem
+                        t.asm.binary(0x59); // sub
+                    }
+                    Ok(())
+                })?;
+                if let Some(v) = op.get_out()
+                    && self.is_needed(v)
+                {
+                    self.asm.ldloc(tx);
+                    if single {
+                        self.asm.ldc_r4(1.0);
+                    } else {
+                        self.asm.ldc_r8(1.0);
+                    }
+                    self.asm.binary(0x5d);
+                    self.store(v)?;
+                }
+            }
+            MathFn::Sincos { single } => {
+                if op.num_input() < 4 {
+                    fail!("sincos with too few arguments");
+                }
+                let ty = Ty::Primitive(if single { kind::R4 } else { kind::R8 });
+                let sin = self
+                    .rt
+                    .library_method("Math", "Sin", std::slice::from_ref(&double))
+                    .ok_or("Math.Sin")?;
+                let cos = self
+                    .rt
+                    .library_method("Math", "Cos", std::slice::from_ref(&double))
+                    .ok_or("Math.Cos")?;
+                let tx = self.temp(&ty);
+                self.load(op.get_in(1), Some(&ty))?;
+                self.asm.stloc(tx);
+                for (slot, m) in [(2, sin), (3, cos)] {
+                    self.store_out_place(op.get_in(slot), &ty, |t| {
+                        t.asm.ldloc(tx);
+                        if single {
+                            t.asm.unary(0x6c);
+                        }
+                        let token = t.method_token(m, None);
+                        t.asm.call(token, false, 1, true);
+                        if single {
+                            t.asm.unary(0x6b);
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn call(&mut self, op: &PcodeOp) -> R<()> {
         let target = self.target(op);
         if self.is_metadata_init(op)? || self.upkeep(op)?.is_some() {
@@ -1061,6 +1245,74 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     Ok(())
                 }
+                Helper::CompareExchange64 => {
+                    if op.num_input() < 4 {
+                        fail!("CompareExchange with too few arguments");
+                    }
+                    let (place, ty) = match self.place_of(op.get_in(1))? {
+                        Some(Place::Stack(slot)) => {
+                            let ty = self
+                                .stack_types
+                                .get(&slot)
+                                .cloned()
+                                .or_else(|| self.ty(op.get_in(2)).ok().flatten())
+                                .or_else(|| self.ty(op.get_in(3)).ok().flatten())
+                                .ok_or("CompareExchange stack slot type")?;
+                            let local = self.stack_local(slot, Some(&ty))?;
+                            (
+                                Place::Local {
+                                    local,
+                                    ty: ty.clone(),
+                                },
+                                ty,
+                            )
+                        }
+                        Some(p) => {
+                            let ty = self.place_ty(&p).ok_or("CompareExchange place type")?;
+                            (p, ty)
+                        }
+                        None => fail!("CompareExchange of an unknown place"),
+                    };
+                    let token = if is_ref(&ty) {
+                        if ty == Ty::Primitive(kind::OBJECT) {
+                            let m = self
+                                .rt
+                                .interlocked_compare_exchange(&ty)
+                                .ok_or("Interlocked.CompareExchange(ref object)")?;
+                            self.method_token(m, None)
+                        } else {
+                            let m = self
+                                .rt
+                                .interlocked_compare_exchange_generic()
+                                .ok_or("Interlocked.CompareExchange<T>")?;
+                            let spec = crate::registration::MethodSpec {
+                                method: m,
+                                class_args: Vec::new(),
+                                method_args: vec![ty.clone()],
+                            };
+                            self.method_token(m, Some(&spec))
+                        }
+                    } else if matches!(ty, Ty::Primitive(kind::I8 | kind::R8 | kind::I)) {
+                        let m = self
+                            .rt
+                            .interlocked_compare_exchange(&ty)
+                            .ok_or("Interlocked.CompareExchange")?;
+                        self.method_token(m, None)
+                    } else {
+                        fail!("CompareExchange of unsupported type");
+                    };
+                    self.writable(&place)?;
+                    self.place_address(&place)?;
+                    self.load(op.get_in(2), Some(&ty))?;
+                    self.load(op.get_in(3), Some(&ty))?;
+                    self.asm.call(token, false, 3, true);
+                    match op.get_out() {
+                        Some(v) if self.is_needed(v) => self.store(v)?,
+                        _ => self.asm.pop(),
+                    }
+                    Ok(())
+                }
+                Helper::Libm(math) => self.libm_call(op, math),
                 other => fail!("helper {other:?}"),
             };
         }

@@ -19,11 +19,11 @@
 //! Anything else fails the method, which then keeps a `throw null` body.
 
 use super::abi;
-use super::arch::Arch;
+use super::arch::{Arch, FloatOp, FloatRoundKind};
 use super::ctors::{Source, Template};
 use super::ghidra::{CallRegisters, Slot};
 use super::il::Asm;
-use super::runtime::{Helper, Runtime, Usage};
+use super::runtime::{Helper, MathFn, Runtime, Usage};
 use crate::assemblies::{Emitter, throw_null};
 use crate::metadata::NONE;
 use crate::registration::{Ty, TypeUse, kind};

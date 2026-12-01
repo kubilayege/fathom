@@ -267,6 +267,137 @@ impl<'a> Image<'a> {
         out
     }
 
+    /// Imported symbols reached through AArch64 PLT stubs: (name, plt_address).
+    pub fn plt_symbols(&self) -> Vec<(&'a str, u64)> {
+        let data = self.data;
+        let u16_at = |at: usize| Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?));
+        let u32_at = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+        let u64_at = |at: usize| Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?));
+        let section = |index: usize| -> Option<(u32, u32, u64, u64, usize, usize, u32)> {
+            let table = u64_at(0x28)? as usize;
+            let size = usize::from(u16_at(0x3a)?);
+            let at = table.checked_add(index.checked_mul(size)?)?;
+            Some((
+                u32_at(at)?,
+                u32_at(at + 4)?,
+                u64_at(at + 8)?,
+                u64_at(at + 16)?,
+                u64_at(at + 24)? as usize,
+                u64_at(at + 32)? as usize,
+                u32_at(at + 40)?,
+            ))
+        };
+        let read_cstr = |table: usize, table_size: usize, off: usize| -> Option<&'a str> {
+            if off >= table_size {
+                return None;
+            }
+            let bytes = data.get(table + off..table + table_size)?;
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            std::str::from_utf8(&bytes[..end]).ok()
+        };
+        let count = u16_at(0x3c).map_or(0, usize::from);
+        let shstrndx = u16_at(0x3e).map(usize::from);
+        let shstr = shstrndx
+            .and_then(section)
+            .map(|(_, _, _, _, off, sz, _)| (off, sz));
+
+        // Build GOT slot -> symbol name from SHT_RELA R_AARCH64_JUMP_SLOT entries.
+        let mut jump_slots: HashMap<u64, &'a str> = HashMap::new();
+        for index in 0..count {
+            let Some((_, kind, _, _, offset, size, link)) = section(index) else {
+                continue;
+            };
+            // SHT_RELA
+            if kind != 4 {
+                continue;
+            }
+            let Some((_, sym_kind, _, _, sym_off, sym_size, str_link)) = section(link as usize)
+            else {
+                continue;
+            };
+            // SHT_DYNSYM
+            if sym_kind != 11 {
+                continue;
+            }
+            let Some((_, _, _, _, str_off, str_size, _)) = section(str_link as usize) else {
+                continue;
+            };
+            for entry in (offset..offset + size).step_by(24) {
+                let (Some(r_offset), Some(r_info)) = (u64_at(entry), u64_at(entry + 8)) else {
+                    continue;
+                };
+                // R_AARCH64_JUMP_SLOT
+                if (r_info & 0xffff_ffff) != 1026 {
+                    continue;
+                }
+                let sym_idx = (r_info >> 32) as usize;
+                let Some(sym_at) = sym_off.checked_add(sym_idx.saturating_mul(24)) else {
+                    continue;
+                };
+                if sym_at + 24 > sym_off + sym_size {
+                    continue;
+                }
+                if let Some(name_off) = u32_at(sym_at)
+                    && let Some(name) = read_cstr(str_off, str_size, name_off as usize)
+                {
+                    jump_slots.insert(r_offset, name);
+                }
+            }
+        }
+        if jump_slots.is_empty() {
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        for index in 0..count {
+            let Some((name_off, kind, flags, addr, _, size, _)) = section(index) else {
+                continue;
+            };
+            // SHT_PROGBITS | SHF_EXECINSTR
+            if kind != 1 || flags & 4 == 0 || size < 16 {
+                continue;
+            }
+            let is_plt = match shstr {
+                Some((so, ss)) => read_cstr(so, ss, name_off as usize) == Some(".plt"),
+                None => size <= 256 * 1024,
+            };
+            if !is_plt {
+                continue;
+            }
+            let mut delta = 0u64;
+            while delta + 16 <= size as u64 {
+                let at = addr + delta;
+                if let (Some(w0), Some(w1), Some(w2), Some(w3)) = (
+                    self.u32_at(at),
+                    self.u32_at(at + 4),
+                    self.u32_at(at + 8),
+                    self.u32_at(at + 12),
+                ) && w0 & 0x9f00_001f == 0x9000_0010
+                    && w1 & 0xffc0_03ff == 0xf940_0211
+                    && w2 & 0xffc0_03ff == 0x9100_0210
+                    && w3 == 0xd61f_0220
+                {
+                    let imm = (((w0 >> 5) & 0x7_ffff) << 2) | ((w0 >> 29) & 3);
+                    let imm = ((imm << 11) as i32 >> 11) as i64;
+                    let page = (at & !0xfff).wrapping_add((imm << 12) as u64);
+                    let got = page.wrapping_add(u64::from((w1 >> 10) & 0xfff) * 8);
+                    if let Some(&sym) = jump_slots.get(&got) {
+                        let entry = if delta >= 4 && self.u32_at(at - 4) == Some(0xd503_245f) {
+                            at - 4
+                        } else {
+                            at
+                        };
+                        out.push((sym, entry));
+                        delta += 16;
+                        continue;
+                    }
+                }
+                delta += 4;
+            }
+        }
+        out
+    }
+
     /// Aligned slots in writable data whose stored word is `value`.
     /// The places a relocation sets to `value`, sorted.
     pub fn pointers_to(&self, value: u64) -> Vec<u64> {

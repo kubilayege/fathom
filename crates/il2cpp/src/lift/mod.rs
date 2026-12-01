@@ -19,7 +19,7 @@ use crate::registration::{Registration, Ty, TypeUse, kind};
 use fathom_cil::write::Body;
 use ghidra::{Proto, Session, Slot};
 use layout::Layouts;
-use runtime::{Helper, Runtime};
+use runtime::{Helper, MathFn, Runtime};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use translate::{ClassLayout, Param, Signature, Translator};
 
@@ -347,6 +347,40 @@ impl<'a> Lifter<'a> {
                     Some(Helper::RaiseNamed(_)) => Some(Proto {
                         ret: Slot::Void,
                         params: Vec::new(),
+                    }),
+                    Some(Helper::CompareExchange64) => Some(Proto {
+                        ret: Slot::Pointer,
+                        params: vec![Slot::Pointer, Slot::Pointer, Slot::Pointer],
+                    }),
+                    Some(Helper::Libm(m)) => Some(match m {
+                        MathFn::Unary { single, .. } | MathFn::Abs { single } => {
+                            let f = Slot::Float(if single { 4 } else { 8 });
+                            Proto {
+                                ret: f.clone(),
+                                params: vec![f],
+                            }
+                        }
+                        MathFn::Rem { single } | MathFn::Binary { single, .. } => {
+                            let f = Slot::Float(if single { 4 } else { 8 });
+                            Proto {
+                                ret: f.clone(),
+                                params: vec![f.clone(), f],
+                            }
+                        }
+                        MathFn::Modf { single } => {
+                            let f = Slot::Float(if single { 4 } else { 8 });
+                            Proto {
+                                ret: f.clone(),
+                                params: vec![f, Slot::Pointer],
+                            }
+                        }
+                        MathFn::Sincos { single } => {
+                            let f = Slot::Float(if single { 4 } else { 8 });
+                            Proto {
+                                ret: Slot::Void,
+                                params: vec![f, Slot::Pointer, Slot::Pointer],
+                            }
+                        }
                     }),
                     None => None,
                 },

@@ -51,6 +51,14 @@ pub trait Arch: Sync {
     /// Whether the code at `address` is `MetadataCache::InitializeRuntimeMetadata`.
     fn is_metadata_init(&self, image: &Image, address: u64) -> bool;
 
+    /// The first direct call target (`bl`) near the start of `address`.
+    fn first_call(&self, image: &Image, address: u64) -> Option<u64>;
+
+    /// Whether the code at `address` is a 64-bit atomic compare-exchange
+    /// helper `(location, value, comparand) -> prev`, given the outline
+    /// `__aarch64_cas8_acq_rel` helper address if known.
+    fn is_compare_exchange64(&self, image: &Image, address: u64, cas8: Option<u64>) -> bool;
+
     /// What a getter whose whole code reads its result from the object or
     /// struct its first argument points to leaves in the argument
     /// registers: (float register, register number, offset, size), sorted.
@@ -97,6 +105,44 @@ pub trait Arch: Sync {
     /// Cortex-A53 erratum 843419) back into `bytes` so bounded analysis
     /// stays inside each function.
     fn unpatch_veneers(&self, _image: &Image, _bytes: &mut [u8]) {}
+
+    /// Decodes a float-rounding or float-to-int instruction at `address`.
+    /// Ghidra's AArch64 SLEIGH lowers every `frint*` and `fcvt*` to
+    /// `OpCode::FloatTrunc`; reading the instruction word recovers the
+    /// rounding mode and whether the result stays floating-point or converts
+    /// to an integer.
+    fn float_op(&self, _image: &Image, _address: u64) -> Option<FloatOp> {
+        None
+    }
+}
+
+/// Rounding mode of a float-to-float or float-to-int rounding instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatRoundKind {
+    /// Round toward +infinity (`Math.Ceiling`).
+    Ceil,
+    /// Round toward -infinity (`Math.Floor`).
+    Floor,
+    /// Round toward zero (`Math.Truncate` / `(int)x`).
+    Trunc,
+    /// Round to nearest, ties to even (`Math.Round(double)`).
+    NearestEven,
+    /// Round to nearest, ties away from zero (`Math.Round(double, MidpointRounding.AwayFromZero)`).
+    NearestAway,
+}
+
+/// Decoded float rounding / float-to-int conversion instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatOp {
+    /// Float-to-float rounding (`frint*`): `single` selects `float` vs `double`.
+    FloatToFloat { kind: FloatRoundKind, single: bool },
+    /// Float-to-int conversion (`fcvt*`): `unsigned` selects unsigned vs signed,
+    /// `wide` selects 64-bit vs 32-bit integer.
+    FloatToInt {
+        kind: FloatRoundKind,
+        unsigned: bool,
+        wide: bool,
+    },
 }
 
 /// What [`Arch::static_getter`] finds.
@@ -361,6 +407,97 @@ impl Arch for Arm64 {
             }
         }
         false
+    }
+
+    fn first_call(&self, image: &Image, address: u64) -> Option<u64> {
+        for i in 0..16u64 {
+            let at = address + 4 * i;
+            let word = code_word(image, at)?;
+            if is_bl(word) {
+                return Some(branch_target(word, at));
+            }
+            if word == 0xd65f_03c0 || is_b(word) {
+                break;
+            }
+        }
+        None
+    }
+
+    fn is_compare_exchange64(&self, image: &Image, address: u64, cas8: Option<u64>) -> bool {
+        let mut src = [0u32; 32];
+        for (i, slot) in src.iter_mut().enumerate() {
+            *slot = i as u32;
+        }
+        let mut called_cas8 = false;
+        let mut has_dmb = false;
+        let mut ldaxr_reg: Option<u32> = None;
+        let mut has_cmp = false;
+        let mut has_stlxr = false;
+        let mut has_casal = false;
+        let mut has_ret = false;
+        for i in 0..24u64 {
+            let at = address + 4 * i;
+            let Some(word) = code_word(image, at) else {
+                break;
+            };
+            if word == 0xd65f_03c0 {
+                has_ret = true;
+                break;
+            }
+            // Reject functions that dereference x1 or x2 (e.g. the 4-ref icall).
+            if !called_cas8
+                && ldaxr_reg.is_none()
+                && !has_casal
+                && word & 0xffc0_0000 == 0xf940_0000
+                && matches!((word >> 5) & 0x1f, 1 | 2)
+            {
+                return false;
+            }
+            // Track register copies: mov xD, xS (orr xD, xzr, xS).
+            if word & 0xffe0_ffe0 == 0xaa00_03e0 {
+                let rd = (word & 0x1f) as usize;
+                let rm = ((word >> 16) & 0x1f) as usize;
+                if rd < 31 && rm < 31 {
+                    src[rd] = src[rm];
+                }
+            }
+            // Outline-atomics call: bl cas8 with (x0=comparand, x1=value, x2=location).
+            if is_bl(word)
+                && cas8 == Some(branch_target(word, at))
+                && src[0] == 2
+                && src[1] == 1
+                && src[2] == 0
+            {
+                called_cas8 = true;
+            }
+            // dmb ish
+            if word == 0xd503_3bbf {
+                has_dmb = true;
+            }
+            // Inline LL/SC: ldaxr xD, [x0]; cmp xD, x2; stlxr wS, x1, [x0].
+            if word & 0xffff_ffe0 == 0xc85f_fc00 {
+                ldaxr_reg = Some(word & 0x1f);
+            }
+            if let Some(d) = ldaxr_reg
+                && (word == (0xeb02_001f | (d << 5)) || word == (0xeb00_005f | (d << 16)))
+            {
+                has_cmp = true;
+            }
+            if ldaxr_reg.is_some() && word & 0xffe0_ffff == 0xc800_fc01 {
+                has_stlxr = true;
+            }
+            // Inline LSE: casal xS, x1, [x0] where xS holds incoming x2.
+            if word & 0xffe0_ffff == 0xc8e0_fc01 {
+                let rs = ((word >> 16) & 0x1f) as usize;
+                if rs < 31 && src[rs] == 2 {
+                    has_casal = true;
+                }
+            }
+        }
+        has_ret
+            && ((called_cas8 && has_dmb)
+                || (ldaxr_reg.is_some() && has_cmp && has_stlxr)
+                || has_casal)
     }
 
     /// What a getter whose whole code reads its result from the object or
@@ -840,5 +977,137 @@ impl Arch for Arm64 {
                 delta += 4;
             }
         }
+    }
+
+    fn float_op(&self, image: &Image, address: u64) -> Option<FloatOp> {
+        decode_float_op(code_word(image, address)?)
+    }
+}
+
+/// Decodes AArch64 `FRINT*` (float-to-float rounding) and `FCVT{N,P,M,Z,A}{S,U}`
+/// (float-to-integer conversion) instruction words.
+fn decode_float_op(word: u32) -> Option<FloatOp> {
+    // FRINT*: 0001_1110 | ftype[23:22] | 1 | opcode[20:15] | 10000 | Rn | Rd
+    if word & 0xff20_7c00 == 0x1e20_4000 {
+        let single = match (word >> 22) & 3 {
+            0 => true,
+            1 => false,
+            _ => return None,
+        };
+        let kind = match (word >> 15) & 0x3f {
+            0x08 => FloatRoundKind::NearestEven, // frintn
+            0x09 => FloatRoundKind::Ceil,        // frintp
+            0x0a => FloatRoundKind::Floor,       // frintm
+            0x0b => FloatRoundKind::Trunc,       // frintz
+            0x0c => FloatRoundKind::NearestAway, // frinta
+            _ => return None,
+        };
+        return Some(FloatOp::FloatToFloat { kind, single });
+    }
+    // FCVT{N,P,M,Z,A}{S,U}: sf[31] | 00 | 11110 | ftype[23:22] | 1 | rmode[20:19] | opc[18:16] | 000000 | Rn | Rd
+    if word & 0x7f20_fc00 == 0x1e20_0000 {
+        let ftype = (word >> 22) & 3;
+        if ftype > 1 {
+            return None;
+        }
+        let wide = (word >> 31) != 0;
+        let rmode = (word >> 19) & 3;
+        let opcode = (word >> 16) & 7;
+        let (kind, unsigned) = match (rmode, opcode) {
+            (0, 0) => (FloatRoundKind::NearestEven, false), // fcvtns
+            (0, 1) => (FloatRoundKind::NearestEven, true),  // fcvtnu
+            (1, 0) => (FloatRoundKind::Ceil, false),        // fcvtps
+            (1, 1) => (FloatRoundKind::Ceil, true),         // fcvtpu
+            (2, 0) => (FloatRoundKind::Floor, false),       // fcvtms
+            (2, 1) => (FloatRoundKind::Floor, true),        // fcvtmu
+            (3, 0) => (FloatRoundKind::Trunc, false),       // fcvtzs
+            (3, 1) => (FloatRoundKind::Trunc, true),        // fcvtzu
+            (0, 4) => (FloatRoundKind::NearestAway, false), // fcvtas
+            (0, 5) => (FloatRoundKind::NearestAway, true),  // fcvtau
+            _ => return None,
+        };
+        return Some(FloatOp::FloatToInt {
+            kind,
+            unsigned,
+            wide,
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_arm64_float_rounding_instructions() {
+        // frintm d0, d11
+        assert_eq!(
+            decode_float_op(0x1e65_4160),
+            Some(FloatOp::FloatToFloat {
+                kind: FloatRoundKind::Floor,
+                single: false,
+            })
+        );
+        // frintp d0, d11
+        assert_eq!(
+            decode_float_op(0x1e64_c160),
+            Some(FloatOp::FloatToFloat {
+                kind: FloatRoundKind::Ceil,
+                single: false,
+            })
+        );
+        // frintp s0, s8
+        assert_eq!(
+            decode_float_op(0x1e24_c100),
+            Some(FloatOp::FloatToFloat {
+                kind: FloatRoundKind::Ceil,
+                single: true,
+            })
+        );
+        // frintm s0, s8
+        assert_eq!(
+            decode_float_op(0x1e25_4100),
+            Some(FloatOp::FloatToFloat {
+                kind: FloatRoundKind::Floor,
+                single: true,
+            })
+        );
+        // fcvtzs x8, d0
+        assert_eq!(
+            decode_float_op(0x9e78_0008),
+            Some(FloatOp::FloatToInt {
+                kind: FloatRoundKind::Trunc,
+                unsigned: false,
+                wide: true,
+            })
+        );
+        // fcvtps w9, s8
+        assert_eq!(
+            decode_float_op(0x1e28_0109),
+            Some(FloatOp::FloatToInt {
+                kind: FloatRoundKind::Ceil,
+                unsigned: false,
+                wide: false,
+            })
+        );
+        // fcvtms w9, s8
+        assert_eq!(
+            decode_float_op(0x1e30_0109),
+            Some(FloatOp::FloatToInt {
+                kind: FloatRoundKind::Floor,
+                unsigned: false,
+                wide: false,
+            })
+        );
+        // fcvtzu x0, d0 (0x9e79_0000)
+        assert_eq!(
+            decode_float_op(0x9e79_0000),
+            Some(FloatOp::FloatToInt {
+                kind: FloatRoundKind::Trunc,
+                unsigned: true,
+                wide: true,
+            })
+        );
     }
 }

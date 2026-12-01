@@ -380,6 +380,40 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     continue;
                 }
+                // Out-pointer stack slots passed to libm helpers or CompareExchange.
+                if op.code() == OpCode::Call {
+                    match self.rt.helper(self.target(op)) {
+                        Some(Helper::Libm(MathFn::Modf { single })) if op.num_input() > 2 => {
+                            if let Some(slot) = stack_at(self, op.get_in(2)) {
+                                let ty = Ty::Primitive(if single { kind::R4 } else { kind::R8 });
+                                self.stack_types.entry(slot).or_insert(ty);
+                            }
+                            continue;
+                        }
+                        Some(Helper::Libm(MathFn::Sincos { single })) if op.num_input() > 3 => {
+                            let ty = Ty::Primitive(if single { kind::R4 } else { kind::R8 });
+                            for i in [2, 3] {
+                                if let Some(slot) = stack_at(self, op.get_in(i)) {
+                                    self.stack_types.entry(slot).or_insert(ty.clone());
+                                }
+                            }
+                            continue;
+                        }
+                        Some(Helper::CompareExchange64) if op.num_input() > 3 => {
+                            if let Some(slot) = stack_at(self, op.get_in(1))
+                                && let Some(ty) = self
+                                    .ty(op.get_in(2))
+                                    .ok()
+                                    .flatten()
+                                    .or_else(|| self.ty(op.get_in(3)).ok().flatten())
+                            {
+                                self.stack_types.entry(slot).or_insert(ty);
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 // A direct call, or a virtual one given its method's
                 // prototype.
                 let (method, ret) = match op.code() {
