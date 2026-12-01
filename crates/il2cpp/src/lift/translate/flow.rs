@@ -210,7 +210,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.arg_of_high.insert(h, a);
             }
         }
-        self.find_inductions(&merges)?;
+        self.find_inductions(&merges, true)?;
         let graph = f.block(f.get_basic_blocks());
         let blocks: Vec<BlockId> = (0..graph.get_size()).map(|i| graph.get_block(i)).collect();
         let by_index: HashMap<i32, BlockId> =
@@ -218,6 +218,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // Successors after dropping implied checks.
         let mut successors: HashMap<i32, Vec<i32>> = HashMap::new();
         let mut forced: HashMap<i32, i32> = self.find_dispatches(&blocks, &by_block)?;
+        // An interface call on what another returns walks that object's
+        // class: the walk is understood once the other call is found.
+        for _ in 0..4 {
+            let known = self.dropped.len();
+            self.find_inductions(&merges, true)?;
+            forced.extend(self.find_dispatches(&blocks, &by_block)?);
+            if self.dropped.len() == known {
+                break;
+            }
+        }
+        self.find_inductions(&merges, false)?;
         for &b in &blocks {
             let index = self.block_index(b);
             let fb = f.block(b);

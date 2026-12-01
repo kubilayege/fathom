@@ -386,6 +386,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             Holder::Local(l) => self.local_types.get(&l).cloned(),
         };
+        if self.ty(v)? == Some(Ty::Primitive(kind::VOID)) {
+            fail!("the result of a call that returns nothing used as a value");
+        }
         if let (Some(d), Some(t)) = (declared, self.ty(v)?) {
             if self.unrelated(&d, &t) {
                 fail!("one variable for references of unrelated classes");

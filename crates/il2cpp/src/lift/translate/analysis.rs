@@ -7,11 +7,14 @@ use super::*;
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Finds pointers stepped through arrays: a merge of an address with
     /// itself plus a constant.
-    pub(super) fn find_inductions(&mut self, merges: &[OpId]) -> R<()> {
+    pub(super) fn find_inductions(&mut self, merges: &[OpId], lenient: bool) -> R<()> {
         for &o in merges {
             let op = self.op(o);
             let Some(m) = op.get_out() else { continue };
             let Some(h) = self.key(m) else { continue };
+            if self.inductions.contains_key(&h) {
+                continue;
+            }
             let mut steps = Vec::new();
             let mut starts = Vec::new();
             for i in 0..op.num_input() {
@@ -48,7 +51,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     ok = false;
                     break;
                 }
-                match self.sem(x)? {
+                let sem = match self.sem(x) {
+                    Ok(sem) => sem,
+                    // Not known yet (an object an interface call not yet
+                    // found returns, say).
+                    Err(_) if lenient => {
+                        ok = false;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+                match sem {
                     Sem::Addr(a) if a.index.is_none() && start.as_ref().is_none_or(|s| *s == a) => {
                         start = Some(a)
                     }

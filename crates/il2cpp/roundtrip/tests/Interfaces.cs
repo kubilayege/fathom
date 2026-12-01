@@ -167,8 +167,24 @@ public static class Program
         d.Dispose();
     }
 
+    // An interface call on what another interface call returns: the
+    // second walks the class of the object the first gave.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int Chain(IEnumerable<IShape> shapes)
+    {
+        IEnumerator<IShape> e = shapes.GetEnumerator();
+        int total = 0;
+        while (e.MoveNext())
+        {
+            total = total * 10 + e.Current.Name.Length;
+        }
+        e.Dispose();
+        return total;
+    }
+
     public static int Main()
     {
+        Console.WriteLine(Chain(new IShape[] { new Square(1), new Circle() }));
         Console.WriteLine(Describe(new Square(2)));
         Console.WriteLine(Describe(new Circle { Radius = 1 }));
         Console.WriteLine(Fill(new Square(3), 2));
