@@ -43,6 +43,7 @@ macro_rules! fail {
     ($($t:tt)*) => { return Err(format!($($t)*)) };
 }
 
+mod dispatch;
 mod parts;
 
 /// Where `Il2CppClass` keeps what compiled code reads.
@@ -154,11 +155,13 @@ enum Sem {
     UsageAddr(u64),
     /// `obj->klass`.
     Klass(VarnodeId),
-    /// `obj->klass->vtable[slot].methodPtr` (or `.method`).
+    /// `obj->klass->vtable[slot].methodPtr` (or `.method`); for an
+    /// interface's slot, the interface (Il2CppType index).
     VSlot {
         object: VarnodeId,
         slot: i64,
         method: bool,
+        interface: Option<u32>,
     },
     /// The static fields of a class (Il2CppType index).
     Statics(u32),
@@ -215,6 +218,13 @@ enum Base {
     /// The memory a struct result goes to, which the caller passes in
     /// `x8`.
     Result,
+    /// The `VirtualInvokeData` of slot `slot` of interface `interface`
+    /// (Il2CppType index) in `object`'s class.
+    Interface {
+        object: VarnodeId,
+        interface: u32,
+        slot: i64,
+    },
 }
 
 /// What an address is indexed by.
@@ -411,6 +421,8 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     arg_of_high: HashMap<u32, u16>,
     arg_of_input: HashMap<VarnodeId, Option<u16>>,
     sem_memo: HashMap<VarnodeId, Sem>,
+    /// What values are that their own ops do not say (interface dispatch).
+    sem_overrides: HashMap<VarnodeId, Sem>,
     ty_memo: HashMap<VarnodeId, Option<Ty>>,
     in_progress: HashSet<VarnodeId>,
     ty_progress: HashSet<VarnodeId>,
@@ -528,6 +540,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             arg_of_high: HashMap::new(),
             arg_of_input: HashMap::new(),
             sem_memo: HashMap::new(),
+            sem_overrides: HashMap::new(),
             ty_memo: HashMap::new(),
             in_progress: HashSet::new(),
             ty_progress: HashSet::new(),
@@ -746,6 +759,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     // ---- semantics -------------------------------------------------------
 
     fn sem(&mut self, v: VarnodeId) -> R<Sem> {
+        if let Some(s) = self.sem_overrides.get(&v) {
+            return Ok(s.clone());
+        }
         if let Some(s) = self.sem_memo.get(&v) {
             return Ok(s.clone());
         }
@@ -946,8 +962,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 object: *o,
                                 slot: delta / 16,
                                 method: delta % 16 == 8,
+                                interface: None,
                             }
                         }
+                        // The invoke data the object's class has for an
+                        // interface method.
+                        (
+                            Base::Interface {
+                                object,
+                                interface,
+                                slot,
+                            },
+                            None,
+                        ) if a.offset == 0 || a.offset == 8 => Sem::VSlot {
+                            object: *object,
+                            slot: *slot,
+                            method: a.offset == 8,
+                            interface: Some(*interface),
+                        },
                         (Base::Klass(o), None) => Sem::ClassField {
                             of: ClassOf::Object(*o),
                             offset: a.offset,
@@ -1439,11 +1471,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         Ok(Some(c)) => (c.method, c.ret),
                         _ => continue,
                     },
-                    OpCode::Callind if self.fixed_calls.contains(&op.get_addr().get_offset()) => {
-                        let Ok(Sem::VSlot { object, slot, .. }) = self.sem(op.get_in(0)) else {
+                    OpCode::Callind => {
+                        let Ok(Sem::VSlot {
+                            object,
+                            slot,
+                            interface,
+                            ..
+                        }) = self.sem(op.get_in(0))
+                        else {
                             continue;
                         };
-                        match self.virtual_method(object, slot) {
+                        match self.virtual_method(object, slot, interface) {
                             Ok(Some((m, owner))) => (m, self.return_type(m, &owner)),
                             _ => continue,
                         }
@@ -1465,10 +1503,22 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     continue;
                 };
                 let first = 1 + i32::from(hidden);
+                // Where each argument is among the inputs: in order, but
+                // by register for a call Ghidra guessed the inputs of.
+                let positions: Vec<i32> = if op.code() == OpCode::Callind
+                    && !self.fixed_calls.contains(&op.get_addr().get_offset())
+                {
+                    match self.arg_slots(o, &types) {
+                        Ok(p) => p,
+                        Err(_) => continue,
+                    }
+                } else {
+                    (first..first + types.len() as i32).collect()
+                };
                 for (k, ty) in types.iter().enumerate() {
-                    let at = first + k as i32;
-                    if at >= op.num_input() {
-                        break;
+                    let Some(&at) = positions.get(k) else { break };
+                    if at < 1 || at >= op.num_input() {
+                        continue;
                     }
                     let arg = op.get_in(at);
                     let instance = m.flags & 0x10 == 0;
@@ -1628,7 +1678,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     object,
                     slot,
                     method: false,
-                } => match self.virtual_method(object, slot)? {
+                    interface,
+                } => match self.virtual_method(object, slot, interface)? {
                     Some((m, receiver)) => {
                         let owner = self.e.layout.method_owner[m as usize];
                         (
@@ -1687,9 +1738,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 match self.call_params(op)? {
                     Some((m, _)) => {
                         let owner = match self.sem(op.get_in(0))? {
-                            Sem::VSlot { object, slot, .. } => {
-                                self.virtual_method(object, slot)?.map(|(_, o)| o)
-                            }
+                            Sem::VSlot {
+                                object,
+                                slot,
+                                interface,
+                                ..
+                            } => self
+                                .virtual_method(object, slot, interface)?
+                                .map(|(_, o)| o),
                             _ => None,
                         };
                         let ret = match owner {
@@ -2430,8 +2486,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
             OpCode::Callind => match self.sem(op.get_in(0))? {
-                Sem::VSlot { object, slot, .. } => self
-                    .virtual_method(object, slot)?
+                Sem::VSlot {
+                    object,
+                    slot,
+                    interface,
+                    ..
+                } => self
+                    .virtual_method(object, slot, interface)?
                     .map(|(m, owner)| self.return_type(m, &owner)),
                 _ => match self.f.vn(v).get_def() {
                     Some(d) => match self.delegate_invoke(d).ok().flatten() {
@@ -3737,7 +3798,35 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// The method in `slot` of the vtable of `object`'s static type.
-    fn virtual_method(&mut self, object: VarnodeId, slot: i64) -> R<Option<(u32, Ty)>> {
+    fn virtual_method(
+        &mut self,
+        object: VarnodeId,
+        slot: i64,
+        interface: Option<u32>,
+    ) -> R<Option<(u32, Ty)>> {
+        // An interface's slot: its method declared there.
+        if let Some(t) = interface {
+            let ty = self.rt.registration.ty(t);
+            let Some(def) = self.rt.layouts.def_of(&ty) else {
+                return Ok(None);
+            };
+            let d = self.rt.metadata.type_def(def).ok_or("type")?;
+            if d.flags & 0x20 == 0 {
+                return Ok(None);
+            }
+            let found: Vec<u32> = (d.method_start..d.method_start + u32::from(d.method_count))
+                .filter(|&mi| {
+                    self.rt
+                        .metadata
+                        .method(mi)
+                        .is_some_and(|m| i64::from(m.slot) == slot && m.flags & 0x40 != 0)
+                })
+                .collect();
+            return Ok(match found.as_slice() {
+                [m] => Some((*m, ty)),
+                _ => None,
+            });
+        }
         let Some(mut ty) = self.ty(object)? else {
             return Ok(None);
         };
@@ -4712,7 +4801,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             blocks.iter().map(|&b| (self.block_index(b), b)).collect();
         // Successors after dropping implied checks.
         let mut successors: HashMap<i32, Vec<i32>> = HashMap::new();
-        let mut forced: HashMap<i32, i32> = HashMap::new();
+        let mut forced: HashMap<i32, i32> = self.find_dispatches(&blocks, &by_block)?;
         for &b in &blocks {
             let index = self.block_index(b);
             let fb = f.block(b);
@@ -4722,6 +4811,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             // The depth guard of a type test goes on to the test, which
             // fails where the guard would have.
             if outs.len() == 2
+                && !forced.contains_key(&index)
                 && let Some(&last) = by_block.get(&index).and_then(|ops| ops.last())
                 && f.op(last).code() == OpCode::Cbranch
                 && let Some((object, class)) = self.depth_check(f.op(last).get_in(1))?
@@ -5974,11 +6064,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             object,
             slot,
             method: false,
+            interface,
         } = self.sem(op.get_in(0))?
         else {
             fail!("an indirect call not through a vtable");
         };
-        let Some((m, _owner)) = self.virtual_method(object, slot)? else {
+        let Some((m, _owner)) = self.virtual_method(object, slot, interface)? else {
             fail!("vtable slot {slot}")
         };
         let method = self.rt.metadata.method(m).ok_or("method")?;
@@ -6060,7 +6151,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.load(arg, Some(&ty))?;
         }
         self.widen_method(m)?;
-        let token = self.e.method_ref(m, None);
+        // A generic class's method as a member of the instance.
+        let class = self
+            .class_args(&_owner, self.e.layout.method_owner[m as usize])
+            .unwrap_or_default();
+        let token = if class.is_empty() {
+            self.e.method_ref(m, None)
+        } else {
+            let spec = crate::registration::MethodSpec {
+                method: m,
+                class_args: class,
+                method_args: Vec::new(),
+            };
+            self.method_token(m, Some(&spec))
+        };
         if self.is_struct(&ret_ty) && self.passes(&ret_ty) == abi::Pass::None {
             fail!("a virtual call that returns a struct of unknown layout");
         }

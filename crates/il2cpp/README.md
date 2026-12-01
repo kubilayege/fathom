@@ -166,6 +166,13 @@ type arguments put in. Code shared by every instance, value types
 included, takes values of type parameters by address; calls of it that
 pass one fail.
 
+Interface calls are dispatched inline: the code walks the object's class
+for the interface's offset and asks the runtime when it finds none. The
+merge of the two answers is the interface's slot in the object's class
+(`translate/dispatch.rs`); the walk's branches go to the runtime's path,
+the runtime call is dropped, and the call is a `callvirt` of the
+interface method.
+
 Private fields of other assemblies that inlined code reads are read
 through the public getter whose whole code loads the same field into the
 result registers. A struct the code zeroes whole is set to `default`.
@@ -187,21 +194,23 @@ Status on December 1, 2026:
   through a copy, an `out` struct, a virtual call with structs, an array of
   structs) and **`GenericLayouts.cs`** (fields of generic classes over
   references, ints and longs, generic structs by value, `List<T>` and
-  `Dictionary<K, V>` enumerators): the recompiled programs print the same
-  as the originals.
+  `Dictionary<K, V>` enumerators) and **`Interfaces.cs`** (interface
+  methods and properties, a generic interface, an interface extending
+  another, an explicit implementation, `IList<T>`, `IDisposable`): the
+  recompiled programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 2,642 | 5,007 |
-  | Gift Sort | 5,883 | 8,940 |
-  | Color Grass | 9,291 | 16,143 |
-  | Cat Block Jam | 25,563 | 32,536 |
+  | Bee Colony | 2,830 | 5,007 |
+  | Gift Sort | 5,967 | 8,940 |
+  | Color Grass | 9,782 | 16,143 |
+  | Cat Block Jam | 25,964 | 32,536 |
   | Tap Arrow | 154 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)
-  that uses private fields, interface calls, calls of fully shared generic
+  that uses private fields, calls of fully shared generic
   code, generic class code that reads its class's runtime generic context,
   or box values.
 

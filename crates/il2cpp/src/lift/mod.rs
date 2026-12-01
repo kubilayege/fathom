@@ -392,9 +392,11 @@ impl<'a> Lifter<'a> {
             let templates = &self.templates;
             let shared = &self.shared;
             let owner = e.layout.method_owner[method as usize];
-            // FATHOM_LIFT_DUMP=Method or Type.Method prints the p-code.
+            // FATHOM_LIFT_DUMP=Method, Type.Method or the method's number
+            // prints the p-code.
             let dump = std::env::var("FATHOM_LIFT_DUMP").is_ok_and(|n| {
                 n == m.name
+                    || n == method.to_string()
                     || metadata
                         .type_def(owner)
                         .is_some_and(|d| n == format!("{}.{}", d.name, m.name))
