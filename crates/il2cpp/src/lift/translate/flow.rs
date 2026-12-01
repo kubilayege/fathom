@@ -1066,6 +1066,38 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.load(a, None)?;
                 self.asm.unary(if size == 8 { 0x6a } else { 0x69 });
             }
+            // `Math.Abs`, which only clears the sign as the code does.
+            OpCode::FloatAbs => {
+                let ty = Ty::Primitive(if size == 4 { kind::R4 } else { kind::R8 });
+                let abs = self
+                    .rt
+                    .library_method("Math", "Abs", std::slice::from_ref(&ty))
+                    .ok_or("Math.Abs")?;
+                self.load(a, Some(&ty))?;
+                let token = self.method_token(abs, None);
+                self.asm.call(token, false, 1, true);
+            }
+            // `Math.Sqrt`: a single's square root is the double's rounded,
+            // the double having more than twice its precision.
+            OpCode::FloatSqrt => {
+                let double = Ty::Primitive(kind::R8);
+                let sqrt = self
+                    .rt
+                    .library_method("Math", "Sqrt", std::slice::from_ref(&double))
+                    .ok_or("Math.Sqrt")?;
+                self.load(
+                    a,
+                    Some(&Ty::Primitive(if size == 4 { kind::R4 } else { kind::R8 })),
+                )?;
+                if size == 4 {
+                    self.asm.unary(0x6c); // conv.r8
+                }
+                let token = self.method_token(sqrt, None);
+                self.asm.call(token, false, 1, true);
+                if size == 4 {
+                    self.asm.unary(0x6b); // conv.r4
+                }
+            }
             OpCode::Callother => fail!("p-code Callother {}", self.userop(op)),
             other => fail!("p-code {other:?}"),
         }

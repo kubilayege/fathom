@@ -100,6 +100,9 @@ pub struct Runtime<'a> {
     /// library's classes.
     pub defaults: Option<u64>,
     noreturn: RefCell<HashMap<u64, bool>>,
+    /// Base library methods found by name: (type, method, parameter
+    /// types) to the method definition.
+    library: RefCell<HashMap<(String, String, Vec<Ty>), Option<u32>>>,
 }
 
 /// Whether `ty` is or has as a type argument one of type definitions `defs`.
@@ -244,6 +247,7 @@ impl<'a> Runtime<'a> {
             assignable: None,
             defaults: None,
             noreturn: RefCell::new(HashMap::new()),
+            library: RefCell::new(HashMap::new()),
         };
         // The internal function each export wraps.
         let mut resolved = HashMap::new();
@@ -462,6 +466,37 @@ impl<'a> Runtime<'a> {
             6 => Usage::MethodSpec(index),
             _ => return None,
         })
+    }
+
+    /// The static method `name` of base library type `System.<ty>` that
+    /// takes `params`.
+    pub fn library_method(&self, ty: &str, name: &str, params: &[Ty]) -> Option<u32> {
+        let key = (ty.to_string(), name.to_string(), params.to_vec());
+        if let Some(&known) = self.library.borrow().get(&key) {
+            return known;
+        }
+        let found = (0..self.metadata.image_count())
+            .filter_map(|i| self.metadata.image(i))
+            .filter(|image| matches!(image.name, "mscorlib.dll" | "System.Private.CoreLib.dll"))
+            .flat_map(|image| image.type_start..image.type_start + image.type_count)
+            .filter_map(|t| self.metadata.type_def(t))
+            .filter(|d| d.namespace == "System" && d.name == ty)
+            .flat_map(|d| d.method_start..d.method_start + u32::from(d.method_count))
+            .find(|&mi| {
+                self.metadata.method(mi).is_some_and(|m| {
+                    m.name == name
+                        && m.flags & 0x10 != 0
+                        && m.flags & 7 == 6
+                        && usize::from(m.parameter_count) == params.len()
+                        && params.iter().enumerate().all(|(k, want)| {
+                            self.metadata
+                                .parameter(m.parameter_start + k as u32)
+                                .is_some_and(|p| &self.registration.ty(p.type_index) == want)
+                        })
+                })
+            });
+        self.library.borrow_mut().insert(key, found);
+        found
     }
 
     /// The type a class usage stands for.

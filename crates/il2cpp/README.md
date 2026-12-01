@@ -114,6 +114,11 @@ metadata says how:
   body is also what the generic definition is lifted from: what it reads
   from the MethodInfo's runtime generic context comes from the code
   generator's RGCTX definitions for the method (`T`'s class, say).
+- `il2cpp_value_box(klass, &value)` boxes a copy of what is kept at the
+  address: `box` of the class's type, with the stack slot typed by it.
+- Absolute values and square roots the processor computes in one
+  instruction are `Math.Abs` and `Math.Sqrt` (a single's square root is
+  the double's rounded: the double has more than twice the precision).
 - `new D(obj.M)` is an allocation of a delegate class and a call of the
   runtime's delegate constructor with the target and M's MethodInfo:
   `ldftn M; newobj D::.ctor`. Invoking a delegate is inlined as a call of
@@ -244,16 +249,16 @@ Status on December 1, 2026:
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 2,830 | 5,007 |
-  | Gift Sort | 5,967 | 8,940 |
-  | Color Grass | 9,782 | 16,143 |
-  | Cat Block Jam | 25,964 | 32,536 |
-  | Tap Arrow | 154 | 237 |
+  | Bee Colony | 2,979 | 5,007 |
+  | Gift Sort | 6,191 | 8,940 |
+  | Color Grass | 10,171 | 16,143 |
+  | Cat Block Jam | 26,557 | 32,536 |
+  | Tap Arrow | 161 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)
   that uses private fields, calls of fully shared generic
-  code, generic class code that reads its class's runtime generic context,
-  or box values.
+  code, or generic class code that reads its class's runtime generic
+  context.
 
 ## Limits
 

@@ -1031,8 +1031,36 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         Sem::Usage(Usage::Class(t)) => self.rt.registration.ty(t),
                         _ => fail!("box of an unknown class"),
                     };
-                    let _ = ty;
-                    fail!("box")
+                    if is_ref(&ty) || op.num_input() < 3 {
+                        fail!("box of a reference type");
+                    }
+                    // The value at the address it is given.
+                    let place = match self.addr_of(op.get_in(2))? {
+                        Some(a) => self.place_at_any(a)?,
+                        None => None,
+                    };
+                    let place = match place {
+                        // A number kept on the stack: its variable.
+                        Some(Place::Stack(slot)) if !self.is_struct(&ty) => Place::Local {
+                            local: self.stack_local(slot, Some(&ty))?,
+                            ty: ty.clone(),
+                        },
+                        p => p
+                            .and_then(|p| self.place_of_type(p, &ty))
+                            .ok_or("the value a box copies")?,
+                    };
+                    if self.is_struct(&ty) {
+                        self.load_struct(&place, &ty)?;
+                    } else {
+                        self.load_place(&place)?;
+                    }
+                    let token = self.e.type_def_or_ref(&ty);
+                    self.asm.box_(token);
+                    match op.get_out() {
+                        Some(v) if self.is_needed(v) => self.store(v)?,
+                        _ => self.asm.pop(),
+                    }
+                    Ok(())
                 }
                 other => fail!("helper {other:?}"),
             };

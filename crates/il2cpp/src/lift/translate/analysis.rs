@@ -328,6 +328,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 {
                     built.push((op.get_in(1), self.sig.ret.ty.clone()));
                 }
+                // The value a box copies, of the boxed type.
+                if op.code() == OpCode::Call
+                    && op.num_input() > 2
+                    && self.rt.helper(self.target(op)) == Some(Helper::Box)
+                    && let Ok(Sem::Usage(Usage::Class(t))) = self.sem(op.get_in(1))
+                    && let Some(slot) = stack_at(self, op.get_in(2))
+                {
+                    let ty = self.rt.registration.ty(t);
+                    if self.is_struct(&ty) {
+                        if self.passes(&ty) != abi::Pass::None {
+                            self.struct_slots.entry(slot).or_insert(ty);
+                        }
+                    } else if !is_ref(&ty) {
+                        self.stack_types.entry(slot).or_insert(ty);
+                    }
+                    continue;
+                }
                 // A direct call, or a virtual one given its method's
                 // prototype.
                 let (method, ret) = match op.code() {
