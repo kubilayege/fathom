@@ -95,8 +95,8 @@ impl Translator<'_, '_, '_, '_> {
     /// start, its type).
     pub(super) fn struct_slot_at(&self, offset: u64) -> Option<(u64, Ty)> {
         let (&start, ty) = self.struct_slots.range(..=offset).next_back()?;
-        let end = start.wrapping_add(self.size_of(ty) as u64);
-        (offset < end).then(|| (start, ty.clone()))
+        let size = self.size_of(ty) as u64;
+        (offset.wrapping_sub(start) < size).then(|| (start, ty.clone()))
     }
 
     /// The local that a struct kept on the stack at `start` lives in.
@@ -559,6 +559,7 @@ impl Translator<'_, '_, '_, '_> {
                 Ok(())
             }
             _ => {
+                self.writable(p)?;
                 let l = self.temp(ty);
                 self.asm.stloc(l);
                 self.place_address(p)?;
@@ -850,11 +851,11 @@ impl Translator<'_, '_, '_, '_> {
             // Whether the stack bytes of `v` overlap the struct's.
             let inside = |t: &Self, v: VarnodeId| {
                 let n = t.f.vn(v);
-                let (from, to) = (
-                    n.get_offset(),
-                    n.get_offset().wrapping_add(n.get_size() as u64),
-                );
-                t.space(v) == "stack" && from < start.wrapping_add(size) && to > start
+                let from = n.get_offset() as i64;
+                let to = from.wrapping_add(i64::from(n.get_size()));
+                let s = start as i64;
+                let end = s.wrapping_add(size as i64);
+                t.space(v) == "stack" && from < end && to > s
             };
             for &b in order {
                 let mut run: Vec<OpId> = Vec::new();

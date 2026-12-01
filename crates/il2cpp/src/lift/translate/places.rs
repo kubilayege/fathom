@@ -85,6 +85,29 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         None
     }
 
+    /// The outermost field `offset` bytes into a struct of type `st` kept at
+    /// `outer`: a struct-typed field starting at `offset` is returned as
+    /// itself, not followed to its first field.
+    pub(super) fn inside_any(&self, outer: Place, st: &Ty, offset: i64) -> Option<Place> {
+        let (def, fields) = self.struct_fields(st)?;
+        for (i, start, fty) in fields {
+            let here = Place::Inner {
+                outer: Box::new(outer.clone()),
+                owner: def,
+                field: i,
+                owner_ty: st.clone(),
+                ty: fty.clone(),
+            };
+            if start == offset {
+                return Some(here);
+            }
+            if self.is_struct(&fty) && start < offset && offset < start + self.size_of(&fty) {
+                return self.inside_any(here, &fty, offset - start);
+            }
+        }
+        None
+    }
+
     /// Where a value-type receiver lives, when it is a `ref` parameter or
     /// an address within an object, a static or an array (a stack slot is
     /// loaded as before).
@@ -637,7 +660,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 offset: 0,
                 index: None,
             },
-            Sem::Value => match self.base_of(ptr)? {
+            Sem::Value | Sem::Packed => match self.base_of(ptr)? {
                 Some(base @ (Base::Object(_) | Base::ArgPointee(_))) => Addr {
                     base,
                     offset: 0,
@@ -664,6 +687,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 | Place::Result { .. }
                 | Place::Local { .. }
                 | Place::Pointee { .. }
+                | Place::Inner { .. }
                 | Place::Value { .. }),
             ) if self.place_ty(&p).is_some_and(|t| self.is_struct(&t)) => {
                 let t = self.place_ty(&p).unwrap();
@@ -672,7 +696,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             other => other,
         };
         if let Some(
-            Place::Field { ty, .. } | Place::Static { ty, .. } | Place::Element { element: ty, .. },
+            Place::Field { ty, .. }
+            | Place::Static { ty, .. }
+            | Place::Element { element: ty, .. }
+            | Place::Inner { ty, .. },
         ) = &place
             && self.is_struct(ty)
         {
@@ -687,7 +714,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let at = slot.wrapping_add(addr.offset as u64);
                 match self.struct_slot_at(at) {
                     Some((start, ty)) if start == at => Some(Place::Slot { start, ty }),
-                    Some((start, ty)) => self.inside(
+                    Some((start, ty)) => self.inside_any(
                         Place::Slot {
                             start,
                             ty: ty.clone(),
@@ -704,7 +731,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if addr.offset == 0 {
                     Some(at)
                 } else {
-                    self.inside(at, &ty, addr.offset)
+                    self.inside_any(at, &ty, addr.offset)
                 }
             }
             Base::Object(o) => {
@@ -735,7 +762,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             if rest == 0 {
                                 Some(at)
                             } else if self.is_struct(&element) {
-                                self.inside(at, &element, rest)
+                                self.inside_any(at, &element, rest)
                             } else {
                                 None
                             }
@@ -754,7 +781,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             ty: fty.clone(),
                             object: *o,
                         };
-                        self.inside(at, &fty, addr.offset - start)
+                        self.inside_any(at, &fty, addr.offset - start)
                     }
                     _ if addr.index.is_none() => {
                         let mut found = self.instance_field(&ty, addr.offset);
@@ -802,7 +829,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 } else if self.is_struct(&ty) {
                     // A struct method's `this`, or a struct passed by
                     // reference: its fields.
-                    self.inside(at, &ty, addr.offset)
+                    self.inside_any(at, &ty, addr.offset)
                 } else {
                     (addr.offset == 0).then_some(at)
                 }
@@ -824,7 +851,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 owner_ty,
                                 ty: ty.clone(),
                             };
-                            self.inside(at, &ty, addr.offset - start)
+                            self.inside_any(at, &ty, addr.offset - start)
                         },
                     ),
                 }
@@ -905,7 +932,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// returns it, when this assembly cannot name the field (the object or
     /// the struct's address pushed): whether it did.
     pub(super) fn getter_call(&mut self, owner: u32, field: u32, owner_ty: &Ty) -> bool {
-        if self.field_visible(owner, field) {
+        if self.field_visible(owner, field)
+            && !(owner != self.owner && self.is_backing_field(owner, field))
+        {
             return false;
         }
         let Some(getter) = self.trivial_getter(owner, field, owner_ty) else {
@@ -1152,7 +1181,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// stores it, when this assembly cannot name the field (the object or
     /// the struct's address and the value pushed): whether it did.
     pub(super) fn setter_call(&mut self, owner: u32, field: u32, owner_ty: &Ty) -> bool {
-        if self.field_visible(owner, field) {
+        if self.field_visible(owner, field)
+            && !(owner != self.owner && self.is_backing_field(owner, field))
+        {
             return false;
         }
         let Some(setter) = self.trivial_setter(owner, field, owner_ty) else {

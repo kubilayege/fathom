@@ -303,6 +303,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(bound[1..].iter().copied().collect::<Option<Vec<_>>>())
     }
 
+    /// Records a struct kept on the stack at `slot`, keeping the enclosing
+    /// struct when one shares its start address with a nested struct field.
+    fn record_struct_slot(&mut self, slot: u64, ty: Ty) {
+        if let Some(existing) = self.struct_slots.get(&slot) {
+            if *existing == ty {
+                return;
+            }
+            let at = |t: &Ty| Place::Slot {
+                start: slot,
+                ty: t.clone(),
+            };
+            if self.place_of_type(at(existing), &ty).is_some() {
+                return;
+            }
+            if self.place_of_type(at(&ty), existing).is_some() {
+                self.struct_slots.insert(slot, ty);
+                return;
+            }
+        }
+        self.struct_slots.insert(slot, ty);
+    }
+
     /// Types stack slots by the `ref`/`out` parameters their addresses go
     /// to.
     pub(super) fn find_stack_types(
@@ -332,7 +354,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     && let Some((at, ty)) = self.struct_source(op)?
                 {
                     let start = self.f.vn(out).get_offset().wrapping_sub(at as u64);
-                    self.struct_slots.entry(start).or_insert(ty);
+                    self.record_struct_slot(start, ty);
                 }
                 if op.code() == OpCode::Return
                     && op.num_input() > 1
@@ -351,7 +373,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     let ty = self.rt.registration.ty(t);
                     if self.is_struct(&ty) {
                         if self.passes(&ty) != abi::Pass::None {
-                            self.struct_slots.entry(slot).or_insert(ty);
+                            self.record_struct_slot(slot, ty);
                         }
                     } else if !is_ref(&ty) {
                         self.stack_types.entry(slot).or_insert(ty);
@@ -391,7 +413,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     && op.num_input() > 1
                     && let Some(slot) = stack_at(self, op.get_in(1))
                 {
-                    self.struct_slots.insert(slot, ret.clone());
+                    self.record_struct_slot(slot, ret.clone());
                 }
                 let Ok(Some((_, types))) = self.call_params(op) else {
                     continue;
@@ -439,7 +461,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             if let Some(slot) = stack_at(self, arg) {
                                 if self.is_struct(inner) {
                                     if self.passes(inner) != abi::Pass::None {
-                                        self.struct_slots.insert(slot, (**inner).clone());
+                                        self.record_struct_slot(slot, (**inner).clone());
                                     }
                                 } else {
                                     self.stack_types.insert(slot, (**inner).clone());
@@ -449,7 +471,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         t if self.is_struct(t) => match self.passes(t) {
                             abi::Pass::Indirect => {
                                 if let Some(slot) = stack_at(self, arg) {
-                                    self.struct_slots.insert(slot, t.clone());
+                                    self.record_struct_slot(slot, t.clone());
                                 }
                             }
                             _ => built.push((arg, t.clone())),
@@ -469,8 +491,50 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .collect();
             if starts.len() == 1 {
                 let start = *starts.iter().next().unwrap();
-                self.struct_slots.entry(start).or_insert(ty);
+                self.record_struct_slot(start, ty);
             }
+        }
+        // Drop nested struct slots that are fields of an enclosing struct
+        // slot, and scalar stack_types covered by a struct slot.
+        let all: Vec<(u64, Ty, u64)> = self
+            .struct_slots
+            .iter()
+            .map(|(&s, t)| (s, t.clone(), self.size_of(t) as u64))
+            .collect();
+        let mut nested = Vec::new();
+        for &(s, ref t, size) in &all {
+            let inside_outer = all.iter().any(|&(os, ref ot, osize)| {
+                s.checked_sub(os).is_some_and(|delta| {
+                    delta > 0
+                        && delta.checked_add(size).is_some_and(|end| end <= osize)
+                        && self
+                            .inside_any(
+                                Place::Slot {
+                                    start: os,
+                                    ty: ot.clone(),
+                                },
+                                ot,
+                                delta as i64,
+                            )
+                            .and_then(|p| self.place_of_type(p, t))
+                            .is_some()
+                })
+            });
+            if inside_outer {
+                nested.push(s);
+            }
+        }
+        for s in nested {
+            self.struct_slots.remove(&s);
+        }
+        let covered: Vec<u64> = self
+            .stack_types
+            .keys()
+            .copied()
+            .filter(|&s| self.struct_slot_at(s).is_some())
+            .collect();
+        for s in covered {
+            self.stack_types.remove(&s);
         }
         // What stack varnodes are depends on the structs found.
         if !self.struct_slots.is_empty() {
@@ -573,17 +637,22 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     if self.f.vn(arg).is_constant() {
                         continue;
                     }
-                    let actual = match self.sem(arg)? {
-                        Sem::Value | Sem::Uninit(_) => self.ty(arg)?,
-                        _ => continue,
+                    let dead = match self.sem(arg)? {
+                        // A register clobbered by an earlier call (or merged
+                        // with one on an init path): the callee never reads it.
+                        Sem::Ignore => true,
+                        Sem::Value | Sem::Uninit(_) => {
+                            let tested = self.tested(arg);
+                            self.ty(arg)?.is_some_and(|actual| {
+                                !self.fits(&actual, param)
+                                    && !tested
+                                        .iter()
+                                        .any(|&k| self.fits(&self.rt.registration.ty(k), param))
+                            })
+                        }
+                        _ => false,
                     };
-                    let tested = self.tested(arg);
-                    if let Some(actual) = actual
-                        && !self.fits(&actual, param)
-                        && !tested
-                            .iter()
-                            .any(|&k| self.fits(&self.rt.registration.ty(k), param))
-                    {
+                    if dead {
                         self.dead_args.insert((o, slot));
                         // The receiver the code null-checked last before
                         // the call, when one fits.

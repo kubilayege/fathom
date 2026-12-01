@@ -2761,6 +2761,20 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         {
             return None;
         }
+        // A method on a nested display class may name a private nested type of
+        // that display class, which the enclosing class cannot access.
+        if ty != owner {
+            let relations = &self.universe.module(self.module).relations;
+            let uses_private_nested = relations.enclosing_type.iter().any(|(&nested, &enc)| {
+                enc == ty
+                    && TypeDefRow::read(self.tables(), nested).is_ok_and(|r| {
+                        r.flags & 7 == 3 && translated.text.contains(&ident(&self.string(r.name)))
+                    })
+            });
+            if uses_private_nested {
+                return None;
+            }
+        }
         crate::closures::merge(&mut self.closure_fields, translated.closure_fields);
         let own_params: Vec<String> = cx
             .arg_names

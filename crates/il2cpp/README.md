@@ -248,20 +248,23 @@ Status on December 1, 2026:
   another, an explicit implementation, `IList<T>`, `IDisposable`) and
   **`Ordering.cs`** (reads around calls that change them, operand and
   nested call order, swaps through temporaries, `&&` with side effects),
-  **`Accessors.cs`**, **`Floats.cs`**, **`Boxing.cs`** and **`Merges.cs`**
+  **`Accessors.cs`**, **`Floats.cs`**, **`Boxing.cs`**, **`Merges.cs`**
   (string literals and constructed objects merged across branches and loops,
   metadata initialisation with live floats, dead merges across class
-  initialisation): the recompiled programs print the same as the originals.
+  initialisation) and **`NestedStructs.cs`** (nested struct receivers and
+  returns, wide loads on struct `this`, interface dispatch on a stack
+  enumerator's `Current`, call-clobbered dead arguments): the recompiled
+  programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 3,066 | 5,007 |
-  | Gift Sort | 6,370 | 8,940 |
-  | Color Grass | 10,729 | 16,143 |
-  | Cat Block Jam | 27,205 | 32,536 |
-  | Tap Arrow | 166 | 237 |
+  | Bee Colony | 3,368 | 5,007 |
+  | Gift Sort | 6,702 | 8,940 |
+  | Color Grass | 11,325 | 16,143 |
+  | Cat Block Jam | 28,103 | 32,536 |
+  | Tap Arrow | 172 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)
   that uses private fields, calls of fully shared generic

@@ -232,7 +232,33 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Sem::UsageAddr(at) => Sem::Usage(self.rt.usage(at).ok_or("usage")?),
                     Sem::StringAddr => Sem::Value,
                     Sem::Rgctx => self.rgctx_entry(0)?,
-                    Sem::Value | Sem::Uninit(_) if self.is_object(ptr)? => Sem::Klass(ptr),
+                    Sem::Value | Sem::Uninit(_) | Sem::Packed if self.is_object(ptr)? => {
+                        Sem::Klass(ptr)
+                    }
+                    Sem::Value if self.byref_arg(ptr)?.is_some() => {
+                        let a = Addr {
+                            base: Base::ArgPointee(self.byref_arg(ptr)?.unwrap()),
+                            offset: 0,
+                            index: None,
+                        };
+                        if self.wider_than_field(&a, n.get_size())? {
+                            Sem::Wide(a)
+                        } else {
+                            Sem::Value
+                        }
+                    }
+                    Sem::Statics(t) => {
+                        let a = Addr {
+                            base: Base::Statics(t),
+                            offset: 0,
+                            index: None,
+                        };
+                        if self.wider_than_field(&a, n.get_size())? {
+                            Sem::Wide(a)
+                        } else {
+                            Sem::Value
+                        }
+                    }
                     Sem::Addr(a) if self.wider_than_field(&a, n.get_size())? => Sem::Wide(a),
                     Sem::Addr(a) => match (&a.base, a.index) {
                         (Base::Object(o), None) if a.offset == 0 => Sem::Klass(*o),
