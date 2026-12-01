@@ -132,12 +132,36 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 // only carry it along unchanged.
                 let mut kind: Option<Sem> = None;
                 let mut plain = Vec::new();
+                let mut all_string_addrs = op.num_input() > 0;
                 for i in 0..op.num_input() {
                     let x = input(i);
-                    match self.sem(x)? {
+                    let sx = self.sem(x)?;
+                    if !matches!(
+                        sx,
+                        Sem::UsageAddr(at)
+                            if self.space(x) != "ram"
+                                && self.def(x).is_some()
+                                && self.key(x) == h
+                                && matches!(self.rt.usage(at), Some(Usage::String(_)))
+                    ) {
+                        all_string_addrs = false;
+                    }
+                    match sx {
                         Sem::Value => plain.push(x),
+                        // A string literal or constructed object produced in a
+                        // predecessor block for this merged variable merges
+                        // with values of the same variable.
+                        Sem::Usage(Usage::String(_)) | Sem::Uninit(_)
+                            if self.space(x) != "ram"
+                                && self.def(x).is_some()
+                                && self.key(x) == h =>
+                        {
+                            plain.push(x)
+                        }
                         s => match &kind {
                             None => kind = Some(s),
+                            Some(Sem::Mixed(_)) => {}
+                            Some(_) if matches!(s, Sem::Mixed(_)) => kind = Some(s),
                             Some(k) if *k == s => {}
                             // Registers holding nothing C# reads, whatever
                             // they held, merge into nothing.
@@ -162,18 +186,25 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             {
                                 kind = Some(Sem::Ignore)
                             }
-                            Some(_) => fail!("a merge of different addresses or classes"),
+                            Some(_) => {
+                                kind = Some(Sem::Mixed(
+                                    "a merge of different addresses or classes".into(),
+                                ))
+                            }
                         },
                     }
+                }
+                if all_string_addrs {
+                    return Ok(Sem::StringAddr);
                 }
                 match kind {
                     None => Sem::Value,
                     // Never read as values: a use as one fails on its own.
-                    Some(k @ (Sem::MethodInfo | Sem::Ignore | Sem::Global(_))) => k,
+                    Some(k @ (Sem::MethodInfo | Sem::Ignore | Sem::Global(_) | Sem::Mixed(_))) => k,
                     Some(k) => {
                         for x in plain {
                             if !self.copies_of(x, h) {
-                                fail!("a merge of a value with {k:?}");
+                                return Ok(Sem::Mixed(format!("a merge of a value with {k:?}")));
                             }
                         }
                         k
@@ -199,6 +230,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 match self.sem(ptr)? {
                     Sem::UsageAddr(at) => Sem::Usage(self.rt.usage(at).ok_or("usage")?),
+                    Sem::StringAddr => Sem::Value,
                     Sem::Rgctx => self.rgctx_entry(0)?,
                     Sem::Value | Sem::Uninit(_) if self.is_object(ptr)? => Sem::Klass(ptr),
                     Sem::Addr(a) if self.wider_than_field(&a, n.get_size())? => Sem::Wide(a),
@@ -778,12 +810,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     pub(super) fn compute_ty(&mut self, v: VarnodeId) -> R<Option<Ty>> {
         let n = self.f.vn(v);
-        if !n.is_constant() && matches!(self.sem(v)?, Sem::Packed | Sem::Wide(_)) {
-            let size = i64::from(n.get_size());
-            return Ok(match self.part(v, 0, size)? {
-                Some(p) => self.part_ty(&p)?,
-                None => None,
-            });
+        if !n.is_constant() {
+            match self.sem(v)? {
+                Sem::Usage(Usage::String(_)) | Sem::StringAddr => {
+                    return Ok(Some(Ty::Primitive(kind::STRING)));
+                }
+                Sem::Uninit(t) => return Ok(Some(self.rt.registration.ty(t))),
+                Sem::Packed | Sem::Wide(_) => {
+                    let size = i64::from(n.get_size());
+                    return Ok(match self.part(v, 0, size)? {
+                        Some(p) => self.part_ty(&p)?,
+                        None => None,
+                    });
+                }
+                _ => {}
+            }
         }
         if self.space(v) == "stack"
             && let Some(t) = self.stack_types.get(&n.get_offset())
@@ -870,10 +911,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             | OpCode::FloatSqrt
             | OpCode::FloatInt2float
             | OpCode::FloatFloat2float => float(size),
-            OpCode::Load => match self.place_of(op.get_in(1))? {
-                Some(Place::Length(_)) => Some(Ty::Primitive(kind::I4)),
-                Some(p) => self.place_ty(&p),
-                None => None,
+            OpCode::Load => match self.sem(op.get_in(1))? {
+                Sem::StringAddr => Some(Ty::Primitive(kind::STRING)),
+                _ => match self.place_of(op.get_in(1))? {
+                    Some(Place::Length(_)) => Some(Ty::Primitive(kind::I4)),
+                    Some(p) => self.place_ty(&p),
+                    None => None,
+                },
             },
             OpCode::Call => {
                 let target = self.target(op);

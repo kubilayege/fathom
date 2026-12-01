@@ -11,25 +11,36 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Whether a block does nothing C# shows: metadata initialisation,
     /// class initialisation, flag updates.
     pub(super) fn skippable(&mut self, ops: &[OpId]) -> R<bool> {
+        let mut init = false;
         for &o in ops {
             let op = self.op(o);
             match op.code() {
                 OpCode::Indirect | OpCode::Multiequal | OpCode::Branch => {}
-                OpCode::Copy if op.get_out().is_some_and(|out| self.space(out) == "ram") => {}
-                // Register moves around the calls.
-                OpCode::Copy | OpCode::Cast if !self.f.vn(op.get_in(0)).is_constant() => {}
+                OpCode::Copy if op.get_out().is_some_and(|out| self.space(out) == "ram") => {
+                    init = true;
+                }
                 OpCode::Call => {
                     let target = self.target(op);
-                    if !(self.is_metadata_init(op)?
+                    if self.is_metadata_init(op)?
                         || self.upkeep(op)?.is_some()
-                        || self.rt.helper(target) == Some(Helper::ClassInit))
+                        || self.rt.helper(target) == Some(Helper::ClassInit)
                     {
+                        init = true;
+                    } else {
                         return Ok(false);
                     }
                 }
                 _ => {
                     if let Some(out) = op.get_out()
-                        && self.sem(out)? != Sem::Value
+                        && !matches!(
+                            self.sem(out)?,
+                            Sem::Value
+                                | Sem::Usage(Usage::String(_) | Usage::Field(..))
+                                | Sem::StringAddr
+                                | Sem::Mixed(_)
+                                | Sem::Packed
+                                | Sem::Wide(_)
+                        )
                     {
                         continue;
                     }
@@ -37,7 +48,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
-        Ok(true)
+        Ok(init)
     }
 
     /// Whether a block only raises one of the runtime's exceptions.
@@ -140,6 +151,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// A call that initialises metadata usage variables.
     pub(super) fn is_metadata_init(&mut self, op: &PcodeOp) -> R<bool> {
+        if self.rt.helper(self.target(op)) == Some(Helper::MetadataInit) {
+            return Ok(true);
+        }
         if op.num_input() != 2 || op.get_out().is_some_and(|o| !self.only_method_info(o)) {
             return Ok(false);
         }
@@ -221,13 +235,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // An interface call on what another returns walks that object's
         // class: the walk is understood once the other call is found.
         for _ in 0..4 {
-            let known = self.dropped.len();
+            let known = (
+                self.dropped.len(),
+                self.inductions.len(),
+                self.sem_overrides.len(),
+            );
+            self.sem_memo.clear();
+            self.ty_memo.clear();
             self.find_inductions(&merges, true)?;
             forced.extend(self.find_dispatches(&blocks, &by_block)?);
-            if self.dropped.len() == known {
+            if (
+                self.dropped.len(),
+                self.inductions.len(),
+                self.sem_overrides.len(),
+            ) == known
+            {
                 break;
             }
         }
+        self.sem_memo.clear();
+        self.ty_memo.clear();
         self.find_inductions(&merges, false)?;
         for &b in &blocks {
             let index = self.block_index(b);
@@ -493,6 +520,44 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
+        // Every `Sem::Uninit` merged into a live value variable must have
+        // actually received its constructed object on its emitted path.
+        let emitted: HashSet<i32> = order.iter().copied().collect();
+        for &b in &order {
+            for &o in by_block.get(&b).unwrap_or(&empty) {
+                let op = f.op(o);
+                if op.code() != OpCode::Multiequal {
+                    continue;
+                }
+                let Some(m) = op.get_out() else { continue };
+                if self.space(m) == "ram"
+                    || self.key(m).is_none_or(|h| !self.needed.contains(&h))
+                    || self.sem(m)? != Sem::Value
+                {
+                    continue;
+                }
+                for i in 0..op.num_input() {
+                    let x = op.get_in(i);
+                    if let Sem::Uninit(_) = self.sem(x)? {
+                        let from_emitted = self
+                            .def(x)
+                            .and_then(|d| d.get_parent())
+                            .is_some_and(|p| emitted.contains(&self.block_index(p)));
+                        if !from_emitted {
+                            continue;
+                        }
+                        if !self.written_uninits.contains(&x) {
+                            let holder = self.uninit_holder(x)?;
+                            if !(self.constructed.contains(&holder)
+                                && self.key(x) == self.key(holder))
+                            {
+                                fail!("an unconstructed object merged with a value");
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let max_stack = self.asm.max_depth;
         let (code, _) = std::mem::take(&mut self.asm).finish()?;
         let locals = if self.locals.is_empty() {
@@ -556,8 +621,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             let token = self.e.method_ref(ctor, None);
             self.asm.newobj(token, args.len() as i32);
-            let object = self.uninit_holder(op.get_in(1))?;
-            self.store(object)?;
+            self.finish_newobj(op.get_in(1))?;
             return Ok(false);
         }
         // A stepping pointer starts or steps: its counter does.
@@ -614,6 +678,94 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             match self.sem(v)? {
                 Sem::Value => {}
+                Sem::Usage(Usage::String(index)) => {
+                    let h = self.key(v);
+                    let mut feeds_merge = false;
+                    let descends: Vec<OpId> = self.f.vn(v).descend().to_vec();
+                    for d in descends {
+                        let dop = self.f.op(d);
+                        if dop.code() == OpCode::Multiequal
+                            && let Some(m) = dop.get_out()
+                            && self.key(m) == h
+                            && self.sem(m)? == Sem::Value
+                        {
+                            feeds_merge = true;
+                            break;
+                        }
+                    }
+                    if feeds_merge {
+                        let text = self
+                            .rt
+                            .metadata
+                            .string_literal(index)
+                            .ok_or("string literal")?
+                            .to_string();
+                        let token = self.e.builder.user_string(&text);
+                        self.asm.ldstr(token);
+                        self.store_direct(v)?;
+                    }
+                    return Ok(false);
+                }
+                Sem::UsageAddr(at) => {
+                    if let Some(Usage::String(index)) = self.rt.usage(at) {
+                        let h = self.key(v);
+                        let mut feeds_merge = false;
+                        let descends: Vec<OpId> = self.f.vn(v).descend().to_vec();
+                        for d in descends {
+                            let dop = self.f.op(d);
+                            if dop.code() == OpCode::Multiequal
+                                && let Some(m) = dop.get_out()
+                                && self.key(m) == h
+                                && self.sem(m)? == Sem::StringAddr
+                            {
+                                feeds_merge = true;
+                                break;
+                            }
+                        }
+                        if feeds_merge {
+                            let text = self
+                                .rt
+                                .metadata
+                                .string_literal(index)
+                                .ok_or("string literal")?
+                                .to_string();
+                            let token = self.e.builder.user_string(&text);
+                            self.asm.ldstr(token);
+                            self.store_direct(v)?;
+                        }
+                    }
+                    return Ok(false);
+                }
+                Sem::Uninit(_) => {
+                    let holder = self.uninit_holder(v)?;
+                    if self.constructed.contains(&holder) {
+                        if matches!(code, OpCode::Copy | OpCode::Cast)
+                            && self.key(v) != self.key(holder)
+                        {
+                            self.load(holder, None)?;
+                            self.store_direct(v)?;
+                            self.written_uninits.insert(v);
+                        } else if code == OpCode::Indirect {
+                            if self.folded_stack_store(op) && self.key(v) != self.key(op.get_in(0))
+                            {
+                                let slot = self.f.vn(v).get_offset();
+                                let want = self.ty(v)?;
+                                let local = self.stack_local(slot, want.as_ref())?;
+                                self.load(holder, want.as_ref())?;
+                                self.asm.stloc(local);
+                                self.written_uninits.insert(v);
+                            } else if self.key(v) == self.key(op.get_in(0))
+                                && self.written_uninits.contains(&op.get_in(0))
+                            {
+                                self.written_uninits.insert(v);
+                            }
+                        } else if self.key(v) == self.key(holder) {
+                            self.written_uninits.insert(v);
+                        }
+                    }
+                    return Ok(false);
+                }
+                Sem::Mixed(msg) if self.space(v) == "stack" => fail!("{msg}"),
                 // Read field by field where used; what it is made of is
                 // kept as it is now.
                 Sem::Packed => {
@@ -680,6 +832,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             OpCode::Load => {
                 let v = out.unwrap();
+                if self.sem(op.get_in(1))? == Sem::StringAddr {
+                    match self.slot_of(op.get_in(1))? {
+                        Holder::Arg(a) => self.asm.ldarg(a),
+                        Holder::Local(l) => self.asm.ldloc(l),
+                    }
+                    self.store(v)?;
+                    return Ok(false);
+                }
                 match self.place_of(op.get_in(1))? {
                     Some(Place::Stack(slot)) => {
                         let want = self.ty(v)?;

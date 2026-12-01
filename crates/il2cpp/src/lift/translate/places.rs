@@ -1122,7 +1122,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if is_class {
                     this_class(var) && self.rt.helper(target) == Some(Helper::ClassInit)
                 } else {
-                    self.rt.helper(target).is_none() && !self.rt.methods.contains_key(&target)
+                    matches!(self.rt.helper(target), None | Some(Helper::MetadataInit))
+                        && !self.rt.methods.contains_key(&target)
                 }
             });
             if this_class(getter.class) && calls_fit && getter.loads == expected {

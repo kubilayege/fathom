@@ -30,6 +30,8 @@ pub enum Helper {
     /// `Object::IsInst(object, klass)`: the object when it is an instance
     /// of the class, else null.
     IsInst,
+    /// `il2cpp_codegen_initialize_runtime_metadata(uintptr_t* metadataPointer)`.
+    MetadataInit,
 }
 
 /// What a metadata usage variable stands for.
@@ -340,7 +342,16 @@ impl<'a> Runtime<'a> {
             .or_else(|| {
                 let managed =
                     self.methods.contains_key(&target) || self.specs.contains_key(&target);
-                (!managed && self.is_isinst(inner)).then_some(Helper::IsInst)
+                if managed {
+                    return None;
+                }
+                if self.is_isinst(inner) {
+                    Some(Helper::IsInst)
+                } else if self.arch.is_metadata_init(self.image, inner) {
+                    Some(Helper::MetadataInit)
+                } else {
+                    None
+                }
             })
             .or_else(|| {
                 // Managed methods are never helpers.

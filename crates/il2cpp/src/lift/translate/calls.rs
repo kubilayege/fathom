@@ -876,8 +876,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         };
         let ctor_token = self.e.method_ref(ctor, parent);
         self.asm.newobj(ctor_token, 2);
-        let object = self.uninit_holder(op.get_in(1))?;
-        self.store(object)?;
+        self.finish_newobj(op.get_in(1))?;
         Ok(true)
     }
 
@@ -1217,8 +1216,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             self.asm.newobj(token, args.len() as i32 - 1);
             // The object lives in the allocation's variable.
-            let object = self.uninit_holder(args[0])?;
-            self.store(object)?;
+            self.finish_newobj(args[0])?;
             return Ok(());
         }
         let declared = self.call_params(op)?.map(|(_, t)| t).unwrap_or_default();
@@ -1320,7 +1318,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let Some(op) = self.def(current) else { break };
             match op.code() {
                 OpCode::Call => return Ok(current),
-                OpCode::Copy | OpCode::Cast => current = op.get_in(0),
+                OpCode::Copy | OpCode::Cast | OpCode::Indirect => current = op.get_in(0),
                 _ => break,
             }
         }

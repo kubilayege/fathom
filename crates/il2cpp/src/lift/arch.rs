@@ -48,6 +48,9 @@ pub trait Arch: Sync {
     /// address of `Class::IsAssignableFrom`.
     fn is_isinst(&self, image: &Image, address: u64, assignable: u64) -> bool;
 
+    /// Whether the code at `address` is `MetadataCache::InitializeRuntimeMetadata`.
+    fn is_metadata_init(&self, image: &Image, address: u64) -> bool;
+
     /// What a getter whose whole code reads its result from the object or
     /// struct its first argument points to leaves in the argument
     /// registers: (float register, register number, offset, size), sorted.
@@ -89,6 +92,11 @@ pub trait Arch: Sync {
     /// The function the last instruction before `end` calls, if it is a
     /// call.
     fn last_call(&self, image: &Image, end: u64) -> Option<u64>;
+
+    /// Restores single-instruction linker erratum veneers (such as
+    /// Cortex-A53 erratum 843419) back into `bytes` so bounded analysis
+    /// stays inside each function.
+    fn unpatch_veneers(&self, _image: &Image, _bytes: &mut [u8]) {}
 }
 
 /// What [`Arch::static_getter`] finds.
@@ -196,8 +204,14 @@ impl Arch for Arm64 {
                 } else if is_b(word) {
                     let target = branch_target(word, at);
                     if !(address..end).contains(&target) {
-                        targets.push(target);
-                        tails.push(at);
+                        // A Cortex-A53 erratum 843419 veneer runs one
+                        // instruction and branches straight back to `at + 4`.
+                        let veneer = code_word(image, target + 4)
+                            .is_some_and(|w| is_b(w) && branch_target(w, target + 4) == at + 4);
+                        if !veneer {
+                            targets.push(target);
+                            tails.push(at);
+                        }
                     }
                 } else if word & 0xffff_fc1f == 0xd61f_0000 && at > address {
                     // `br xN` after the frame is torn down: an indirect tail call.
@@ -320,6 +334,33 @@ impl Arch for Arm64 {
             }
         }
         null_return && class_load && asks
+    }
+
+    /// Whether the code at `address` is `MetadataCache::InitializeRuntimeMetadata`:
+    /// near its start it extracts the 3-bit metadata usage kind at bit 29
+    /// and the 28-bit usage index at bit 1.
+    fn is_metadata_init(&self, image: &Image, address: u64) -> bool {
+        let (mut kind_extract, mut index_extract) = (false, false);
+        for i in 0..24u64 {
+            let Some(word) = code_word(image, address + 4 * i) else {
+                break;
+            };
+            // ubfx xD/wD, xN/wN, #29, #3
+            if matches!(word & 0xffff_fc00, 0xd35d_7c00 | 0x531d_7c00) {
+                kind_extract = true;
+            }
+            // ubfx xD/wD, xN/wN, #1, #28
+            if matches!(word & 0xffff_fc00, 0xd341_7000 | 0x5301_7000) {
+                index_extract = true;
+            }
+            if kind_extract && index_extract {
+                return true;
+            }
+            if word == 0xd65f_03c0 {
+                break;
+            }
+        }
+        false
     }
 
     /// What a getter whose whole code reads its result from the object or
@@ -765,5 +806,39 @@ impl Arch for Arm64 {
     fn last_call(&self, image: &Image, end: u64) -> Option<u64> {
         let w = code_word(image, end.checked_sub(4)?)?;
         is_bl(w).then(|| branch_target(w, end - 4))
+    }
+
+    /// Undoes Cortex-A53 erratum 843419 veneers (`b veneer` -> `<inst>; b next`)
+    /// by restoring the non-PC-relative instruction in place.
+    fn unpatch_veneers(&self, image: &Image, bytes: &mut [u8]) {
+        let is_pc_relative = |w: u32| {
+            // adr/adrp, branches, ldr (literal)
+            w & 0x1f00_0000 == 0x1000_0000
+                || w & 0x1c00_0000 == 0x1400_0000
+                || w & 0x3b00_0000 == 0x1800_0000
+        };
+        for (base, offset, size) in image.executable_segments() {
+            let mut delta = 0u64;
+            while delta + 4 <= size {
+                let at = base + delta;
+                if let Some(word) = code_word(image, at)
+                    && is_b(word)
+                {
+                    let target = branch_target(word, at);
+                    if let (Some(orig), Some(back)) =
+                        (code_word(image, target), code_word(image, target + 4))
+                        && is_b(back)
+                        && branch_target(back, target + 4) == at + 4
+                        && !is_pc_relative(orig)
+                    {
+                        let pos = (offset + delta) as usize;
+                        if let Some(slot) = bytes.get_mut(pos..pos + 4) {
+                            slot.copy_from_slice(&orig.to_le_bytes());
+                        }
+                    }
+                }
+                delta += 4;
+            }
+        }
     }
 }

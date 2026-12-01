@@ -168,8 +168,10 @@ impl<'a> Lifter<'a> {
             .and_then(|(_, a)| runtime.arch.static_fields_offset(image, a))
             .unwrap_or(0xb8);
         let vtable = runtime.vtable_offset().unwrap_or(0x138);
+        let mut patched = library.to_vec();
+        runtime.arch.unpatch_veneers(image, &mut patched);
         Ok(Self {
-            session: Session::new(library.to_vec())?,
+            session: Session::new(patched)?,
             runtime,
             defined: HashSet::new(),
             layout: ClassLayout {
@@ -330,7 +332,7 @@ impl<'a> Lifter<'a> {
                         ret: Slot::Pointer,
                         params: vec![Slot::Pointer, Slot::Int(8)],
                     }),
-                    Some(Helper::ClassInit) => Some(Proto {
+                    Some(Helper::ClassInit | Helper::MetadataInit) => Some(Proto {
                         ret: Slot::Void,
                         params: vec![Slot::Pointer],
                     }),

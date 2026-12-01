@@ -160,6 +160,10 @@ enum Sem {
     Global(u64),
     /// The address of a metadata usage variable, read from the GOT.
     UsageAddr(u64),
+    /// A merge of string-literal usage addresses (`cond ? &s1 : &s2`),
+    /// whose variable holds the selected string directly so the following
+    /// `Load` reads it.
+    StringAddr,
     /// `obj->klass`.
     Klass(VarnodeId),
     /// `obj->klass->vtable[slot].methodPtr` (or `.method`); for an
@@ -194,6 +198,10 @@ enum Sem {
     /// ancestor of the object's class at the depth of class `K` (an
     /// Il2CppType index), which is `K` when the object is a `K`.
     Ancestor { object: VarnodeId, class: u32 },
+    /// A merge of incompatible meanings: fails only if actually used,
+    /// so dead or clobbered registers merged across branches do not
+    /// reject the method.
+    Mixed(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -496,6 +504,10 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     base_plans: HashMap<OpId, (u32, Vec<VarnodeId>)>,
     /// Ops a `new` takes the place of.
     dropped: HashSet<OpId>,
+    /// Allocation varnodes whose `newobj` has already been emitted.
+    constructed: HashSet<VarnodeId>,
+    /// `Sem::Uninit` varnodes whose variable has received the constructed object.
+    written_uninits: HashSet<VarnodeId>,
 }
 
 fn int_ty(size: i32) -> Ty {
@@ -584,6 +596,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             plans: HashMap::new(),
             base_plans: HashMap::new(),
             dropped: HashSet::new(),
+            constructed: HashSet::new(),
+            written_uninits: HashSet::new(),
         }
     }
 

@@ -26,6 +26,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .map(|_| *def),
             _ => None,
         };
+        let is_object = |def: u32| {
+            self.rt
+                .metadata
+                .type_def(def)
+                .is_some_and(|d| d.namespace == "System" && d.name == "Object")
+        };
         let array_base = |def: u32| {
             self.rt
                 .metadata
@@ -33,6 +39,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .is_some_and(|d| d.namespace == "System" && matches!(d.name, "Array" | "Object"))
         };
         match (a, b) {
+            (Ty::Primitive(kind::STRING), Ty::Primitive(kind::STRING)) => false,
+            (Ty::Primitive(kind::STRING), Ty::SzArray(_) | Ty::Array(..))
+            | (Ty::SzArray(_) | Ty::Array(..), Ty::Primitive(kind::STRING)) => true,
+            (Ty::Primitive(kind::STRING), other) | (other, Ty::Primitive(kind::STRING)) => {
+                class(other).is_some_and(|d| !is_object(d))
+            }
             (Ty::SzArray(_) | Ty::Array(..), other) | (other, Ty::SzArray(_) | Ty::Array(..)) => {
                 class(other).is_some_and(|d| !array_base(d))
             }
@@ -192,6 +204,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             // constructor call stored it in.
             Sem::Uninit(_) => {
                 let holder = self.uninit_holder(v)?;
+                if !self.constructed.contains(&holder) {
+                    fail!("an object used before its constructor ran");
+                }
                 if holder != v {
                     match self.slot_of(holder)? {
                         Holder::Arg(a) => self.asm.ldarg(a),
@@ -294,6 +309,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.asm.ldstr(token);
                 return Ok(());
             }
+            Sem::Mixed(msg) => fail!("{msg}"),
             other => fail!("a value standing for {other:?} used as a value"),
         }
         if self.is_reg_input(v) {
@@ -368,14 +384,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(l)
     }
 
-    /// Pops into the holder of `v`.
-    /// Stores the value on the stack in `v`'s variable; or, for a value
-    /// its op computes for one later op in the same block, leaves it on
-    /// the stack. If that op takes it first thing, with nothing emitted
-    /// since, the two make one expression, as compiled C# does; otherwise
-    /// the store goes in after all ([`Self::spill`]), so evaluation order
-    /// never changes.
-    pub(super) fn store(&mut self, v: VarnodeId) -> R<()> {
+    /// Validates `v`'s type against its holder and returns the holder.
+    fn checked_holder(&mut self, v: VarnodeId) -> R<Holder> {
         let holder = self.holder_of(v)?;
         // One register reused for references of unrelated classes: one C#
         // variable cannot hold both.
@@ -402,6 +412,61 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 fail!("one variable for a reference and a number");
             }
         }
+        Ok(holder)
+    }
+
+    /// Stores directly into `v`'s variable without leaving it on the
+    /// expression stack (for string literals and constructed objects).
+    pub(super) fn store_direct(&mut self, v: VarnodeId) -> R<()> {
+        match self.checked_holder(v)? {
+            Holder::Arg(a) => self.asm.starg(a),
+            Holder::Local(l) => self.asm.stloc(l),
+        }
+        Ok(())
+    }
+
+    /// Stores a freshly constructed object (`newobj` on top of the stack)
+    /// into its allocation variable and any copy chain leading to `receiver`.
+    pub(super) fn finish_newobj(&mut self, receiver: VarnodeId) -> R<()> {
+        let object = self.uninit_holder(receiver)?;
+        self.store(object)?;
+        self.constructed.insert(object);
+        self.written_uninits.insert(object);
+        let mut current = receiver;
+        let mut seen_keys = HashSet::new();
+        if let Some(k) = self.key(object) {
+            seen_keys.insert(k);
+        }
+        for _ in 0..8 {
+            if current == object {
+                break;
+            }
+            if let Some(k) = self.key(current)
+                && seen_keys.insert(k)
+            {
+                self.load(object, None)?;
+                self.store_direct(current)?;
+            }
+            self.written_uninits.insert(current);
+            match self.def(current) {
+                Some(op) if matches!(op.code(), OpCode::Copy | OpCode::Cast) => {
+                    current = op.get_in(0);
+                }
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Pops into the holder of `v`.
+    /// Stores the value on the stack in `v`'s variable; or, for a value
+    /// its op computes for one later op in the same block, leaves it on
+    /// the stack. If that op takes it first thing, with nothing emitted
+    /// since, the two make one expression, as compiled C# does; otherwise
+    /// the store goes in after all ([`Self::spill`]), so evaluation order
+    /// never changes.
+    pub(super) fn store(&mut self, v: VarnodeId) -> R<()> {
+        let holder = self.checked_holder(v)?;
         if let Some(user) = self.inlinable(v)? {
             self.pushes += 1;
             self.pending.push(Pending {

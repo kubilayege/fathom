@@ -143,6 +143,15 @@ impl<'a> Image<'a> {
             .collect()
     }
 
+    /// Executable loaded segments as (address, file offset, size).
+    pub fn executable_segments(&self) -> Vec<(u64, u64, u64)> {
+        self.segments
+            .iter()
+            .filter(|segment| segment.executable)
+            .map(|segment| (segment.address, segment.offset, segment.file_size))
+            .collect()
+    }
+
     pub fn is_code(&self, address: u64) -> bool {
         address.is_multiple_of(4)
             && self.segments.iter().any(|segment| {

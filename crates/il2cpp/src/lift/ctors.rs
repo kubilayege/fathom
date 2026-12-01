@@ -189,7 +189,10 @@ pub fn extract(
                     } else {
                         match rt.helper(target) {
                             Some(
-                                Helper::ClassInit | Helper::WriteBarrier | Helper::RaiseNamed(_),
+                                Helper::ClassInit
+                                | Helper::MetadataInit
+                                | Helper::WriteBarrier
+                                | Helper::RaiseNamed(_),
                             ) => {}
                             Some(_) => return None,
                             // Metadata initialisation and other runtime upkeep.

@@ -130,8 +130,13 @@ the same internal functions the generated code calls. The static fields
 offset is read from `il2cpp_class_get_static_field_data`, the vtable offset
 from `Object::GetVirtualMethod`, the base library's class table from
 `il2cpp_get_corlib`. `Object::IsInst` is the function that asks the internal
-`il2cpp_class_is_assignable_from` about a non-null object's class. Raisers
-are found by the exception names they look up.
+`il2cpp_class_is_assignable_from` about a non-null object's class.
+`MetadataCache::InitializeRuntimeMetadata` is recognised by the bitfield
+extractions that decode a usage slot's kind and index, so it keeps its
+single-pointer prototype even when floating-point registers are live at its
+call site. Single-instruction Cortex-A53 erratum 843419 linker veneers are
+restored in place before analysis so bounded flow stays inside each method.
+Raisers are found by the exception names they look up.
 
 Structs are followed where they sit in memory: a field of a struct kept in
 an object, a static, an array element or behind a `ref` parameter (a struct
@@ -242,18 +247,21 @@ Status on December 1, 2026:
   methods and properties, a generic interface, an interface extending
   another, an explicit implementation, `IList<T>`, `IDisposable`) and
   **`Ordering.cs`** (reads around calls that change them, operand and
-  nested call order, swaps through temporaries, `&&` with side effects):
-  the recompiled programs print the same as the originals.
+  nested call order, swaps through temporaries, `&&` with side effects),
+  **`Accessors.cs`**, **`Floats.cs`**, **`Boxing.cs`** and **`Merges.cs`**
+  (string literals and constructed objects merged across branches and loops,
+  metadata initialisation with live floats, dead merges across class
+  initialisation): the recompiled programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 2,979 | 5,007 |
-  | Gift Sort | 6,191 | 8,940 |
-  | Color Grass | 10,171 | 16,143 |
-  | Cat Block Jam | 26,557 | 32,536 |
-  | Tap Arrow | 161 | 237 |
+  | Bee Colony | 3,066 | 5,007 |
+  | Gift Sort | 6,370 | 8,940 |
+  | Color Grass | 10,729 | 16,143 |
+  | Cat Block Jam | 27,205 | 32,536 |
+  | Tap Arrow | 166 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)
   that uses private fields, calls of fully shared generic
