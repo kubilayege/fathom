@@ -177,6 +177,14 @@ Private fields of other assemblies that inlined code reads are read
 through the public getter whose whole code loads the same field into the
 result registers. A struct the code zeroes whole is set to `default`.
 
+Values are written as expressions where the compiled code computes them
+for one later use in the same block: the value stays on the IL stack, as
+compiled C# leaves it, and the backend nests it into its use. A use that
+does not take its operands in the order they were pushed, or code emitted
+between, gets the value stored after all, at the place it was computed, so
+the evaluation order is the machine code's (`Translator::store`). A bool
+kept as its low bit (`b & 1`) is the bool.
+
 A method that uses something the lifter does not model fails and keeps
 `throw null`, rather than being written with code that guesses.
 
@@ -196,8 +204,10 @@ Status on December 1, 2026:
   references, ints and longs, generic structs by value, `List<T>` and
   `Dictionary<K, V>` enumerators) and **`Interfaces.cs`** (interface
   methods and properties, a generic interface, an interface extending
-  another, an explicit implementation, `IList<T>`, `IDisposable`): the
-  recompiled programs print the same as the originals.
+  another, an explicit implementation, `IList<T>`, `IDisposable`) and
+  **`Ordering.cs`** (reads around calls that change them, operand and
+  nested call order, swaps through temporaries, `&&` with side effects):
+  the recompiled programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 

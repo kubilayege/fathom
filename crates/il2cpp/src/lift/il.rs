@@ -258,6 +258,46 @@ impl Asm {
         self.byte(0x7a, 1, 0);
     }
 
+    /// Where the next instruction goes.
+    pub fn position(&self) -> usize {
+        self.code.len()
+    }
+
+    /// Puts `stloc n` (or `starg n`) at `at`, which must be between two
+    /// instructions: it stores the value the code before it left on the
+    /// stack. With `keep`, a `dup` goes first, so the value stays there
+    /// too. Labels and branches after it move along.
+    pub fn insert_store(&mut self, at: usize, n: u16, arg: bool, keep: bool) {
+        let store = [0xfe, if arg { 0x0b } else { 0x0e }, n as u8, (n >> 8) as u8];
+        let bytes: Vec<u8> = if keep {
+            std::iter::once(0x25).chain(store).collect()
+        } else {
+            store.to_vec()
+        };
+        let len = bytes.len();
+        self.code.splice(at..at, bytes);
+        for label in self.labels.iter_mut().flatten() {
+            if *label as usize >= at {
+                *label += len as u32;
+            }
+        }
+        for (pos, _, from) in &mut self.fixups {
+            if *pos >= at {
+                *pos += len;
+            }
+            if *from as usize > at {
+                *from += len as u32;
+            }
+        }
+        if keep {
+            // The copy is on the stack for a moment.
+            self.max_depth = self.max_depth.max(self.depth + 1);
+        } else {
+            // The value is no longer on the stack.
+            self.depth -= 1;
+        }
+    }
+
     /// Resolves branches; fails on a label never placed.
     pub fn finish(mut self) -> Result<(Vec<u8>, u16), String> {
         for &(at, label, from) in &self.fixups {

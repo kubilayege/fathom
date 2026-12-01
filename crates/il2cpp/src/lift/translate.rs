@@ -423,6 +423,18 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     sem_memo: HashMap<VarnodeId, Sem>,
     /// What values are that their own ops do not say (interface dispatch).
     sem_overrides: HashMap<VarnodeId, Sem>,
+    /// Values left on the IL stack for their one use, oldest first: see
+    /// [`Self::store`].
+    pending: Vec<Pending>,
+    /// Values ops took from the stack, with where they were pushed: no
+    /// variable holds them unless [`Self::keep_copy`] puts one there.
+    inlined: Vec<Pending>,
+    /// Every value an op took from the stack.
+    taken: HashSet<VarnodeId>,
+    /// Where the code of the op being emitted starts.
+    op_start: usize,
+    /// How many values were left on the stack so far.
+    pushes: usize,
     ty_memo: HashMap<VarnodeId, Option<Ty>>,
     in_progress: HashSet<VarnodeId>,
     ty_progress: HashSet<VarnodeId>,
@@ -541,6 +553,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             arg_of_input: HashMap::new(),
             sem_memo: HashMap::new(),
             sem_overrides: HashMap::new(),
+            pending: Vec::new(),
+            inlined: Vec::new(),
+            taken: HashSet::new(),
+            op_start: 0,
+            pushes: 0,
             ty_memo: HashMap::new(),
             in_progress: HashSet::new(),
             ty_progress: HashSet::new(),
@@ -2415,6 +2432,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         {
             return Ok(float(size));
         }
+        // `b & 1` of a bool (as code keeps a bool's low bit): the bool.
+        if op.code() == OpCode::IntAnd && self.masked_bool(op)?.is_some() {
+            return Ok(Some(Ty::Primitive(kind::BOOLEAN)));
+        }
         Ok(match op.code() {
             OpCode::Copy | OpCode::Cast | OpCode::Indirect => self.ty(op.get_in(0))?,
             OpCode::Multiequal => {
@@ -4075,8 +4096,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.e.sig(ty)
     }
 
-    /// The local or argument holding the value of high variable `h`.
+    /// The local or argument holding `v`, for code that reads or takes the
+    /// address of the variable itself.
     fn slot_of(&mut self, v: VarnodeId) -> R<Holder> {
+        if !self.keep_copy(v)? && self.taken.contains(&v) {
+            fail!("a value taken from the stack read again");
+        }
+        if let Some(i) = self.pending.iter().position(|p| p.v == v) {
+            self.spill_some(&[i]);
+        }
+        self.holder_of(v)
+    }
+
+    /// The local or argument holding the value of high variable `h`.
+    fn holder_of(&mut self, v: VarnodeId) -> R<Holder> {
         let h = self.key(v).ok_or("a value without a high variable")?;
         if let Some(&a) = self.arg_of_high.get(&h) {
             return Ok(Holder::Arg(a));
@@ -4279,6 +4312,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if n.is_input() && self.space(v) == "stack" && (n.get_offset() as i64) >= 0 {
             fail!("a parameter passed on the stack");
         }
+        if self.take(v) {
+            if want.is_some_and(is_ref) && self.ty(v)?.is_some_and(|t| !is_ref(&t)) {
+                fail!("a number used as a reference");
+            }
+            return self.downcast(v, want);
+        }
         match self.slot_of(v)? {
             Holder::Arg(a) => self.asm.ldarg(a),
             Holder::Local(l) => {
@@ -4391,12 +4430,207 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// Pops into the holder of `v`.
+    /// Stores the value on the stack in `v`'s variable; or, for a value
+    /// its op computes for one later op in the same block, leaves it on
+    /// the stack. If that op takes it first thing, with nothing emitted
+    /// since, the two make one expression, as compiled C# does; otherwise
+    /// the store goes in after all ([`Self::spill`]), so evaluation order
+    /// never changes.
     fn store(&mut self, v: VarnodeId) -> R<()> {
-        match self.slot_of(v)? {
+        let holder = self.holder_of(v)?;
+        if let Some(user) = self.inlinable(v)? {
+            self.pushes += 1;
+            self.pending.push(Pending {
+                v,
+                def: self.current.ok_or("no current op")?,
+                user,
+                seq: self.pushes,
+                end: self.asm.position(),
+                holder,
+                taken: false,
+            });
+            return Ok(());
+        }
+        match holder {
             Holder::Arg(a) => self.asm.starg(a),
             Holder::Local(l) => self.asm.stloc(l),
         }
         Ok(())
+    }
+
+    /// The op that reads `v`, when `v` may stay on the stack for it: a
+    /// register value that the op being emitted computes, read once, later
+    /// in the same block, by something other than a merge. Narrow integers
+    /// are left out (a store truncates them).
+    fn inlinable(&mut self, v: VarnodeId) -> R<Option<OpId>> {
+        let n = self.f.vn(v);
+        if n.is_input() || !matches!(self.space(v).as_str(), "register" | "unique" | "join") {
+            return Ok(None);
+        }
+        let (Some(def), [user]) = (n.get_def(), n.descend()) else {
+            return Ok(None);
+        };
+        let user = *user;
+        if self.current != Some(def)
+            || self.f.op(user).get_parent() != self.f.op(def).get_parent()
+            || matches!(
+                self.f.op(user).code(),
+                OpCode::Multiequal | OpCode::Indirect
+            )
+            || self.snaps.contains_key(&v)
+        {
+            return Ok(None);
+        }
+        // Other instances of the variable need not see this one: the
+        // decompiler merges only instances whose lives do not overlap, so
+        // nothing reads the variable for this value but its one use.
+        let Some(h) = self.key(v) else {
+            return Ok(None);
+        };
+        if self.arg_of_high.contains_key(&h) {
+            return Ok(None);
+        }
+        if self.sem(v)? != Sem::Value {
+            return Ok(None);
+        }
+        let narrow = |t: &Ty| {
+            matches!(
+                t,
+                Ty::Primitive(kind::I1 | kind::U1 | kind::I2 | kind::U2 | kind::CHAR)
+            )
+        };
+        Ok(match self.ty(v)? {
+            Some(t) if !narrow(&t) && !self.is_struct(&t) => Some(user),
+            _ => None,
+        })
+    }
+
+    /// Puts a store of `p`'s value where its code ended (keeping it on the
+    /// stack with `keep`), moving the recorded positions after it.
+    fn insert_store(&mut self, p: &Pending, keep: bool) {
+        let before = self.asm.position();
+        match p.holder {
+            Holder::Arg(a) => self.asm.insert_store(p.end, a, true, keep),
+            Holder::Local(l) => self.asm.insert_store(p.end, l, false, keep),
+        }
+        let moved = self.asm.position() - before;
+        for q in self.pending.iter_mut().chain(self.inlined.iter_mut()) {
+            if q.end > p.end || q.end == p.end && q.seq > p.seq {
+                q.end += moved;
+            }
+        }
+    }
+
+    /// Stores every value still waiting on the stack where its code
+    /// ended, and forgets the ones taken.
+    fn spill(&mut self) {
+        let all: Vec<usize> = (0..self.pending.len()).collect();
+        self.spill_some(&all);
+        self.pending.clear();
+    }
+
+    /// Stores the untaken values at `indices` of the waiting ones, which
+    /// leave the stack.
+    fn spill_some(&mut self, indices: &[usize]) {
+        let mut chosen: Vec<Pending> = Vec::new();
+        let mut keep = Vec::new();
+        for (i, p) in std::mem::take(&mut self.pending).into_iter().enumerate() {
+            if indices.contains(&i) && !p.taken {
+                chosen.push(p);
+            } else {
+                keep.push(p);
+            }
+        }
+        self.pending = keep;
+        // Latest first: a store only moves what comes after it.
+        chosen.sort_by_key(|p| std::cmp::Reverse((p.end, p.seq)));
+        for p in &chosen {
+            self.insert_store(p, false);
+        }
+    }
+
+    /// Keeps a copy of `v`, which an op already took from the stack, in its
+    /// variable from where it was computed: something reads it again.
+    fn keep_copy(&mut self, v: VarnodeId) -> R<bool> {
+        let Some(i) = self.inlined.iter().position(|p| p.v == v) else {
+            return Ok(false);
+        };
+        let p = self.inlined.remove(i);
+        self.insert_store(&p, true);
+        // Its variable holds it from now on.
+        self.taken.remove(&v);
+        Ok(true)
+    }
+
+    /// Takes `v` from the stack for the op being emitted, as its next
+    /// operand: the op must not have emitted code yet, and must take its
+    /// operands in the order they were pushed. Values waiting between its
+    /// operands are not its operands and are stored; ones under its first
+    /// operand stay for their own ops. Otherwise `v` is stored, and is read
+    /// from its variable. Whether it took it.
+    fn take(&mut self, v: VarnodeId) -> bool {
+        let Some(i) = self.pending.iter().position(|p| p.v == v) else {
+            return false;
+        };
+        let ready = self.current == Some(self.pending[i].user)
+            && self.asm.position() == self.op_start
+            && self.pending[i + 1..].iter().all(|p| !p.taken);
+        if !ready {
+            self.spill_some(&[i]);
+            return false;
+        }
+        if let Some(first) = self.pending.iter().position(|p| p.taken) {
+            let between: Vec<usize> = (first + 1..i).collect();
+            self.spill_some(&between);
+        }
+        let i = self
+            .pending
+            .iter()
+            .position(|p| p.v == v)
+            .expect("still waiting");
+        self.pending[i].taken = true;
+        self.taken.insert(v);
+        let p = &self.pending[i];
+        self.inlined.push(Pending {
+            v: p.v,
+            def: p.def,
+            user: p.user,
+            seq: p.seq,
+            end: p.end,
+            holder: p.holder,
+            taken: true,
+        });
+        true
+    }
+
+    /// After op `o` is emitted: what it was to take and did not, what sat
+    /// above its operands, and what waits under code it emitted, is
+    /// stored.
+    fn settle(&mut self, o: OpId, start: usize) {
+        // Code that only computes a value left waiting itself (the next
+        // operand of the same expression) leaves the older ones in place.
+        let pushed = self
+            .pending
+            .last()
+            .is_some_and(|p| p.def == o && !p.taken && p.end == self.asm.position());
+        let emitted = self.asm.position() != start && !pushed;
+        let top_taken = self.pending.iter().rposition(|p| p.taken);
+        let stale: Vec<usize> = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|&(i, p)| {
+                !p.taken
+                    && p.def != o
+                    && (p.user == o
+                        || top_taken.is_some_and(|t| i > t)
+                        // A statement leaves nothing waiting under it.
+                        || (p.end <= start && emitted))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        self.spill_some(&stale);
+        self.pending.retain(|p| !p.taken);
     }
 
     // ---- blocks ----------------------------------------------------------
@@ -4939,6 +5173,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         self.find_dead_args(&order, &by_block)?;
+        // Variables kept on the stack, which code may read through their
+        // address: every value given them is kept.
+        let stack_highs: HashSet<u32> = self
+            .members
+            .iter()
+            .filter(|(_, ms)| ms.iter().any(|&m| self.space(m) == "stack"))
+            .map(|(&h, _)| h)
+            .collect();
         // What the kept effects read, transitively.
         let mut work: Vec<VarnodeId> = Vec::new();
         for &b in &order {
@@ -4953,6 +5195,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 if let Some(&receiver) = self.receivers.get(&o) {
                     work.push(receiver);
+                }
+                if let Some(out) = op.get_out()
+                    && op.code() != OpCode::Indirect
+                    && self.key(out).is_some_and(|h| stack_highs.contains(&h))
+                {
+                    work.push(out);
                 }
                 match op.code() {
                     OpCode::Store | OpCode::Return | OpCode::Branchind => {
@@ -5027,17 +5275,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let ops = by_block.get(&b).unwrap_or(&empty).clone();
             let mut ended = false;
             for &o in &ops {
-                ended = self
-                    .emit(o, b, &successors, forced.contains_key(&b))
-                    .map_err(|e| {
-                        if std::env::var_os("FATHOM_LIFT_DEBUG").is_some() {
-                            let op = f.op(o);
-                            format!("{e} (at {:#x} {:?})", op.get_addr().get_offset(), op.code())
-                        } else {
-                            e
-                        }
-                    })?;
+                let start = self.asm.position();
+                self.op_start = start;
+                let result = self.emit(o, b, &successors, forced.contains_key(&b));
+                self.settle(o, start);
+                ended = result.map_err(|e| {
+                    if std::env::var_os("FATHOM_LIFT_DEBUG").is_some() {
+                        let op = f.op(o);
+                        format!("{e} (at {:#x} {:?})", op.get_addr().get_offset(), op.code())
+                    } else {
+                        e
+                    }
+                })?;
             }
+            self.spill();
             if !ended {
                 // Falls through to its single successor.
                 match successors.get(&b).map(Vec::as_slice) {
@@ -5358,10 +5609,52 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.load(v, Some(&Ty::Primitive(kind::BOOLEAN)))
     }
 
+    /// The bool that `op`, an and with 1, keeps the low bit of (widened
+    /// first or not): a value C# has as that bool. Only a bool whose
+    /// variable keeps it (one assignment) is taken past the widening.
+    fn masked_bool(&mut self, op: &PcodeOp) -> R<Option<VarnodeId>> {
+        if op.code() != OpCode::IntAnd {
+            return Ok(None);
+        }
+        let bool_ty = Some(Ty::Primitive(kind::BOOLEAN));
+        for (x, mask) in [(op.get_in(0), op.get_in(1)), (op.get_in(1), op.get_in(0))] {
+            if self.constant(mask) != Some(1) {
+                continue;
+            }
+            if self.ty(x)? == bool_ty {
+                return Ok(Some(x));
+            }
+            let mut inner = x;
+            for _ in 0..4 {
+                match self.def(inner) {
+                    Some(d)
+                        if matches!(d.code(), OpCode::IntZext | OpCode::Cast | OpCode::Copy) =>
+                    {
+                        inner = d.get_in(0)
+                    }
+                    _ => break,
+                }
+            }
+            let single = self.f.vn(inner).is_input()
+                || self
+                    .key(inner)
+                    .is_some_and(|h| self.members.get(&h).is_none_or(|m| m.len() == 1));
+            if inner != x && single && self.ty(inner)? == bool_ty && self.sem(inner)? == Sem::Value
+            {
+                return Ok(Some(inner));
+            }
+        }
+        Ok(None)
+    }
+
     fn arithmetic(&mut self, op: &PcodeOp) -> R<()> {
         let Some(v) = op.get_out() else {
             fail!("{:?} without an output", op.code())
         };
+        if let Some(b) = self.masked_bool(op)? {
+            self.load(b, Some(&Ty::Primitive(kind::BOOLEAN)))?;
+            return self.store(v);
+        }
         if let Some((object, class)) = self.type_test(op)? {
             let ty = self.rt.registration.ty(class);
             self.load(object, Some(&Ty::Primitive(kind::OBJECT)))?;
@@ -6189,9 +6482,27 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Holder {
     Arg(u16),
     Local(u16),
+}
+
+/// A value its op left on the IL stack instead of storing it.
+struct Pending {
+    v: VarnodeId,
+    /// The op that computed it.
+    def: OpId,
+    /// The op that reads it.
+    user: OpId,
+    /// Where the code that pushed it ends (where a store would go).
+    end: usize,
+    /// When it was pushed: values pushed by no code (copies) end where an
+    /// older one does, and come after it.
+    seq: usize,
+    holder: Holder,
+    /// Whether its use took it.
+    taken: bool,
 }
 
 struct Callee {

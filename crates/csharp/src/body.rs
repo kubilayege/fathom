@@ -3834,6 +3834,34 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 self.object_text(right)
             ));
         }
+        // A bool compared with 0, 1 or another bool, as compilers test
+        // and negate bools: the bool itself, its negation, `==`.
+        let is_bool =
+            |e: &Expr| !e.byref && e.ty.as_ref().map(unmodified) == Some(&prim(Primitive::Bool));
+        let negated = |e: &Expr| format!("!{}", paren(&e.text));
+        for (b, other) in [(left, right), (right, left)] {
+            if !is_bool(b) {
+                continue;
+            }
+            let zero = matches!(other.text.as_str(), "0" | "false");
+            let one = matches!(other.text.as_str(), "1" | "true");
+            let other_first = std::ptr::eq(b, right);
+            match condition {
+                Condition::Eq if zero => return Ok(negated(b)),
+                Condition::Eq if one => return Ok(paren(&b.text)),
+                Condition::NeUn if zero => return Ok(paren(&b.text)),
+                Condition::NeUn if one => return Ok(negated(b)),
+                // `x > 0` unsigned, the compiler's `x != 0`.
+                Condition::GtUn if zero && !other_first => return Ok(paren(&b.text)),
+                Condition::Eq if is_bool(other) => {
+                    return Ok(format!("({} == {})", paren(&left.text), paren(&right.text)));
+                }
+                Condition::NeUn if is_bool(other) => {
+                    return Ok(format!("({} != {})", paren(&left.text), paren(&right.text)));
+                }
+                _ => {}
+            }
+        }
         let kind = if left_kind == StackKind::F || right_kind == StackKind::F {
             StackKind::F
         } else if left_kind == StackKind::I8 || right_kind == StackKind::I8 {

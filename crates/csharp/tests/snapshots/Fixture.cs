@@ -239,7 +239,7 @@ namespace Fixture
                 if ((object)(obj3) != null)
                 {
                     invalidOperationException2 = (global::System.InvalidOperationException)(obj3);
-                    bool flag = ((uint)(((((((global::System.Exception)((object)(invalidOperationException2))).get_Message()).get_Length()) > 3) ? 1 : 0))) > 0u;
+                    bool flag = ((((global::System.Exception)((object)(invalidOperationException2))).get_Message()).get_Length()) > 3;
                     num = flag ? 1 : 0;
                 }
                 else

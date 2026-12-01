@@ -568,6 +568,44 @@ fn collect_targets(stmts: &[Stmt], used: &mut HashSet<String>) {
     }
 }
 
+/// The labels placed anywhere in `stmts`.
+fn collect_labels(stmts: &[Stmt], labels: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Label(label) => {
+                labels.insert(label.clone());
+            }
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                collect_labels(then, labels);
+                collect_labels(otherwise, labels);
+            }
+            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => collect_labels(body, labels),
+            Stmt::Switch { cases, .. } => cases
+                .iter()
+                .for_each(|(_, body)| collect_labels(body, labels)),
+            Stmt::Try { body, handlers, .. } => {
+                collect_labels(body, labels);
+                handlers
+                    .iter()
+                    .for_each(|(_, body)| collect_labels(body, labels));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether code in `from` jumps to a label in `into`: moving either out of
+/// the statement holding both would jump into a block, which C# does not
+/// allow.
+fn jumps_into(from: &[Stmt], into: &[Stmt]) -> bool {
+    let (mut targets, mut labels) = (HashSet::new(), HashSet::new());
+    collect_targets(from, &mut targets);
+    collect_labels(into, &mut labels);
+    !targets.is_disjoint(&labels)
+}
+
 fn remove_unused_labels(stmts: &mut Vec<Stmt>, used: &HashSet<String>) {
     stmts.retain(|s| !matches!(s, Stmt::Label(label) if !used.contains(label)));
     for stmt in stmts.iter_mut() {
@@ -961,6 +999,8 @@ fn recover_loops(stmts: &mut Vec<Stmt>) {
                 && !has_loop_jump(then)
                 && !rest_breaks
                 && !then.is_empty()
+                && !jumps_into(then, &body[1..])
+                && !jumps_into(&body[1..], then)
             {
                 let test = negate(test);
                 let Stmt::If { then, .. } = body.remove(0) else {
@@ -988,6 +1028,8 @@ fn recover_loops(stmts: &mut Vec<Stmt>) {
             && ends_in_jump(rest)
             && !has_loop_jump(&rest[..rest.len() - 1])
             && !matches!(rest.last(), Some(Stmt::Continue))
+            && !jumps_into(then, rest)
+            && !jumps_into(rest, then)
         {
             let test = test.clone();
             let mut then = then.clone();
@@ -1020,6 +1062,8 @@ fn recover_loops(stmts: &mut Vec<Stmt>) {
             && !ends_in_jump(then)
             // A break in B would now run R.
             && !contains_break(then)
+            && !jumps_into(then, otherwise)
+            && !jumps_into(otherwise, then)
         {
             let test = test.clone();
             let mut then = then.clone();
