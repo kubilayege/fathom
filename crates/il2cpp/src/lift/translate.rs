@@ -52,6 +52,8 @@ mod coalesce;
 mod dispatch;
 mod eh;
 mod eh_emit;
+mod eh_parse;
+mod emit;
 mod flow;
 mod inline;
 mod parts;
