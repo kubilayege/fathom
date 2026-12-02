@@ -11,7 +11,7 @@
 //! enclosing sequence, which C# allows. Cleanup then removes `goto`s that only
 //! fall through and labels nothing jumps to, and rewrites loop shapes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stmt {
@@ -445,6 +445,8 @@ pub fn simplify(stmts: &mut Vec<Stmt>) {
         collect_targets(stmts, &mut used);
         remove_unused_labels(stmts, &used);
         hoist_guards(stmts);
+        pull_try_catch_tail(stmts);
+        inline_try_returns(stmts);
         recover_switch_breaks(stmts);
         loop_top_continues(stmts);
         recover_loops(stmts);
@@ -972,28 +974,43 @@ fn recover_switch_breaks(stmts: &mut [Stmt]) {
 
 /// Rewrites `while (true)` loops whose first statement exits to the label
 /// right after the loop into `while (!c)`, turning other exits to that label
-/// into `break`.
+/// (including across an enclosing `if` or `try`/`catch` when the loop is the
+/// last statement in it) into `break`.
 fn recover_loops(stmts: &mut Vec<Stmt>) {
+    recover_loops_in(stmts, &[]);
+}
+
+fn recover_loops_in(stmts: &mut Vec<Stmt>, outer_after: &[String]) {
     for index in 0..stmts.len() {
-        let after = leading_labels(stmts, index + 1);
-        if let Stmt::Loop { cond, body } = &mut stmts[index]
-            && cond == "true"
-            && !after.is_empty()
-        {
-            // Exits to the label after the loop become `break`, unless a
-            // nested loop or switch would capture the break.
-            replace_exits(body, &after);
-            if let Some(Stmt::If {
-                cond: test,
-                then,
-                otherwise,
-            }) = body.first()
-                && otherwise.is_empty()
-                && then.as_slice() == [Stmt::Break]
-            {
-                let test = negate(test);
-                body.remove(0);
-                *cond = test;
+        let after = if index + 1 < stmts.len() {
+            leading_labels(stmts, index + 1)
+        } else {
+            outer_after.to_vec()
+        };
+        if !after.is_empty() {
+            match &mut stmts[index] {
+                Stmt::Loop { cond, body } => {
+                    // Exits to the label after the loop become `break`, unless a
+                    // nested loop or switch would capture the break.
+                    replace_exits(body, &after);
+                    if cond == "true"
+                        && let Some(Stmt::If {
+                            cond: test,
+                            then,
+                            otherwise,
+                        }) = body.first()
+                        && otherwise.is_empty()
+                        && then.as_slice() == [Stmt::Break]
+                    {
+                        let test = negate(test);
+                        body.remove(0);
+                        *cond = test;
+                    }
+                }
+                Stmt::DoWhile { body, .. } => {
+                    replace_exits(body, &after);
+                }
+                _ => {}
             }
         }
         // `while (true) { if (c) { B } rest }` where B always leaves and
@@ -1008,18 +1025,26 @@ fn recover_loops(stmts: &mut Vec<Stmt>) {
             }) = body.first()
         {
             let rest_breaks = contains_break(&body[1..]);
+            let trimmed_then = if then.last() == Some(&Stmt::Break) {
+                &then[..then.len() - 1]
+            } else {
+                then.as_slice()
+            };
             if otherwise.is_empty()
                 && ends_in_jump(then)
-                && !has_loop_jump(then)
+                && !has_loop_jump(trimmed_then)
                 && !rest_breaks
                 && !then.is_empty()
                 && !jumps_into(then, &body[1..])
                 && !jumps_into(&body[1..], then)
             {
                 let test = negate(test);
-                let Stmt::If { then, .. } = body.remove(0) else {
+                let Stmt::If { mut then, .. } = body.remove(0) else {
                     unreachable!()
                 };
+                if then.last() == Some(&Stmt::Break) {
+                    then.pop();
+                }
                 *cond = test;
                 exit = Some(then);
             }
@@ -1092,25 +1117,366 @@ fn recover_loops(stmts: &mut Vec<Stmt>) {
         if let Some(exit) = exit {
             stmts.splice(index + 1..index + 1, exit);
         }
+        let child_after = if index + 1 < stmts.len() {
+            leading_labels(stmts, index + 1)
+        } else {
+            outer_after.to_vec()
+        };
         match &mut stmts[index] {
             Stmt::If {
                 then, otherwise, ..
             } => {
-                recover_loops(then);
-                recover_loops(otherwise);
+                recover_loops_in(then, &child_after);
+                recover_loops_in(otherwise, &child_after);
             }
-            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => recover_loops(body),
-            Stmt::Switch { cases, .. } => {
-                cases.iter_mut().for_each(|(_, body)| recover_loops(body))
-            }
+            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => recover_loops_in(body, &[]),
+            Stmt::Switch { cases, .. } => cases
+                .iter_mut()
+                .for_each(|(_, body)| recover_loops_in(body, &[])),
             Stmt::Try { body, handlers, .. } => {
-                recover_loops(body);
-                handlers
-                    .iter_mut()
-                    .for_each(|(_, body)| recover_loops(body));
+                recover_loops_in(body, &child_after);
+                for (header, body) in handlers.iter_mut() {
+                    // Leaving a `finally` via `break` is illegal C#.
+                    let handler_after = if header == "finally" {
+                        &[][..]
+                    } else {
+                        &child_after[..]
+                    };
+                    recover_loops_in(body, handler_after);
+                }
             }
             _ => {}
         }
+    }
+}
+
+/// Pulls a short exiting tail immediately after a `try`/`catch` (with no
+/// `finally`) into its sole falling-through `catch` arm when the `try` body
+/// never falls through and jumps to the label right after the tail.
+///
+/// Turns `try { A; goto L; } catch (E e) { B; } return x; L: C;` into
+/// `try { A; } catch (E e) { B; return x; } C;`.
+fn pull_try_catch_tail(stmts: &mut Vec<Stmt>) {
+    let mut index = 0;
+    while index < stmts.len() {
+        let mut pull: Option<(usize, usize)> = None;
+        if let Stmt::Try {
+            head,
+            body,
+            handlers,
+        } = &stmts[index]
+            && head == "try"
+            && !handlers.is_empty()
+            && handlers.iter().all(|(h, _)| h != "finally")
+            && ends_in_jump(body)
+        {
+            let fallthrough: Vec<usize> = handlers
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, hbody))| !ends_in_jump(hbody))
+                .map(|(i, _)| i)
+                .collect();
+            if fallthrough.len() == 1 {
+                let mut body_targets = HashSet::new();
+                collect_targets(body, &mut body_targets);
+                if let Some(rel) = stmts[index + 1..]
+                    .iter()
+                    .take(5)
+                    .position(|s| matches!(s, Stmt::Label(_)))
+                    && rel > 0
+                {
+                    let label_pos = index + 1 + rel;
+                    let tail = &stmts[index + 1..label_pos];
+                    let mut tail_labels = HashSet::new();
+                    collect_labels(tail, &mut tail_labels);
+                    if let Stmt::Label(label) = &stmts[label_pos]
+                        && tail_labels.is_empty()
+                        && ends_in_jump(tail)
+                        && !has_loop_jump(tail)
+                        && !contains_yield(tail)
+                        && body_targets.contains(label)
+                    {
+                        pull = Some((fallthrough[0], label_pos));
+                    }
+                }
+            }
+        }
+        if let Some((handler_idx, label_pos)) = pull {
+            let tail: Vec<Stmt> = stmts.drain(index + 1..label_pos).collect();
+            if let Stmt::Try { handlers, .. } = &mut stmts[index] {
+                handlers[handler_idx].1.extend(tail);
+            }
+        }
+        match &mut stmts[index] {
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                pull_try_catch_tail(then);
+                pull_try_catch_tail(otherwise);
+            }
+            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => pull_try_catch_tail(body),
+            Stmt::Switch { cases, .. } => {
+                cases.iter_mut().for_each(|(_, b)| pull_try_catch_tail(b))
+            }
+            Stmt::Try { body, handlers, .. } => {
+                pull_try_catch_tail(body);
+                handlers
+                    .iter_mut()
+                    .for_each(|(_, b)| pull_try_catch_tail(b));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+}
+
+fn contains_yield(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Line(text) => text.starts_with("yield "),
+        Stmt::Raw(lines) => lines.iter().any(|l| l.trim_start().starts_with("yield ")),
+        Stmt::If {
+            then, otherwise, ..
+        } => contains_yield(then) || contains_yield(otherwise),
+        Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => contains_yield(body),
+        Stmt::Switch { cases, .. } => cases.iter().any(|(_, b)| contains_yield(b)),
+        Stmt::Try { body, handlers, .. } => {
+            contains_yield(body) || handlers.iter().any(|(_, b)| contains_yield(b))
+        }
+        _ => false,
+    })
+}
+
+#[derive(Clone)]
+struct ReturnTarget {
+    line: String,
+    /// `return;` or `return <constant/literal>;` (neither throws nor reads locals).
+    is_const: bool,
+    /// Non-throwing return (also allows returning a plain local/parameter name).
+    is_pure: bool,
+    try_body_depth: usize,
+    finally_depth: usize,
+}
+
+fn classify_return_line(line: &str) -> Option<(bool, bool)> {
+    if line == "return;" {
+        return Some((true, true));
+    }
+    let val = line.strip_prefix("return ")?.strip_suffix(';')?;
+    let plain = strip_parens(val);
+    let is_literal = |s: &str| {
+        if matches!(s, "null" | "true" | "false" | "default") {
+            return true;
+        }
+        let body = s
+            .strip_prefix('-')
+            .or_else(|| s.strip_prefix('+'))
+            .unwrap_or(s);
+        if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+            let digits = hex.trim_end_matches(['u', 'U', 'l', 'L']);
+            return !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit());
+        }
+        let digits = body.trim_end_matches(['f', 'F', 'd', 'D', 'm', 'M', 'u', 'U', 'l', 'L']);
+        !digits.is_empty()
+            && digits.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    };
+    let is_null_cast = plain.ends_with("null")
+        && plain.starts_with('(')
+        && plain
+            .strip_suffix("null")
+            .map(str::trim_end)
+            .is_some_and(wrapped);
+    if is_literal(plain) || is_null_cast {
+        return Some((true, true));
+    }
+    let is_ident = !plain.is_empty()
+        && plain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'@');
+    if is_ident {
+        return Some((false, true));
+    }
+    Some((false, false))
+}
+
+/// Replaces `goto L;` inside `try` or `catch` (never `finally`) when `L` jumps
+/// directly to a single-statement `return`, while preserving exception-handler
+/// coverage and `finally` evaluation order.
+fn inline_try_returns(stmts: &mut [Stmt]) {
+    fn collect(
+        stmts: &[Stmt],
+        try_body_depth: usize,
+        finally_depth: usize,
+        out: &mut HashMap<String, ReturnTarget>,
+    ) {
+        for index in 0..stmts.len() {
+            if let Stmt::Label(label) = &stmts[index] {
+                // Skip any consecutive labels to find the first real statement.
+                let next = stmts[index + 1..]
+                    .iter()
+                    .find(|s| !matches!(s, Stmt::Label(_)));
+                if let Some(Stmt::Line(line)) = next
+                    && let Some((is_const, is_pure)) = classify_return_line(line)
+                {
+                    out.insert(
+                        label.clone(),
+                        ReturnTarget {
+                            line: line.clone(),
+                            is_const,
+                            is_pure,
+                            try_body_depth,
+                            finally_depth,
+                        },
+                    );
+                }
+            }
+            match &stmts[index] {
+                Stmt::If {
+                    then, otherwise, ..
+                } => {
+                    collect(then, try_body_depth, finally_depth, out);
+                    collect(otherwise, try_body_depth, finally_depth, out);
+                }
+                Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => {
+                    collect(body, try_body_depth, finally_depth, out);
+                }
+                Stmt::Switch { cases, .. } => {
+                    for (_, body) in cases {
+                        collect(body, try_body_depth, finally_depth, out);
+                    }
+                }
+                Stmt::Try {
+                    head,
+                    body,
+                    handlers,
+                } => {
+                    let has_catch = head == "try" && handlers.iter().any(|(h, _)| h != "finally");
+                    let has_finally = head == "try" && handlers.iter().any(|(h, _)| h == "finally");
+                    collect(
+                        body,
+                        try_body_depth + usize::from(has_catch),
+                        finally_depth + usize::from(has_finally),
+                        out,
+                    );
+                    for (header, body) in handlers {
+                        let h_finally =
+                            finally_depth + usize::from(head == "try" && header == "finally");
+                        collect(body, try_body_depth, h_finally, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn rewrite(
+        stmts: &mut [Stmt],
+        in_try_or_catch: bool,
+        in_finally: bool,
+        try_body_depth: usize,
+        finally_depth: usize,
+        targets: &HashMap<String, ReturnTarget>,
+    ) {
+        for stmt in stmts.iter_mut() {
+            match stmt {
+                Stmt::Goto(label) if in_try_or_catch && !in_finally => {
+                    if let Some(rt) = targets.get(label) {
+                        let safe = if finally_depth != rt.finally_depth {
+                            // Across a `finally`, only a void or constant return
+                            // avoids changing evaluation order or reading locals
+                            // that `finally` may mutate.
+                            rt.is_const
+                        } else if try_body_depth != rt.try_body_depth {
+                            // Moving a potentially throwing return expression
+                            // inside a `try` body would let its `catch` catch it.
+                            rt.is_pure
+                        } else {
+                            true
+                        };
+                        if safe {
+                            *stmt = Stmt::Line(rt.line.clone());
+                        }
+                    }
+                }
+                Stmt::If {
+                    then, otherwise, ..
+                } => {
+                    rewrite(
+                        then,
+                        in_try_or_catch,
+                        in_finally,
+                        try_body_depth,
+                        finally_depth,
+                        targets,
+                    );
+                    rewrite(
+                        otherwise,
+                        in_try_or_catch,
+                        in_finally,
+                        try_body_depth,
+                        finally_depth,
+                        targets,
+                    );
+                }
+                Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => {
+                    rewrite(
+                        body,
+                        in_try_or_catch,
+                        in_finally,
+                        try_body_depth,
+                        finally_depth,
+                        targets,
+                    );
+                }
+                Stmt::Switch { cases, .. } => {
+                    for (_, body) in cases {
+                        rewrite(
+                            body,
+                            in_try_or_catch,
+                            in_finally,
+                            try_body_depth,
+                            finally_depth,
+                            targets,
+                        );
+                    }
+                }
+                Stmt::Try {
+                    head,
+                    body,
+                    handlers,
+                } => {
+                    let is_try = head == "try";
+                    let has_catch = is_try && handlers.iter().any(|(h, _)| h != "finally");
+                    let has_finally = is_try && handlers.iter().any(|(h, _)| h == "finally");
+                    rewrite(
+                        body,
+                        in_try_or_catch || is_try,
+                        in_finally,
+                        try_body_depth + usize::from(has_catch),
+                        finally_depth + usize::from(has_finally),
+                        targets,
+                    );
+                    for (header, body) in handlers {
+                        let is_fin = is_try && header == "finally";
+                        rewrite(
+                            body,
+                            in_try_or_catch || (is_try && !is_fin),
+                            in_finally || is_fin,
+                            try_body_depth,
+                            finally_depth + usize::from(is_fin),
+                            targets,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut targets = HashMap::new();
+    collect(stmts, 0, 0, &mut targets);
+    if !targets.is_empty() {
+        rewrite(stmts, false, false, 0, 0, &targets);
     }
 }
 
@@ -1241,5 +1607,112 @@ mod tests {
             text.matches('}').count(),
             "{text}"
         );
+    }
+
+    #[test]
+    fn try_loop_exit_becomes_break_and_while_cond() {
+        let mut stmts = vec![
+            Stmt::Try {
+                head: "try".into(),
+                body: vec![Stmt::Loop {
+                    cond: "true".into(),
+                    body: vec![
+                        Stmt::If {
+                            cond: "!(e.MoveNext())".into(),
+                            then: vec![Stmt::Goto("L_end".into())],
+                            otherwise: vec![],
+                        },
+                        Stmt::Line("Work();".into()),
+                    ],
+                }],
+                handlers: vec![("finally".into(), vec![Stmt::Line("e.Dispose();".into())])],
+            },
+            Stmt::Label("L_end".into()),
+            Stmt::Line("return r;".into()),
+        ];
+        simplify(&mut stmts);
+        let mut out = Vec::new();
+        print(&stmts, 0, &mut out);
+        let text = out.join("\n");
+        assert!(!text.contains("goto"), "{text}");
+        assert!(text.contains("while (e.MoveNext())"), "{text}");
+    }
+
+    #[test]
+    fn try_catch_tail_pulled_into_catch() {
+        let mut stmts = vec![
+            Stmt::Try {
+                head: "try".into(),
+                body: vec![
+                    Stmt::Line("text = Read();".into()),
+                    Stmt::Goto("L_ok".into()),
+                ],
+                handlers: vec![(
+                    "catch (Exception ex)".into(),
+                    vec![Stmt::Line("fallback = null;".into())],
+                )],
+            },
+            Stmt::Line("return fallback;".into()),
+            Stmt::Label("L_ok".into()),
+            Stmt::Line("Save(text);".into()),
+        ];
+        simplify(&mut stmts);
+        let mut out = Vec::new();
+        print(&stmts, 0, &mut out);
+        let text = out.join("\n");
+        assert!(!text.contains("goto"), "{text}");
+        assert!(text.contains("return fallback;"), "{text}");
+    }
+
+    #[test]
+    fn catch_return_inlined_and_finally_preserves_local_mutation() {
+        let mut stmts = vec![
+            Stmt::If {
+                cond: "ok".into(),
+                then: vec![
+                    Stmt::Try {
+                        head: "try".into(),
+                        body: vec![Stmt::Line("x = Parse();".into())],
+                        handlers: vec![(
+                            "catch (Exception ex)".into(),
+                            vec![Stmt::Goto("L_ret".into())],
+                        )],
+                    },
+                    Stmt::Line("return x;".into()),
+                ],
+                otherwise: vec![],
+            },
+            Stmt::Label("L_ret".into()),
+            Stmt::Line("return new Fallback();".into()),
+        ];
+        simplify(&mut stmts);
+        let mut out = Vec::new();
+        print(&stmts, 0, &mut out);
+        let text = out.join("\n");
+        assert!(!text.contains("goto"), "{text}");
+
+        // Across a `finally`, an early `goto L_ret` to `return x;` must NOT be
+        // inlined into `try` because `finally` may mutate `x` first.
+        let mut with_finally = vec![
+            Stmt::Try {
+                head: "try".into(),
+                body: vec![
+                    Stmt::If {
+                        cond: "c".into(),
+                        then: vec![Stmt::Goto("L_ret".into())],
+                        otherwise: vec![],
+                    },
+                    Stmt::Line("Work();".into()),
+                ],
+                handlers: vec![("finally".into(), vec![Stmt::Line("x = 2;".into())])],
+            },
+            Stmt::Label("L_ret".into()),
+            Stmt::Line("return x;".into()),
+        ];
+        simplify(&mut with_finally);
+        let mut out2 = Vec::new();
+        print(&with_finally, 0, &mut out2);
+        let text2 = out2.join("\n");
+        assert!(text2.contains("goto L_ret;"), "{text2}");
     }
 }
