@@ -338,10 +338,10 @@ Status on December 2, 2026:
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 3,986 | 5,007 |
-  | Gift Sort | 7,646 | 8,940 |
-  | Color Grass | 12,930 | 16,143 |
-  | Cat Block Jam | 29,360 | 32,536 |
+  | Bee Colony | 3,994 | 5,007 |
+  | Gift Sort | 7,672 | 8,940 |
+  | Color Grass | 12,937 | 16,143 |
+  | Cat Block Jam | 29,366 | 32,536 |
   | Tap Arrow | 201 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)

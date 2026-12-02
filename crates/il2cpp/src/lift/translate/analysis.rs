@@ -465,7 +465,51 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 ),
                             )
                         }
-                        _ => continue,
+                        _ => {
+                            if self.fixed_calls.contains(&op.get_addr().get_offset())
+                                && let Ok(Some((_, invoke, dty, args))) = self.delegate_invoke(o)
+                                && let Some(dm) = self.rt.metadata.method(invoke)
+                            {
+                                let class = match &dty {
+                                    Ty::GenericInst { args, .. } => args.clone(),
+                                    _ => Vec::new(),
+                                };
+                                let ret =
+                                    subst(&self.rt.registration.ty(dm.return_type), &class, &[]);
+                                if self.passes(&ret) == abi::Pass::Indirect
+                                    && op.num_input() > 1
+                                    && let Some(slot) = stack_at(self, op.get_in(1))
+                                {
+                                    self.record_struct_slot(slot, ret);
+                                }
+                                for (p, &arg) in args.iter().enumerate() {
+                                    let Some(param) =
+                                        self.rt.metadata.parameter(dm.parameter_start + p as u32)
+                                    else {
+                                        continue;
+                                    };
+                                    let ty = subst(
+                                        &self.rt.registration.ty(param.type_index),
+                                        &class,
+                                        &[],
+                                    );
+                                    let by_ref =
+                                        self.rt.registration.type_use(param.type_index).by_ref;
+                                    if self.is_struct(&ty)
+                                        && (by_ref || self.passes(&ty) == abi::Pass::Indirect)
+                                        && let Some(slot) = stack_at(self, arg)
+                                    {
+                                        self.record_struct_slot(slot, ty);
+                                    } else if by_ref
+                                        && !self.is_struct(&ty)
+                                        && let Some(slot) = stack_at(self, arg)
+                                    {
+                                        self.stack_types.entry(slot).or_insert(ty);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                     },
                     _ => continue,
                 };

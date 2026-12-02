@@ -252,13 +252,13 @@ impl<'a> Lifter<'a> {
         Some(Proto { ret, params })
     }
 
-    /// The prototype of the code of generic method instance `spec`.
-    fn spec_proto(&self, spec: u32) -> Option<Proto> {
-        let s = self.runtime.registration.method_spec(spec)?;
-        let sig = self.signature(s.method)?;
+    /// The prototype of `method` with `class_args` and `method_args`
+    /// substituted into its parameter and return types.
+    fn proto_with_args(&self, method: u32, class_args: &[Ty], method_args: &[Ty]) -> Option<Proto> {
+        let sig = self.signature(method)?;
         let layouts = &self.runtime.layouts;
         let at = |t: &TypeUse| TypeUse {
-            ty: layout::subst(&t.ty, &s.class_args, &s.method_args),
+            ty: layout::subst(&t.ty, class_args, method_args),
             by_ref: t.by_ref,
             attrs: t.attrs,
         };
@@ -279,6 +279,12 @@ impl<'a> Lifter<'a> {
             ret: slot(layouts, &at(&sig.ret)),
             params,
         })
+    }
+
+    /// The prototype of the code of generic method instance `spec`.
+    fn spec_proto(&self, spec: u32) -> Option<Proto> {
+        let s = self.runtime.registration.method_spec(spec)?;
+        self.proto_with_args(s.method, &s.class_args, &s.method_args)
     }
 
     /// The prototype of a fully shared generic body at `target` for `method`.
@@ -529,6 +535,7 @@ impl<'a> Lifter<'a> {
                         .is_some_and(|d| n == format!("{}.{}", d.name, m.name))
             });
             let started = std::time::Instant::now();
+            let mut call_proto_req: Option<translate::CallProtoRequest> = None;
             let result = self
                 .session
                 .analyze(address, length, &tails, |f, arch, calls| {
@@ -550,6 +557,7 @@ impl<'a> Lifter<'a> {
                         &rgctx,
                         &class_rgctx,
                         &fixed,
+                        &mut call_proto_req,
                     )
                     .run()
                 })?;
@@ -593,7 +601,15 @@ impl<'a> Lifter<'a> {
                     if fixed.contains(&callpoint) {
                         return Err("a virtual call's prototype did not settle".into());
                     }
-                    let proto = self.proto(callee).ok_or("prototype")?;
+                    let proto = match call_proto_req.take() {
+                        Some((cp, m_id, ref class_args, ref method_args))
+                            if cp == callpoint && m_id == callee =>
+                        {
+                            self.proto_with_args(callee, class_args, method_args)
+                        }
+                        _ => self.proto(callee),
+                    }
+                    .ok_or("prototype")?;
                     if proto
                         .params
                         .iter()

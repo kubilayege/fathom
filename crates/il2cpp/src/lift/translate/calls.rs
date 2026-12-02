@@ -1356,6 +1356,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 Ty::GenericInst { args, .. } => args.clone(),
                 _ => Vec::new(),
             };
+            let ret = subst(&self.rt.registration.ty(m.return_type), &class, &[]);
+            if self.is_struct(&ret) && self.passes(&ret) == abi::Pass::None {
+                fail!("a delegate that returns a struct of unknown layout");
+            }
+            let callpoint = op.get_addr().get_offset();
+            let fixed = self.fixed_calls.contains(&callpoint);
+            let hidden = fixed && self.passes(&ret) == abi::Pass::Indirect;
             self.load(d, Some(&dty))?;
             for (p, &arg) in args.iter().enumerate() {
                 let param = self
@@ -1364,11 +1371,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     .parameter(m.parameter_start + p as u32)
                     .ok_or("parameter")?;
                 let ty = subst(&self.rt.registration.ty(param.type_index), &class, &[]);
+                let by_ref = self.rt.registration.type_use(param.type_index).by_ref;
+                if self.is_struct(&ty) {
+                    if by_ref {
+                        self.load(arg, Some(&Ty::Ptr(Box::new(ty.clone()))))?;
+                    } else if self.passes(&ty) == abi::Pass::Indirect {
+                        self.struct_at(arg, &ty)?;
+                    } else if self.passes(&ty) == abi::Pass::None {
+                        fail!("a delegate invoked with a struct of unknown layout");
+                    } else {
+                        self.build_struct(arg, &ty)?;
+                    }
+                    continue;
+                }
                 self.load(arg, Some(&ty))?;
-            }
-            let ret = subst(&self.rt.registration.ty(m.return_type), &class, &[]);
-            if self.is_struct(&ret) {
-                fail!("a delegate that returns a struct");
             }
             let parent = match &dty {
                 Ty::GenericInst { .. } => Some(self.e.type_def_or_ref(&dty)),
@@ -1377,6 +1393,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let token = self.e.method_ref(invoke, parent);
             let returns = ret != Ty::Primitive(kind::VOID);
             self.asm.call(token, true, args.len() as i32 + 1, returns);
+            if hidden {
+                let place = match self.addr_of(op.get_in(1))? {
+                    Some(a) => self.place_at_any(a)?,
+                    None => None,
+                }
+                .and_then(|p| self.place_of_type(p, &ret))
+                .ok_or("where a struct result goes")?;
+                return self.store_struct(&place, &ret);
+            }
             if returns {
                 match op.get_out() {
                     Some(v) if self.is_needed(v) => self.store(v)?,
@@ -1443,15 +1468,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if let Some(spec) = spec_id {
                 fail!("NEEDCALLSPEC:{callpoint}:{spec}");
             }
-            let owner = self.e.layout.method_owner[m as usize];
-            if self
-                .rt
-                .metadata
-                .type_def(owner)
-                .is_some_and(|d| d.generic_container != NONE)
-            {
-                fail!("a virtual call of a generic class's method that passes a struct");
-            }
+            *self.call_proto_req = Some((callpoint, m, class_args, method_args));
             fail!("NEEDCALLPROTO:{callpoint}:{m}");
         }
         let hidden = fixed && self.passes(&ret_ty) == abi::Pass::Indirect;

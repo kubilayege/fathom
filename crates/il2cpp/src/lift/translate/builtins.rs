@@ -552,8 +552,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             Ty::GenericInst { args, .. } => args.clone(),
             _ => Vec::new(),
         };
+        let callpoint = op.get_addr().get_offset();
+        let fixed = self.fixed_calls.contains(&callpoint);
         let pointer = Ty::Primitive(kind::I);
         let mut types = vec![pointer.clone()];
+        let mut has_struct = false;
         for p in 0..u32::from(m.parameter_count) {
             let param = self
                 .rt
@@ -562,12 +565,30 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .ok_or("parameter")?;
             let ty = subst(&self.rt.registration.ty(param.type_index), &class, &[]);
             if self.is_struct(&ty) {
-                fail!("a delegate invoked with a struct");
+                has_struct = true;
             }
             types.push(ty);
         }
+        let ret = subst(&self.rt.registration.ty(m.return_type), &class, &[]);
+        if self.is_struct(&ret) {
+            has_struct = true;
+        }
+        if !fixed && has_struct {
+            *self.call_proto_req = Some((callpoint, invoke, class, Vec::new()));
+            fail!("NEEDCALLPROTO:{callpoint}:{invoke}");
+        }
         types.push(pointer);
-        let slots = self.arg_slots(o, &types)?;
+        let slots = if fixed {
+            let hidden = self.passes(&ret) == abi::Pass::Indirect;
+            let first = 1 + i32::from(hidden);
+            let slots: Vec<i32> = (first..first + types.len() as i32).collect();
+            if slots.last().is_some_and(|&s| s >= op.num_input()) {
+                fail!("a delegate invocation with fewer inputs than parameters");
+            }
+            slots
+        } else {
+            self.arg_slots(o, &types)?
+        };
         let first = self.delegate_field(op.get_in(slots[0]))?;
         let last = self.delegate_field(op.get_in(*slots.last().ok_or("slots")?))?;
         if first != Some((d, "method_code")) || last != Some((d, "method")) {

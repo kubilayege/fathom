@@ -882,14 +882,33 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     {
                         work.extend((0..op.num_input()).map(|i| op.get_in(i)));
                     }
-                    OpCode::Callind if matches!(self.delegate_invoke(o), Ok(Some(_))) => {
-                        if let Ok(Some((d, _, _, args))) = self.delegate_invoke(o) {
-                            work.push(d);
-                            work.extend(args);
-                        }
-                    }
                     OpCode::Call | OpCode::Callind => {
                         if op.code() == OpCode::Callind {
+                            let del = match self.delegate_invoke(o) {
+                                Ok(res) => res,
+                                Err(e) if e.starts_with("NEEDCALLPROTO:") => return Err(e),
+                                Err(_) => None,
+                            };
+                            if let Some((d, invoke, dty, args)) = del {
+                                work.push(d);
+                                work.extend(args);
+                                let class = match &dty {
+                                    Ty::GenericInst { args, .. } => args.clone(),
+                                    _ => Vec::new(),
+                                };
+                                if self.fixed_calls.contains(&op.get_addr().get_offset())
+                                    && let Some(dm) = self.rt.metadata.method(invoke)
+                                    && self.passes(&subst(
+                                        &self.rt.registration.ty(dm.return_type),
+                                        &class,
+                                        &[],
+                                    )) == abi::Pass::Indirect
+                                    && op.num_input() > 1
+                                {
+                                    work.push(op.get_in(1));
+                                }
+                                continue;
+                            }
                             work.push(op.get_in(0));
                         }
                         // A managed method's last input is its MethodInfo,

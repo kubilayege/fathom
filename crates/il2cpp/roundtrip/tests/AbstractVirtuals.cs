@@ -52,10 +52,36 @@ public class SlowSync : TimedSync
     public override int TimeoutMs() => 1000;
 }
 
+public struct Pair3F
+{
+    public float X;
+    public float Y;
+    public float Z;
+}
+
+public struct Wide3L
+{
+    public long A;
+    public long B;
+    public long C;
+}
+
 public abstract class GenericBox<T>
 {
     public abstract T Value { get; }
     public abstract string Describe(T extra);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public virtual Pair3F OffsetPoint(Pair3F p, float dx)
+    {
+        return new Pair3F { X = p.X + dx, Y = p.Y, Z = p.Z };
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public virtual Wide3L BumpWide(Wide3L w, long d)
+    {
+        return new Wide3L { A = w.A + d, B = w.B + d, C = w.C + d };
+    }
 }
 
 public class StringBox : GenericBox<string>
@@ -113,6 +139,18 @@ public static class Program
         return t.Name;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static Pair3F RunGenericPoint(GenericBox<string> box, Pair3F p, float dx)
+    {
+        return box.OffsetPoint(p, dx);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static Wide3L RunGenericWide(GenericBox<int> box, Wide3L w, long d)
+    {
+        return box.BumpWide(w, d);
+    }
+
     public static void Main()
     {
         FastSync f = new FastSync();
@@ -128,6 +166,10 @@ public static class Program
         Console.WriteLine(sb.Describe("there") + "/" + sb.Value);
         Console.WriteLine(ib.Describe(2) + "/" + ib.Value);
         Console.WriteLine(RunGeneric(sb, "gen"));
+        var pt = RunGenericPoint(sb, new Pair3F { X = 1.0f, Y = 2.0f, Z = 3.0f }, 4.0f);
+        Console.WriteLine(pt.X + "," + pt.Y + "," + pt.Z);
+        var wd = RunGenericWide(ib, new Wide3L { A = 1, B = 2, C = 3 }, 10);
+        Console.WriteLine(wd.A + "," + wd.B + "," + wd.C);
 
         Console.WriteLine(RunNarrowed(f, 4));
         Console.WriteLine(RunNarrowed("nope", 4));

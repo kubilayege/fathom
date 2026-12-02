@@ -64,6 +64,10 @@ pub struct ClassLayout {
     pub vtable: i64,
 }
 
+/// Request from the translator to re-analyse an indirect call at `callpoint`
+/// with a substituted prototype: `(callpoint, method, class_args, method_args)`.
+pub type CallProtoRequest = (u64, u32, Vec<Ty>, Vec<Ty>);
+
 /// `ty` with a class's type parameters (`!n`) and a method's (`!!n`)
 /// replaced by the arguments given; ones without an argument stay.
 /// A field of a struct: (number in its definition, offset in a value,
@@ -620,6 +624,8 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     constructed: HashSet<VarnodeId>,
     /// `Sem::Uninit` varnodes whose variable has received the constructed object.
     written_uninits: HashSet<VarnodeId>,
+    /// Optional substituted prototype request for an indirect call re-analysis.
+    call_proto_req: &'e mut Option<CallProtoRequest>,
 }
 
 fn int_ty(size: i32) -> Ty {
@@ -657,6 +663,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         rgctx: &'x [(i32, u32)],
         class_rgctx: &'x [(i32, u32)],
         fixed_calls: &'x HashSet<u64>,
+        call_proto_req: &'e mut Option<CallProtoRequest>,
     ) -> Self {
         Self {
             f,
@@ -718,6 +725,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             dropped: HashSet::new(),
             constructed: HashSet::new(),
             written_uninits: HashSet::new(),
+            call_proto_req,
         }
     }
 
