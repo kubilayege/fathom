@@ -291,8 +291,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if self.rt.helper(target).is_some() {
             return Ok(None);
         }
-        let candidates = self.rt.methods.get(&target).cloned().unwrap_or_default();
-        let specs = self.rt.specs.get(&target).cloned().unwrap_or_default();
+        let mut candidates = self.rt.methods.get(&target).cloned().unwrap_or_default();
+        let mut specs = self.rt.specs.get(&target).cloned().unwrap_or_default();
+        if candidates.is_empty()
+            && specs.is_empty()
+            && let Some(matched) = self.rt.inline_copy(target)
+        {
+            candidates = matched.methods;
+            specs = matched.specs;
+        }
         // The hidden MethodInfo argument names the method when given.
         let last = op.get_in(op.num_input() - 1);
         let hint = if op.num_input() > 1 {

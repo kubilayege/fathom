@@ -8,6 +8,7 @@ pub mod ctors;
 pub mod dump;
 pub mod ghidra;
 pub mod il;
+pub mod inline_copies;
 pub mod layout;
 pub mod runtime;
 pub mod translate;
@@ -330,39 +331,61 @@ impl<'a> Lifter<'a> {
             if !self.defined.insert(target) {
                 continue;
             }
+            let inline_match = if !self.runtime.methods.contains_key(&target)
+                && !self.runtime.specs.contains_key(&target)
+                && self.runtime.helper(target).is_none()
+            {
+                self.runtime.inline_copy(target)
+            } else {
+                None
+            };
             let first = self
                 .runtime
                 .methods
                 .get(&target)
-                .and_then(|m| m.first().copied());
+                .and_then(|m| m.first().copied())
+                .or_else(|| {
+                    inline_match
+                        .as_ref()
+                        .and_then(|m| m.methods.first().copied())
+                });
+            let effective_addr = inline_match.as_ref().map_or(target, |m| m.canon);
             // Generic instances compiled there: the prototype with their
             // type arguments, when they agree (code of value-type
             // instances passes them as their types say). Fully shared code
             // takes every value of a type parameter by address, as the
             // definition's prototype has it.
-            let shared = self.runtime.fully_shared.contains(&target);
-            let instances = first
-                .is_none()
-                .then(|| self.runtime.specs.get(&target))
-                .flatten()
-                .map(|specs| {
-                    let protos: HashSet<Option<Proto>> = specs
-                        .iter()
-                        .map(|&s| {
-                            if shared {
-                                let m = self.runtime.registration.method_spec(s)?.method;
-                                self.fully_shared_proto(target, m).or_else(|| self.proto(m))
-                            } else {
-                                self.spec_proto(s)
-                            }
-                        })
-                        .collect();
-                    if protos.len() == 1 {
-                        protos.into_iter().next().flatten()
-                    } else {
-                        None
-                    }
+            let shared = self.runtime.fully_shared.contains(&effective_addr);
+            let spec_list = self
+                .runtime
+                .specs
+                .get(&target)
+                .map(Vec::as_slice)
+                .or_else(|| {
+                    inline_match
+                        .as_ref()
+                        .filter(|m| !m.specs.is_empty())
+                        .map(|m| m.specs.as_slice())
                 });
+            let instances = first.is_none().then_some(spec_list).flatten().map(|specs| {
+                let protos: HashSet<Option<Proto>> = specs
+                    .iter()
+                    .map(|&s| {
+                        if shared {
+                            let m = self.runtime.registration.method_spec(s)?.method;
+                            self.fully_shared_proto(effective_addr, m)
+                                .or_else(|| self.proto(m))
+                        } else {
+                            self.spec_proto(s)
+                        }
+                    })
+                    .collect();
+                if protos.len() == 1 {
+                    protos.into_iter().next().flatten()
+                } else {
+                    None
+                }
+            });
             let proto = match (first, instances) {
                 (Some(m), _) => self.proto(m),
                 (None, Some(instance)) => instance,

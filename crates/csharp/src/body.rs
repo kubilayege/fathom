@@ -4631,40 +4631,37 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             };
         }
 
-        if let Some((interface, interface_name)) = callee.explicit.clone() {
-            let receiver = receiver.ok_or("explicit implementation called without a receiver")?;
-            let target = if receiver.byref {
-                receiver.text.clone()
-            } else {
-                format!("(({interface})({}))", self.as_object(receiver)?)
-            };
-            let text = format!("{target}.{interface_name}{generic}({})", texts.join(", "));
-            if returns {
-                let mut expr = Expr::new(text, Some(ret.clone()));
-                expr.uses_locals = uses_locals;
-                return match result {
-                    Some(result) => self.produce(result, expr, &inst.op),
-                    None => self.statement(format!("{};", expr.text)),
-                };
-            }
-            return self.statement(format!("{text};"));
-        }
         // An interface method a struct implements explicitly, called on the
-        // struct in place: C# reaches it without boxing only through a
-        // type parameter constrained to the interface.
-        if let Some(constrained) = inst.prefixes.constrained
-            && type_args.is_empty()
-            && !vararg
-            && let Some(receiver) = receiver
-            && receiver.byref
-            && let Some(owner) = owner_sig.as_ref()
-            && self.is_interface(owner)
-            && self.implements_explicitly(constrained, &name)
-            && !signature
-                .params
-                .iter()
-                .any(|p| matches!(unmodified(p), TypeSig::ByRef(_)))
-        {
+        // struct in place (either via `constrained.` on the interface method
+        // or a direct call to the explicit implementation): C# reaches it
+        // without boxing only through a type parameter constrained to the
+        // interface.
+        let explicit_byref = callee.explicit.as_ref().and_then(|(iface, iface_name)| {
+            (receiver.is_some_and(|r| r.byref)
+                && type_args.is_empty()
+                && !vararg
+                && !signature
+                    .params
+                    .iter()
+                    .any(|p| matches!(unmodified(p), TypeSig::ByRef(_))))
+            .then(|| (iface.clone(), iface_name.clone()))
+        });
+        let constrained_explicit = explicit_byref.or_else(|| {
+            let constrained = inst.prefixes.constrained?;
+            let owner = owner_sig.as_ref()?;
+            (type_args.is_empty()
+                && !vararg
+                && receiver.is_some_and(|r| r.byref)
+                && self.is_interface(owner)
+                && self.implements_explicitly(constrained, &name)
+                && !signature
+                    .params
+                    .iter()
+                    .any(|p| matches!(unmodified(p), TypeSig::ByRef(_))))
+            .then(|| (owner_text.clone(), name.clone()))
+        });
+        if let Some((iface_text, iface_member)) = constrained_explicit {
+            let receiver = receiver.ok_or("constrained call without receiver")?;
             let helper = self.fresh("__constrained");
             let mut params = vec!["ref __T self".to_string()];
             let mut names = Vec::new();
@@ -4679,12 +4676,12 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             };
             self.filter_functions.push(vec![
                 format!(
-                    "static {ret_text} {helper}<__T>({}) where __T : {owner_text}",
+                    "static {ret_text} {helper}<__T>({}) where __T : {iface_text}",
                     params.join(", ")
                 ),
                 "{".into(),
                 format!(
-                    "    {}self.{name}({});",
+                    "    {}self.{iface_member}({});",
                     if returns { "return " } else { "" },
                     names.join(", ")
                 ),
@@ -4696,6 +4693,20 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             if returns {
                 let mut expr = Expr::new(text, Some(ret.clone()));
                 expr.uses_locals = true;
+                return match result {
+                    Some(result) => self.produce(result, expr, &inst.op),
+                    None => self.statement(format!("{};", expr.text)),
+                };
+            }
+            return self.statement(format!("{text};"));
+        }
+        if let Some((interface, interface_name)) = callee.explicit.clone() {
+            let receiver = receiver.ok_or("explicit implementation called without a receiver")?;
+            let target = format!("(({interface})({}))", self.as_object(receiver)?);
+            let text = format!("{target}.{interface_name}{generic}({})", texts.join(", "));
+            if returns {
+                let mut expr = Expr::new(text, Some(ret.clone()));
+                expr.uses_locals = uses_locals;
                 return match result {
                     Some(result) => self.produce(result, expr, &inst.op),
                     None => self.statement(format!("{};", expr.text)),

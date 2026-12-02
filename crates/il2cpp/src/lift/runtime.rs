@@ -248,7 +248,7 @@ impl MathFn {
 }
 
 /// What a metadata usage variable stands for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Usage {
     /// An `Il2CppClass*` of the type with this Il2CppType index.
     Class(u32),
@@ -309,7 +309,7 @@ pub struct Runtime<'a> {
     /// The placeholder `MethodSpec` compiled at a fully shared `(address, method)`.
     pub fully_shared_specs: HashMap<(u64, u32), crate::registration::MethodSpec>,
     /// Every known function start, sorted.
-    starts: Vec<u64>,
+    pub(super) starts: Vec<u64>,
     internals: HashMap<u64, Helper>,
     helpers: RefCell<HashMap<u64, Option<Helper>>>,
     /// The internal `Class::IsAssignableFrom` that
@@ -329,6 +329,10 @@ pub struct Runtime<'a> {
     /// Base library methods found by name: (type, method, parameter
     /// types) to the method definition.
     library: RefCell<HashMap<(String, String, Vec<Ty>), Option<u32>>>,
+    /// Lazily-built structural index for matching outlined `_inline` copies of
+    /// managed methods back to their canonical `MethodDef` / `MethodSpec`.
+    inline_index: std::cell::OnceCell<super::inline_copies::InlineCopyIndex>,
+    inline_cache: RefCell<HashMap<u64, Option<super::inline_copies::InlineMatch>>>,
 }
 
 /// Whether `ty` is or has as a type argument one of type definitions `defs`.
@@ -505,6 +509,8 @@ impl<'a> Runtime<'a> {
             defaults: None,
             noreturn: RefCell::new(HashMap::new()),
             library: RefCell::new(HashMap::new()),
+            inline_index: std::cell::OnceCell::new(),
+            inline_cache: RefCell::new(HashMap::new()),
         };
         // The internal function each export wraps.
         let mut resolved = plt_helpers;
@@ -570,10 +576,41 @@ impl<'a> Runtime<'a> {
         }
     }
 
+    /// Matches an unregistered code address against canonical managed methods
+    /// (for Clang-outlined `IL2CPP_MANAGED_FORCE_INLINE` copies).
+    pub fn inline_copy(&self, target: u64) -> Option<super::inline_copies::InlineMatch> {
+        if let Some(cached) = self.inline_cache.borrow().get(&target) {
+            return cached.clone();
+        }
+        let index = self
+            .inline_index
+            .get_or_init(|| super::inline_copies::InlineCopyIndex::build(self));
+        let found = index.lookup(self, target);
+        self.inline_cache.borrow_mut().insert(target, found.clone());
+        found
+    }
+
+    fn effective_fully_shared_spec(
+        &self,
+        target: u64,
+        method: u32,
+    ) -> Option<&crate::registration::MethodSpec> {
+        if let Some(bs) = self.fully_shared_specs.get(&(target, method)) {
+            return Some(bs);
+        }
+        let canon = self
+            .inline_cache
+            .borrow()
+            .get(&target)
+            .and_then(|o| o.as_ref())
+            .map(|m| m.canon)?;
+        self.fully_shared_specs.get(&(canon, method))
+    }
+
     /// Whether a call to `(target, method)` returns its result through an extra
     /// `void*` output buffer parameter immediately before `MethodInfo*`.
     pub fn fully_shared_ret(&self, target: u64, method: u32) -> bool {
-        let Some(bs) = self.fully_shared_specs.get(&(target, method)) else {
+        let Some(bs) = self.effective_fully_shared_spec(target, method) else {
             return false;
         };
         let Some(m) = self.metadata.method(method) else {
@@ -590,7 +627,7 @@ impl<'a> Runtime<'a> {
     /// Whether metadata parameter `param_index` (0-based, excluding `this`) of
     /// `(target, method)` is passed by `void*` address under full generic sharing.
     pub fn fully_shared_param(&self, target: u64, method: u32, param_index: u32) -> bool {
-        let Some(bs) = self.fully_shared_specs.get(&(target, method)) else {
+        let Some(bs) = self.effective_fully_shared_spec(target, method) else {
             return false;
         };
         let Some(m) = self.metadata.method(method) else {
