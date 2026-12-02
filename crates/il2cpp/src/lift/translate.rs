@@ -455,6 +455,51 @@ pub fn param_of_register(target: &dyn Arch, sig: &Signature, name: &str) -> R<Op
     fail!("input {name} is no parameter")
 }
 
+/// What an incoming stack slot (`offset >= 0`) corresponds to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackParam {
+    /// Whole parameter `arg`.
+    Whole(u16),
+    /// Byte slice at `rel` inside a by-value struct parameter `arg`.
+    Part { arg: u16, rel: u64 },
+    /// Hidden `MethodInfo*` passed on the stack.
+    MethodInfo,
+}
+
+/// The IL argument an incoming stack varnode (`offset >= 0`, `size` bytes)
+/// holds under the target's calling convention.
+pub fn param_of_stack(target: &dyn Arch, sig: &Signature, offset: u64, size: u32) -> R<StackParam> {
+    let slots: Vec<Slot> = sig.params.iter().map(|p| p.slot.clone()).collect();
+    let (offsets, nsaa) = target.stack_offsets(&slots);
+    for (i, (loc, p)) in offsets.into_iter().zip(&sig.params).enumerate() {
+        let Some((at, param_size)) = loc else {
+            continue;
+        };
+        let struct_by_val = !p.ty.by_ref
+            && matches!(
+                target.pass(&p.slot),
+                abi::Pass::Floats(_) | abi::Pass::Ints(_)
+            );
+        if struct_by_val {
+            if offset == at && size == param_size {
+                return Ok(StackParam::Whole(i as u16));
+            }
+            if offset >= at && offset + u64::from(size) <= at + u64::from(param_size) {
+                return Ok(StackParam::Part {
+                    arg: i as u16,
+                    rel: offset - at,
+                });
+            }
+        } else if offset == at && size <= 8 {
+            return Ok(StackParam::Whole(i as u16));
+        }
+    }
+    if offset >= nsaa {
+        return Ok(StackParam::MethodInfo);
+    }
+    fail!("a parameter passed on the stack")
+}
+
 pub struct Translator<'x, 'e, 'a, 'r> {
     f: &'x Funcdata,
     arch: &'x Architecture,
@@ -817,6 +862,45 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.f.vn(v).is_input() && matches!(self.space(v).as_str(), "register" | "join")
     }
 
+    /// Whether `v` is an incoming parameter passed on the stack (`offset >= 0`).
+    fn is_stack_input(&self, v: VarnodeId) -> bool {
+        let n = self.f.vn(v);
+        n.is_input() && self.space(v) == "stack" && (n.get_offset() as i64) >= 0
+    }
+
+    /// The incoming stack parameter `v` represents, if `v` is a stack input.
+    fn stack_param_of(&self, v: VarnodeId) -> R<Option<StackParam>> {
+        if !self.is_stack_input(v) {
+            return Ok(None);
+        }
+        let n = self.f.vn(v);
+        Ok(Some(param_of_stack(
+            self.rt.arch,
+            self.sig,
+            n.get_offset(),
+            n.get_size() as u32,
+        )?))
+    }
+
+    /// The stack parameter covering incoming stack byte offset `at`, as
+    /// `(arg, rel_offset)`.
+    fn stack_param_at(&self, at: u64) -> Option<(u16, u64)> {
+        if (at as i64) < 0 {
+            return None;
+        }
+        let slots: Vec<Slot> = self.sig.params.iter().map(|p| p.slot.clone()).collect();
+        let (offsets, _) = self.rt.arch.stack_offsets(&slots);
+        for (i, loc) in offsets.into_iter().enumerate() {
+            let Some((start, size)) = loc else {
+                continue;
+            };
+            if at >= start && at < start + u64::from(size.max(1)) {
+                return Some((i as u16, at - start));
+            }
+        }
+        None
+    }
+
     /// Whether this method returns a struct through memory its caller
     /// passes in `x8`.
     fn returns_indirect(&self) -> bool {
@@ -837,8 +921,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if let Some(&known) = self.arg_of_input.get(&v) {
             return Ok(known);
         }
-        let name = self.register(v).ok_or("an input that is not a register")?;
-        let found = param_of_register(self.rt.arch, self.sig, &name)?;
+        let found = if self.is_stack_input(v) {
+            let n = self.f.vn(v);
+            match param_of_stack(self.rt.arch, self.sig, n.get_offset(), n.get_size() as u32)? {
+                StackParam::Whole(a) => Some(a),
+                StackParam::MethodInfo => None,
+                StackParam::Part { .. } => fail!("a parameter passed on the stack"),
+            }
+        } else {
+            let name = self.register(v).ok_or("an input that is not a register")?;
+            param_of_register(self.rt.arch, self.sig, &name)?
+        };
 
         self.arg_of_input.insert(v, found);
         Ok(found)

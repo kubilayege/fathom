@@ -399,7 +399,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             Sem::Mixed(msg) => fail!("{msg}"),
             other => fail!("a value standing for {other:?} used as a value"),
         }
-        if self.is_reg_input(v) {
+        if self.is_reg_input(v)
+            || matches!(
+                self.stack_param_of(v)?,
+                Some(StackParam::Whole(_) | StackParam::MethodInfo)
+            )
+        {
             match self.input_arg(v)? {
                 Some(a) => {
                     self.asm.ldarg(a);

@@ -57,6 +57,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             return Ok(Sem::Global(address));
         }
+        if let Some(sp) = self.stack_param_of(v)? {
+            return Ok(match sp {
+                StackParam::Part { .. } => Sem::Packed,
+                StackParam::MethodInfo => Sem::MethodInfo,
+                StackParam::Whole(a)
+                    if !self.sig.params[usize::from(a)].ty.by_ref
+                        && self.rt.arch.pass(&self.sig.params[usize::from(a)].slot)
+                            == abi::Pass::Indirect =>
+                {
+                    Sem::Addr(Addr {
+                        base: Base::ArgPointee(a),
+                        offset: 0,
+                        index: None,
+                    })
+                }
+                StackParam::Whole(_) => Sem::Value,
+            });
+        }
         if self.space(v) == "stack" && self.struct_slot_at(n.get_offset()).is_some() {
             return Ok(Sem::Packed);
         }
@@ -94,8 +112,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         };
         let input = |i: i32| op.get_in(i);
         // Bytes of a struct moved, shifted or put together in registers
-        // (a variable in memory keeps what it is given).
-        let in_register = matches!(self.space(v).as_str(), "register" | "unique" | "join");
+        // (or Ghidra's entry-block Subpiece unpack of an incoming stack struct
+        // parameter; local stack variables keep what they are given).
+        let in_register = matches!(self.space(v).as_str(), "register" | "unique" | "join")
+            || (op.code() == OpCode::Subpiece
+                && self.space(v) == "stack"
+                && (n.get_offset() as i64) >= 0);
         match op.code() {
             _ if !in_register => {}
             OpCode::Piece => return Ok(Sem::Packed),
@@ -789,7 +811,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// The `ref` or `out` parameter `v` is, through copies and casts.
     pub(super) fn byref_arg(&mut self, v: VarnodeId) -> R<Option<u16>> {
         let r = self.root(v);
-        if self.is_reg_input(r)
+        if (self.is_reg_input(r) || matches!(self.stack_param_of(r)?, Some(StackParam::Whole(_))))
             && let Some(a) = self.input_arg(r)?
             && self.sig.params[a as usize].ty.by_ref
         {
@@ -1109,6 +1131,31 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let size = n.get_size();
         if n.is_constant() {
             return Ok(None);
+        }
+        if let Some(sp) = self.stack_param_of(v)? {
+            return Ok(match sp {
+                StackParam::Whole(i) => {
+                    let p = &self.sig.params[i as usize].ty;
+                    Some(if p.by_ref {
+                        Ty::Ptr(Box::new(p.ty.clone()))
+                    } else {
+                        p.ty.clone()
+                    })
+                }
+                StackParam::Part { arg, rel } => {
+                    let ty = self.sig.params[usize::from(arg)].ty.ty.clone();
+                    self.inside(
+                        Place::Pointee {
+                            arg,
+                            ty: ty.clone(),
+                        },
+                        &ty,
+                        rel as i64,
+                    )
+                    .and_then(|p| self.place_ty(&p))
+                }
+                StackParam::MethodInfo => None,
+            });
         }
         if self.is_reg_input(v) {
             return Ok(match self.input_arg(v)? {

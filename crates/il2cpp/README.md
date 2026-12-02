@@ -228,8 +228,10 @@ inline null checks. String-literal merges also fold `string` static and
 field addresses (such as `string.Empty` via `il2cpp_defaults`); conditional
 field offsets (`cond ? obj.a : obj.b`) expand to guarded field loads/stores;
 bounded `.rodata` / `PT_GNU_RELRO` string and scalar lookup tables lift to
-CIL `switch` dispatch; and combined scalar stack `Piece` writes split back
-into their individual stack locals.
+CIL `switch` dispatch; combined scalar stack `Piece` writes split back into
+their individual stack locals; and incoming AAPCS64 stack parameters (scalars,
+references, `ref`/`out`, by-value structs, indirect structs, and trailing
+`MethodInfo*`) resolve directly from their stack offsets.
 
 Values are written as expressions where the compiled code computes them
 for one later use in the same block: the value stays on the IL stack, as
@@ -294,20 +296,21 @@ Status on December 1, 2026:
   `Array.Empty<T>()`, hoisted array loop indexing, inline metadata
   initialisation), **`ReadonlyStructs.cs`** (read-only and private-field
   struct zeroing, copying, leaf constructors, `Nullable<T>` accessors and
-  merges, `TimeSpan` single-field merges, padding zero-store elision) and
+  merges, `TimeSpan` single-field merges, padding zero-store elision),
   **`TablesAndMerges.cs`** (`string.Empty`/static-field merges with string
   literals, conditional field offsets, `.rodata` string and scalar lookup
-  tables, combined scalar stack `Piece` writes): the
-  recompiled programs print the same as the originals.
+  tables, combined scalar stack `Piece` writes) and **`StackParams.cs`**
+  (AAPCS64 incoming stack parameters for scalars, HFAs, `ref`/`out`, and
+  indirect structs): the recompiled programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 3,751 | 5,007 |
-  | Gift Sort | 7,103 | 8,940 |
-  | Color Grass | 12,403 | 16,143 |
-  | Cat Block Jam | 28,851 | 32,536 |
+  | Bee Colony | 3,759 | 5,007 |
+  | Gift Sort | 7,134 | 8,940 |
+  | Color Grass | 12,431 | 16,143 |
+  | Cat Block Jam | 28,879 | 32,536 |
   | Tap Arrow | 200 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)

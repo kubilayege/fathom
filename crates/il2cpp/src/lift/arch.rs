@@ -18,6 +18,10 @@ pub trait Arch: Sync {
     /// for one passed on the stack.
     fn assign(&self, params: &[Slot]) -> Vec<Option<(bool, u32)>>;
 
+    /// The incoming stack `(offset, byte_size)` of each stack-passed
+    /// parameter, plus the next stack offset (`NSAA`).
+    fn stack_offsets(&self, params: &[Slot]) -> (Vec<Option<(u64, u32)>>, u64);
+
     /// An argument register Ghidra names `name`: (float, number), or None.
     fn argument_register(&self, name: &str) -> Option<(bool, u32)>;
 
@@ -251,6 +255,10 @@ impl Arch for Arm64 {
 
     fn assign(&self, params: &[Slot]) -> Vec<Option<(bool, u32)>> {
         abi::assign(params)
+    }
+
+    fn stack_offsets(&self, params: &[Slot]) -> (Vec<Option<(u64, u32)>>, u64) {
+        abi::stack_offsets(params)
     }
 
     fn argument_register(&self, name: &str) -> Option<(bool, u32)> {

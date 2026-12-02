@@ -306,6 +306,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Records a struct kept on the stack at `slot`, keeping the enclosing
     /// struct when one shares its start address with a nested struct field.
     fn record_struct_slot(&mut self, slot: u64, ty: Ty) {
+        // Incoming stack parameters live at non-negative offsets above `sp`
+        // and must not be turned into local struct slots.
+        if (slot as i64) >= 0 {
+            return;
+        }
         if let Some(existing) = self.struct_slots.get(&slot) {
             if *existing == ty {
                 return;
@@ -337,7 +342,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 base: Base::Stack(slot),
                 offset,
                 index: None,
-            })) => Some(slot.wrapping_add(offset as u64)),
+            })) => {
+                let at = slot.wrapping_add(offset as u64);
+                ((at as i64) < 0).then_some(at)
+            }
             _ => None,
         };
         let mut built: Vec<(VarnodeId, Ty)> = Vec::new();
@@ -354,6 +362,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     OpCode::Copy | OpCode::Indirect | OpCode::Subpiece
                 ) && let Some(out) = op.get_out()
                     && self.space(out) == "stack"
+                    && (self.f.vn(out).get_offset() as i64) < 0
                     && let Some((at, ty)) = self.struct_source(op)?
                 {
                     let slot = self.f.vn(out).get_offset();

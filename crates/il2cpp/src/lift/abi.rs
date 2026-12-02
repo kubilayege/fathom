@@ -101,6 +101,56 @@ pub fn assign(params: &[Slot]) -> Vec<Option<(bool, u32)>> {
         .collect()
 }
 
+/// Natural alignment of `s` under AAPCS64 (capped at 16).
+fn natural_align(s: &Slot) -> u64 {
+    match s {
+        Slot::Void => 1,
+        Slot::Int(n) | Slot::Float(n) => u64::from(*n).clamp(1, 16),
+        Slot::Pointer => 8,
+        Slot::Struct(_, fields, _) => fields
+            .iter()
+            .map(|(_, f)| natural_align(f))
+            .max()
+            .unwrap_or(1)
+            .min(16),
+    }
+}
+
+/// The incoming stack `(offset, byte_size)` of each parameter that does not
+/// fit in registers, plus the next stack offset (`NSAA`, where the hidden
+/// `MethodInfo*` lands when integer registers are full).
+pub fn stack_offsets(params: &[Slot]) -> (Vec<Option<(u64, u32)>>, u64) {
+    let regs = assign(params);
+    let mut nsaa = 0u64;
+    let offsets = regs
+        .into_iter()
+        .zip(params)
+        .map(|(reg, p)| {
+            if reg.is_some() {
+                return None;
+            }
+            let (align, size) = match pass(p) {
+                Pass::None => return None,
+                Pass::Indirect => (8, 8),
+                Pass::Int | Pass::Float => match p {
+                    Slot::Int(n) | Slot::Float(n) => (8, u32::from(*n)),
+                    Slot::Pointer => (8, 8),
+                    _ => (8, 8),
+                },
+                Pass::Floats(_) | Pass::Ints(_) => match p {
+                    Slot::Struct(_, _, size) => (natural_align(p).max(8), *size),
+                    _ => (8, 8),
+                },
+            };
+            let at = (nsaa + align - 1) & !(align - 1);
+            let step = (u64::from(size.max(1)) + 7) & !7;
+            nsaa = at + step;
+            Some((at, size))
+        })
+        .collect();
+    (offsets, nsaa)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +216,64 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    #[test]
+    fn stack_params() {
+        let vec3 = st(
+            vec![
+                (0, Slot::Float(4)),
+                (4, Slot::Float(4)),
+                (8, Slot::Float(4)),
+            ],
+            12,
+        );
+        let vec4 = st(
+            vec![
+                (0, Slot::Float(4)),
+                (4, Slot::Float(4)),
+                (8, Slot::Float(4)),
+                (12, Slot::Float(4)),
+            ],
+            16,
+        );
+        // 5 Vector3s after `this`: first two in v0-v2 and v3-v5, last three on stack at 0, 16, 32.
+        let (offs, nsaa) = stack_offsets(&[
+            Slot::Pointer,
+            vec3.clone(),
+            vec3.clone(),
+            vec3.clone(),
+            vec3.clone(),
+            vec3,
+        ]);
+        assert_eq!(
+            offs,
+            vec![
+                None,
+                None,
+                None,
+                Some((0, 12)),
+                Some((16, 12)),
+                Some((32, 12))
+            ]
+        );
+        assert_eq!(nsaa, 48);
+
+        // Two Vector4s fill v0-v7, trailing float lands at stack[0].
+        let (offs, nsaa) = stack_offsets(&[
+            Slot::Pointer,
+            Slot::Pointer,
+            vec4.clone(),
+            vec4,
+            Slot::Float(4),
+        ]);
+        assert_eq!(offs, vec![None, None, None, None, Some((0, 4))]);
+        assert_eq!(nsaa, 8);
+
+        // 9 integer/pointer args: 9th lands at stack[0], MethodInfo* at nsaa = 8.
+        let (offs, nsaa) = stack_offsets(&vec![Slot::Int(4); 9]);
+        assert_eq!(offs[8], Some((0, 4)));
+        assert!(offs[..8].iter().all(Option::is_none));
+        assert_eq!(nsaa, 8);
     }
 }

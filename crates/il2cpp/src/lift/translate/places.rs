@@ -772,6 +772,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(match &addr.base {
             Base::Stack(slot) if addr.index.is_none() => {
                 let at = slot.wrapping_add(addr.offset as u64);
+                if (at as i64) >= 0 {
+                    if let Some((arg, rel)) = self.stack_param_at(at) {
+                        let p = &self.sig.params[usize::from(arg)];
+                        if !p.ty.by_ref && self.rt.arch.pass(&p.slot) != abi::Pass::Indirect {
+                            let ty = p.ty.ty.clone();
+                            let base = Place::Pointee {
+                                arg,
+                                ty: ty.clone(),
+                            };
+                            return Ok(if rel == 0 {
+                                Some(base)
+                            } else {
+                                self.inside_any(base, &ty, rel as i64)
+                            });
+                        }
+                    }
+                    return Ok(None);
+                }
                 match self.struct_slot_at(at) {
                     Some((start, ty)) if start == at => Some(Place::Slot { start, ty }),
                     Some((start, ty)) => self.inside_any(

@@ -255,7 +255,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let op = f.op(o);
             for i in 0..op.num_input() {
                 let v = op.get_in(i);
-                if self.is_reg_input(v) {
+                if self.is_reg_input(v)
+                    || matches!(self.stack_param_of(v), Ok(Some(StackParam::Whole(_))))
+                {
                     inputs.push(v);
                 }
             }

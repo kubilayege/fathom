@@ -67,7 +67,9 @@ impl Translator<'_, '_, '_, '_> {
         if n.is_constant() {
             return Ok(None);
         }
-        let ty = if self.is_reg_input(v) {
+        let ty = if self.is_reg_input(v)
+            || matches!(self.stack_param_of(v)?, Some(StackParam::Whole(_)))
+        {
             match self.input_arg(v)? {
                 Some(a) if !self.sig.params[usize::from(a)].ty.by_ref => {
                     Some(self.sig.params[usize::from(a)].ty.ty.clone())
@@ -145,6 +147,18 @@ impl Translator<'_, '_, '_, '_> {
         if self.is_zero(v) {
             return Ok(Some(Part::Const(0, size)));
         }
+        if let Some(StackParam::Part { arg, rel }) = self.stack_param_of(v)? {
+            let ty = self.sig.params[usize::from(arg)].ty.ty.clone();
+            return Ok(self.leaf(
+                Place::Pointee {
+                    arg,
+                    ty: ty.clone(),
+                },
+                &ty,
+                rel as i64 + offset,
+                size,
+            ));
+        }
         if self.space(v) == "stack"
             && let Some((start, ty)) = self.struct_slot_at(n.get_offset())
         {
@@ -191,6 +205,12 @@ impl Translator<'_, '_, '_, '_> {
             Sem::Value => {
                 if let Some(t) = self.struct_value(v)? {
                     return Ok(self.leaf(Place::Value { v, ty: t.clone() }, &t, offset, size));
+                }
+                if let Some(op) = self.def(v)
+                    && op.code() == OpCode::Copy
+                    && self.f.vn(op.get_in(0)).is_constant()
+                {
+                    return self.part(op.get_in(0), offset, size);
                 }
                 if offset == 0 && size == width {
                     return Ok(Some(Part::Value(v)));
