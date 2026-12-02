@@ -656,7 +656,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 };
                 forced.insert(index, keep);
             }
-            if outs.len() == 2 && !forced.contains_key(&index) {
+            if outs.len() == 2
+                && !forced.contains_key(&index)
+                && by_block
+                    .get(&index)
+                    .and_then(|ops| ops.last())
+                    .is_some_and(|&o| f.op(o).code() == OpCode::Cbranch)
+            {
                 let empty = Vec::new();
                 for (keep, drop) in [(outs[0], outs[1]), (outs[1], outs[0])] {
                     let dropped = by_block.get(&drop).unwrap_or(&empty).clone();
@@ -718,7 +724,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     continue;
                 }
                 let fb = f.block(b);
-                if fb.size_out() != 2 {
+                if fb.size_out() != 2
+                    || !by_block
+                        .get(&index)
+                        .and_then(|ops| ops.last())
+                        .is_some_and(|&o| f.op(o).code() == OpCode::Cbranch)
+                {
                     continue;
                 }
                 let outs = [
@@ -1417,6 +1428,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     self.asm.brtrue(t);
                 }
                 self.asm.br(fl);
+                return Ok(true);
+            }
+            OpCode::Branchind => {
+                self.emit_branchind(o, block, successors, forced)?;
                 return Ok(true);
             }
             OpCode::Return => {
@@ -2183,5 +2198,244 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     pub(super) fn is_needed(&self, v: VarnodeId) -> bool {
         self.space(v) != "ram" && self.key(v).is_some_and(|h| self.needed.contains(&h))
+    }
+
+    fn is_signed_int(&self, ty: &Ty) -> bool {
+        let prim = match ty {
+            Ty::Primitive(k) => Some(*k),
+            Ty::Def {
+                def,
+                value_type: true,
+            } => self
+                .rt
+                .metadata
+                .type_def(*def)
+                .filter(|d| d.is_enum())
+                .and_then(|d| match self.rt.registration.ty(d.element_type) {
+                    Ty::Primitive(k) => Some(k),
+                    _ => None,
+                }),
+            _ => None,
+        };
+        !matches!(
+            prim,
+            Some(kind::BOOLEAN | kind::U1 | kind::CHAR | kind::U2 | kind::U4 | kind::U8 | kind::U)
+        )
+    }
+
+    fn emit_branchind(
+        &mut self,
+        o: OpId,
+        block: i32,
+        successors: &HashMap<i32, Vec<i32>>,
+        forced: bool,
+    ) -> R<()> {
+        let outs = successors.get(&block).cloned().unwrap_or_default();
+        if forced || outs.len() == 1 {
+            let next = outs.first().ok_or("indirect branch")?;
+            self.asm.br(self.labels[next]);
+            return Ok(());
+        }
+        let op = self.op(o);
+        let jt_id = self
+            .f
+            .find_jump_table(o)
+            .ok_or("an indirect branch without a jump table")?;
+        let jt = self.f.jump_table(jt_id);
+        if !jt.is_recovered() || !jt.is_labelled() || jt.is_partial() {
+            fail!("an incomplete jump table");
+        }
+        let parent = op.get_parent().ok_or("indirect branch block")?;
+        let fb = self.f.block(parent);
+        if fb.size_out() as usize != outs.len() {
+            fail!("jump table edges do not match block successors");
+        }
+        let mut switch_var = op.get_in(0);
+        let mut size = self.f.vn(switch_var).get_size();
+        if !matches!(size, 1 | 2 | 4 | 8) {
+            fail!("a jump table on an unsupported value size");
+        }
+        // Ghidra's sentinel for folded default guards (`jumptable::NO_LABEL`).
+        const NO_LABEL: u64 = 0xBAD1ABE1BAD1ABE1;
+        // Unwrap 8-byte zero/sign-extension of a 4-byte switch variable when
+        // every case label fits in the 4-byte source range, so CIL `switch`
+        // can dispatch directly on the 32-bit value.
+        if size == 8 {
+            let mut cur = switch_var;
+            for _ in 0..4 {
+                match self.def(cur) {
+                    Some(d) if matches!(d.code(), OpCode::Copy | OpCode::Cast) => {
+                        cur = d.get_in(0);
+                    }
+                    Some(d)
+                        if matches!(d.code(), OpCode::IntZext | OpCode::IntSext)
+                            && self.f.vn(d.get_in(0)).get_size() == 4 =>
+                    {
+                        let zext = d.code() == OpCode::IntZext;
+                        let fits = jt.block2addr.iter().all(|pair| {
+                            let idx = pair.address_index;
+                            if idx < 0 || (idx as usize) >= jt.label.len() {
+                                return false;
+                            }
+                            let raw = jt.get_label_by_index(idx);
+                            if raw == NO_LABEL {
+                                return true;
+                            }
+                            if zext {
+                                raw <= u64::from(u32::MAX)
+                            } else {
+                                (raw as i64) == i64::from(raw as i32)
+                            }
+                        });
+                        if fits {
+                            switch_var = d.get_in(0);
+                            size = 4;
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let var_ty = self.ty(switch_var)?;
+        let want = var_ty
+            .clone()
+            .filter(|t| !is_ref(t) && !self.is_struct(t) && self.size_of(t) == i64::from(size))
+            .unwrap_or_else(|| int_ty(size));
+        let signed = self.is_signed_int(&want);
+        let decode_label = |raw: u64| -> i64 {
+            match size {
+                1 => {
+                    if signed {
+                        raw as u8 as i8 as i64
+                    } else {
+                        raw as u8 as i64
+                    }
+                }
+                2 => {
+                    if signed {
+                        raw as u16 as i16 as i64
+                    } else {
+                        raw as u16 as i64
+                    }
+                }
+                4 => {
+                    if signed {
+                        raw as u32 as i32 as i64
+                    } else {
+                        raw as u32 as i64
+                    }
+                }
+                _ => raw as i64,
+            }
+        };
+        let mut default_block: Option<i32> = None;
+        for pos in 0..fb.size_out() {
+            if fb.is_default_branch(pos) {
+                default_block = Some(outs[pos as usize]);
+                break;
+            }
+        }
+        if default_block.is_none() && jt.get_default_block() >= 0 {
+            let d = jt.get_default_block() as usize;
+            if d < outs.len() {
+                default_block = Some(outs[d]);
+            }
+        }
+        let mut cases: std::collections::BTreeMap<i64, i32> = std::collections::BTreeMap::new();
+        let mut seen_pos: HashSet<i32> = HashSet::new();
+        for pair in &jt.block2addr {
+            let pos = pair.block_position;
+            if pos < 0 || (pos as usize) >= outs.len() {
+                fail!("jump table edge out of range");
+            }
+            seen_pos.insert(pos);
+            let target = outs[pos as usize];
+            let idx = pair.address_index;
+            if idx < 0 || (idx as usize) >= jt.label.len() {
+                fail!("jump table label out of range");
+            }
+            let raw = jt.get_label_by_index(idx);
+            if raw == NO_LABEL {
+                default_block.get_or_insert(target);
+                continue;
+            }
+            let val = decode_label(raw);
+            if let Some(&prev) = cases.get(&val)
+                && prev != target
+            {
+                fail!("conflicting jump table case");
+            }
+            cases.insert(val, target);
+        }
+        if default_block.is_none() {
+            let unlabelled: Vec<i32> = (0..fb.size_out())
+                .filter(|p| !seen_pos.contains(p))
+                .map(|p| outs[p as usize])
+                .collect();
+            if unlabelled.len() == 1 {
+                default_block = Some(unlabelled[0]);
+            } else if unlabelled.len() > 1 {
+                fail!("a jump table with multiple unlabelled edges");
+            }
+        }
+        if cases.is_empty() {
+            let Some(def) = default_block else {
+                fail!("an empty jump table");
+            };
+            self.asm.br(self.labels[&def]);
+            return Ok(());
+        }
+        let default_target = default_block.unwrap_or_else(|| *cases.values().next().unwrap());
+        let default_label = self.labels[&default_target];
+        let (&min_val, _) = cases.iter().next().unwrap();
+        let (&max_val, _) = cases.iter().next_back().unwrap();
+        let span = (max_val as i128 - min_val as i128) as u128;
+        let max_dense = (cases.len() as u128)
+            .saturating_mul(4)
+            .saturating_add(16)
+            .min(4096);
+        if size <= 4 && min_val >= 0 && (max_val as u128) <= max_dense {
+            let len = (max_val as usize) + 1;
+            let mut table = vec![default_label; len];
+            for (&val, &target) in &cases {
+                table[val as usize] = self.labels[&target];
+            }
+            self.load(switch_var, Some(&want))?;
+            self.asm.switch(&table);
+            self.asm.br(default_label);
+        } else if size <= 4 && span <= max_dense {
+            let len = (span as usize) + 1;
+            let mut table = vec![default_label; len];
+            for (&val, &target) in &cases {
+                table[(val - min_val) as usize] = self.labels[&target];
+            }
+            self.load(switch_var, Some(&want))?;
+            if min_val != 0 {
+                self.asm.ldc_i4(min_val as i32);
+                self.asm.binary(0x59); // sub
+            }
+            self.asm.switch(&table);
+            self.asm.br(default_label);
+        } else {
+            let tmp = self.temp(&want);
+            self.load(switch_var, Some(&want))?;
+            self.asm.stloc(tmp);
+            for (&val, &target) in &cases {
+                if target == default_target {
+                    continue;
+                }
+                self.asm.ldloc(tmp);
+                if size == 8 {
+                    self.asm.ldc_i8(val);
+                } else {
+                    self.asm.ldc_i4(val as i32);
+                }
+                self.asm.compare(1); // ceq
+                self.asm.brtrue(self.labels[&target]);
+            }
+            self.asm.br(default_label);
+        }
+        Ok(())
     }
 }

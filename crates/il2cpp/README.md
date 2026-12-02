@@ -239,7 +239,10 @@ their stack offsets; reference-type merges widen locals to a common class or
 interface supertype with `castclass` downcasts on reads (copying rewritten
 `this` or narrowed parameters into a local at entry); and class-hierarchy depth
 guards fold across twin pure fail-arms (`csel` for `x as T`), non-branching
-`cset` tests (`x is T`), and tail-duplicated returns.
+`cset` tests (`x is T`), and tail-duplicated returns; and recovered ARM64
+jump tables (`Branchind`) lift to CIL `switch` (dense 0-based or offset-based,
+unwrapping 8-byte `IntZext`/`IntSext` of 4-byte switch values) or equality
+chains (sparse or 64-bit).
 
 Values are written as expressions where the compiled code computes them
 for one later use in the same block: the value stays on the IL stack, as
@@ -309,19 +312,21 @@ Status on December 1, 2026:
   literals, conditional field offsets, `.rodata` string and scalar lookup
   tables, combined scalar stack `Piece` writes), **`StackParams.cs`**
   (AAPCS64 incoming stack parameters for scalars, HFAs, `ref`/`out`, and
-  indirect structs) and **`ClassMergesAndCasts.cs`** (reference-type merges
+  indirect structs), **`ClassMergesAndCasts.cs`** (reference-type merges
   across base classes, interfaces, and sibling/unrelated classes; `x as T`,
-  `this as T`, and `x is T` depth-guard fail-arms and tail-duplicated returns):
+  `this as T`, and `x is T` depth-guard fail-arms and tail-duplicated returns)
+  and **`Switches.cs`** (ARM64 jump-table switches on dense integers, enums,
+  negative bases, and non-zero offsets):
   the recompiled programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 3,774 | 5,007 |
-  | Gift Sort | 7,343 | 8,940 |
+  | Bee Colony | 3,775 | 5,007 |
+  | Gift Sort | 7,344 | 8,940 |
   | Color Grass | 12,485 | 16,143 |
-  | Cat Block Jam | 28,929 | 32,536 |
+  | Cat Block Jam | 28,993 | 32,536 |
   | Tap Arrow | 200 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)
