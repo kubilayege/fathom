@@ -446,11 +446,11 @@ pub fn simplify(stmts: &mut Vec<Stmt>) {
         remove_unused_labels(stmts, &used);
         hoist_guards(stmts);
         pull_try_catch_tail(stmts);
-        inline_try_returns(stmts);
         recover_switch_breaks(stmts);
         loop_top_continues(stmts);
         recover_loops(stmts);
         tidy_ifs(stmts);
+        duplicate_small_returns(stmts);
         drop_unreachable(stmts);
         if *stmts == before {
             break;
@@ -1248,10 +1248,12 @@ fn contains_yield(stmts: &[Stmt]) -> bool {
 
 #[derive(Clone)]
 struct ReturnTarget {
-    line: String,
-    /// `return;` or `return <constant/literal>;` (neither throws nor reads locals).
+    stmts: Vec<Stmt>,
+    /// Single-statement `return;` or `return <constant/literal>;` (neither
+    /// throws nor reads locals).
     is_const: bool,
-    /// Non-throwing return (also allows returning a plain local/parameter name).
+    /// Single-statement non-throwing return (also allows returning a plain
+    /// local/parameter name).
     is_pure: bool,
     try_body_depth: usize,
     finally_depth: usize,
@@ -1299,10 +1301,68 @@ fn classify_return_line(line: &str) -> Option<(bool, bool)> {
     Some((false, false))
 }
 
-/// Replaces `goto L;` inside `try` or `catch` (never `finally`) when `L` jumps
-/// directly to a single-statement `return`, while preserving exception-handler
-/// coverage and `finally` evaluation order.
-fn inline_try_returns(stmts: &mut [Stmt]) {
+/// Whether `s` contains ASCII whitespace outside `(...)`, `[...]`, and `<...>`.
+fn has_top_level_space(s: &str) -> bool {
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'(' | b'[' | b'<' => depth += 1,
+            b')' | b']' | b'>' => depth = (depth - 1).max(0),
+            b' ' | b'\t' if depth == 0 => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether `line` is a simple non-declaring statement safe to duplicate before
+/// a `return` (no local declarations, no `yield`, no control-flow jumps).
+fn is_safe_return_prefix(line: &str) -> bool {
+    let s = line.trim();
+    if s.is_empty()
+        || !s.ends_with(';')
+        || s.starts_with("return")
+        || s.starts_with("throw")
+        || s.starts_with("yield ")
+        || s.starts_with("ref ")
+        || s.starts_with("fixed ")
+        || s.starts_with("using ")
+        || s.contains("goto ")
+        || s.contains("stackalloc ")
+        || s.contains('{')
+        || s.contains('}')
+    {
+        return false;
+    }
+    if let Some((lhs, _)) = s.split_once(" = ")
+        && has_top_level_space(lhs.trim())
+    {
+        return false;
+    }
+    true
+}
+
+/// Replaces `goto L;` (outside `finally`) with a copy of `L`'s 1- or
+/// 2-statement `return` block, preserving `finally` evaluation order and
+/// `try`-body exception coverage.
+fn duplicate_small_returns(stmts: &mut Vec<Stmt>) {
     fn collect(
         stmts: &[Stmt],
         try_body_depth: usize,
@@ -1312,22 +1372,44 @@ fn inline_try_returns(stmts: &mut [Stmt]) {
         for index in 0..stmts.len() {
             if let Stmt::Label(label) = &stmts[index] {
                 // Skip any consecutive labels to find the first real statement.
-                let next = stmts[index + 1..]
+                let tail: Vec<&Stmt> = stmts[index + 1..]
                     .iter()
-                    .find(|s| !matches!(s, Stmt::Label(_)));
-                if let Some(Stmt::Line(line)) = next
-                    && let Some((is_const, is_pure)) = classify_return_line(line)
-                {
-                    out.insert(
-                        label.clone(),
-                        ReturnTarget {
-                            line: line.clone(),
-                            is_const,
-                            is_pure,
-                            try_body_depth,
-                            finally_depth,
-                        },
-                    );
+                    .skip_while(|s| matches!(s, Stmt::Label(_)))
+                    .take(2)
+                    .collect();
+                match tail.as_slice() {
+                    [Stmt::Line(ret), ..]
+                        if let Some((is_const, is_pure)) = classify_return_line(ret)
+                            && (is_pure || ret.len() <= 100) =>
+                    {
+                        out.insert(
+                            label.clone(),
+                            ReturnTarget {
+                                stmts: vec![Stmt::Line(ret.clone())],
+                                is_const,
+                                is_pure,
+                                try_body_depth,
+                                finally_depth,
+                            },
+                        );
+                    }
+                    [Stmt::Line(prefix), Stmt::Line(ret)]
+                        if is_safe_return_prefix(prefix)
+                            && classify_return_line(ret).is_some()
+                            && prefix.len() + ret.len() <= 100 =>
+                    {
+                        out.insert(
+                            label.clone(),
+                            ReturnTarget {
+                                stmts: vec![Stmt::Line(prefix.clone()), Stmt::Line(ret.clone())],
+                                is_const: false,
+                                is_pure: false,
+                                try_body_depth,
+                                finally_depth,
+                            },
+                        );
+                    }
+                    _ => {}
                 }
             }
             match &stmts[index] {
@@ -1370,48 +1452,45 @@ fn inline_try_returns(stmts: &mut [Stmt]) {
     }
 
     fn rewrite(
-        stmts: &mut [Stmt],
-        in_try_or_catch: bool,
+        stmts: &mut Vec<Stmt>,
         in_finally: bool,
         try_body_depth: usize,
         finally_depth: usize,
         targets: &HashMap<String, ReturnTarget>,
     ) {
-        for stmt in stmts.iter_mut() {
-            match stmt {
-                Stmt::Goto(label) if in_try_or_catch && !in_finally => {
-                    if let Some(rt) = targets.get(label) {
-                        let safe = if finally_depth != rt.finally_depth {
-                            // Across a `finally`, only a void or constant return
-                            // avoids changing evaluation order or reading locals
-                            // that `finally` may mutate.
-                            rt.is_const
-                        } else if try_body_depth != rt.try_body_depth {
-                            // Moving a potentially throwing return expression
-                            // inside a `try` body would let its `catch` catch it.
-                            rt.is_pure
-                        } else {
-                            true
-                        };
-                        if safe {
-                            *stmt = Stmt::Line(rt.line.clone());
-                        }
-                    }
+        let mut index = 0;
+        while index < stmts.len() {
+            if !in_finally
+                && let Stmt::Goto(label) = &stmts[index]
+                && let Some(rt) = targets.get(label)
+            {
+                let safe = if finally_depth != rt.finally_depth {
+                    // Across a `finally`, only a 1-statement void or constant
+                    // return avoids changing evaluation order or reading locals
+                    // that `finally` may mutate.
+                    rt.is_const
+                } else if try_body_depth != rt.try_body_depth {
+                    // Moving a potentially throwing return expression or prefix
+                    // statement inside a `try` body would let its `catch` catch it.
+                    rt.is_pure
+                } else {
+                    true
+                };
+                if safe {
+                    let replacement = rt.stmts.clone();
+                    let added = replacement.len();
+                    stmts.splice(index..=index, replacement);
+                    index += added;
+                    continue;
                 }
+            }
+            match &mut stmts[index] {
                 Stmt::If {
                     then, otherwise, ..
                 } => {
-                    rewrite(
-                        then,
-                        in_try_or_catch,
-                        in_finally,
-                        try_body_depth,
-                        finally_depth,
-                        targets,
-                    );
+                    rewrite(then, in_finally, try_body_depth, finally_depth, targets);
                     rewrite(
                         otherwise,
-                        in_try_or_catch,
                         in_finally,
                         try_body_depth,
                         finally_depth,
@@ -1419,25 +1498,11 @@ fn inline_try_returns(stmts: &mut [Stmt]) {
                     );
                 }
                 Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => {
-                    rewrite(
-                        body,
-                        in_try_or_catch,
-                        in_finally,
-                        try_body_depth,
-                        finally_depth,
-                        targets,
-                    );
+                    rewrite(body, in_finally, try_body_depth, finally_depth, targets);
                 }
                 Stmt::Switch { cases, .. } => {
                     for (_, body) in cases {
-                        rewrite(
-                            body,
-                            in_try_or_catch,
-                            in_finally,
-                            try_body_depth,
-                            finally_depth,
-                            targets,
-                        );
+                        rewrite(body, in_finally, try_body_depth, finally_depth, targets);
                     }
                 }
                 Stmt::Try {
@@ -1450,7 +1515,6 @@ fn inline_try_returns(stmts: &mut [Stmt]) {
                     let has_finally = is_try && handlers.iter().any(|(h, _)| h == "finally");
                     rewrite(
                         body,
-                        in_try_or_catch || is_try,
                         in_finally,
                         try_body_depth + usize::from(has_catch),
                         finally_depth + usize::from(has_finally),
@@ -1460,7 +1524,6 @@ fn inline_try_returns(stmts: &mut [Stmt]) {
                         let is_fin = is_try && header == "finally";
                         rewrite(
                             body,
-                            in_try_or_catch || (is_try && !is_fin),
                             in_finally || is_fin,
                             try_body_depth,
                             finally_depth + usize::from(is_fin),
@@ -1470,13 +1533,14 @@ fn inline_try_returns(stmts: &mut [Stmt]) {
                 }
                 _ => {}
             }
+            index += 1;
         }
     }
 
     let mut targets = HashMap::new();
     collect(stmts, 0, 0, &mut targets);
     if !targets.is_empty() {
-        rewrite(stmts, false, false, 0, 0, &targets);
+        rewrite(stmts, false, 0, 0, &targets);
     }
 }
 
@@ -1714,5 +1778,31 @@ mod tests {
         print(&with_finally, 0, &mut out2);
         let text2 = out2.join("\n");
         assert!(text2.contains("goto L_ret;"), "{text2}");
+    }
+
+    #[test]
+    fn duplicates_two_stmt_return_and_skips_declarations() {
+        let mut stmts = vec![
+            Stmt::If {
+                cond: "a".into(),
+                then: vec![Stmt::Goto("L_ret".into())],
+                otherwise: vec![],
+            },
+            Stmt::Line("Work();".into()),
+            Stmt::Label("L_ret".into()),
+            Stmt::Line("l1 = l0;".into()),
+            Stmt::Line("return l1;".into()),
+        ];
+        simplify(&mut stmts);
+        let mut out = Vec::new();
+        print(&stmts, 0, &mut out);
+        let text = out.join("\n");
+        assert!(!text.contains("goto"), "{text}");
+        assert_eq!(text.matches("return l1;").count(), 2, "{text}");
+
+        // A prefix that declares a local variable must not be duplicated.
+        assert!(!is_safe_return_prefix("int v0 = Compute();"));
+        assert!(!is_safe_return_prefix("ref int v0 = ref arr[0];"));
+        assert!(is_safe_return_prefix("l1 = arr[i + 1];"));
     }
 }
