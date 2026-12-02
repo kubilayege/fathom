@@ -62,16 +62,57 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if !delegate || current == def {
             return Ok(false);
         }
-        let (method, spec) = match self.sem(op.get_in(3))? {
-            Sem::Usage(Usage::Method(m)) => (m, None),
+        let target = op.get_in(2);
+        let (method, spec, is_virtual) = match self.sem(op.get_in(3))? {
+            Sem::Usage(Usage::Method(m)) => (m, None, false),
             Sem::Usage(Usage::MethodSpec(s)) => {
                 let spec = self.rt.registration.method_spec(s).ok_or("a method spec")?;
-                (spec.method, Some(spec))
+                (spec.method, Some(spec), false)
+            }
+            Sem::VSlot {
+                object,
+                slot,
+                method: true,
+                interface,
+            } => {
+                if self.root(object) != self.root(target)
+                    && !(self.key(object).is_some() && self.key(object) == self.key(target))
+                {
+                    fail!("a virtual delegate whose target differs from the vtable receiver");
+                }
+                let Some((m, owner)) = self.virtual_method(object, slot, interface)? else {
+                    fail!("vtable slot {slot}");
+                };
+                let class_args = self
+                    .class_args(&owner, self.e.layout.method_owner[m as usize])
+                    .unwrap_or_default();
+                let spec = (!class_args.is_empty()).then_some(crate::registration::MethodSpec {
+                    method: m,
+                    class_args,
+                    method_args: Vec::new(),
+                });
+                (m, spec, true)
+            }
+            Sem::GenericVirtual {
+                object,
+                spec: s,
+                method: true,
+            } => {
+                if self.root(object) != self.root(target)
+                    && !(self.key(object).is_some() && self.key(object) == self.key(target))
+                {
+                    fail!("a virtual delegate whose target differs from the vtable receiver");
+                }
+                let spec = self.rt.registration.method_spec(s).ok_or("a method spec")?;
+                (spec.method, Some(spec), true)
             }
             _ => fail!("a delegate of a method not named"),
         };
         let m = self.rt.metadata.method(method).ok_or("method")?;
         let is_static = m.flags & 0x10 != 0;
+        if is_static && is_virtual {
+            fail!("a virtual delegate of a static method");
+        }
         let d = self.rt.metadata.type_def(def).ok_or("type")?;
         let ctor = (d.method_start..d.method_start + u32::from(d.method_count))
             .find(|&mi| {
@@ -82,7 +123,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             })
             .ok_or("delegate constructor")?;
         // The target: null for a static method.
-        let target = op.get_in(2);
         if is_static {
             if !self.f.vn(target).is_constant() || self.f.vn(target).get_offset() != 0 {
                 fail!("a static method's delegate with a target");
@@ -90,12 +130,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.asm.ldnull();
         } else {
             let owner = self.e.layout.method_owner[method as usize];
-            let owner_ty = self
-                .rt
-                .metadata
-                .type_def(owner)
-                .map(|d| self.rt.registration.ty(d.byval_type))
-                .ok_or("owner")?;
+            let owner_ty = match &spec {
+                Some(s) if !s.class_args.is_empty() => self.owner_ty(owner, &s.class_args),
+                _ => self
+                    .rt
+                    .metadata
+                    .type_def(owner)
+                    .map(|d| self.rt.registration.ty(d.byval_type)),
+            }
+            .ok_or("owner")?;
             if !is_ref(&owner_ty) {
                 fail!("a delegate of a struct's method");
             }
@@ -103,7 +146,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         self.widen_method(method)?;
         let token = self.method_token(method, spec.as_ref());
-        self.asm.ldftn(token);
+        if is_virtual {
+            self.asm.dup();
+            self.asm.ldvirtftn(token);
+        } else {
+            self.asm.ldftn(token);
+        }
         let parent = match &class {
             Ty::GenericInst { .. } => Some(self.e.type_def_or_ref(&class)),
             _ => None,

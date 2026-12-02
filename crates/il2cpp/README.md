@@ -143,9 +143,11 @@ metadata says how:
   recovering C# `event` `add`/`remove` accessors and direct CAS calls.
 - `new D(obj.M)` is an allocation of a delegate class and a call of the
   runtime's delegate constructor with the target and M's MethodInfo:
-  `ldftn M; newobj D::.ctor`. Invoking a delegate is inlined as a call of
-  its `invoke_impl` with its `method_code` and `method` (fields found by
-  name): `D.Invoke`.
+  `ldftn M; newobj D::.ctor` for direct methods, and `dup; ldvirtftn M;
+  newobj D::.ctor` when M's MethodInfo is loaded from `obj`'s vtable,
+  interface slot, or generic virtual lookup. Invoking a delegate is inlined
+  as a call of its `invoke_impl` with its `method_code` and `method` (fields
+  found by name): `D.Invoke`.
 
 Helpers are found without fingerprints. The library's exported API wraps
 the same internal functions the generated code calls. The static fields
@@ -336,10 +338,10 @@ Status on December 2, 2026:
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 3,985 | 5,007 |
-  | Gift Sort | 7,615 | 8,940 |
-  | Color Grass | 12,907 | 16,143 |
-  | Cat Block Jam | 29,350 | 32,536 |
+  | Bee Colony | 3,986 | 5,007 |
+  | Gift Sort | 7,646 | 8,940 |
+  | Color Grass | 12,930 | 16,143 |
+  | Cat Block Jam | 29,360 | 32,536 |
   | Tap Arrow | 201 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)

@@ -4327,7 +4327,19 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 if base_method {
                     format!("base.{target_name}{generic}")
                 } else {
-                    format!("(({owner})({receiver})).{target_name}{generic}")
+                    // C# forbids accessing a base class's `protected` member
+                    // through a qualifier cast up to the base type (CS1540);
+                    // keep the derived receiver as-is.
+                    let is_protected = self.resolve_method(target_method).is_some_and(|id| {
+                        let md = self.universe.module(id.module).metadata();
+                        MethodDefRow::read(&md.tables, id.rid)
+                            .is_ok_and(|r| matches!(r.flags & 7, 2 | 4 | 5))
+                    });
+                    if is_protected && owner != self.declaring_type_text()? {
+                        format!("({receiver}).{target_name}{generic}")
+                    } else {
+                        format!("(({owner})({receiver})).{target_name}{generic}")
+                    }
                 }
             } else if args[0].ty.is_some() && !args[0].text.ends_with("null") {
                 // A static method closed over its first argument: C# writes

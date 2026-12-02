@@ -55,6 +55,13 @@ impl Asm {
         self.code.extend_from_slice(&token.0.to_le_bytes());
     }
 
+    /// `ldvirtftn method`: the virtual method's code pointer off the object on
+    /// top of the stack, for a delegate.
+    pub fn ldvirtftn(&mut self, token: Token) {
+        self.wide(0x07, 1, 1);
+        self.code.extend_from_slice(&token.0.to_le_bytes());
+    }
+
     pub fn ldarg(&mut self, n: u16) {
         self.wide(0x09, 0, 1);
         self.code.extend_from_slice(&n.to_le_bytes());
