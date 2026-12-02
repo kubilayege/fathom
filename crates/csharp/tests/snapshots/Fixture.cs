@@ -342,33 +342,29 @@ namespace Fixture
         {
             add
             {
+                global::System.EventHandler eventHandler = default;
                 global::System.EventHandler changed__field = this.Changed__field;
-                while (true)
+                do
                 {
-                    global::System.EventHandler eventHandler = changed__field;
+                    eventHandler = changed__field;
                     global::System.EventHandler eventHandler2 = (global::System.EventHandler)((global::System.EventHandler)((global::System.Delegate.Combine((global::System.Delegate)(eventHandler), (global::System.Delegate)(value)))));
                     ref global::System.EventHandler eventHandler3 = ref this.Changed__field;
                     changed__field = global::System.Threading.Interlocked.CompareExchange<global::System.EventHandler>(ref eventHandler3, eventHandler2, eventHandler);
-                    if ((object)(changed__field) == (object)(eventHandler))
-                    {
-                        return;
-                    }
                 }
+                while ((object)(changed__field) != (object)(eventHandler));
             }
             remove
             {
+                global::System.EventHandler eventHandler = default;
                 global::System.EventHandler changed__field = this.Changed__field;
-                while (true)
+                do
                 {
-                    global::System.EventHandler eventHandler = changed__field;
+                    eventHandler = changed__field;
                     global::System.EventHandler eventHandler2 = (global::System.EventHandler)((global::System.EventHandler)((global::System.Delegate.Remove((global::System.Delegate)(eventHandler), (global::System.Delegate)(value)))));
                     ref global::System.EventHandler eventHandler3 = ref this.Changed__field;
                     changed__field = global::System.Threading.Interlocked.CompareExchange<global::System.EventHandler>(ref eventHandler3, eventHandler2, eventHandler);
-                    if ((object)(changed__field) == (object)(eventHandler))
-                    {
-                        return;
-                    }
                 }
+                while ((object)(changed__field) != (object)(eventHandler));
             }
         }
     }

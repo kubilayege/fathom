@@ -1119,6 +1119,92 @@ fn recover_loops_in(stmts: &mut Vec<Stmt>, outer_after: &[String]) {
             *body = then;
             exit = Some(rest);
         }
+        // `while (true) { rest; if (c) { B } }` where B always leaves:
+        // `do { rest } while (!c); B`.
+        if exit.is_none()
+            && let Stmt::Loop { cond, body } = &stmts[index]
+            && cond == "true"
+            && body.len() >= 2
+            && let Some(Stmt::If {
+                cond: test,
+                then,
+                otherwise,
+            }) = body.last()
+        {
+            let rest = &body[..body.len() - 1];
+            let trimmed_then = if then.last() == Some(&Stmt::Break) {
+                &then[..then.len() - 1]
+            } else {
+                then.as_slice()
+            };
+            if otherwise.is_empty()
+                && !then.is_empty()
+                && ends_in_jump(then)
+                && !has_loop_jump(trimmed_then)
+                && !has_continue_deep(rest)
+                && (trimmed_then.is_empty() || !contains_break(rest))
+                && !jumps_into(rest, then)
+                && !jumps_into(then, rest)
+                && !declares_used_in(rest, test, trimmed_then)
+            {
+                let do_cond = negate(test);
+                let do_body = rest.to_vec();
+                let tail = trimmed_then.to_vec();
+                stmts[index] = Stmt::DoWhile {
+                    body: do_body,
+                    cond: do_cond,
+                };
+                if !tail.is_empty() {
+                    exit = Some(tail);
+                }
+            }
+        }
+        // `while (true) { prefix; if (c) { continue; } exit_tail }` where
+        // exit_tail always leaves: `do { prefix } while (c); exit_tail`.
+        if exit.is_none()
+            && let Stmt::Loop { cond, body } = &stmts[index]
+            && cond == "true"
+            && body.len() >= 3
+            && let Some(p) = (1..body.len() - 1).rev().find(|&k| {
+                matches!(
+                    &body[k],
+                    Stmt::If {
+                        then,
+                        otherwise,
+                        ..
+                    } if otherwise.is_empty() && then.as_slice() == [Stmt::Continue]
+                )
+            })
+            && let Stmt::If { cond: test, .. } = &body[p]
+        {
+            let prefix = &body[..p];
+            let exit_tail = &body[p + 1..];
+            let trimmed_tail = if exit_tail.last() == Some(&Stmt::Break) {
+                &exit_tail[..exit_tail.len() - 1]
+            } else {
+                exit_tail
+            };
+            if !exit_tail.is_empty()
+                && ends_in_jump(exit_tail)
+                && !has_loop_jump(trimmed_tail)
+                && !has_continue_deep(prefix)
+                && !contains_break(prefix)
+                && !jumps_into(prefix, exit_tail)
+                && !jumps_into(exit_tail, prefix)
+                && !declares_used_in(prefix, test, trimmed_tail)
+            {
+                let do_cond = test.clone();
+                let do_body = prefix.to_vec();
+                let tail = trimmed_tail.to_vec();
+                stmts[index] = Stmt::DoWhile {
+                    body: do_body,
+                    cond: do_cond,
+                };
+                if !tail.is_empty() {
+                    exit = Some(tail);
+                }
+            }
+        }
         if let Some(exit) = exit {
             stmts.splice(index + 1..index + 1, exit);
         }
@@ -1155,28 +1241,83 @@ fn recover_loops_in(stmts: &mut Vec<Stmt>, outer_after: &[String]) {
     }
 }
 
-/// In a loop whose body starts with label L, `goto L` is `continue`, except
-/// inside nested loops, where it would continue those.
+/// Whether any top-level local variable declared in `prefix` is referenced by
+/// `cond` or `exit` (so hoisting them out of `prefix`'s block would break scope).
+fn declares_used_in(prefix: &[Stmt], cond: &str, exit: &[Stmt]) -> bool {
+    let mut exit_text: Option<String> = None;
+    let is_ident = |s: &str| {
+        let s = s.strip_prefix('@').unwrap_or(s);
+        !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+    };
+    for stmt in prefix {
+        match stmt {
+            Stmt::Raw(_) => return true,
+            Stmt::Line(text) => {
+                let trimmed = text.trim();
+                let decl_lhs = if let Some((lhs, _)) = trimmed.split_once(" = ") {
+                    let lhs = lhs.trim();
+                    (lhs.starts_with("ref ") || gotos::has_top_level_space(lhs)).then_some(lhs)
+                } else if let Some(no_semi) = trimmed.strip_suffix(';') {
+                    let no_semi = no_semi.trim();
+                    let kw = ["return", "throw", "goto", "yield"].iter().any(|k| {
+                        no_semi
+                            .strip_prefix(k)
+                            .is_some_and(|r| r.is_empty() || r.starts_with([' ', '(']))
+                    });
+                    (!kw && !no_semi.contains('=') && gotos::has_top_level_space(no_semi))
+                        .then_some(no_semi)
+                } else {
+                    None
+                };
+                if let Some(lhs) = decl_lhs {
+                    let Some(name) = lhs.split_whitespace().last().filter(|n| is_ident(n)) else {
+                        return true;
+                    };
+                    let name = name.strip_prefix('@').unwrap_or(name);
+                    if !crate::ctor::occurrences(cond, name).is_empty() {
+                        return true;
+                    }
+                    if !exit.is_empty() {
+                        let text = exit_text.get_or_insert_with(|| {
+                            let mut out = Vec::new();
+                            print(exit, 0, &mut out);
+                            out.join("\n")
+                        });
+                        if !crate::ctor::occurrences(text, name).is_empty() {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// In a loop whose body starts with label L (for `while (true)`) or ends with
+/// trailing label L (for any `while`/`do-while`), `goto L` is `continue`,
+/// except inside nested loops or `finally` handlers.
 fn loop_top_continues(stmts: &mut [Stmt]) {
-    fn replace(stmts: &mut [Stmt], label: &str) {
+    fn replace(stmts: &mut [Stmt], labels: &[String]) {
         for stmt in stmts.iter_mut() {
             match stmt {
-                Stmt::Goto(target) if target == label => *stmt = Stmt::Continue,
+                Stmt::Goto(target) if labels.contains(target) => *stmt = Stmt::Continue,
                 Stmt::If {
                     then, otherwise, ..
                 } => {
-                    replace(then, label);
-                    replace(otherwise, label);
+                    replace(then, labels);
+                    replace(otherwise, labels);
                 }
                 Stmt::Switch { cases, .. } => {
-                    cases.iter_mut().for_each(|(_, body)| replace(body, label))
+                    cases.iter_mut().for_each(|(_, body)| replace(body, labels))
                 }
                 Stmt::Try { body, handlers, .. } => {
-                    replace(body, label);
+                    replace(body, labels);
                     for (header, body) in handlers {
                         // Leaving a finally by a jump is not C#.
                         if header != "finally" {
-                            replace(body, label);
+                            replace(body, labels);
                         }
                     }
                 }
@@ -1187,15 +1328,46 @@ fn loop_top_continues(stmts: &mut [Stmt]) {
     for stmt in stmts.iter_mut() {
         match stmt {
             Stmt::Loop { cond, body } => {
-                if cond == "true"
-                    && let Some(Stmt::Label(label)) = body.first()
-                {
-                    let label = label.clone();
-                    replace(&mut body[1..], &label);
+                if cond == "true" {
+                    let lead = leading_labels(body, 0);
+                    if !lead.is_empty() {
+                        let n = lead.len();
+                        replace(&mut body[n..], &lead);
+                    }
+                }
+                let trail_start = body
+                    .iter()
+                    .rposition(|s| !matches!(s, Stmt::Label(_)))
+                    .map_or(0, |i| i + 1);
+                if trail_start < body.len() {
+                    let trail: Vec<String> = body[trail_start..]
+                        .iter()
+                        .filter_map(|s| match s {
+                            Stmt::Label(l) => Some(l.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    replace(&mut body[..trail_start], &trail);
                 }
                 loop_top_continues(body);
             }
-            Stmt::DoWhile { body, .. } => loop_top_continues(body),
+            Stmt::DoWhile { body, .. } => {
+                let trail_start = body
+                    .iter()
+                    .rposition(|s| !matches!(s, Stmt::Label(_)))
+                    .map_or(0, |i| i + 1);
+                if trail_start < body.len() {
+                    let trail: Vec<String> = body[trail_start..]
+                        .iter()
+                        .filter_map(|s| match s {
+                            Stmt::Label(l) => Some(l.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    replace(&mut body[..trail_start], &trail);
+                }
+                loop_top_continues(body);
+            }
             Stmt::If {
                 then, otherwise, ..
             } => {
@@ -1471,5 +1643,121 @@ mod tests {
         let text2 = out2.join("\n");
         assert!(!text2.contains("goto"), "{text2}");
         assert!(text2.contains("if (a && !(b))"), "{text2}");
+    }
+
+    #[test]
+    fn loop_bottom_continue_and_nested_do_while_recovery() {
+        // Loop-bottom label in `while (flag)` becomes `continue;`.
+        let mut stmts = vec![Stmt::Loop {
+            cond: "flag".into(),
+            body: vec![
+                Stmt::If {
+                    cond: "skip".into(),
+                    then: vec![Stmt::Goto("L_bot".into())],
+                    otherwise: vec![],
+                },
+                Stmt::Line("Work();".into()),
+                Stmt::Label("L_bot".into()),
+            ],
+        }];
+        simplify(&mut stmts);
+        let mut out = Vec::new();
+        print(&stmts, 0, &mut out);
+        let text = out.join("\n");
+        assert!(!text.contains("goto"), "{text}");
+        assert!(!text.contains("L_bot"), "{text}");
+        assert!(
+            text.contains("continue;") || text.contains("if (!(skip))"),
+            "{text}"
+        );
+
+        // Nested `while (true)` loops with bottom exits + backward goto (ForgetAround shape).
+        let mut nested = vec![
+            Stmt::Line("y = -1;".into()),
+            Stmt::Loop {
+                cond: "true".into(),
+                body: vec![
+                    Stmt::Label("L_y".into()),
+                    Stmt::Line("z = -1;".into()),
+                    Stmt::Loop {
+                        cond: "true".into(),
+                        body: vec![
+                            Stmt::Line("Work(y, z);".into()),
+                            Stmt::Line("z++;".into()),
+                            Stmt::If {
+                                cond: "z == 2".into(),
+                                then: vec![
+                                    Stmt::Line("y++;".into()),
+                                    Stmt::If {
+                                        cond: "y != 2".into(),
+                                        then: vec![Stmt::Goto("L_y".into())],
+                                        otherwise: vec![],
+                                    },
+                                    Stmt::Line("return;".into()),
+                                ],
+                                otherwise: vec![],
+                            },
+                        ],
+                    },
+                ],
+            },
+        ];
+        simplify(&mut nested);
+        let mut out2 = Vec::new();
+        print(&nested, 0, &mut out2);
+        let text2 = out2.join("\n");
+        assert!(!text2.contains("goto"), "{text2}");
+        assert_eq!(text2.matches("while (").count(), 2, "{text2}");
+        assert_eq!(text2.matches("do\n").count(), 2, "{text2}");
+
+        // Scope guard: local declared in body and referenced by exit condition stays `while (true)`.
+        let mut scoped = vec![Stmt::Loop {
+            cond: "true".into(),
+            body: vec![
+                Stmt::Line("int x = Read();".into()),
+                Stmt::If {
+                    cond: "x == 0".into(),
+                    then: vec![Stmt::Break],
+                    otherwise: vec![],
+                },
+            ],
+        }];
+        simplify(&mut scoped);
+        let mut out3 = Vec::new();
+        print(&scoped, 0, &mut out3);
+        let text3 = out3.join("\n");
+        assert!(text3.contains("while (true)"), "{text3}");
+
+        // For-loop step label before `i++` becomes `continue;` inside `for`.
+        let mut for_stmts = vec![
+            Stmt::Line("i = 0;".into()),
+            Stmt::Loop {
+                cond: "i < n".into(),
+                body: vec![
+                    Stmt::If {
+                        cond: "skip(i)".into(),
+                        then: vec![Stmt::Goto("L_step".into())],
+                        otherwise: vec![],
+                    },
+                    Stmt::Line("Work(i);".into()),
+                    Stmt::Label("L_step".into()),
+                    Stmt::Line("i++;".into()),
+                ],
+            },
+        ];
+        let mut local_types = std::collections::HashMap::new();
+        local_types.insert("i".into(), "int".into());
+        crate::statements::recover(
+            &mut for_stmts,
+            &crate::statements::Context {
+                local_types: &local_types,
+            },
+        );
+        let mut out4 = Vec::new();
+        print(&for_stmts, 0, &mut out4);
+        let text4 = out4.join("\n");
+        assert!(!text4.contains("goto"), "{text4}");
+        assert!(text4.contains("for (int i = 0; i < n; i++)"), "{text4}");
+        assert!(text4.contains("continue;"), "{text4}");
     }
 }

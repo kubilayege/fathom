@@ -374,12 +374,82 @@ fn continues(stmts: &[Stmt]) -> bool {
             then, otherwise, ..
         } => continues(then) || continues(otherwise),
         Stmt::Switch { cases, .. } => cases.iter().any(|(_, b)| continues(b)),
-        Stmt::Try { body, handlers, .. } => {
+        Stmt::Try {
+            head,
+            body,
+            handlers,
+        } if !head.starts_with("for ") && !head.starts_with("foreach ") => {
             continues(body) || handlers.iter().any(|(_, b)| continues(b))
         }
         Stmt::Raw(lines) => lines.iter().any(|l| l.trim() == "continue;"),
         _ => false,
     })
+}
+
+/// Prepares a `for`/`foreach` body prefix (`middle`, before the loop step):
+/// rejects pre-existing `continue;` (which skipped the step in `while` form),
+/// and rewrites `goto L;` targeting trailing label(s) right before the step
+/// into `continue;` when all jumps to `L` in the method are own-depth jumps
+/// inside `middle`.
+fn extract_step_continues(middle: &[Stmt], whole: &str) -> Option<Vec<Stmt>> {
+    fn rewrite_gotos(stmts: &mut [Stmt], label: &str) -> usize {
+        let mut count = 0;
+        for stmt in stmts.iter_mut() {
+            match stmt {
+                Stmt::Goto(target) if target == label => {
+                    *stmt = Stmt::Continue;
+                    count += 1;
+                }
+                Stmt::If {
+                    then, otherwise, ..
+                } => {
+                    count += rewrite_gotos(then, label);
+                    count += rewrite_gotos(otherwise, label);
+                }
+                Stmt::Switch { cases, .. } => {
+                    for (_, b) in cases {
+                        count += rewrite_gotos(b, label);
+                    }
+                }
+                Stmt::Try {
+                    head,
+                    body,
+                    handlers,
+                } if !head.starts_with("for ") && !head.starts_with("foreach ") => {
+                    count += rewrite_gotos(body, label);
+                    for (header, b) in handlers {
+                        if header != "finally" {
+                            count += rewrite_gotos(b, label);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        count
+    }
+
+    if continues(middle) {
+        return None;
+    }
+    let trail_start = middle
+        .iter()
+        .rposition(|s| !matches!(s, Stmt::Label(_)))
+        .map_or(0, |i| i + 1);
+    if trail_start == middle.len() {
+        return Some(middle.to_vec());
+    }
+    let mut core = middle[..trail_start].to_vec();
+    for stmt in &middle[trail_start..] {
+        if let Stmt::Label(label) = stmt {
+            let total = whole.matches(&format!("goto {label};")).count();
+            let replaced = rewrite_gotos(&mut core, label);
+            if replaced != total {
+                return None;
+            }
+        }
+    }
+    Some(core)
 }
 
 /// The increment a loop body ends with, as a for statement writes it
@@ -413,7 +483,7 @@ fn foreach_indexed(stmts: &[Stmt], cx: &Context, whole: &str) -> Option<Found> {
     let [first, middle @ .., last] = body.as_slice() else {
         return None;
     };
-    if increment(last, counter).as_deref() != Some(&format!("{counter}++")) || continues(middle) {
+    if increment(last, counter).as_deref() != Some(&format!("{counter}++")) {
         return None;
     }
     let (variable, value) = assignment_to(first)?;
@@ -432,10 +502,11 @@ fn foreach_indexed(stmts: &[Stmt], cx: &Context, whole: &str) -> Option<Found> {
     {
         return None;
     }
+    let core = extract_step_continues(middle, whole)?;
     Some((
         Stmt::Try {
             head: format!("foreach ({ty} {variable} in {collection})"),
-            body: middle.to_vec(),
+            body: core,
             handlers: Vec::new(),
         },
         3,
@@ -461,9 +532,7 @@ fn for_loop(stmts: &[Stmt], cx: &Context, whole: &str) -> Option<Found> {
         return None;
     };
     let step = increment(last, counter)?;
-    if continues(middle) {
-        return None;
-    }
+    let core = extract_step_continues(middle, whole)?;
     let own = occurrences(whole, counter).len() == count(&stmts[..2], counter);
     let (init, declared) = match cx.local_types.get(counter) {
         Some(ty) if own => (
@@ -475,7 +544,7 @@ fn for_loop(stmts: &[Stmt], cx: &Context, whole: &str) -> Option<Found> {
     Some((
         Stmt::Try {
             head: format!("for ({init}; {}; {step})", structure::strip_parens(cond)),
-            body: middle.to_vec(),
+            body: core,
             handlers: Vec::new(),
         },
         2,

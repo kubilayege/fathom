@@ -160,7 +160,7 @@ fn classify_return_line(line: &str) -> Option<(bool, bool)> {
 }
 
 /// Whether `s` contains ASCII whitespace outside `(...)`, `[...]`, and `<...>`.
-fn has_top_level_space(s: &str) -> bool {
+pub(super) fn has_top_level_space(s: &str) -> bool {
     let mut depth = 0i32;
     let mut in_quote: Option<u8> = None;
     let bytes = s.as_bytes();
