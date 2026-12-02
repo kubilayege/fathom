@@ -115,7 +115,7 @@ impl Translator<'_, '_, '_, '_> {
 
     /// The scalar field `size` bytes long, `offset` bytes into a struct of
     /// type `ty` kept at `outer`.
-    fn leaf(&self, outer: Place, ty: &Ty, offset: i64, size: i64) -> Option<Part> {
+    pub(super) fn leaf(&self, outer: Place, ty: &Ty, offset: i64, size: i64) -> Option<Part> {
         let p = self.inside(outer, ty, offset)?;
         let t = self.place_ty(&p)?;
         (self.size_of(&t) == size).then_some(Part::Place(p))
@@ -142,6 +142,9 @@ impl Translator<'_, '_, '_, '_> {
             };
             return Ok(Some(Part::Const(bits & mask, size)));
         }
+        if self.is_zero(v) {
+            return Ok(Some(Part::Const(0, size)));
+        }
         if self.space(v) == "stack"
             && let Some((start, ty)) = self.struct_slot_at(n.get_offset())
         {
@@ -158,6 +161,18 @@ impl Translator<'_, '_, '_, '_> {
         }
         match self.sem(v)? {
             Sem::Wide(a) => {
+                if let Some(&(local, ref st)) = self.wide_structs.get(&v) {
+                    let st = st.clone();
+                    return Ok(self.leaf(
+                        Place::Local {
+                            local,
+                            ty: st.clone(),
+                        },
+                        &st,
+                        offset,
+                        size,
+                    ));
+                }
                 let at = Addr {
                     offset: a.offset + offset,
                     ..a
@@ -433,8 +448,27 @@ impl Translator<'_, '_, '_, '_> {
 
     /// Where the struct of type `ty` whose bytes `v` holds comes from.
     pub(super) fn struct_of(&mut self, v: VarnodeId, ty: &Ty) -> R<StructOf> {
-        if self.sem(v)? == Sem::Value && self.struct_value(v)?.as_ref() == Some(ty) {
-            return Ok(StructOf::Whole);
+        if let Some(&(local, ref st)) = self.wide_structs.get(&v)
+            && st == ty
+        {
+            return Ok(StructOf::At(Place::Local {
+                local,
+                ty: st.clone(),
+            }));
+        }
+        if self.sem(v)? == Sem::Value {
+            if self.struct_value(v)?.as_ref() == Some(ty) {
+                return Ok(StructOf::Whole);
+            }
+            if self.struct_variable(v)?.as_ref() == Some(ty)
+                && let Holder::Local(local) = self.holder_of(v)?
+                && self.local_types.get(&local) == Some(ty)
+            {
+                return Ok(StructOf::At(Place::Local {
+                    local,
+                    ty: ty.clone(),
+                }));
+            }
         }
         let probe = Place::Local {
             local: u16::MAX,
@@ -472,6 +506,41 @@ impl Translator<'_, '_, '_, '_> {
 
     /// A new local of struct type `ty` with its fields set to `parts`.
     pub(super) fn fill(&mut self, ty: &Ty, parts: &[Part]) -> R<u16> {
+        // An all-zero struct is `default(T)`, even when its fields are
+        // read-only or private to another assembly.
+        if !parts.is_empty() && parts.iter().all(|p| matches!(p, Part::Const(0, _))) {
+            let local = self.temp(ty);
+            self.asm.ldloca(local);
+            let token = self.e.type_def_or_ref(ty);
+            self.asm.initobj(token);
+            return Ok(local);
+        }
+        let probe = Place::Local {
+            local: u16::MAX,
+            ty: ty.clone(),
+        };
+        let probe_leaves = self.leaves(probe, ty).ok_or("the fields of a struct")?;
+        if !self.fields_settable(ty) {
+            if let Some(local) = self.struct_ctor_call(ty, &probe_leaves, parts)? {
+                return Ok(local);
+            }
+            let local = self.temp(ty);
+            self.asm.ldloca(local);
+            let token = self.e.type_def_or_ref(ty);
+            self.asm.initobj(token);
+            let holder = Place::Local {
+                local,
+                ty: ty.clone(),
+            };
+            let leaves = self.leaves(holder, ty).ok_or("the fields of a struct")?;
+            for ((_, place, leaf_ty), part) in leaves.iter().zip(parts) {
+                if matches!(part, Part::Const(0, _)) {
+                    continue;
+                }
+                self.store_place(place, |t| t.emit_part(part, Some(leaf_ty)))?;
+            }
+            return Ok(local);
+        }
         let local = self.temp(ty);
         let holder = Place::Local {
             local,
@@ -498,6 +567,375 @@ impl Translator<'_, '_, '_, '_> {
         Ok(local)
     }
 
+    /// Tries to construct a non-settable struct `ty` via an accessible leaf
+    /// constructor whose stores match `leaves` and `parts`.
+    fn struct_ctor_call(
+        &mut self,
+        ty: &Ty,
+        leaves: &[(i64, Place, Ty)],
+        parts: &[Part],
+    ) -> R<Option<u16>> {
+        let (owner, class_args) = match ty {
+            Ty::Def {
+                def,
+                value_type: true,
+            } => (*def, Vec::new()),
+            Ty::GenericInst {
+                def,
+                args,
+                value_type: true,
+            } => (*def, args.clone()),
+            _ => return Ok(None),
+        };
+        let Some(d) = self.rt.metadata.type_def(owner) else {
+            return Ok(None);
+        };
+        let mut ctors: Vec<(u32, Vec<Ty>)> = Vec::new();
+        for mi in d.method_start..d.method_start + u32::from(d.method_count) {
+            let Some(m) = self.rt.metadata.method(mi) else {
+                continue;
+            };
+            if m.name != ".ctor"
+                || m.flags & 0x10 != 0
+                || m.parameter_count == 0
+                || !self.accessible(owner, u32::from(m.flags & 7))
+            {
+                continue;
+            }
+            let mut param_tys = Vec::with_capacity(usize::from(m.parameter_count));
+            let mut ok = true;
+            for p in 0..u32::from(m.parameter_count) {
+                let Some(param) = self.rt.metadata.parameter(m.parameter_start + p) else {
+                    ok = false;
+                    break;
+                };
+                if param.type_index == NONE {
+                    ok = false;
+                    break;
+                }
+                let raw = self.rt.registration.type_use(param.type_index);
+                if raw.by_ref {
+                    ok = false;
+                    break;
+                }
+                param_tys.push(subst(&raw.ty, &class_args, &[]));
+            }
+            if ok {
+                ctors.push((mi, param_tys));
+            }
+        }
+
+        // First: match against any constructor whose ARM64 body is a leaf
+        // store sequence into `*x0`.
+        for (mi, param_tys) in &ctors {
+            let Some(address) = self.code_of(*mi, &class_args) else {
+                continue;
+            };
+            let Some(stores) =
+                self.rt
+                    .arch
+                    .struct_ctor_stores(self.rt.image, address, self.rt.write_barrier)
+            else {
+                continue;
+            };
+            let mut reg_map: HashMap<(bool, u32), (usize, i64, i32)> = HashMap::new();
+            let (mut ireg, mut freg) = (1u32, 0u32);
+            let mut abi_ok = true;
+            for (p, pty) in param_tys.iter().enumerate() {
+                let psize = self.size_of(pty);
+                match self.passes(pty) {
+                    abi::Pass::Int => {
+                        if ireg >= 8 {
+                            abi_ok = false;
+                            break;
+                        }
+                        reg_map.insert((false, ireg), (p, 0, psize as i32));
+                        ireg += 1;
+                    }
+                    abi::Pass::Float => {
+                        if freg >= 8 {
+                            abi_ok = false;
+                            break;
+                        }
+                        reg_map.insert((true, freg), (p, 0, psize as i32));
+                        freg += 1;
+                    }
+                    abi::Pass::Floats(n) => {
+                        if freg + n > 8 {
+                            abi_ok = false;
+                            break;
+                        }
+                        let member = (psize / i64::from(n)) as i32;
+                        for k in 0..n {
+                            reg_map.insert(
+                                (true, freg + k),
+                                (p, i64::from(k) * i64::from(member), member),
+                            );
+                        }
+                        freg += n;
+                    }
+                    abi::Pass::Ints(n) => {
+                        if ireg + n > 8 {
+                            abi_ok = false;
+                            break;
+                        }
+                        for k in 0..n {
+                            let at = i64::from(k) * 8;
+                            reg_map.insert((false, ireg + k), (p, at, (psize - at).min(8) as i32));
+                        }
+                        ireg += n;
+                    }
+                    abi::Pass::Indirect | abi::Pass::None => {
+                        abi_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !abi_ok {
+                continue;
+            }
+            let mut assigned: HashMap<(usize, i64), Part> = HashMap::new();
+            let mut matched_stores = vec![false; stores.len()];
+            let mut all_leaves_ok = true;
+            for ((leaf_off, _, leaf_ty), part) in leaves.iter().zip(parts) {
+                let leaf_size = self.size_of(leaf_ty) as i32;
+                let Some((si, &(st_off, st_size, src))) =
+                    stores.iter().enumerate().find(|&(_, &(so, ss, _))| {
+                        so <= *leaf_off && *leaf_off + i64::from(leaf_size) <= so + i64::from(ss)
+                    })
+                else {
+                    all_leaves_ok = false;
+                    break;
+                };
+                matched_stores[si] = true;
+                match src {
+                    CtorSource::Const(c) => {
+                        let shift = (*leaf_off - st_off) * 8;
+                        let mask = if leaf_size >= 8 {
+                            u64::MAX
+                        } else {
+                            (1u64 << (8 * leaf_size)) - 1
+                        };
+                        let expected = (c >> shift) & mask;
+                        let fits = match part {
+                            Part::Const(pc, _) => {
+                                if *leaf_ty == Ty::Primitive(kind::BOOLEAN) {
+                                    (*pc & 1) == (expected & 1)
+                                } else {
+                                    (*pc & mask) == expected
+                                }
+                            }
+                            _ => false,
+                        };
+                        if !fits {
+                            all_leaves_ok = false;
+                            break;
+                        }
+                    }
+                    CtorSource::Param(f, r) => {
+                        let Some(&(p, p_off, p_size)) = reg_map.get(&(f, r)) else {
+                            all_leaves_ok = false;
+                            break;
+                        };
+                        let rel = *leaf_off - st_off;
+                        if rel + i64::from(leaf_size) > i64::from(p_size)
+                            || (st_size != leaf_size && !self.is_struct(&param_tys[p]))
+                        {
+                            all_leaves_ok = false;
+                            break;
+                        }
+                        let key = (p, p_off + rel);
+                        if let Some(prev) = assigned.get(&key) {
+                            if prev != part {
+                                all_leaves_ok = false;
+                                break;
+                            }
+                        } else {
+                            assigned.insert(key, part.clone());
+                        }
+                    }
+                }
+            }
+            if !all_leaves_ok {
+                continue;
+            }
+            // Reject if any parameter-sourced store didn't correspond to a leaf.
+            if stores
+                .iter()
+                .enumerate()
+                .any(|(i, s)| !matched_stores[i] && matches!(s.2, CtorSource::Param(..)))
+            {
+                continue;
+            }
+            // Verify every parameter has all of its leaves assigned.
+            let mut param_args: Vec<(Ty, Vec<Part>)> = Vec::with_capacity(param_tys.len());
+            let mut params_ok = true;
+            for (p, pty) in param_tys.iter().enumerate() {
+                if self.is_struct(pty) {
+                    let probe = Place::Local {
+                        local: u16::MAX,
+                        ty: pty.clone(),
+                    };
+                    let Some(pleaves) = self.leaves(probe, pty) else {
+                        params_ok = false;
+                        break;
+                    };
+                    let mut pparts = Vec::with_capacity(pleaves.len());
+                    for (poff, _, _) in &pleaves {
+                        let Some(pp) = assigned.get(&(p, *poff)) else {
+                            params_ok = false;
+                            break;
+                        };
+                        pparts.push(pp.clone());
+                    }
+                    if !params_ok {
+                        break;
+                    }
+                    param_args.push((pty.clone(), pparts));
+                } else {
+                    let Some(pp) = assigned.get(&(p, 0)) else {
+                        params_ok = false;
+                        break;
+                    };
+                    param_args.push((pty.clone(), vec![pp.clone()]));
+                }
+            }
+            if !params_ok {
+                continue;
+            }
+            return self
+                .emit_struct_ctor(*mi, ty, &class_args, &param_args)
+                .map(Some);
+        }
+
+        // Fallback for `System.Nullable<T>(T value)` when its constructor was
+        // fully inlined or only compiled as fully-shared code.
+        if d.namespace == "System" && d.name == "Nullable`1" && class_args.len() == 1 {
+            if let Some((mi, param_tys)) = ctors.iter().find(|(_, ps)| ps.len() == 1) {
+                let mut has_value_true = false;
+                let mut val_parts = Vec::new();
+                let mut other = false;
+                for ((_, place, _), part) in leaves.iter().zip(parts) {
+                    let fname = match place {
+                        Place::Inner {
+                            owner: o, field: f, ..
+                        } if *o == owner => self
+                            .rt
+                            .metadata
+                            .field(d.field_start + *f)
+                            .map(|fld| fld.name),
+                        Place::Inner { outer, .. } => {
+                            let mut cur: &Place = outer;
+                            let mut found = None;
+                            while let Place::Inner {
+                                owner: o,
+                                field: f,
+                                outer: next,
+                                ..
+                            } = cur
+                            {
+                                if *o == owner {
+                                    found = self
+                                        .rt
+                                        .metadata
+                                        .field(d.field_start + *f)
+                                        .map(|fld| fld.name);
+                                    break;
+                                }
+                                cur = next;
+                            }
+                            found
+                        }
+                        _ => None,
+                    };
+                    match fname {
+                        Some("hasValue" | "has_value") => {
+                            if matches!(part, Part::Const(c, _) if c & 1 == 1) {
+                                has_value_true = true;
+                            } else {
+                                other = true;
+                            }
+                        }
+                        Some("value") => val_parts.push(part.clone()),
+                        _ => other = true,
+                    }
+                }
+                if has_value_true && !other && !val_parts.is_empty() {
+                    let expected = if self.is_struct(&param_tys[0]) {
+                        let probe = Place::Local {
+                            local: u16::MAX,
+                            ty: param_tys[0].clone(),
+                        };
+                        self.leaves(probe, &param_tys[0]).map_or(0, |l| l.len())
+                    } else {
+                        1
+                    };
+                    if val_parts.len() == expected {
+                        return self
+                            .emit_struct_ctor(
+                                *mi,
+                                ty,
+                                &class_args,
+                                &[(param_tys[0].clone(), val_parts)],
+                            )
+                            .map(Some);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn emit_struct_ctor(
+        &mut self,
+        mi: u32,
+        ty: &Ty,
+        class_args: &[Ty],
+        param_args: &[(Ty, Vec<Part>)],
+    ) -> R<u16> {
+        for (pty, pparts) in param_args {
+            if self.is_struct(pty) {
+                let pl = self.fill(pty, pparts)?;
+                self.asm.ldloc(pl);
+            } else {
+                self.emit_part(&pparts[0], Some(pty))?;
+            }
+        }
+        let spec = (!class_args.is_empty()).then(|| crate::registration::MethodSpec {
+            method: mi,
+            class_args: class_args.to_vec(),
+            method_args: Vec::new(),
+        });
+        let token = self.method_token(mi, spec.as_ref());
+        self.asm.newobj(token, param_args.len() as i32);
+        let local = self.temp(ty);
+        self.asm.stloc(local);
+        Ok(local)
+    }
+
+    /// The struct type when `v` is a copy/cast of a whole struct kept in a
+    /// stack slot.
+    pub(super) fn whole_stack_struct(&self, mut v: VarnodeId) -> Option<Ty> {
+        let size = i64::from(self.f.vn(v).get_size());
+        for _ in 0..4 {
+            if self.space(v) == "stack" {
+                let off = self.f.vn(v).get_offset();
+                if let Some((start, ty)) = self.struct_slot_at(off)
+                    && start == off
+                    && self.size_of(&ty) == size
+                {
+                    return Some(ty);
+                }
+                return None;
+            }
+            match self.def(v) {
+                Some(op) if matches!(op.code(), OpCode::Copy | OpCode::Cast) => v = op.get_in(0),
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// The struct type of the variable `v` belongs to, when it is a
     /// struct parameter's.
     pub(super) fn struct_variable(&mut self, v: VarnodeId) -> R<Option<Ty>> {
@@ -518,6 +956,10 @@ impl Translator<'_, '_, '_, '_> {
                         && self.sem(m)? == Sem::Value
                         && let Some(t) = self.struct_value(m)?
                     {
+                        found = Some(t);
+                        break;
+                    }
+                    if let Some(t) = self.whole_stack_struct(m) {
                         found = Some(t);
                         break;
                     }
@@ -659,6 +1101,16 @@ impl Translator<'_, '_, '_, '_> {
     /// Copies each field a load of several reads, at the load.
     pub(super) fn copy_wide(&mut self, v: VarnodeId, a: &Addr) -> R<()> {
         let size = i64::from(self.f.vn(v).get_size());
+        // A whole non-settable struct (e.g. `Nullable<T>`, `Tween`, `UniTask`)
+        // loaded in one register/pair: snapshot the whole struct into a local
+        // rather than splitting out its private/read-only fields.
+        if let Some((sp, sty)) = self.nonsettable_struct_at(a, size)? {
+            self.load_struct(&sp, &sty)?;
+            let l = self.temp(&sty);
+            self.asm.stloc(l);
+            self.wide_structs.insert(v, (l, sty));
+            return Ok(());
+        }
         let read = self.ranges_read(v);
         let mut offset = 0;
         while offset < size {
@@ -702,6 +1154,52 @@ impl Translator<'_, '_, '_, '_> {
     /// `a` field by field; a field given its own value stays.
     fn store_fields_of(&mut self, a: &Addr, value: VarnodeId, op: Option<&PcodeOp>) -> R<()> {
         let size = i64::from(self.f.vn(value).get_size());
+        // A whole struct whose fields C# cannot set one by one (read-only or
+        // private ones of another assembly): store as a struct value (zeroed,
+        // copied, or constructed).
+        if let Some((sp, sty)) = self.nonsettable_struct_at(a, size)? {
+            let direct_src = match op {
+                None => Some(value),
+                Some(o) if matches!(o.code(), OpCode::Copy | OpCode::Cast | OpCode::Indirect) => {
+                    Some(o.get_in(0))
+                }
+                _ => None,
+            };
+            if let Some(src) = direct_src {
+                if self.is_zero(src) {
+                    return self.store_default(&sp, &sty);
+                }
+                return self.store_place(&sp, |t| t.build_struct(src, &sty));
+            }
+            let probe = Place::Local {
+                local: u16::MAX,
+                ty: sty.clone(),
+            };
+            if let Some(leaves) = self.leaves(probe, &sty) {
+                let mut parts = Vec::with_capacity(leaves.len());
+                let mut ok = true;
+                for (leaf_off, _, leaf_ty) in &leaves {
+                    let width = self.size_of(leaf_ty);
+                    match self.part_of_op(op.unwrap(), *leaf_off, width)? {
+                        Some(part) => parts.push(part),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    if !parts.is_empty() && parts.iter().all(|p| matches!(p, Part::Const(0, _))) {
+                        return self.store_default(&sp, &sty);
+                    }
+                    let local = self.fill(&sty, &parts)?;
+                    return self.store_place(&sp, |t| {
+                        t.asm.ldloc(local);
+                        Ok(())
+                    });
+                }
+            }
+        }
         let mut offset = 0;
         let mut stored = false;
         while offset < size {
@@ -749,26 +1247,103 @@ impl Translator<'_, '_, '_, '_> {
             index: None,
         };
         // A struct whose fields C# cannot set one by one (read-only or
-        // private ones of another assembly) given all its bytes: a copy of
-        // a value of it.
+        // private ones of another assembly) given all its bytes: a copy or
+        // construction of a value of it.
         if a.offset == 0
             && i64::from(n.get_size()) == self.size_of(&ty)
-            && matches!(op.code(), OpCode::Copy | OpCode::Indirect)
+            && matches!(op.code(), OpCode::Copy | OpCode::Cast | OpCode::Indirect)
             && !self.fields_settable(&ty)
         {
             let value = op.get_in(0);
+            if self.is_zero(value) {
+                return self.zero_slot(start);
+            }
             return self.store_place(
                 &Place::Slot {
                     start,
                     ty: ty.clone(),
                 },
-                |t| t.load(value, Some(&ty)),
+                |t| t.build_struct(value, &ty),
             );
         }
         match op.code() {
-            OpCode::Copy | OpCode::Indirect => self.store_fields(&a, op.get_in(0)),
+            OpCode::Copy | OpCode::Cast | OpCode::Indirect => self.store_fields(&a, op.get_in(0)),
             _ => self.store_fields_of(&a, out, Some(op)),
         }
+    }
+
+    /// The non-settable struct at address `a` whose size equals `size`,
+    /// walking through first-field nested structs if needed.
+    fn nonsettable_struct_at(&mut self, a: &Addr, size: i64) -> R<Option<(Place, Ty)>> {
+        let Some(mut cur) = self.place_at_any(a.clone())? else {
+            return Ok(None);
+        };
+        for _ in 0..8 {
+            let Some(ty) = self.place_ty(&cur) else {
+                return Ok(None);
+            };
+            if self.is_struct(&ty) && self.size_of(&ty) == size && !self.fields_settable(&ty) {
+                return Ok(Some((cur, ty)));
+            }
+            let Some((def, fields)) = self.struct_fields(&ty) else {
+                return Ok(None);
+            };
+            let Some((first, _, fty)) = fields.into_iter().find(|f| f.1 == 0) else {
+                return Ok(None);
+            };
+            cur = Place::Inner {
+                outer: Box::new(cur),
+                owner: def,
+                field: first,
+                owner_ty: ty,
+                ty: fty,
+            };
+        }
+        Ok(None)
+    }
+
+    /// An enclosing non-settable struct that starts at `p` and has size
+    /// `size` (a single-field read-only struct like `DateTime` or
+    /// `CancellationToken`).
+    pub(super) fn nonsettable_enclosing_struct(&self, p: &Place, size: i64) -> Option<(Place, Ty)> {
+        let mut cur = p;
+        let mut found = None;
+        while let Place::Inner {
+            outer,
+            field,
+            owner_ty,
+            ..
+        } = cur
+        {
+            let (_, fields) = self.struct_fields(owner_ty)?;
+            let is_at_zero = fields.iter().any(|&(f, off, _)| f == *field && off == 0);
+            if !is_at_zero {
+                break;
+            }
+            if self.is_struct(owner_ty)
+                && self.size_of(owner_ty) == size
+                && !self.fields_settable(owner_ty)
+            {
+                found = Some(((**outer).clone(), owner_ty.clone()));
+            }
+            cur = outer;
+        }
+        found
+    }
+
+    /// Stores `default(ty)` into `p` using `initobj`.
+    pub(super) fn store_default(&mut self, p: &Place, ty: &Ty) -> R<()> {
+        if let Place::Slot { start, .. } = p {
+            return self.zero_slot(*start);
+        }
+        self.store_place(p, |t| {
+            let l = t.temp(ty);
+            t.asm.ldloca(l);
+            let token = t.e.type_def_or_ref(ty);
+            t.asm.initobj(token);
+            t.asm.ldloc(l);
+            Ok(())
+        })
     }
 
     /// Whether this assembly can set every field of struct `ty`.
@@ -809,8 +1384,88 @@ impl Translator<'_, '_, '_, '_> {
         })
     }
 
+    /// Whether `[a, a + size)` lies purely within padding bytes of an object
+    /// or struct (inside its layout, overlapping no field).
+    pub(super) fn is_padding(&mut self, a: &Addr, size: i64) -> R<bool> {
+        if a.index.is_some() || a.offset < 0 || size <= 0 {
+            return Ok(false);
+        }
+        let (total_size, field_ranges): (i64, Vec<(i64, i64)>) = match &a.base {
+            Base::Object(obj) => {
+                let Some(ty) = self.ty(*obj)? else {
+                    return Ok(false);
+                };
+                let Some(layout) = self.rt.layouts.of(&ty) else {
+                    return Ok(false);
+                };
+                let mut ranges = Vec::new();
+                for &(_, off, ref fty) in &layout.fields {
+                    let base_off = i64::from(off);
+                    if self.is_struct(fty) {
+                        let probe = Place::Local {
+                            local: u16::MAX,
+                            ty: fty.clone(),
+                        };
+                        let Some(leaves) = self.leaves(probe, fty) else {
+                            return Ok(false);
+                        };
+                        for (loff, _, lty) in leaves {
+                            ranges.push((base_off + loff, self.size_of(&lty)));
+                        }
+                    } else {
+                        ranges.push((base_off, self.size_of(fty)));
+                    }
+                }
+                (i64::from(layout.size), ranges)
+            }
+            Base::Stack(slot) => {
+                let Some((start, ty)) = self.struct_slot_at(*slot) else {
+                    return Ok(false);
+                };
+                let rel_base = slot.wrapping_sub(start) as i64;
+                let probe = Place::Local {
+                    local: u16::MAX,
+                    ty: ty.clone(),
+                };
+                let Some(leaves) = self.leaves(probe, &ty) else {
+                    return Ok(false);
+                };
+                let ranges = leaves
+                    .iter()
+                    .map(|(off, _, fty)| (*off - rel_base, self.size_of(fty)))
+                    .collect();
+                (self.size_of(&ty) - rel_base, ranges)
+            }
+            Base::ArgPointee(arg) => {
+                let ty = self.sig.params[usize::from(*arg)].ty.ty.clone();
+                if !self.is_struct(&ty) {
+                    return Ok(false);
+                }
+                let probe = Place::Local {
+                    local: u16::MAX,
+                    ty: ty.clone(),
+                };
+                let Some(leaves) = self.leaves(probe, &ty) else {
+                    return Ok(false);
+                };
+                let ranges = leaves
+                    .iter()
+                    .map(|(off, _, fty)| (*off, self.size_of(fty)))
+                    .collect();
+                (self.size_of(&ty), ranges)
+            }
+            _ => return Ok(false),
+        };
+        if a.offset + size > total_size {
+            return Ok(false);
+        }
+        Ok(!field_ranges
+            .iter()
+            .any(|&(fstart, fsize)| a.offset < fstart + fsize && fstart < a.offset + size))
+    }
+
     /// Whether `v` is zero: a constant, or bytes put together from zeros.
-    fn is_zero(&self, v: VarnodeId) -> bool {
+    pub(super) fn is_zero(&self, v: VarnodeId) -> bool {
         let n = self.f.vn(v);
         if n.is_constant() {
             return n.get_offset() == 0;

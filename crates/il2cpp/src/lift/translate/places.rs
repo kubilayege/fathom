@@ -1090,7 +1090,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// The code of method `mi` of a class with type arguments `class` (a
     /// generic class's has code per instance, references sharing one).
-    fn code_of(&self, mi: u32, class: &[Ty]) -> Option<u64> {
+    pub(super) fn code_of(&self, mi: u32, class: &[Ty]) -> Option<u64> {
         if class.is_empty() {
             return self.rt.method_addresses.get(&mi).copied();
         }
@@ -1187,6 +1187,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             };
             if found.as_ref() == Some(&expected) {
                 return Some(mi);
+            }
+        }
+        // System.Nullable<T> getters are frequently fully inlined or only
+        // compiled as fully-shared code; HasValue and GetValueOrDefault have
+        // fixed ECMA-335 semantics.
+        if !setter && d.namespace == "System" && d.name == "Nullable`1" {
+            let fname = self.rt.metadata.field(d.field_start + field)?.name;
+            let target_name = match fname {
+                "hasValue" | "has_value" => "get_HasValue",
+                "value" => "GetValueOrDefault",
+                _ => return None,
+            };
+            for mi in d.method_start..d.method_start + u32::from(d.method_count) {
+                let m = self.rt.metadata.method(mi)?;
+                if m.name == target_name
+                    && m.flags & 0x10 == 0
+                    && m.parameter_count == 0
+                    && self.rt.registration.ty(m.return_type) == declared
+                    && self.accessible(owner, u32::from(m.flags & 7))
+                {
+                    return Some(mi);
+                }
             }
         }
         None

@@ -75,6 +75,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 Helper::ClassInit
                                     | Helper::MethodRgctxInit
                                     | Helper::ClassInitReturn
+                                    | Helper::NullCheck,
                             )
                         )
                     {
@@ -884,6 +885,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 // Read field by field where used; what it is made of is
                 // kept as it is now.
                 Sem::Packed => {
+                    if self.space(v) == "stack"
+                        && code != OpCode::Multiequal
+                        && (code != OpCode::Indirect || self.folded_stack_store(op))
+                    {
+                        let src = if matches!(code, OpCode::Copy | OpCode::Cast | OpCode::Indirect)
+                        {
+                            op.get_in(0)
+                        } else {
+                            v
+                        };
+                        let slot = self.f.vn(v).get_offset();
+                        let want = self.stack_types.get(&slot).cloned();
+                        let local = self.stack_local(slot, want.as_ref())?;
+                        self.load(src, want.as_ref())?;
+                        self.asm.stloc(local);
+                        return Ok(false);
+                    }
                     if self.is_needed(v) {
                         self.snapshot_inputs(op)?;
                         // A struct variable (a parameter, say) given new
@@ -977,7 +995,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             .then_some((outer, ty))
                         });
                         match whole {
-                            Some((outer, ty)) => self.load_struct(&outer, &ty)?,
+                            Some((outer, ty)) => {
+                                self.load_struct(&outer, &ty)?;
+                                if let Holder::Local(l) = self.holder_of(v)? {
+                                    self.asm.stloc(l);
+                                    return Ok(false);
+                                }
+                            }
                             None => self.load_place(&p)?,
                         }
                     }
@@ -1009,10 +1033,30 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         self.asm.stloc(local);
                     }
                     Some(p) => {
-                        let ty = self.place_ty(&p);
-                        self.store_place(&p, |t| t.load(value, ty.as_ref()))?;
+                        let store_size = i64::from(self.f.vn(value).get_size());
+                        if let Some((outer, sty)) =
+                            self.nonsettable_enclosing_struct(&p, store_size)
+                        {
+                            if self.is_zero(value) {
+                                self.store_default(&outer, &sty)?;
+                            } else {
+                                self.store_place(&outer, |t| t.build_struct(value, &sty))?;
+                            }
+                        } else {
+                            let ty = self.place_ty(&p);
+                            self.store_place(&p, |t| t.load(value, ty.as_ref()))?;
+                        }
                     }
-                    None => fail!("a store to an address not understood"),
+                    None => {
+                        let store_size = i64::from(self.f.vn(value).get_size());
+                        if self.is_zero(value)
+                            && let Some(a) = self.addr_of(op.get_in(1))?
+                            && self.is_padding(&a, store_size)?
+                        {
+                            return Ok(false);
+                        }
+                        fail!("a store to an address not understood")
+                    }
                 }
             }
             OpCode::Call => return self.call(op).map(|_| false),

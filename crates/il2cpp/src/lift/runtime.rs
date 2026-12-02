@@ -42,6 +42,9 @@ pub enum Helper {
     GetGenericVirtualMethod,
     /// `GetInterfaceInvokeDataFromVTableSlowPath(Il2CppObject*, Il2CppClass* iface, uint32_t slot) -> VirtualInvokeData*`.
     InterfaceInvokeSlowPath,
+    /// Outlined `NullCheck(Il2CppObject*)` that returns when non-null and
+    /// raises `NullReferenceException` when null.
+    NullCheck,
     /// 64-bit atomic compare-exchange `(location, value, comparand) -> prev`
     /// (`il2cpp_codegen_atomic_compare_exchange_pointer` and `long` CAS).
     CompareExchange64,
@@ -292,6 +295,8 @@ pub struct Runtime<'a> {
     assignable: Option<u64>,
     /// The internal `Exception::Raise` that `il2cpp_raise_exception` wraps.
     raise: Option<u64>,
+    /// The internal write barrier that `il2cpp_gc_wbarrier_set_field` wraps.
+    pub write_barrier: Option<u64>,
     /// The outline `__aarch64_cas8_acq_rel` helper called by
     /// `Interlocked.CompareExchange`, when built with outline atomics.
     cas8: Option<u64>,
@@ -458,6 +463,7 @@ impl<'a> Runtime<'a> {
             helpers: RefCell::new(HashMap::new()),
             assignable: None,
             raise: None,
+            write_barrier: None,
             cas8: None,
             defaults: None,
             noreturn: RefCell::new(HashMap::new()),
@@ -500,6 +506,10 @@ impl<'a> Runtime<'a> {
         runtime.raise = runtime_symbols
             .iter()
             .find(|(n, _)| *n == "il2cpp_raise_exception")
+            .map(|&(_, a)| runtime.unwrap(a));
+        runtime.write_barrier = runtime_symbols
+            .iter()
+            .find(|(n, _)| *n == "il2cpp_gc_wbarrier_set_field")
             .map(|&(_, a)| runtime.unwrap(a));
         runtime.cas8 = runtime.find_cas8();
         runtime
@@ -602,6 +612,11 @@ impl<'a> Runtime<'a> {
                     .is_compare_exchange64(self.image, inner, self.cas8)
                 {
                     Some(Helper::CompareExchange64)
+                } else if self.arch.is_null_check(self.image, inner, &|callee| {
+                    let mut visited = BTreeSet::new();
+                    self.exception_name(callee, 0, &mut visited) == Some("NullReferenceException")
+                }) {
+                    Some(Helper::NullCheck)
                 } else {
                     None
                 }

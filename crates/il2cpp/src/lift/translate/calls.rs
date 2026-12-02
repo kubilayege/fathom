@@ -1246,6 +1246,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 Helper::ClassInit
                 | Helper::ObjectNew
                 | Helper::WriteBarrier
+                | Helper::NullCheck
                 | Helper::MethodRgctxInit
                 | Helper::ClassInitReturn
                 | Helper::GetGenericVirtualMethod => Ok(()),

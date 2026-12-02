@@ -192,6 +192,7 @@ pub fn extract(
                                 Helper::ClassInit
                                 | Helper::MetadataInit
                                 | Helper::MetadataInitInline
+                                | Helper::NullCheck
                                 | Helper::WriteBarrier
                                 | Helper::RaiseNamed(_),
                             ) => {}

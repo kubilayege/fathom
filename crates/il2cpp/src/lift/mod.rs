@@ -344,10 +344,12 @@ impl<'a> Lifter<'a> {
                         ret: Slot::Pointer,
                         params: vec![Slot::Pointer, Slot::Int(8)],
                     }),
-                    Some(Helper::ClassInit | Helper::MetadataInit) => Some(Proto {
-                        ret: Slot::Void,
-                        params: vec![Slot::Pointer],
-                    }),
+                    Some(Helper::ClassInit | Helper::MetadataInit | Helper::NullCheck) => {
+                        Some(Proto {
+                            ret: Slot::Void,
+                            params: vec![Slot::Pointer],
+                        })
+                    }
                     Some(Helper::WriteBarrier) => Some(Proto {
                         ret: Slot::Void,
                         params: vec![Slot::Pointer, Slot::Pointer],

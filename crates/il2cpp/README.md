@@ -215,11 +215,16 @@ writes go through a setter that stores its argument registers there.
 Static fields go through a static getter: `Arch::static_getter` follows
 its code forward (only forward branches, every path merged) from the
 usage variable of its class to the static fields and the loads from them,
-allowing calls that initialise its metadata or the class. Accessors whose
-code matches do the same, so the first one serves. A struct whose fields
-C# cannot set one by one (read-only, or private to another assembly) that
-gets all its bytes at once is copied whole. A struct the code zeroes whole
-is set to `default`.
+allowing calls that initialise its metadata or the class. Accessors whose code matches do the same, so the first one serves. A struct
+whose fields C# cannot set one by one (read-only, or private to another
+assembly) that gets all its bytes at once is copied whole, zeroed via
+`default` (`initobj`), constructed via an accessible leaf constructor
+(`Arch::struct_ctor_stores`, plus `Nullable<T>` constructor/getter fallbacks
+when inlined), or filled through public setters; wide loads of such structs
+snapshot the whole struct into a local, and zero-stores into layout padding
+are dropped. Outlined `NullCheck` helpers (`cbz`/`cbnz` to
+`NullReferenceException`) are recognised structurally and dropped like
+inline null checks.
 
 Values are written as expressions where the compiled code computes them
 for one later use in the same block: the value stays on the IL stack, as
@@ -278,22 +283,24 @@ Status on December 1, 2026:
   enumerator's `Current`, call-clobbered dead arguments) and
   **`EventsAndMath.cs`** (instance and static C# events,
   `Interlocked.CompareExchange`, `fmod`/`sincos`/`pow`/`atan2`/`modf`,
-  `Math.Floor`/`Ceiling`/`Round`) and **`GenericDispatch.cs`** (generic
+  `Math.Floor`/`Ceiling`/`Round`), **`GenericDispatch.cs`** (generic
   virtual and generic interface dispatch, generic methods on generic
   classes, class RGCTX static fields, constrained generic receivers,
   `Array.Empty<T>()`, hoisted array loop indexing, inline metadata
-  initialisation): the recompiled
-  programs print the same as the originals.
+  initialisation) and **`ReadonlyStructs.cs`** (read-only and private-field
+  struct zeroing, copying, leaf constructors, `Nullable<T>` accessors and
+  merges, `TimeSpan` single-field merges, padding zero-store elision): the
+  recompiled programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 3,642 | 5,007 |
-  | Gift Sort | 6,981 | 8,940 |
-  | Color Grass | 12,081 | 16,143 |
-  | Cat Block Jam | 28,363 | 32,536 |
-  | Tap Arrow | 197 | 237 |
+  | Bee Colony | 3,717 | 5,007 |
+  | Gift Sort | 7,049 | 8,940 |
+  | Color Grass | 12,215 | 16,143 |
+  | Cat Block Jam | 28,634 | 32,536 |
+  | Tap Arrow | 200 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)
   that uses private fields, calls of fully shared generic

@@ -99,7 +99,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.local_of.insert(h, l);
             return Ok(Holder::Local(l));
         }
-        let ty = match self.ty(v)? {
+        let mut ty = match self.ty(v)? {
             Some(t) => t,
             // A variable only constants flow into takes its type from
             // where it goes: `return null` must not be a long.
@@ -108,6 +108,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 None => int_ty(self.f.vn(v).get_size()),
             },
         };
+        // A single-field struct (like `TimeSpan`) and its field may share one
+        // high variable across branches: prefer the struct type so loads of
+        // the struct's field promote to whole-struct loads.
+        if !self.is_struct(&ty)
+            && let Some(ms) = self.members.get(&h).cloned()
+        {
+            let size = i64::from(self.f.vn(v).get_size());
+            for m in ms {
+                if m != v
+                    && let Some(st) = self.ty(m)?
+                    && self.is_struct(&st)
+                    && self.size_of(&st) == size
+                {
+                    ty = st;
+                    break;
+                }
+            }
+        }
         let sig = self.sig_of(&ty);
         self.locals.push(sig);
         let l = (self.locals.len() - 1) as u16;
@@ -156,6 +174,27 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             return Ok(());
         }
+        // A field inside a struct kept on the stack read directly as a stack
+        // varnode (e.g. Subpiece of a struct slot): read that field from the
+        // struct's local rather than creating an uninitialized scalar local.
+        if self.space(v) == "stack"
+            && let Some((start, ty)) = self.struct_slot_at(n.get_offset())
+            && (n.get_offset() != start || i64::from(n.get_size()) != self.size_of(&ty))
+        {
+            let rel = n.get_offset().wrapping_sub(start) as i64;
+            let size = i64::from(n.get_size());
+            if let Some(p) = self.leaf(
+                Place::Slot {
+                    start,
+                    ty: ty.clone(),
+                },
+                &ty,
+                rel,
+                size,
+            ) {
+                return self.emit_part(&p, want);
+            }
+        }
         match self.sem(v)? {
             // A whole struct where one is wanted.
             Sem::Packed | Sem::Wide(_)
@@ -190,17 +229,34 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     && self.size_of(w) == i64::from(n.get_size())
                     && self
                         .ty(v)?
-                        .is_some_and(|t| !self.is_struct(&t) && !is_ref(&t)) =>
+                        .is_some_and(|t| !self.is_struct(&t) && !is_ref(&t))
+                    && self.struct_variable(v)?.as_ref() != Some(w) =>
             {
                 return self.build_struct(v, w);
             }
-            // A variable that keeps a struct read as a number: C# has no
-            // such conversion.
+            // A variable that keeps a struct read as a number: if it is a
+            // single-field struct of the same size (e.g. `TimeSpan`), read
+            // its field (or getter); otherwise C# has no such conversion.
             Sem::Value
                 if want.is_some_and(|w| !self.is_struct(w) && !has_generic(w))
                     && matches!(self.holder_of(v)?, Holder::Local(l)
                         if self.local_types.get(&l).is_some_and(|t| self.is_struct(t))) =>
             {
+                if let Holder::Local(l) = self.holder_of(v)?
+                    && let Some(st) = self.local_types.get(&l).cloned()
+                    && self.size_of(&st) == i64::from(n.get_size())
+                    && let Some(p) = self.leaf(
+                        Place::Local {
+                            local: l,
+                            ty: st.clone(),
+                        },
+                        &st,
+                        0,
+                        i64::from(n.get_size()),
+                    )
+                {
+                    return self.emit_part(&p, want);
+                }
                 fail!("a struct variable read as a number")
             }
             Sem::Value => {}
@@ -425,6 +481,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             if (is_ref(&d) && self.is_struct(&t)) || (self.is_struct(&d) && is_ref(&t)) {
                 fail!("one variable for a reference and a struct");
+            }
+            if (number(&d) && self.is_struct(&t)) || (self.is_struct(&d) && number(&t)) {
+                fail!("one variable for a struct and a number");
             }
         }
         Ok(holder)

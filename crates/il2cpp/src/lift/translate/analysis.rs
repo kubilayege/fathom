@@ -341,11 +341,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             _ => None,
         };
         let mut built: Vec<(VarnodeId, Ty)> = Vec::new();
+        let mut from_sources: Vec<(u64, u64, i64, Ty)> = Vec::new();
         for &b in order {
             for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
                 let op = self.op(o);
-                // A struct value's bytes kept on the stack: a struct kept
-                // there.
+                // A struct value's bytes kept on the stack: collect candidates
+                // and validate after scalar stack_types are known so storing
+                // one extracted scalar field (e.g. `x.value` into an `int`
+                // local) does not invent a phantom enclosing struct slot.
                 if matches!(
                     op.code(),
                     OpCode::Copy | OpCode::Indirect | OpCode::Subpiece
@@ -353,8 +356,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     && self.space(out) == "stack"
                     && let Some((at, ty)) = self.struct_source(op)?
                 {
-                    let start = self.f.vn(out).get_offset().wrapping_sub(at as u64);
-                    self.record_struct_slot(start, ty);
+                    let slot = self.f.vn(out).get_offset();
+                    let start = slot.wrapping_sub(at as u64);
+                    let width = i64::from(self.f.vn(out).get_size());
+                    from_sources.push((start, slot, width, ty));
                 }
                 if op.code() == OpCode::Return
                     && op.num_input() > 1
@@ -530,6 +535,25 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         _ => {}
                     }
                 }
+            }
+        }
+        // Record struct slots from struct_source candidates: whole-struct
+        // writes, or partial writes whose pieces cover multiple offsets (not
+        // a single scalar field extracted into its own scalar local).
+        let mut by_start: HashMap<(u64, Ty), HashSet<u64>> = HashMap::new();
+        for &(start, slot, width, ref ty) in &from_sources {
+            if slot == start && width == self.size_of(ty) {
+                self.record_struct_slot(start, ty.clone());
+            } else {
+                by_start
+                    .entry((start, ty.clone()))
+                    .or_default()
+                    .insert(slot);
+            }
+        }
+        for ((start, ty), slots) in by_start {
+            if slots.len() > 1 {
+                self.record_struct_slot(start, ty);
             }
         }
         // A struct put together from stack slots: a struct kept there.

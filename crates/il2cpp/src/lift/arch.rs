@@ -64,6 +64,21 @@ pub trait Arch: Sync {
     /// (saves `x0`, calls class init, raises via `raise` on init exception, returns `x0`).
     fn is_class_init_return(&self, image: &Image, address: u64, raise: u64) -> bool;
 
+    /// Whether the code at `address` is an outlined null check: returns
+    /// immediately when `x0 != 0` and branches to a raiser satisfying
+    /// `is_raiser` when `x0 == 0`.
+    fn is_null_check(&self, image: &Image, address: u64, is_raiser: &dyn Fn(u64) -> bool) -> bool;
+
+    /// What a leaf struct constructor stores into `*x0`: `(offset, size, source)`
+    /// sorted by offset, when every store comes from an argument register or a
+    /// compile-time constant.
+    fn struct_ctor_stores(
+        &self,
+        image: &Image,
+        address: u64,
+        write_barrier: Option<u64>,
+    ) -> Option<Vec<(i64, i32, CtorSource)>>;
+
     /// The `Runtime::GetGenericVirtualMethod` target that
     /// `Object::GetVirtualMethod` (at `start`) tail-branches to.
     fn generic_virtual_method(&self, image: &Image, start: u64) -> Option<u64>;
@@ -135,6 +150,15 @@ pub trait Arch: Sync {
     fn float_op(&self, _image: &Image, _address: u64) -> Option<FloatOp> {
         None
     }
+}
+
+/// Where one stored field of a leaf struct constructor comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CtorSource {
+    /// Parameter register (`float`, register index `0..8`).
+    Param(bool, u32),
+    /// Compile-time constant bit pattern.
+    Const(u64),
 }
 
 /// Rounding mode of a float-to-float or float-to-int rounding instruction.
@@ -698,6 +722,239 @@ impl Arch for Arm64 {
                 || has_casal)
     }
 
+    fn is_null_check(&self, image: &Image, address: u64, is_raiser: &dyn Fn(u64) -> bool) -> bool {
+        let Some(w0) = code_word(image, address) else {
+            return false;
+        };
+        let is_str_lr = |w: u32| w == 0xf81f_0ffe; // str x30, [sp, #-16]!
+        let raises_at = |at: u64| -> bool {
+            let Some(w) = code_word(image, at) else {
+                return false;
+            };
+            let (call_at, call_w) = if is_str_lr(w) {
+                let Some(next) = code_word(image, at + 4) else {
+                    return false;
+                };
+                (at + 4, next)
+            } else {
+                (at, w)
+            };
+            (call_w & 0x7c00_0000 == 0x1400_0000) && is_raiser(branch_target(call_w, call_at))
+        };
+        // Form A: `cbz x0, +8; ret; [str x30, [sp, #-16]!]; b/bl raiser`
+        if w0 & 0xff00_001f == 0xb400_0000 {
+            let imm = (((w0 >> 5) & 0x7_ffff) as i32) << 13 >> 13;
+            if imm == 2 && code_word(image, address + 4) == Some(0xd65f_03c0) {
+                return raises_at(address + 8);
+            }
+        }
+        // Form B: `cbnz x0, +8/+12; [str x30, [sp, #-16]!]; b/bl raiser; ret`
+        if w0 & 0xff00_001f == 0xb500_0000 {
+            let imm = (((w0 >> 5) & 0x7_ffff) as i32) << 13 >> 13;
+            if matches!(imm, 2 | 3)
+                && code_word(image, address + (imm as u64) * 4) == Some(0xd65f_03c0)
+            {
+                return raises_at(address + 4);
+            }
+        }
+        false
+    }
+
+    fn struct_ctor_stores(
+        &self,
+        image: &Image,
+        address: u64,
+        write_barrier: Option<u64>,
+    ) -> Option<Vec<(i64, i32, CtorSource)>> {
+        #[derive(Clone, Copy)]
+        enum Val {
+            This(i64),
+            Src(CtorSource),
+        }
+        let mut iregs: HashMap<u32, Val> = HashMap::new();
+        let mut fregs: HashMap<u32, CtorSource> = HashMap::new();
+        iregs.insert(0, Val::This(0));
+        for r in 1..8u32 {
+            iregs.insert(r, Val::Src(CtorSource::Param(false, r)));
+        }
+        for r in 0..8u32 {
+            fregs.insert(r, CtorSource::Param(true, r));
+        }
+        let mut stores: Vec<(i64, i32, CtorSource)> = Vec::new();
+        let finish =
+            |mut stores: Vec<(i64, i32, CtorSource)>| -> Option<Vec<(i64, i32, CtorSource)>> {
+                if stores.is_empty() {
+                    return None;
+                }
+                stores.sort_by_key(|s| (s.0, s.1));
+                for w in stores.windows(2) {
+                    if w[0].0 + i64::from(w[0].1) > w[1].0 {
+                        return None;
+                    }
+                }
+                Some(stores)
+            };
+        for i in 0..20u64 {
+            let at = address + 4 * i;
+            let word = code_word(image, at)?;
+            if word == 0xd65f_03c0 {
+                return finish(stores);
+            }
+            // Tail branch or call to write_barrier: stores x1 (8 bytes) at *x0.
+            if word & 0x7c00_0000 == 0x1400_0000 {
+                let target = branch_target(word, at);
+                if write_barrier.is_some_and(|wb| target == wb) {
+                    let Val::This(off) = *iregs.get(&0)? else {
+                        return None;
+                    };
+                    let Val::Src(src) = *iregs.get(&1)? else {
+                        return None;
+                    };
+                    stores.push((off, 8, src));
+                    // Tail branch `b write_barrier` finishes the constructor.
+                    if word & 0x8000_0000 == 0 {
+                        return finish(stores);
+                    }
+                    // Caller-saved registers are clobbered by `bl`.
+                    for r in 0..19u32 {
+                        iregs.remove(&r);
+                        fregs.remove(&r);
+                    }
+                    continue;
+                }
+                return None;
+            }
+            let rd = word & 0x1f;
+            let rn = (word >> 5) & 0x1f;
+            // Stack frame adjustment: `sub/add sp, sp, #imm`.
+            if (word & 0xbf80_03ff) == 0x9100_03ff {
+                continue;
+            }
+            // Callee-saved stack spills/reloads (`rn == 31`).
+            if rn == 31
+                && matches!(
+                    word & 0x3b00_0000,
+                    0x2900_0000 | 0x3900_0000 | 0x3800_0000 | 0x2800_0000
+                )
+            {
+                continue;
+            }
+            // `mov xd, xm` / `mov wd, wm` (orr with zero register).
+            if word & 0x7fe0_ffe0 == 0x2a00_03e0 {
+                let rm = (word >> 16) & 0x1f;
+                if rm == 31 {
+                    iregs.insert(rd, Val::Src(CtorSource::Const(0)));
+                } else if let Some(&v) = iregs.get(&rm) {
+                    iregs.insert(rd, v);
+                } else {
+                    iregs.remove(&rd);
+                }
+                continue;
+            }
+            // `movz wd/xd, #imm16, lsl #shift`.
+            if word & 0x7f80_0000 == 0x5280_0000 {
+                let hw = (word >> 21) & 3;
+                let imm = u64::from((word >> 5) & 0xffff) << (hw * 16);
+                iregs.insert(rd, Val::Src(CtorSource::Const(imm)));
+                continue;
+            }
+            // `add xd, xn, #imm12` (pointer offset from `this`).
+            if word & 0x7f80_0000 == 0x1100_0000 {
+                if let Some(&Val::This(base)) = iregs.get(&rn) {
+                    let shift = (word >> 22) & 1;
+                    let imm = i64::from((word >> 10) & 0xfff) << (shift * 12);
+                    iregs.insert(rd, Val::This(base + imm));
+                } else {
+                    iregs.remove(&rd);
+                }
+                continue;
+            }
+            // `fmov sd, sn` / `fmov dd, dn`.
+            if word & 0xffbf_fc00 == 0x1e20_4000 {
+                if let Some(&v) = fregs.get(&rn) {
+                    fregs.insert(rd, v);
+                } else {
+                    fregs.remove(&rd);
+                }
+                continue;
+            }
+            // `fmov sd, wzr` / `fmov dd, xzr`.
+            if (word & 0xffbf_ffe0) == 0x1e27_03e0 || (word & 0xffbf_ffe0) == 0x9e67_03e0 {
+                fregs.insert(rd, CtorSource::Const(0));
+                continue;
+            }
+            // `and wd, wn, #1` (normalizing bool parameter).
+            if word & 0xffff_fc00 == 0x1200_0000 {
+                if let Some(&v) = iregs.get(&rn) {
+                    iregs.insert(rd, v);
+                } else {
+                    iregs.remove(&rd);
+                }
+                continue;
+            }
+            // Stores to `[this, #offset]`.
+            let Some(&Val::This(base)) = iregs.get(&rn) else {
+                return None;
+            };
+            let src_of = |float: bool, r: u32| -> Option<CtorSource> {
+                if float {
+                    fregs.get(&r).copied()
+                } else if r == 31 {
+                    Some(CtorSource::Const(0))
+                } else {
+                    match iregs.get(&r)? {
+                        Val::Src(s) => Some(*s),
+                        Val::This(_) => None,
+                    }
+                }
+            };
+            let single = match word & 0xffc0_0000 {
+                0xf900_0000 => Some((false, 8)),
+                0xb900_0000 => Some((false, 4)),
+                0x7900_0000 => Some((false, 2)),
+                0x3900_0000 => Some((false, 1)),
+                0xfd00_0000 => Some((true, 8)),
+                0xbd00_0000 => Some((true, 4)),
+                _ => None,
+            };
+            if let Some((float, size)) = single {
+                let imm = i64::from((word >> 10) & 0xfff) * i64::from(size);
+                stores.push((base + imm, size, src_of(float, rd)?));
+                continue;
+            }
+            // STUR (unscaled signed 9-bit offset).
+            let stur = if word & 0x0020_0c00 == 0 {
+                match word & 0xffc0_0000 {
+                    0xf800_0000 => Some((false, 8)),
+                    0xb800_0000 => Some((false, 4)),
+                    0x7800_0000 => Some((false, 2)),
+                    0x3800_0000 => Some((false, 1)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((float, size)) = stur {
+                let imm = (((word >> 12) & 0x1ff) as i32) << 23 >> 23;
+                stores.push((base + i64::from(imm), size, src_of(float, rd)?));
+                continue;
+            }
+            // STP (signed offset): x, w, d, s pairs.
+            let (float, size) = match word & 0xffc0_0000 {
+                0xa900_0000 => (false, 8),
+                0x2900_0000 => (false, 4),
+                0x6d00_0000 => (true, 8),
+                0x2d00_0000 => (true, 4),
+                _ => return None,
+            };
+            let offset = i64::from((((word >> 15) & 0x7f) as i32) << 25 >> 25) * i64::from(size);
+            let rt2 = (word >> 10) & 0x1f;
+            stores.push((base + offset, size, src_of(float, rd)?));
+            stores.push((base + offset + i64::from(size), size, src_of(float, rt2)?));
+        }
+        None
+    }
+
     /// What a getter whose whole code reads its result from the object or
     /// struct `x0` points to leaves in the argument registers: (float
     /// register, register number, offset, size) for each, sorted. It may
@@ -723,6 +980,19 @@ impl Arch for Arm64 {
                 let value = *regs.get(&(false, m))?;
                 let wide = word >> 31 == 1;
                 if !wide && value.1 > 4 {
+                    return None;
+                }
+                regs.insert((false, d), value);
+                if d == 0 {
+                    base = false;
+                }
+                continue;
+            }
+            // `and wd, wn, #1` (normalizing a 1-byte bool load).
+            if word & 0xffff_fc00 == 0x1200_0000 {
+                let (d, n) = (word & 0x1f, (word >> 5) & 0x1f);
+                let value = *regs.get(&(false, n))?;
+                if value.1 != 1 {
                     return None;
                 }
                 regs.insert((false, d), value);

@@ -153,11 +153,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     match sx {
                         Sem::Value => plain.push(x),
-                        // A string literal or constructed object produced in a
+                        // A string literal, constructed object, or all-zero
+                        // packed struct (`default(T)`) produced in a
                         // predecessor block for this merged variable merges
                         // with values of the same variable.
                         Sem::Usage(Usage::String(_)) | Sem::Uninit(_)
                             if self.space(x) != "ram"
+                                && self.def(x).is_some()
+                                && self.key(x) == h =>
+                        {
+                            plain.push(x)
+                        }
+                        Sem::Packed
+                            if (self.is_zero(x) || self.whole_stack_struct(x).is_some())
+                                && self.space(x) != "ram"
                                 && self.def(x).is_some()
                                 && self.key(x) == h =>
                         {
@@ -1043,6 +1052,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 Sem::Uninit(ty) => return Ok(Some(ty)),
                 Sem::Packed | Sem::Wide(_) => {
+                    if let Some(t) = self.whole_stack_struct(v) {
+                        return Ok(Some(t));
+                    }
                     let size = i64::from(n.get_size());
                     return Ok(match self.part(v, 0, size)? {
                         Some(p) => self.part_ty(&p)?,

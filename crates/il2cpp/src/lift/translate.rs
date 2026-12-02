@@ -19,7 +19,7 @@
 //! Anything else fails the method, which then keeps a `throw null` body.
 
 use super::abi;
-use super::arch::{Arch, FloatOp, FloatRoundKind};
+use super::arch::{Arch, CtorSource, FloatOp, FloatRoundKind};
 use super::ctors::{Source, Template};
 use super::ghidra::{CallRegisters, Slot};
 use super::il::Asm;
@@ -520,6 +520,8 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     snaps: HashMap<VarnodeId, u16>,
     /// The fields a load of several copied out, by (load, offset).
     wide_temps: HashMap<(VarnodeId, i64), u16>,
+    /// Whole non-settable structs a wide load copied out, by load varnode.
+    wide_structs: HashMap<VarnodeId, (u16, Ty)>,
     /// Structs kept on the stack, by their start.
     struct_slots: std::collections::BTreeMap<u64, Ty>,
     /// The local of the struct returned through `x8`.
@@ -626,6 +628,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             snaps: HashMap::new(),
             fixed_calls,
             wide_temps: HashMap::new(),
+            wide_structs: HashMap::new(),
             struct_slots: Default::default(),
             result_local: None,
             zeroings: HashMap::new(),
