@@ -782,13 +782,27 @@ pub fn negate(cond: &str) -> String {
             }
         }
     }
-    if let Some(inner) = cond.strip_prefix('!')
-        && inner.starts_with('(')
-        && balanced_outer(inner)
-    {
+    if let Some(inner) = unwrap_negation(plain) {
         return inner.to_string();
     }
     format!("!{}", wrap(cond))
+}
+
+/// If `expr` (after stripping outer parens) is `!inner`, returns `inner`
+/// (with outer parens stripped) without flipping comparison operators.
+pub fn unwrap_negation(expr: &str) -> Option<&str> {
+    let plain = strip_parens(expr.trim());
+    let inner = plain.strip_prefix('!')?.trim();
+    if (inner.starts_with('(') && balanced_outer(inner))
+        || (!inner.is_empty()
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.'))
+    {
+        Some(strip_parens(inner))
+    } else {
+        None
+    }
 }
 
 /// `if (c) {} else { X }` becomes `if (!c) { X }`; empty ifs with no side
@@ -1198,6 +1212,11 @@ mod tests {
         // The comparison is an argument, not the condition.
         assert_eq!(negate("r.Read(c, (a != b))"), "!(r.Read(c, (a != b)))");
         assert_eq!(negate("a < b"), "!(a < b)");
+        // Pure double-negation unwrapping must not flip `==` into `!=`
+        // (which could recurse inside a user-defined `operator !=`).
+        assert_eq!(unwrap_negation("!(a <= b)"), Some("a <= b"));
+        assert_eq!(unwrap_negation("(!flag)"), Some("flag"));
+        assert_eq!(unwrap_negation("(a == b)"), None);
     }
 
     #[test]

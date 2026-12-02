@@ -15,7 +15,6 @@ namespace Consumer
 
         public Deeper() : base()
         {
-            return;
         }
     }
 
@@ -63,7 +62,6 @@ namespace Consumer
 
         public Uses() : base()
         {
-            return;
         }
     }
 }

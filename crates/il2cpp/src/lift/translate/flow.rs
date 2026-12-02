@@ -1,6 +1,7 @@
 //! The function as a whole: blocks and their branches, the ops' code, and
 //! the conditions and arithmetic in it.
 
+use super::parts::StructOf;
 use super::tables::RodataTable;
 use super::*;
 
@@ -1076,6 +1077,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             self.eh = Some(eh);
         }
+        // Pre-emission SSA copy propagation and single-use expression inlining.
+        self.plan_inlines(&order, &by_block, &successors, &forced)?;
         // Pre-allocate region boundary labels when EH is active.
         let mut slot_start_labels: HashMap<eh::RegionSlot, usize> = HashMap::new();
         let mut slot_end_labels: HashMap<eh::RegionSlot, usize> = HashMap::new();
@@ -1262,7 +1265,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.current = Some(o);
         let out = op.get_out();
         let code = op.code();
-        if self.dropped.contains(&o) {
+        if self.dropped.contains(&o) || self.inline_skip.contains(&o) {
             return Ok(false);
         }
         if let Some(cw) = self.struct_writes.get(&o).cloned() {
@@ -1431,15 +1434,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         if matches!(code, OpCode::Copy | OpCode::Cast)
                             && self.key(v) != self.key(holder)
                         {
-                            if let Holder::Local(l) = self.holder_of(v)?
-                                && let Some(t) = self.local_types.get(&l).cloned()
-                                && self.is_struct(&t)
-                            {
-                                self.build_struct(holder, &t)?;
-                                self.asm.stloc(l);
-                            } else {
-                                self.load(holder, None)?;
-                                self.store_direct(v)?;
+                            if self.uninit_copy_needs_store(v)? {
+                                if let Holder::Local(l) = self.holder_of(v)?
+                                    && let Some(t) = self.local_types.get(&l).cloned()
+                                    && self.is_struct(&t)
+                                {
+                                    self.build_struct(holder, &t)?;
+                                    self.asm.stloc(l);
+                                } else {
+                                    self.load(holder, None)?;
+                                    self.store_direct(v)?;
+                                }
                             }
                             self.written_uninits.insert(v);
                         } else if code == OpCode::Indirect {
@@ -1480,8 +1485,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         let slot = self.f.vn(v).get_offset();
                         let want = self.stack_types.get(&slot).cloned();
                         let local = self.stack_local(slot, want.as_ref())?;
-                        self.load(src, want.as_ref())?;
-                        self.asm.stloc(local);
+                        let self_struct = want.as_ref().is_some_and(|w| {
+                            self.is_struct(w)
+                                && matches!(
+                                    self.struct_of(src, w),
+                                    Ok(StructOf::At(Place::Local { local: l, .. })) if l == local
+                                )
+                        });
+                        if !self_struct {
+                            self.load(src, want.as_ref())?;
+                            self.asm.stloc(local);
+                        }
                         return Ok(false);
                     }
                     if self.is_needed(v) {
@@ -1489,8 +1503,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         // A struct variable (a parameter, say) given new
                         // bytes.
                         if let Some(t) = self.struct_variable(v)? {
-                            self.build_struct(v, &t)?;
-                            self.store(v)?;
+                            let target = self.holder_of(v)?;
+                            let self_copy = match self.struct_of(v, &t)? {
+                                StructOf::At(Place::Local { local, .. }) => {
+                                    target == Holder::Local(local)
+                                }
+                                StructOf::At(Place::Pointee { arg, .. }) => {
+                                    target == Holder::Arg(arg)
+                                }
+                                _ => false,
+                            };
+                            if !self_copy {
+                                self.build_struct(v, &t)?;
+                                self.store(v)?;
+                            }
                         }
                     }
                     return Ok(false);
@@ -1522,7 +1548,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     && self.emit_stack_piece(out.unwrap(), op)? => {}
             OpCode::Copy | OpCode::Cast => {
                 let v = out.unwrap();
-                let src = op.get_in(0);
+                let src = self.resolve_alias(op.get_in(0));
                 // A `ref` parameter is read where it is used.
                 if self.byref_arg(src)?.is_some() {
                     return Ok(false);
@@ -1537,11 +1563,30 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Some(t) => Some(t),
                     None => self.use_type(v, 0)?,
                 };
+                if !self.f.vn(src).is_constant()
+                    && !self.deferred_vn.contains_key(&src)
+                    && self.sem(src)? == Sem::Value
+                    && self.holder_of(src).ok() == self.holder_of(v).ok()
+                    && self.holder_of(v).is_ok()
+                {
+                    return Ok(false);
+                }
                 match want {
                     // A struct variable given the bytes of a struct.
                     Some(t)
                         if self.is_struct(&t) && self.struct_value(src)?.as_ref() != Some(&t) =>
                     {
+                        let target = self.holder_of(v)?;
+                        let self_copy = match self.struct_of(src, &t)? {
+                            StructOf::At(Place::Local { local, .. }) => {
+                                target == Holder::Local(local)
+                            }
+                            StructOf::At(Place::Pointee { arg, .. }) => target == Holder::Arg(arg),
+                            _ => false,
+                        };
+                        if self_copy {
+                            return Ok(false);
+                        }
                         self.build_struct(src, &t)?
                     }
                     _ => self.load(src, want.as_ref())?,
@@ -1728,10 +1773,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     return Ok(true);
                 }
                 let (false_out, true_out) = (outs[0], outs[1]);
-                self.condition(op.get_in(1))?;
+                let flip = self.emit_branch_condition(op.get_in(1), op.is_boolean_flip())?;
                 let mut trampolines = Vec::new();
                 let t = self.branch_label(block, true_out, &mut trampolines);
-                if op.is_boolean_flip() {
+                if flip {
                     self.asm.brfalse(t);
                 } else {
                     self.asm.brtrue(t);

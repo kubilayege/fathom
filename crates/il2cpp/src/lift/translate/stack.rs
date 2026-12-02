@@ -12,6 +12,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// The local or argument holding `v`, for code that reads or takes the
     /// address of the variable itself.
     pub(super) fn slot_of(&mut self, v: VarnodeId) -> R<Holder> {
+        let v = self.resolve_alias(v);
         if !self.keep_copy(v)? && self.taken.contains(&v) {
             fail!("a value taken from the stack read again");
         }
@@ -101,6 +102,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// Pushes the value of `v`, as type `want` when known.
     pub(super) fn load(&mut self, v: VarnodeId, want: Option<&Ty>) -> R<()> {
+        let v = self.resolve_alias(v);
         if !self.f.vn(v).is_input()
             && let Some(a) = self.byref_arg(v)?
         {
@@ -394,6 +396,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if n.is_input() && self.space(v) == "stack" && (n.get_offset() as i64) >= 0 {
             fail!("a parameter passed on the stack");
         }
+        if let Some(&def) = self.deferred_vn.get(&v) {
+            if want.is_some_and(is_ref) && self.ty(v)?.is_some_and(|t| !is_ref(&t)) {
+                fail!("a number used as a reference");
+            }
+            self.emit_deferred(def, v)?;
+            return self.downcast(v, want);
+        }
         if self.take(v) {
             if want.is_some_and(is_ref) && self.ty(v)?.is_some_and(|t| !is_ref(&t)) {
                 fail!("a number used as a reference");
@@ -499,11 +508,36 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Stores directly into `v`'s variable without leaving it on the
     /// expression stack (for string literals and constructed objects).
     pub(super) fn store_direct(&mut self, v: VarnodeId) -> R<()> {
+        if self.inline_targets.last() == Some(&v) {
+            return Ok(());
+        }
         match self.checked_holder(v)? {
             Holder::Arg(a) => self.asm.starg(a),
             Holder::Local(l) => self.asm.stloc(l),
         }
         Ok(())
+    }
+
+    /// Whether `v` (a `Sem::Uninit` copy of an allocated object) belongs to a
+    /// high variable that is actually read through `v`'s own local (e.g. a
+    /// `Multiequal` merge or stack slot) rather than redirected to `object`.
+    pub(super) fn uninit_copy_needs_store(&mut self, v: VarnodeId) -> R<bool> {
+        if self.space(v) == "stack" {
+            return Ok(true);
+        }
+        let Some(h) = self.key(v) else {
+            return Ok(false);
+        };
+        if self.arg_of_high.contains_key(&h) {
+            return Ok(true);
+        }
+        let members = self.members.get(&h).cloned().unwrap_or_default();
+        for m in members {
+            if self.space(m) == "stack" || !matches!(self.sem(m)?, Sem::Uninit(_)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Stores a freshly constructed object (`newobj` on top of the stack)
@@ -524,6 +558,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             if let Some(k) = self.key(current)
                 && seen_keys.insert(k)
+                && self.uninit_copy_needs_store(current)?
             {
                 self.load(object, None)?;
                 self.store_direct(current)?;
@@ -547,6 +582,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// the store goes in after all ([`Self::spill`]), so evaluation order
     /// never changes.
     pub(super) fn store(&mut self, v: VarnodeId) -> R<()> {
+        if self.inline_targets.last() == Some(&v) {
+            return Ok(());
+        }
         let holder = self.checked_holder(v)?;
         if let Some(user) = self.inlinable(v)? {
             self.pushes += 1;
@@ -573,6 +611,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// in the same block, by something other than a merge. Narrow integers
     /// are left out (a store truncates them).
     pub(super) fn inlinable(&mut self, v: VarnodeId) -> R<Option<OpId>> {
+        if !self.inline_targets.is_empty() {
+            return Ok(None);
+        }
         let n = self.f.vn(v);
         if n.is_input() || !matches!(self.space(v).as_str(), "register" | "unique" | "join") {
             return Ok(None);
@@ -582,6 +623,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         };
         let user = *user;
         if self.current != Some(def)
+            || self.inline_skip.contains(&user)
             || self.f.op(user).get_parent() != self.f.op(def).get_parent()
             || matches!(
                 self.f.op(user).code(),

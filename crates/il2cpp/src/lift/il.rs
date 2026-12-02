@@ -87,8 +87,19 @@ impl Asm {
     }
 
     pub fn starg(&mut self, n: u16) {
+        let [lo, hi] = n.to_le_bytes();
+        let len = self.code.len();
+        if self.depth == 1
+            && len >= 4
+            && self.code[len - 4..] == [0xfe, 0x09, lo, hi]
+            && !self.labels.contains(&Some(len as u32))
+        {
+            self.code.truncate(len - 4);
+            self.depth = 0;
+            return;
+        }
         self.wide(0x0b, 1, 0);
-        self.code.extend_from_slice(&n.to_le_bytes());
+        self.code.extend_from_slice(&[lo, hi]);
     }
 
     pub fn ldloc(&mut self, n: u16) {
@@ -102,8 +113,19 @@ impl Asm {
     }
 
     pub fn stloc(&mut self, n: u16) {
+        let [lo, hi] = n.to_le_bytes();
+        let len = self.code.len();
+        if self.depth == 1
+            && len >= 4
+            && self.code[len - 4..] == [0xfe, 0x0c, lo, hi]
+            && !self.labels.contains(&Some(len as u32))
+        {
+            self.code.truncate(len - 4);
+            self.depth = 0;
+            return;
+        }
         self.wide(0x0e, 1, 0);
-        self.code.extend_from_slice(&n.to_le_bytes());
+        self.code.extend_from_slice(&[lo, hi]);
     }
 
     pub fn ldnull(&mut self) {

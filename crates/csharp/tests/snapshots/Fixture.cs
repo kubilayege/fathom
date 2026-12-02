@@ -12,7 +12,6 @@ namespace Fixture
         public NoteAttribute(string text, int level, global::System.Type type, params object[] extra) : base()
         {
             this.Text = text;
-            return;
         }
 
         public string Text { get; }
@@ -83,7 +82,6 @@ namespace Fixture
         {
             global::Fixture.Square<T>.Table = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 };
             global::System.Console.WriteLine("cctor");
-            return;
         }
 
         public unsafe void Scale<U>(U factor) where U : global::System.IComparable<U>
@@ -113,12 +111,10 @@ namespace Fixture
                 return;
             }
             global::System.EventHandler eventHandler2 = changed__field;
-            return;
         }
 
         unsafe void global::System.IDisposable.Dispose()
         {
-            return;
         }
 
         public unsafe ref int Cell(int x, int y)
@@ -312,7 +308,6 @@ namespace Fixture
 
         public unsafe Square() : base()
         {
-            return;
         }
 
         public unsafe double Area
@@ -340,7 +335,6 @@ namespace Fixture
             set
             {
                 this._tag = value;
-                return;
             }
         }
 
@@ -415,7 +409,6 @@ namespace Fixture
 
         public Outer() : base()
         {
-            return;
         }
 
         public unsafe class Middle<TM>
@@ -423,7 +416,6 @@ namespace Fixture
 
             public Middle() : base()
             {
-                return;
             }
 
             protected internal unsafe class Inner : global::Fixture.Outer.Middle<TM[]>
@@ -432,7 +424,6 @@ namespace Fixture
 
                 public Inner() : base()
                 {
-                    return;
                 }
             }
         }

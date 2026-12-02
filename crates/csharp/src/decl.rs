@@ -1401,15 +1401,17 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     // What comes before the whole access (`ref this.X`).
                     let receiver = before
                         .trim_end_matches(|c: char| c.is_alphanumeric() || "_@.:".contains(c));
-                    let by_reference = [" ref", "(ref", " out", "(out", " in", "&"]
+                    let rtrim = receiver.trim_end();
+                    let by_reference = [" ref", "(ref", " out", "(out", " in"]
                         .iter()
-                        .any(|k| receiver.trim_end().ends_with(k))
+                        .any(|k| rtrim.ends_with(k))
+                        || (rtrim.ends_with('&') && !rtrim.ends_with("&&"))
                         || before.ends_with(" ref")
                         || before.ends_with("(ref")
                         || before.ends_with(" out")
                         || before.ends_with("(out")
                         || before.ends_with(" in")
-                        || before.ends_with('&');
+                        || (before.ends_with('&') && !before.ends_with("&&"));
                     let writes = (after.starts_with('=') && !after.starts_with("=="))
                         || [
                             "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "??=",

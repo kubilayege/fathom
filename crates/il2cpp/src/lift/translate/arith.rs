@@ -148,12 +148,92 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.asm.unary(0x66);
             }
             OpCode::BoolNegate => {
+                let src = self.resolve_alias(a);
+                let bool_ty = Some(Ty::Primitive(kind::BOOLEAN));
+                if let Some(&def) = self.deferred_vn.get(&src) {
+                    let dop = self.op(def);
+                    if dop.code() == OpCode::BoolNegate
+                        && self.ty(dop.get_in(0))? == bool_ty
+                        && self.deferred_emitted.insert(def)
+                    {
+                        self.load(dop.get_in(0), bool_ty.as_ref())?;
+                        return self.store(v);
+                    }
+                    if dop.code() == OpCode::IntEqual && self.type_test(dop)?.is_none() {
+                        let (x, y) = (dop.get_in(0), dop.get_in(1));
+                        let inner = if self.constant(y) == Some(0) && self.ty(x)? == bool_ty {
+                            Some(x)
+                        } else if self.constant(x) == Some(0) && self.ty(y)? == bool_ty {
+                            Some(y)
+                        } else {
+                            None
+                        };
+                        if let Some(inner) = inner
+                            && self.deferred_emitted.insert(def)
+                        {
+                            self.load(inner, bool_ty.as_ref())?;
+                            return self.store(v);
+                        }
+                    }
+                }
                 self.load(a, None)?;
                 self.asm.ldc_i4(0);
                 self.asm.compare(1);
             }
-            OpCode::IntEqual | OpCode::FloatEqual => compare(self, 1, false, false)?,
-            OpCode::IntNotequal | OpCode::FloatNotequal => compare(self, 1, true, false)?,
+            OpCode::IntEqual => {
+                let bool_ty = Some(Ty::Primitive(kind::BOOLEAN));
+                let (x, y) = (op.get_in(0), op.get_in(1));
+                let bool_arg = if self.constant(y) == Some(0) && self.ty(x)? == bool_ty {
+                    Some(x)
+                } else if self.constant(x) == Some(0) && self.ty(y)? == bool_ty {
+                    Some(y)
+                } else {
+                    None
+                };
+                if let Some(b) = bool_arg {
+                    let sb = self.resolve_alias(b);
+                    if let Some(&def) = self.deferred_vn.get(&sb) {
+                        let dop = self.op(def);
+                        if dop.code() == OpCode::BoolNegate
+                            && self.ty(dop.get_in(0))? == bool_ty
+                            && self.deferred_emitted.insert(def)
+                        {
+                            self.load(dop.get_in(0), bool_ty.as_ref())?;
+                            return self.store(v);
+                        }
+                        if dop.code() == OpCode::IntEqual && self.type_test(dop)?.is_none() {
+                            let (ix, iy) = (dop.get_in(0), dop.get_in(1));
+                            let inner = if self.constant(iy) == Some(0) && self.ty(ix)? == bool_ty {
+                                Some(ix)
+                            } else if self.constant(ix) == Some(0) && self.ty(iy)? == bool_ty {
+                                Some(iy)
+                            } else {
+                                None
+                            };
+                            if let Some(inner) = inner
+                                && self.deferred_emitted.insert(def)
+                            {
+                                self.load(inner, bool_ty.as_ref())?;
+                                return self.store(v);
+                            }
+                        }
+                    }
+                }
+                compare(self, 1, false, false)?;
+            }
+            OpCode::FloatEqual => compare(self, 1, false, false)?,
+            OpCode::IntNotequal => {
+                let bool_ty = Some(Ty::Primitive(kind::BOOLEAN));
+                let (x, y) = (op.get_in(0), op.get_in(1));
+                if self.constant(y) == Some(0) && self.ty(x)? == bool_ty {
+                    self.load(x, bool_ty.as_ref())?;
+                } else if self.constant(x) == Some(0) && self.ty(y)? == bool_ty {
+                    self.load(y, bool_ty.as_ref())?;
+                } else {
+                    compare(self, 1, true, false)?;
+                }
+            }
+            OpCode::FloatNotequal => compare(self, 1, true, false)?,
             OpCode::IntSless => compare(self, 4, false, false)?,
             OpCode::IntLess => compare(self, 5, false, false)?,
             OpCode::FloatLess => compare(self, 4, false, false)?,

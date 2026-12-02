@@ -1,0 +1,1370 @@
+//! Pre-emission SSA cleanup: copy propagation and single-use expression
+//! inlining on Ghidra p-code before CIL is emitted.
+//!
+//! Leaving single-use expressions deferred until the exact operand slot of
+//! their user eliminates temporary locals across multi-operand instructions
+//! (`this.field = expr`, `obj.Method(expr)`, `a + b * c`, `a.b.c`) while
+//! strictly preserving machine evaluation order around side effects, memory
+//! reads, and variable writes.
+
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Effect {
+    Pure,
+    ReadsMem,
+    SideEffect,
+}
+
+fn is_narrow(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Primitive(kind::I1 | kind::U1 | kind::I2 | kind::U2 | kind::CHAR)
+    )
+}
+
+impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
+    /// Resolves SSA copy-propagation aliases for `v`.
+    pub(super) fn resolve_alias(&self, mut v: VarnodeId) -> VarnodeId {
+        for _ in 0..16 {
+            match self.copy_alias.get(&v) {
+                Some(&next) if next != v => v = next,
+                _ => break,
+            }
+        }
+        v
+    }
+
+    /// Runs SSA copy propagation and single-use deferred inlining over the
+    /// emitted blocks `order` after liveness (`self.needed`) is known.
+    pub(super) fn plan_inlines(
+        &mut self,
+        order: &[i32],
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        successors: &HashMap<i32, Vec<i32>>,
+        forced: &HashMap<i32, i32>,
+    ) -> R<()> {
+        let empty = Vec::new();
+        let mut active_ops: HashSet<OpId> = HashSet::new();
+        let mut op_block: HashMap<OpId, i32> = HashMap::new();
+        let mut op_pos: HashMap<OpId, usize> = HashMap::new();
+        for &b in order {
+            for (pos, &o) in by_block.get(&b).unwrap_or(&empty).iter().enumerate() {
+                if !self.dropped.contains(&o) {
+                    active_ops.insert(o);
+                    op_block.insert(o, b);
+                    op_pos.insert(o, pos);
+                }
+            }
+        }
+
+        // Count definitions per high variable and identify variables that are
+        // merged, pinned to arguments/stack/EH, or snapshotted.
+        let mut def_count: HashMap<u32, usize> = HashMap::new();
+        let mut pinned_highs: HashSet<u32> = HashSet::new();
+        for &h in self.arg_of_high.keys() {
+            pinned_highs.insert(h);
+        }
+        for (&h, ms) in &self.members {
+            if ms.iter().any(|&m| self.space(m) == "stack") {
+                pinned_highs.insert(h);
+            }
+        }
+        for &v in self.snaps.keys() {
+            if let Some(h) = self.key(v) {
+                pinned_highs.insert(h);
+            }
+        }
+        if let Some(ref eh) = self.eh {
+            for &v in eh.catch_ex_loads.keys() {
+                if let Some(h) = self.key(v) {
+                    pinned_highs.insert(h);
+                }
+            }
+            for reloads in eh.finally_reloads.values() {
+                for &(out, ptr) in reloads {
+                    if let Some(h) = self.key(out) {
+                        pinned_highs.insert(h);
+                    }
+                    if let Some(h) = self.key(ptr) {
+                        pinned_highs.insert(h);
+                    }
+                }
+            }
+        }
+        for &b in order {
+            for &o in by_block.get(&b).unwrap_or(&empty) {
+                if self.dropped.contains(&o) {
+                    continue;
+                }
+                let op = self.op(o);
+                if op.code() == OpCode::Multiequal {
+                    if let Some(out) = op.get_out() {
+                        // Match `emit`'s block-order `sem` evaluation on phi
+                        // nodes before copy propagation inspects later ops.
+                        let _ = self.sem(out);
+                        if let Some(h) = self.key(out) {
+                            pinned_highs.insert(h);
+                        }
+                    }
+                    continue;
+                }
+                if op.code() == OpCode::Indirect {
+                    if self.folded_stack_store(op)
+                        && let Some(out) = op.get_out()
+                        && let Some(h) = self.key(out)
+                    {
+                        *def_count.entry(h).or_insert(0) += 1;
+                    }
+                    continue;
+                }
+                if let Some(out) = op.get_out()
+                    && self.space(out) != "ram"
+                    && let Some(h) = self.key(out)
+                {
+                    *def_count.entry(h).or_insert(0) += 1;
+                }
+            }
+        }
+
+        // Phase 1: SSA copy propagation for single-def `Copy`/`Cast` ops whose
+        // source variable is never overwritten while the copy is live.
+        self.plan_copy_aliases(
+            order,
+            by_block,
+            &active_ops,
+            &op_block,
+            &op_pos,
+            &def_count,
+            &pinned_highs,
+        )?;
+
+        // Phase 2: SSA deferred single-use expression inlining within each block.
+        self.plan_deferred_exprs(
+            order,
+            by_block,
+            successors,
+            forced,
+            &active_ops,
+            &op_block,
+            &op_pos,
+            &def_count,
+            &pinned_highs,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_copy_aliases(
+        &mut self,
+        order: &[i32],
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        active_ops: &HashSet<OpId>,
+        op_block: &HashMap<OpId, i32>,
+        op_pos: &HashMap<OpId, usize>,
+        def_count: &HashMap<u32, usize>,
+        pinned_highs: &HashSet<u32>,
+    ) -> R<()> {
+        let empty = Vec::new();
+        for &b in order {
+            let ops = by_block.get(&b).unwrap_or(&empty);
+            for (i, &o) in ops.iter().enumerate() {
+                if self.dropped.contains(&o)
+                    || self.struct_writes.contains_key(&o)
+                    || self.plans.contains_key(&o)
+                    || self.base_plans.contains_key(&o)
+                {
+                    continue;
+                }
+                let op = self.op(o);
+                if !matches!(op.code(), OpCode::Copy | OpCode::Cast) {
+                    continue;
+                }
+                let Some(v) = op.get_out() else { continue };
+                if !matches!(self.space(v).as_str(), "register" | "unique" | "join")
+                    || !self.is_needed(v)
+                    || self.induction_start.contains_key(&v)
+                    || self.induction_step.contains_key(&v)
+                {
+                    continue;
+                }
+                let Some(h_v) = self.key(v) else { continue };
+                if pinned_highs.contains(&h_v) || def_count.get(&h_v).copied().unwrap_or(0) != 1 {
+                    continue;
+                }
+                let raw_src = op.get_in(0);
+                let src = self.resolve_alias(raw_src);
+                if src == v || self.f.vn(src).is_constant() {
+                    continue;
+                }
+                if self.space(src) == "stack" || self.space(src) == "ram" {
+                    continue;
+                }
+                if self.byref_arg(v).ok().flatten().is_some()
+                    || self.byref_arg(src).ok().flatten().is_some()
+                {
+                    continue;
+                }
+                if self.sem(v).ok() != Some(Sem::Value) || self.sem(src).ok() != Some(Sem::Value) {
+                    continue;
+                }
+                if self.snaps.contains_key(&v) || self.snaps.contains_key(&src) {
+                    continue;
+                }
+                // Keep exact same managed type, non-narrow, non-struct so
+                // downcasts, truncations, and struct copies never change.
+                let (Ok(Some(tv)), Ok(Some(ts))) = (self.ty(v), self.ty(src)) else {
+                    continue;
+                };
+                if tv != ts || is_narrow(&tv) || self.is_struct(&tv) {
+                    continue;
+                }
+                // Check that `src` cannot be overwritten while `v` is live.
+                let src_immutable = if let Some(h_src) = self.key(src) {
+                    let dc = def_count.get(&h_src).copied().unwrap_or(0);
+                    if self.arg_of_high.contains_key(&h_src) {
+                        dc == 0
+                    } else {
+                        !pinned_highs.contains(&h_src) && dc <= 1
+                    }
+                } else {
+                    self.f.vn(src).is_input()
+                };
+                if !src_immutable {
+                    let Some(h_src) = self.key(src) else {
+                        continue;
+                    };
+                    // Allow same-block copy propagation when every active use
+                    // of `v` is in block `b` after `i` with no intervening
+                    // write to `h_src`.
+                    let mut max_use: Option<usize> = None;
+                    let mut all_local = true;
+                    for &u in self.f.vn(v).descend() {
+                        if !active_ops.contains(&u) {
+                            continue;
+                        }
+                        if op_block.get(&u) != Some(&b) {
+                            all_local = false;
+                            break;
+                        }
+                        let Some(&up) = op_pos.get(&u) else {
+                            all_local = false;
+                            break;
+                        };
+                        if up <= i || self.op(u).code() == OpCode::Multiequal {
+                            all_local = false;
+                            break;
+                        }
+                        max_use = Some(max_use.map_or(up, |m| m.max(up)));
+                    }
+                    if !all_local {
+                        continue;
+                    }
+                    let Some(last) = max_use else {
+                        continue;
+                    };
+                    let clobbered = ops[i + 1..=last].iter().any(|&mid| {
+                        if self.dropped.contains(&mid) || self.inline_skip.contains(&mid) {
+                            return false;
+                        }
+                        let mop = self.op(mid);
+                        if mop.code() == OpCode::Indirect && !self.folded_stack_store(mop) {
+                            return false;
+                        }
+                        mop.get_out().and_then(|o| self.key(o)) == Some(h_src)
+                    });
+                    if clobbered {
+                        continue;
+                    }
+                }
+                self.copy_alias.insert(v, src);
+                self.inline_skip.insert(o);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_deferred_exprs(
+        &mut self,
+        order: &[i32],
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        successors: &HashMap<i32, Vec<i32>>,
+        forced: &HashMap<i32, i32>,
+        active_ops: &HashSet<OpId>,
+        op_block: &HashMap<OpId, i32>,
+        op_pos: &HashMap<OpId, usize>,
+        def_count: &HashMap<u32, usize>,
+        pinned_highs: &HashSet<u32>,
+    ) -> R<()> {
+        let empty = Vec::new();
+        // Reverse map: root -> all varnodes aliased to `root` (including `root`).
+        let mut alias_group: HashMap<VarnodeId, Vec<VarnodeId>> = HashMap::new();
+        for &v in self.copy_alias.keys() {
+            let root = self.resolve_alias(v);
+            alias_group.entry(root).or_default().push(v);
+        }
+
+        // Any varnode referenced as a `finally_reload` pointer must stay materialized.
+        let mut reload_ptrs: HashSet<VarnodeId> = HashSet::new();
+        if let Some(ref eh) = self.eh {
+            for reloads in eh.finally_reloads.values() {
+                for &(_, ptr) in reloads {
+                    reload_ptrs.insert(self.resolve_alias(ptr));
+                }
+            }
+        }
+        // Pre-scan synthetic operand readers (`plans`, `base_plans`,
+        // `struct_writes`, `delegate_invoke`, `receivers`) whose runtime reads
+        // are not listed in the op's raw P-code inputs (e.g. `plans` reads
+        // arguments from `self.dropped` field stores that follow the call).
+        let mut extra_users: HashMap<VarnodeId, Vec<OpId>> = HashMap::new();
+        for &b in order {
+            for &o in by_block.get(&b).unwrap_or(&empty) {
+                if self.dropped.contains(&o) || self.inline_skip.contains(&o) {
+                    continue;
+                }
+                if let Some((_, args)) = self.plans.get(&o).or(self.base_plans.get(&o)) {
+                    let args = args.clone();
+                    for a in args {
+                        extra_users
+                            .entry(self.resolve_alias(a))
+                            .or_default()
+                            .push(o);
+                    }
+                    continue;
+                }
+                if let Some(Some(cw)) = self.struct_writes.get(&o) {
+                    let mut tmp = Vec::new();
+                    self.coalesced_write_inputs(cw, &mut tmp);
+                    for a in tmp {
+                        extra_users
+                            .entry(self.resolve_alias(a))
+                            .or_default()
+                            .push(o);
+                    }
+                    continue;
+                }
+                let uop = self.op(o);
+                if uop.code() == OpCode::Callind
+                    && let Ok(Some((d, _, _, args))) = self.delegate_invoke(o)
+                {
+                    extra_users
+                        .entry(self.resolve_alias(d))
+                        .or_default()
+                        .push(o);
+                    for a in args {
+                        extra_users
+                            .entry(self.resolve_alias(a))
+                            .or_default()
+                            .push(o);
+                    }
+                    continue;
+                }
+                if let Some(&recv) = self.receivers.get(&o) {
+                    let in_inputs = (1..uop.num_input()).any(|k| {
+                        uop.get_in(k) == recv
+                            && !self.dead_args.contains(&(o, k))
+                            && !matches!(
+                                self.sem(uop.get_in(k)).ok(),
+                                Some(Sem::VSlot { .. } | Sem::GenericVirtual { .. })
+                            )
+                    });
+                    if !in_inputs {
+                        extra_users
+                            .entry(self.resolve_alias(recv))
+                            .or_default()
+                            .push(o);
+                    }
+                }
+            }
+        }
+
+        // Pre-compute each op's intrinsic effect level and written high variable.
+        let mut op_effect: HashMap<OpId, Effect> = HashMap::new();
+        let mut op_writes: HashMap<OpId, Option<u32>> = HashMap::new();
+        for &b in order {
+            for &o in by_block.get(&b).unwrap_or(&empty) {
+                if self.dropped.contains(&o) || self.inline_skip.contains(&o) {
+                    continue;
+                }
+                let eff = self.intrinsic_effect(o).unwrap_or(Effect::SideEffect);
+                op_effect.insert(o, eff);
+                let op = self.op(o);
+                let w = if op.code() == OpCode::Indirect {
+                    if self.folded_stack_store(op) {
+                        op.get_out().and_then(|v| self.key(v))
+                    } else {
+                        None
+                    }
+                } else if matches!(op.code(), OpCode::Multiequal | OpCode::Store) {
+                    None
+                } else {
+                    op.get_out()
+                        .filter(|&v| self.space(v) != "ram")
+                        .and_then(|v| self.key(v))
+                };
+                op_writes.insert(o, w);
+            }
+        }
+
+        // Walk each block forward so any deferred child op's effect level and
+        // read-set automatically propagate into its parent op before the parent
+        // itself is considered for deferral!
+        let mut tree_effect: HashMap<OpId, Effect> = HashMap::new();
+        let mut tree_reads: HashMap<OpId, (HashSet<u32>, bool)> = HashMap::new();
+
+        for &b in order {
+            let ops = by_block.get(&b).unwrap_or(&empty);
+            for (i, &def) in ops.iter().enumerate() {
+                if self.dropped.contains(&def)
+                    || self.inline_skip.contains(&def)
+                    || self.struct_writes.contains_key(&def)
+                    || self.plans.contains_key(&def)
+                    || self.base_plans.contains_key(&def)
+                {
+                    continue;
+                }
+                let op = self.op(def);
+                let Some(v) = op.get_out() else { continue };
+                if !matches!(self.space(v).as_str(), "register" | "unique" | "join")
+                    || !self.is_needed(v)
+                    || self.coalesced_dead.contains(&v)
+                    || self.induction_start.contains_key(&v)
+                    || self.induction_step.contains_key(&v)
+                    || reload_ptrs.contains(&v)
+                {
+                    continue;
+                }
+                let Some(h_v) = self.key(v) else { continue };
+                if pinned_highs.contains(&h_v) || def_count.get(&h_v).copied().unwrap_or(0) != 1 {
+                    continue;
+                }
+                if self.sem(v).ok() != Some(Sem::Value) {
+                    continue;
+                }
+                let Ok(Some(tv)) = self.ty(v) else { continue };
+                if is_narrow(&tv) || self.is_struct(&tv) || tv == Ty::Primitive(kind::VOID) {
+                    continue;
+                }
+                let Ok(Some(own_eff)) = self.deferrable_op_effect(def, v) else {
+                    continue;
+                };
+
+                // Find all effective emitting users of `v` (including through
+                // copy aliases and transparent non-emitting `Sem::Addr` chains).
+                let Ok(Some(users)) = self.effective_users(
+                    v,
+                    &alias_group,
+                    &extra_users,
+                    active_ops,
+                    op_block,
+                    successors,
+                    forced,
+                ) else {
+                    continue;
+                };
+                if users.len() != 1 {
+                    continue;
+                }
+                let user = users[0];
+                if op_block.get(&user) != Some(&b) {
+                    continue;
+                }
+                let Some(&j) = op_pos.get(&user) else {
+                    continue;
+                };
+                if j <= i {
+                    continue;
+                }
+
+                // Compute transitive effect & reads of `def` (including any
+                // already-deferred children whose user is `def`).
+                let mut eff = own_eff;
+                let mut reads_highs: HashSet<u32> = HashSet::new();
+                let mut reads_stack = false;
+                if self
+                    .collect_op_reads(
+                        def,
+                        &tree_effect,
+                        &tree_reads,
+                        &mut eff,
+                        &mut reads_highs,
+                        &mut reads_stack,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+
+                if !self
+                    .valid_defer_target(user, b, eff, successors, forced)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+
+                // Verify every intervening op `ops[i+1..j]` is compatible with
+                // moving `def` (with transitive effect `eff`) to `user`.
+                let mut ok = true;
+                for &mid in &ops[i + 1..j] {
+                    if self.dropped.contains(&mid) {
+                        continue;
+                    }
+                    // Copy-aliased ops emit nothing; deferred ops STILL execute
+                    // inside their user, so check their effect!
+                    if self.inline_skip.contains(&mid) && !self.deferred_ops.contains(&mid) {
+                        continue;
+                    }
+                    let mid_eff = tree_effect
+                        .get(&mid)
+                        .copied()
+                        .or_else(|| op_effect.get(&mid).copied())
+                        .unwrap_or(Effect::SideEffect);
+                    match eff {
+                        Effect::Pure => {
+                            if reads_stack && mid_eff == Effect::SideEffect {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        Effect::ReadsMem => {
+                            if mid_eff == Effect::SideEffect {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        Effect::SideEffect => {
+                            if mid_eff != Effect::Pure {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(Some(wh)) = op_writes.get(&mid)
+                        && reads_highs.contains(wh)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+
+                // Defer `def`!
+                tree_effect.insert(def, eff);
+                tree_reads.insert(def, (reads_highs, reads_stack));
+                self.deferred_ops.insert(def);
+                self.deferred_vn.insert(v, def);
+                self.inline_skip.insert(def);
+            }
+        }
+        Ok(())
+    }
+
+    fn intrinsic_effect(&mut self, o: OpId) -> R<Effect> {
+        if self.struct_writes.contains_key(&o)
+            || self.plans.contains_key(&o)
+            || self.base_plans.contains_key(&o)
+        {
+            return Ok(Effect::SideEffect);
+        }
+        let op = self.op(o);
+        Ok(match op.code() {
+            OpCode::Store | OpCode::Callind | OpCode::Return | OpCode::Branchind => {
+                Effect::SideEffect
+            }
+            OpCode::Call => {
+                if self.is_metadata_init(op)? || self.upkeep(op)?.is_some() {
+                    Effect::Pure
+                } else if matches!(
+                    self.rt.helper(self.target(op)),
+                    Some(
+                        Helper::ClassInit
+                            | Helper::ObjectNew
+                            | Helper::WriteBarrier
+                            | Helper::NullCheck
+                            | Helper::MethodRgctxInit
+                            | Helper::ClassInitReturn
+                            | Helper::GetGenericVirtualMethod
+                            | Helper::CxaEndCatch
+                    )
+                ) {
+                    Effect::Pure
+                } else {
+                    Effect::SideEffect
+                }
+            }
+            OpCode::Indirect => {
+                if self.folded_stack_store(op) {
+                    Effect::SideEffect
+                } else {
+                    Effect::Pure
+                }
+            }
+            OpCode::Load => {
+                if let Some(out) = op.get_out()
+                    && self.sem(out)? != Sem::Value
+                {
+                    Effect::Pure
+                } else {
+                    Effect::ReadsMem
+                }
+            }
+            // Integer division/remainder can throw DivideByZeroException.
+            OpCode::IntDiv | OpCode::IntSdiv | OpCode::IntRem | OpCode::IntSrem => {
+                Effect::SideEffect
+            }
+            _ => Effect::Pure,
+        })
+    }
+
+    /// Returns `Some(effect)` if `def` is a branch-free value-producing op that
+    /// can be emitted on demand inside `load(v, want)`.
+    fn deferrable_op_effect(&mut self, def: OpId, v: VarnodeId) -> R<Option<Effect>> {
+        let op = self.op(def);
+        match op.code() {
+            OpCode::Copy | OpCode::Cast => {
+                let src = op.get_in(0);
+                if self.byref_arg(src)?.is_some() {
+                    return Ok(None);
+                }
+                Ok(Some(Effect::Pure))
+            }
+            OpCode::IntAdd
+            | OpCode::IntSub
+            | OpCode::IntMult
+            | OpCode::IntAnd
+            | OpCode::IntOr
+            | OpCode::IntXor
+            | OpCode::IntLeft
+            | OpCode::IntRight
+            | OpCode::IntSright
+            | OpCode::IntNegate
+            | OpCode::Int2comp
+            | OpCode::BoolNegate
+            | OpCode::BoolAnd
+            | OpCode::BoolOr
+            | OpCode::BoolXor
+            | OpCode::IntEqual
+            | OpCode::IntNotequal
+            | OpCode::IntLess
+            | OpCode::IntSless
+            | OpCode::IntLessequal
+            | OpCode::IntSlessequal
+            | OpCode::IntZext
+            | OpCode::IntSext
+            | OpCode::FloatAdd
+            | OpCode::FloatSub
+            | OpCode::FloatMult
+            | OpCode::FloatDiv
+            | OpCode::FloatNeg
+            | OpCode::FloatAbs
+            | OpCode::FloatSqrt
+            | OpCode::FloatCeil
+            | OpCode::FloatFloor
+            | OpCode::FloatRound
+            | OpCode::FloatTrunc
+            | OpCode::FloatInt2float
+            | OpCode::FloatFloat2float
+            | OpCode::FloatEqual
+            | OpCode::FloatNotequal
+            | OpCode::FloatLess
+            | OpCode::FloatLessequal
+            | OpCode::FloatNan => Ok(Some(Effect::Pure)),
+            OpCode::IntDiv | OpCode::IntSdiv | OpCode::IntRem | OpCode::IntSrem => {
+                Ok(Some(Effect::SideEffect))
+            }
+            OpCode::Subpiece => {
+                // Skip Subpiece of a multi-variable stack slot (handled specially).
+                if self.space(op.get_in(0)) == "stack" {
+                    return Ok(None);
+                }
+                Ok(Some(Effect::Pure))
+            }
+            OpCode::Load => {
+                if self
+                    .eh
+                    .as_ref()
+                    .is_some_and(|eh| eh.catch_ex_loads.contains_key(&v))
+                {
+                    return Ok(None);
+                }
+                let addr = op.get_in(1);
+                if self.sem(addr)? == Sem::StringAddr {
+                    return Ok(Some(Effect::Pure));
+                }
+                let Some(place) = self.place_of(addr)? else {
+                    // Reject conditional_places / rodata_table (they emit branches).
+                    return Ok(None);
+                };
+                if matches!(place, Place::Stack(_)) {
+                    return Ok(Some(Effect::ReadsMem));
+                }
+                // Check whole-struct promotion doesn't apply (already `!is_struct(tv)`).
+                Ok(Some(Effect::ReadsMem))
+            }
+            OpCode::Call => {
+                if self.is_metadata_init(op)? || self.upkeep(op)?.is_some() {
+                    return Ok(None);
+                }
+                if self
+                    .eh
+                    .as_ref()
+                    .is_some_and(|eh| eh.rethrow_calls.contains(&def))
+                {
+                    return Ok(None);
+                }
+                if let Some(h) = self.rt.helper(self.target(op)) {
+                    match h {
+                        Helper::Box | Helper::Unbox | Helper::NewArray | Helper::IsInst => {
+                            return Ok(Some(Effect::SideEffect));
+                        }
+                        Helper::Libm(m) if !matches!(m, MathFn::Sincos { .. }) => {
+                            return Ok(Some(Effect::SideEffect));
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                let Some(c) = self.callee(op)? else {
+                    return Ok(None);
+                };
+                if c.ret == Ty::Primitive(kind::VOID) || self.is_struct(&c.ret) {
+                    return Ok(None);
+                }
+                Ok(Some(Effect::SideEffect))
+            }
+            OpCode::Callind => {
+                // Only defer non-struct, non-void virtual/delegate calls.
+                Ok(Some(Effect::SideEffect))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn valid_defer_target(
+        &mut self,
+        user: OpId,
+        block: i32,
+        eff: Effect,
+        successors: &HashMap<i32, Vec<i32>>,
+        forced: &HashMap<i32, i32>,
+    ) -> R<bool> {
+        let op = self.op(user);
+        match op.code() {
+            OpCode::Multiequal
+            | OpCode::Indirect
+            | OpCode::Branch
+            | OpCode::FloatNan
+            | OpCode::Copy
+            | OpCode::Cast => {
+                return Ok(false);
+            }
+            OpCode::Cbranch => {
+                if forced.contains_key(&block)
+                    || successors.get(&block).is_none_or(|s| s.len() <= 1)
+                    || self
+                        .eh
+                        .as_ref()
+                        .is_some_and(|eh| eh.endfinally_ops.contains(&user))
+                {
+                    return Ok(false);
+                }
+            }
+            OpCode::Return => {
+                let ret = self.sig.ret.ty.clone();
+                if self.returns_indirect()
+                    || ret == Ty::Primitive(kind::VOID)
+                    || self.is_empty_struct(&ret)
+                {
+                    return Ok(false);
+                }
+            }
+            OpCode::Store => {
+                if eff == Effect::SideEffect {
+                    let place = self.place_of(op.get_in(1))?;
+                    if place.is_none() {
+                        return Ok(false);
+                    }
+                }
+            }
+            OpCode::Call => {
+                if eff == Effect::SideEffect
+                    && (self.is_metadata_init(op)?
+                        || self.upkeep(op)?.is_some()
+                        || matches!(
+                            self.rt.helper(self.target(op)),
+                            Some(
+                                Helper::ClassInit
+                                    | Helper::ObjectNew
+                                    | Helper::WriteBarrier
+                                    | Helper::NullCheck
+                                    | Helper::MethodRgctxInit
+                                    | Helper::ClassInitReturn
+                                    | Helper::GetGenericVirtualMethod
+                                    | Helper::CxaEndCatch
+                            )
+                        ))
+                {
+                    return Ok(false);
+                }
+            }
+            _ => {}
+        }
+        if eff == Effect::SideEffect
+            && (self.struct_writes.contains_key(&user)
+                || self.plans.contains_key(&user)
+                || self.base_plans.contains_key(&user))
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Collects every effective emitting user of `root` (and its copy aliases),
+    /// tracing transparently through non-emitting `Sem::Addr` / `Sem::VSlot` /
+    /// `Sem::GenericVirtual` / `Sem::ClassField` chains. Returns `None` if a
+    /// chain is too deep or encounters an ambiguous/non-inlinable use.
+    fn effective_users(
+        &mut self,
+        root: VarnodeId,
+        alias_group: &HashMap<VarnodeId, Vec<VarnodeId>>,
+        extra_users: &HashMap<VarnodeId, Vec<OpId>>,
+        active_ops: &HashSet<OpId>,
+        op_block: &HashMap<OpId, i32>,
+        successors: &HashMap<i32, Vec<i32>>,
+        forced: &HashMap<i32, i32>,
+    ) -> R<Option<Vec<OpId>>> {
+        let mut work: Vec<VarnodeId> = vec![root];
+        if let Some(aliases) = alias_group.get(&root) {
+            work.extend(aliases.iter().copied());
+        }
+        let mut seen_vns: HashSet<VarnodeId> = HashSet::new();
+        let mut users: Vec<OpId> = Vec::new();
+        while let Some(v) = work.pop() {
+            if !seen_vns.insert(v) {
+                continue;
+            }
+            if let Some(eops) = extra_users.get(&v) {
+                users.extend(eops.iter().copied());
+            }
+            let descend: Vec<OpId> = self.f.vn(v).descend().to_vec();
+            for u in descend {
+                if !active_ops.contains(&u) {
+                    continue;
+                }
+                if self.inline_skip.contains(&u) && !self.deferred_ops.contains(&u) {
+                    // Copy-propagated op: its output is already in `alias_group`.
+                    continue;
+                }
+                if let Some(None) = self.struct_writes.get(&u) {
+                    // Consumed sub-op of a coalesced struct write.
+                    continue;
+                }
+                let uop = self.op(u);
+                if uop.code() == OpCode::Cbranch {
+                    let ublk = op_block[&u];
+                    if forced.contains_key(&ublk)
+                        || successors.get(&ublk).is_none_or(|s| s.len() <= 1)
+                        || self
+                            .eh
+                            .as_ref()
+                            .is_some_and(|eh| eh.endfinally_ops.contains(&u))
+                    {
+                        continue;
+                    }
+                }
+                if uop.code() == OpCode::Indirect && !self.folded_stack_store(uop) {
+                    if let Some(out) = uop.get_out() {
+                        work.push(out);
+                    }
+                    continue;
+                }
+                if uop.code() == OpCode::Call
+                    && matches!(
+                        self.rt.helper(self.target(uop)),
+                        Some(Helper::NullCheck | Helper::WriteBarrier | Helper::ClassInit)
+                    )
+                {
+                    continue;
+                }
+                // Check if `u` is a transparent non-emitting address/vslot op,
+                // or a dead op with no downstream active uses.
+                if !matches!(
+                    uop.code(),
+                    OpCode::Call
+                        | OpCode::Callind
+                        | OpCode::Store
+                        | OpCode::Return
+                        | OpCode::Cbranch
+                        | OpCode::Branch
+                        | OpCode::Branchind
+                        | OpCode::Multiequal
+                        | OpCode::Indirect
+                ) && let Some(out) = uop.get_out()
+                {
+                    let sem_out = self.sem(out).ok();
+                    // `Sem::Packed` / `Sem::Wide` / `Sem::Uninit` ops may read
+                    // their inputs multiple times (once per struct field).
+                    if matches!(sem_out, Some(Sem::Packed | Sem::Wide(_) | Sem::Uninit(_))) {
+                        return Ok(None);
+                    }
+                    let is_transparent = !self.induction_start.contains_key(&out)
+                        && !self.induction_step.contains_key(&out)
+                        && matches!(
+                            sem_out,
+                            Some(
+                                Sem::Addr(_)
+                                    | Sem::Statics(_)
+                                    | Sem::VSlot { .. }
+                                    | Sem::GenericVirtual { .. }
+                                    | Sem::ClassField { .. }
+                                    | Sem::ClassTy(_)
+                                    | Sem::MethodSlot(_)
+                                    | Sem::Ignore
+                            )
+                        );
+                    if is_transparent {
+                        let count = (0..uop.num_input()).filter(|&k| uop.get_in(k) == v).count();
+                        if count > 1 {
+                            return Ok(None);
+                        }
+                        work.push(out);
+                        continue;
+                    }
+                    if self.space(out) != "stack"
+                        && self.space(out) != "ram"
+                        && (!self.is_needed(out) || self.coalesced_dead.contains(&out))
+                    {
+                        // Even when `out` itself is not in `self.needed` (e.g.
+                        // `IntMult(idx, 8)` consumed via `Index::Value` or a
+                        // `Load` consumed via `type_test`), still follow `out`
+                        // to discover any downstream active users!
+                        let count = (0..uop.num_input()).filter(|&k| uop.get_in(k) == v).count();
+                        if count > 1 {
+                            return Ok(None);
+                        }
+                        work.push(out);
+                        continue;
+                    }
+                    // Even when `u` IS emitted (`is_needed(out)`), `linear()` /
+                    // `scaled()` / `unwrap_index()` or `part_of_op()` can strip
+                    // `u` from an address, table index, or packed struct arg
+                    // and load `v` a second time.
+                    if matches!(
+                        uop.code(),
+                        OpCode::IntMult
+                            | OpCode::IntLeft
+                            | OpCode::IntRight
+                            | OpCode::IntAdd
+                            | OpCode::IntOr
+                            | OpCode::IntAnd
+                            | OpCode::IntZext
+                            | OpCode::IntSext
+                            | OpCode::Piece
+                            | OpCode::Subpiece
+                            | OpCode::Copy
+                            | OpCode::Cast
+                    ) && self.feeds_addr_or_packed(out, active_ops)
+                    {
+                        return Ok(None);
+                    }
+                }
+                if uop.code() == OpCode::Store {
+                    // Wide or struct stores (`store_fields`) may read `value`
+                    // multiple times (once per field).
+                    let value = uop.get_in(2);
+                    if value == v
+                        && (self.structy(value).unwrap_or(true)
+                            || self.place_of(uop.get_in(1)).ok().flatten().is_none_or(|p| {
+                                !matches!(p, Place::Stack(_))
+                                    && self.place_ty(&p).is_some_and(|t| {
+                                        i64::from(self.f.vn(value).get_size()) > self.size_of(&t)
+                                    })
+                            }))
+                    {
+                        return Ok(None);
+                    }
+                }
+                // Count how many active operand slots of `u` read `v`.
+                // `plans`, `base_plans`, `struct_writes`, and `delegate_invoke`
+                // are already counted precisely via `extra_users`.
+                let count = if self.plans.contains_key(&u)
+                    || self.base_plans.contains_key(&u)
+                    || self.struct_writes.contains_key(&u)
+                {
+                    0
+                } else if uop.code() == OpCode::Callind {
+                    if self.delegate_invoke(u).ok().flatten().is_some() {
+                        0
+                    } else {
+                        // For virtual/interface calls, input 0 (the vtable
+                        // function pointer) and any VSlot/GenericVirtual
+                        // MethodInfo input are dispatch metadata, not extra
+                        // runtime loads of the receiver.
+                        let mut c = 0usize;
+                        for k in 1..uop.num_input() {
+                            let inv = uop.get_in(k);
+                            if inv == v
+                                && !self.dead_args.contains(&(u, k))
+                                && !matches!(
+                                    self.sem(inv).ok(),
+                                    Some(Sem::VSlot { .. } | Sem::GenericVirtual { .. })
+                                )
+                            {
+                                c += 1;
+                            }
+                        }
+                        c
+                    }
+                } else if uop.code() == OpCode::Call {
+                    let mut c = 0usize;
+                    for k in 1..uop.num_input() {
+                        if uop.get_in(k) == v && !self.dead_args.contains(&(u, k)) {
+                            c += 1;
+                        }
+                    }
+                    c
+                } else {
+                    (0..uop.num_input()).filter(|&k| uop.get_in(k) == v).count()
+                };
+                for _ in 0..count {
+                    users.push(u);
+                }
+            }
+        }
+        Ok(Some(users))
+    }
+
+    /// Returns true if `root` flows (possibly through index-scaling, extension,
+    /// or bit-packing ops) into a `Sem::Addr`, `Sem::Packed`, `Load`/`Store`
+    /// address operand, wide/struct `Store`, or struct-taking `Call`/`Return`
+    /// where `linear()` / `scaled()` / `unwrap_index()` / `part_of_op()` may
+    /// strip the op and reload its input directly.
+    fn feeds_addr_or_packed(&mut self, root: VarnodeId, active_ops: &HashSet<OpId>) -> bool {
+        let mut work = vec![(root, 0usize)];
+        let mut seen = HashSet::new();
+        while let Some((v, depth)) = work.pop() {
+            if depth > 6 || !seen.insert(v) {
+                continue;
+            }
+            let descend: Vec<OpId> = self.f.vn(v).descend().to_vec();
+            for u in descend {
+                if !active_ops.contains(&u) {
+                    continue;
+                }
+                let uop = self.op(u);
+                if matches!(uop.code(), OpCode::Load | OpCode::Store) && uop.get_in(1) == v {
+                    return true;
+                }
+                if uop.code() == OpCode::Store
+                    && uop.get_in(2) == v
+                    && self.structy(v).unwrap_or(true)
+                {
+                    return true;
+                }
+                if uop.code() == OpCode::IntAnd && self.masked_bool(uop).ok().flatten().is_some() {
+                    return true;
+                }
+                if uop.code() == OpCode::Return && self.is_struct(&self.sig.ret.ty) {
+                    return true;
+                }
+                if uop.code() == OpCode::Call
+                    && let Ok(Some(c)) = self.callee(uop)
+                    && let Some(m) = self.rt.metadata.method(c.method)
+                {
+                    let (ca, ma) = c.spec.as_ref().map_or((&[][..], &[][..]), |s| {
+                        (s.class_args.as_slice(), s.method_args.as_slice())
+                    });
+                    if (m.parameter_start..m.parameter_start + u32::from(m.parameter_count))
+                        .filter_map(|i| self.rt.metadata.parameter(i))
+                        .any(|p| {
+                            let ty = super::subst(&self.rt.registration.ty(p.type_index), ca, ma);
+                            self.is_struct(&ty)
+                        })
+                    {
+                        return true;
+                    }
+                }
+                if uop.code() == OpCode::Callind {
+                    return true;
+                }
+                if let Some(out) = uop.get_out() {
+                    if matches!(
+                        self.sem(out).ok(),
+                        Some(Sem::Addr(_) | Sem::Packed | Sem::Wide(_) | Sem::Uninit(_))
+                    ) {
+                        return true;
+                    }
+                    if matches!(
+                        uop.code(),
+                        OpCode::IntMult
+                            | OpCode::IntLeft
+                            | OpCode::IntRight
+                            | OpCode::IntAdd
+                            | OpCode::IntOr
+                            | OpCode::IntAnd
+                            | OpCode::Ptradd
+                            | OpCode::Ptrsub
+                            | OpCode::IntZext
+                            | OpCode::IntSext
+                            | OpCode::Piece
+                            | OpCode::Subpiece
+                            | OpCode::Copy
+                            | OpCode::Cast
+                    ) {
+                        work.push((out, depth + 1));
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Collects the transitive read-set (high variables and whether any stack
+    /// slot / `byref` arg is read) and transitive effect level of `op`,
+    /// recursively following transparent `Sem::Addr` ops and already-deferred
+    /// child ops.
+    fn collect_op_reads(
+        &mut self,
+        root: OpId,
+        tree_effect: &HashMap<OpId, Effect>,
+        tree_reads: &HashMap<OpId, (HashSet<u32>, bool)>,
+        eff: &mut Effect,
+        reads_highs: &mut HashSet<u32>,
+        reads_stack: &mut bool,
+    ) -> R<()> {
+        let mut work_ops = vec![root];
+        let mut seen_ops: HashSet<OpId> = HashSet::new();
+        while let Some(o) = work_ops.pop() {
+            if !seen_ops.insert(o) {
+                continue;
+            }
+            let op = self.op(o);
+            let start = i32::from(matches!(
+                op.code(),
+                OpCode::Call | OpCode::Load | OpCode::Store
+            ));
+            for k in start..op.num_input() {
+                if matches!(op.code(), OpCode::Call | OpCode::Callind)
+                    && self.dead_args.contains(&(o, k))
+                {
+                    continue;
+                }
+                let raw = op.get_in(k);
+                let v = self.resolve_alias(raw);
+                if self.f.vn(v).is_constant() {
+                    continue;
+                }
+                if self.space(v) == "stack" || self.byref_arg(v)?.is_some() {
+                    *reads_stack = true;
+                }
+                if let Some(&child_def) = self.deferred_vn.get(&v) {
+                    if let Some(&ceff) = tree_effect.get(&child_def) {
+                        *eff = (*eff).max(ceff);
+                    }
+                    if let Some((ch, cs)) = tree_reads.get(&child_def) {
+                        reads_highs.extend(ch.iter().copied());
+                        *reads_stack |= *cs;
+                    }
+                    continue;
+                }
+                if let Some(d) = self.f.vn(v).get_def()
+                    && matches!(
+                        self.sem(v)?,
+                        Sem::Addr(_)
+                            | Sem::Statics(_)
+                            | Sem::VSlot { .. }
+                            | Sem::GenericVirtual { .. }
+                            | Sem::ClassField { .. }
+                            | Sem::ClassTy(_)
+                            | Sem::MethodSlot(_)
+                    )
+                {
+                    work_ops.push(d);
+                    continue;
+                }
+                if let Some(h) = self.key(v) {
+                    reads_highs.insert(h);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Emits a deferred single-use expression `def` (which computes `v`) inline
+    /// on the IL evaluation stack inside `load(v, want)`.
+    pub(super) fn emit_deferred(&mut self, def: OpId, v: VarnodeId) -> R<()> {
+        if !self.deferred_emitted.insert(def) {
+            fail!("deferred op emitted more than once");
+        }
+        let prev_current = self.current;
+        self.current = Some(def);
+        self.inline_targets.push(v);
+        let res = self.emit_deferred_body(def);
+        self.inline_targets.pop();
+        self.current = prev_current;
+        res
+    }
+
+    fn emit_deferred_body(&mut self, o: OpId) -> R<()> {
+        let op = self.op(o);
+        let code = op.code();
+        match code {
+            OpCode::Copy | OpCode::Cast => {
+                let v = op.get_out().unwrap();
+                let src = op.get_in(0);
+                let want = match self.ty(v)? {
+                    Some(t) => Some(t),
+                    None => self.use_type(v, 0)?,
+                };
+                self.load(src, want.as_ref())?;
+                self.store(v)?;
+                Ok(())
+            }
+            OpCode::Load => {
+                let v = op.get_out().unwrap();
+                if self.sem(op.get_in(1))? == Sem::StringAddr {
+                    match self.slot_of(op.get_in(1))? {
+                        Holder::Arg(a) => self.asm.ldarg(a),
+                        Holder::Local(l) => self.asm.ldloc(l),
+                    }
+                    return self.store(v);
+                }
+                match self.place_of(op.get_in(1))? {
+                    Some(Place::Stack(slot)) => {
+                        let want = self.ty(v)?;
+                        let local = self.stack_local(slot, want.as_ref())?;
+                        self.asm.ldloc(local);
+                    }
+                    Some(p) => self.load_place(&p)?,
+                    None => fail!("deferred load without place"),
+                }
+                self.store(v)
+            }
+            OpCode::Call => self.call(op),
+            OpCode::Callind => self.call_indirect(op),
+            _ => self.arithmetic(op),
+        }
+    }
+
+    /// Emits a `Cbranch` condition, folding deferred `BoolNegate`, boolean
+    /// `== 0`/`!= 0`, `masked_bool`, and negated comparisons (`!=`, `<=`) into
+    /// the branch sense (`brtrue` vs `brfalse`) instead of emitting redundant
+    /// `ldc.i4.0; ceq` inversions. Returns the final `flip` sense.
+    pub(super) fn emit_branch_condition(&mut self, mut v: VarnodeId, mut flip: bool) -> R<bool> {
+        let bool_ty = Some(Ty::Primitive(kind::BOOLEAN));
+        for _ in 0..8 {
+            v = self.resolve_alias(v);
+            let Some(&def) = self.deferred_vn.get(&v) else {
+                break;
+            };
+            let op = self.op(def);
+            match op.code() {
+                OpCode::BoolNegate => {
+                    if !self.deferred_emitted.insert(def) {
+                        break;
+                    }
+                    flip = !flip;
+                    v = op.get_in(0);
+                    continue;
+                }
+                OpCode::IntAnd if self.masked_bool(op)?.is_some() => {
+                    let b = self.masked_bool(op)?.unwrap();
+                    if !self.deferred_emitted.insert(def) {
+                        break;
+                    }
+                    v = b;
+                    continue;
+                }
+                OpCode::IntEqual | OpCode::IntNotequal if self.type_test(op)?.is_none() => {
+                    let (a, b) = (op.get_in(0), op.get_in(1));
+                    let bool_operand = if self.constant(b) == Some(0) && self.ty(a)? == bool_ty {
+                        Some(a)
+                    } else if self.constant(a) == Some(0) && self.ty(b)? == bool_ty {
+                        Some(b)
+                    } else {
+                        None
+                    };
+                    if let Some(inner) = bool_operand {
+                        if !self.deferred_emitted.insert(def) {
+                            break;
+                        }
+                        if op.code() == OpCode::IntEqual {
+                            flip = !flip;
+                        }
+                        v = inner;
+                        continue;
+                    }
+                    if op.code() == OpCode::IntNotequal {
+                        if !self.deferred_emitted.insert(def) {
+                            break;
+                        }
+                        let prev = self.current;
+                        self.current = Some(def);
+                        self.emit_unnegated_compare(op, 1)?;
+                        self.current = prev;
+                        return Ok(!flip);
+                    }
+                }
+                OpCode::FloatNotequal
+                | OpCode::IntSlessequal
+                | OpCode::IntLessequal
+                | OpCode::FloatLessequal => {
+                    if !self.deferred_emitted.insert(def) {
+                        break;
+                    }
+                    let il = match op.code() {
+                        OpCode::FloatNotequal => 1,
+                        OpCode::IntSlessequal => 2,
+                        _ => 3,
+                    };
+                    let prev = self.current;
+                    self.current = Some(def);
+                    self.emit_unnegated_compare(op, il)?;
+                    self.current = prev;
+                    return Ok(!flip);
+                }
+                _ => {}
+            }
+            break;
+        }
+        self.condition(v)?;
+        Ok(flip)
+    }
+
+    fn emit_unnegated_compare(&mut self, op: &PcodeOp, il: u8) -> R<()> {
+        let mut ty = None;
+        for i in 0..op.num_input() {
+            if let Some(t) = self.ty(op.get_in(i))?
+                && !self.is_struct(&t)
+            {
+                ty = Some(t);
+                break;
+            }
+        }
+        let (x, y) = (op.get_in(0), op.get_in(1));
+        if matches!(op.code(), OpCode::IntEqual | OpCode::IntNotequal)
+            && let Some(ref tp @ (Ty::Var(_) | Ty::MVar(_))) = ty
+        {
+            let token = self.e.type_def_or_ref(tp);
+            for v in [x, y] {
+                if self.f.vn(v).is_constant() {
+                    if self.f.vn(v).get_offset() != 0 {
+                        fail!("a non-null constant of a type parameter");
+                    }
+                    self.asm.ldnull();
+                } else {
+                    self.load(v, Some(tp))?;
+                    self.asm.box_(token);
+                }
+            }
+        } else {
+            self.load(x, ty.as_ref())?;
+            self.load(y, ty.as_ref())?;
+        }
+        self.asm.compare(il);
+        Ok(())
+    }
+}

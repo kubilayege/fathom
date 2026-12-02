@@ -53,6 +53,7 @@ mod dispatch;
 mod eh;
 mod eh_emit;
 mod flow;
+mod inline;
 mod parts;
 mod places;
 mod stack;
@@ -630,6 +631,18 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     eh_sites: &'x [crate::image::EhSite],
     /// Validated exception handling plan when `eh_sites` is non-empty.
     eh: Option<eh::EhPlan>,
+    /// SSA copy-propagation map: copied varnode -> canonical source varnode.
+    copy_alias: HashMap<VarnodeId, VarnodeId>,
+    /// Ops skipped at their original block position (copy-propagated or deferred).
+    inline_skip: HashSet<OpId>,
+    /// Single-use ops deferred for on-demand emission inside their user.
+    deferred_ops: HashSet<OpId>,
+    /// Output varnode -> deferred op producing it.
+    deferred_vn: HashMap<VarnodeId, OpId>,
+    /// Deferred ops already emitted (guards against duplicate emission).
+    deferred_emitted: HashSet<OpId>,
+    /// Stack of varnodes currently being emitted inline (leave value on stack).
+    inline_targets: Vec<VarnodeId>,
     /// Optional substituted prototype request for an indirect call re-analysis.
     call_proto_req: &'e mut Option<CallProtoRequest>,
 }
@@ -734,6 +747,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             written_uninits: HashSet::new(),
             eh_sites,
             eh: None,
+            copy_alias: HashMap::new(),
+            inline_skip: HashSet::new(),
+            deferred_ops: HashSet::new(),
+            deferred_vn: HashMap::new(),
+            deferred_emitted: HashSet::new(),
+            inline_targets: Vec::new(),
             call_proto_req,
         }
     }

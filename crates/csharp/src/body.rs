@@ -780,6 +780,10 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let mut printed = Vec::new();
         structure::print(&stmts, 0, &mut printed);
         crate::tidy::fold_temporaries(&mut stmts, &printed.join("\n"));
+        // Falling off the end of a void method returns implicitly.
+        if matches!(stmts.last(), Some(Stmt::Line(line)) if line == "return;") {
+            stmts.pop();
+        }
         let mut out = Vec::new();
         structure::print(&stmts, self.indent, &mut out);
         // Exception filters, as local functions the catch clauses call.
@@ -3838,7 +3842,10 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         // and negate bools: the bool itself, its negation, `==`.
         let is_bool =
             |e: &Expr| !e.byref && e.ty.as_ref().map(unmodified) == Some(&prim(Primitive::Bool));
-        let negated = |e: &Expr| format!("!{}", paren(&e.text));
+        let negated = |e: &Expr| match structure::unwrap_negation(&e.text) {
+            Some(inner) => paren(inner),
+            None => format!("!{}", paren(&e.text)),
+        };
         for (b, other) in [(left, right), (right, left)] {
             if !is_bool(b) {
                 continue;
