@@ -502,6 +502,76 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// The method in `slot` of the vtable of `object`'s static type.
+    fn lookup_vtable_slot(&self, ty: &Ty, slot: i64) -> R<Option<(u32, Ty)>> {
+        if slot < 0 {
+            return Ok(None);
+        }
+        let (def, owner) = match ty {
+            Ty::Def { def, .. } | Ty::GenericInst { def, .. } => (*def, ty.clone()),
+            Ty::Primitive(kind::STRING) => match self.e.layout.primitives.get(&kind::STRING) {
+                Some(&d) => (d, ty.clone()),
+                None => return Ok(None),
+            },
+            Ty::Primitive(kind::OBJECT) => match self.e.layout.primitives.get(&kind::OBJECT) {
+                Some(&d) => (d, ty.clone()),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let d = self.rt.metadata.type_def(def).ok_or("type")?;
+        // Interfaces use their own per-interface slot numbers (handled via the
+        // `interface = Some(..)` path), not class vtables.
+        if d.flags & 0x20 != 0 {
+            return Ok(None);
+        }
+        if slot >= i64::from(d.vtable_count) {
+            return Ok(None);
+        }
+        let encoded = self
+            .rt
+            .metadata
+            .vtable_method(d.vtable_start + slot as u32)
+            .ok_or("vtable")?;
+        // A concrete slot holds a MethodDef (tag 3) or a generic MethodSpec
+        // (tag 6). An unimplemented abstract slot has tag 0 (kMetadataUsageInvalid,
+        // encoded as 0 or 1); the ancestor walk below finds its virtual declaration.
+        let mut found = match encoded >> 29 {
+            3 => Some((encoded & 0x1fff_fffe) >> 1),
+            6 => self
+                .rt
+                .registration
+                .method_spec((encoded & 0x1fff_fffe) >> 1)
+                .map(|s| s.method),
+            0 => None,
+            _ => return Ok(None),
+        };
+        // Call the slot's first declaration, as C# does: walk up to the
+        // newslot method it overrides (and also locate abstract methods whose
+        // vtable entry has tag 0).
+        let mut current = ty.clone();
+        for _ in 0..32 {
+            let cdef = match &current {
+                Ty::Def { def, .. } | Ty::GenericInst { def, .. } => *def,
+                _ => break,
+            };
+            let cd = self.rt.metadata.type_def(cdef).ok_or("type")?;
+            for i in 0..u32::from(cd.method_count) {
+                let mi = cd.method_start + i;
+                if let Some(mm) = self.rt.metadata.method(mi)
+                    && i64::from(mm.slot) == slot
+                    && mm.flags & 0x40 != 0
+                {
+                    found = Some(mi);
+                }
+            }
+            if cd.parent == NONE {
+                break;
+            }
+            current = self.rt.registration.ty(cd.parent);
+        }
+        Ok(found.map(|m| (m, owner)))
+    }
+
     pub(super) fn virtual_method(
         &mut self,
         object: VarnodeId,
@@ -551,97 +621,32 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if let Some(constraint) = self.generic_param_constraint(&ty) {
             ty = constraint;
         }
+        if let Some(res) = self.lookup_vtable_slot(&ty, slot)? {
+            return Ok(Some(res));
+        }
         // A slot past the static type's vtable: the class the code
         // tested the object for has it. The least derived of them names
         // the slot's method; tested classes off one line of descent do
         // not say which.
-        let static_count = match &ty {
-            Ty::Def { def, .. } | Ty::GenericInst { def, .. } => self
-                .rt
-                .metadata
-                .type_def(*def)
-                .map_or(0, |d| d.vtable_count),
-            Ty::Primitive(k) => self
-                .e
-                .layout
-                .primitives
-                .get(k)
-                .and_then(|&d| self.rt.metadata.type_def(d))
-                .map_or(0, |d| d.vtable_count),
-            _ => 0,
-        };
-        if slot >= i64::from(static_count) {
-            let defs: Vec<(u32, u32)> = self
-                .tested(object)
-                .into_iter()
-                .filter_map(|k| match self.rt.registration.ty(k) {
-                    Ty::Def { def, .. } => Some((k, def)),
-                    _ => None,
-                })
-                .filter(|&(_, d)| {
-                    self.rt
-                        .metadata
-                        .type_def(d)
-                        .is_some_and(|t| slot < i64::from(t.vtable_count))
-                })
-                .collect();
-            let base = defs
-                .iter()
-                .find(|&&(_, d)| defs.iter().all(|&(_, other)| self.derives(other, d)));
-            if let Some(&(k, _)) = base {
-                ty = self.rt.registration.ty(k);
-            }
-        }
-        let (def, owner) = match &ty {
-            Ty::Def { def, .. } | Ty::GenericInst { def, .. } => (*def, ty.clone()),
-            Ty::Primitive(kind::STRING) => match self.e.layout.primitives.get(&kind::STRING) {
-                Some(&d) => (d, ty.clone()),
-                None => return Ok(None),
-            },
-            Ty::Primitive(kind::OBJECT) => match self.e.layout.primitives.get(&kind::OBJECT) {
-                Some(&d) => (d, ty.clone()),
-                None => return Ok(None),
-            },
-            _ => return Ok(None),
-        };
-        let d = self.rt.metadata.type_def(def).ok_or("type")?;
-        if slot < 0 || slot >= i64::from(d.vtable_count) {
-            return Ok(None);
-        }
-        let encoded = self
-            .rt
-            .metadata
-            .vtable_method(d.vtable_start + slot as u32)
-            .ok_or("vtable")?;
-        if encoded >> 29 != 3 {
-            return Ok(None);
-        }
-        let method = (encoded & 0x1fff_fffe) >> 1;
-        // Call the slot's first declaration, as C# does: walk up to the
-        // newslot method it overrides.
-        let mut found = method;
-        let mut current = ty.clone();
-        for _ in 0..32 {
-            let (cdef, _) = match &current {
-                Ty::Def { def, .. } | Ty::GenericInst { def, .. } => (*def, ()),
-                _ => break,
+        let mut defs: Vec<(u32, u32)> = Vec::new();
+        for k in self.tested(object) {
+            let kty = self.rt.registration.ty(k);
+            let def = match &kty {
+                Ty::Def { def, .. } | Ty::GenericInst { def, .. } => *def,
+                _ => continue,
             };
-            let cd = self.rt.metadata.type_def(cdef).ok_or("type")?;
-            for i in 0..u32::from(cd.method_count) {
-                let mi = cd.method_start + i;
-                if let Some(mm) = self.rt.metadata.method(mi)
-                    && i64::from(mm.slot) == slot
-                    && mm.flags & 0x40 != 0
-                {
-                    found = mi;
-                }
+            if self.lookup_vtable_slot(&kty, slot)?.is_some() {
+                defs.push((k, def));
             }
-            if cd.parent == NONE {
-                break;
-            }
-            current = self.rt.registration.ty(cd.parent);
         }
-        Ok(Some((found, owner)))
+        let base = defs
+            .iter()
+            .find(|&&(_, d)| defs.iter().all(|&(_, other)| self.derives(other, d)));
+        if let Some(&(k, _)) = base {
+            let kty = self.rt.registration.ty(k);
+            return self.lookup_vtable_slot(&kty, slot);
+        }
+        Ok(None)
     }
 
     /// Makes a private nested type of this assembly (and the type arguments

@@ -324,20 +324,23 @@ Status on December 2, 2026:
   across base classes, interfaces, and sibling/unrelated classes; `x as T`,
   `this as T`, and `x is T` depth-guard fail-arms and tail-duplicated returns),
   **`Switches.cs`** (ARM64 jump-table switches on dense integers, enums,
-  negative bases, and non-zero offsets) and **`EmptyStructs.cs`** (empty
+  negative bases, and non-zero offsets), **`EmptyStructs.cs`** (empty
   value types such as `UniTaskVoid`-like tokens, `ValueTuple`, empty struct
-  fields, returns, and structs containing empty struct fields):
+  fields, returns, and structs containing empty struct fields) and
+  **`AbstractVirtuals.cs`** (abstract classes, multi-level abstract
+  hierarchies, generic abstract classes, `is`-narrowed abstract calls, and
+  `System.Type.Name` resolved via tag-0 and tag-6 vtable slots):
   the recompiled programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 3,982 | 5,007 |
-  | Gift Sort | 7,481 | 8,940 |
-  | Color Grass | 12,865 | 16,143 |
-  | Cat Block Jam | 29,249 | 32,536 |
-  | Tap Arrow | 200 | 237 |
+  | Bee Colony | 3,985 | 5,007 |
+  | Gift Sort | 7,615 | 8,940 |
+  | Color Grass | 12,907 | 16,143 |
+  | Cat Block Jam | 29,350 | 32,536 |
+  | Tap Arrow | 201 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)
   that uses private fields, structs whose bytes merge or pack across
