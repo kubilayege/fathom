@@ -472,13 +472,35 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let Some(m) = self.rt.metadata.method(method) else {
                     continue;
                 };
-                // The memory a struct result goes to.
-                let hidden = self.passes(&ret) == abi::Pass::Indirect;
+                // The memory a struct result (or fully shared return buffer) goes to.
+                let shared_ret =
+                    op.code() == OpCode::Call && self.rt.fully_shared_ret(self.target(op), method);
+                let hidden = !shared_ret && self.passes(&ret) == abi::Pass::Indirect;
                 if hidden
                     && op.num_input() > 1
                     && let Some(slot) = stack_at(self, op.get_in(1))
                 {
                     self.record_struct_slot(slot, ret.clone());
+                }
+                if shared_ret
+                    && op.num_input() >= 3
+                    && let Some(slot) = stack_at(self, op.get_in(op.num_input() - 2))
+                {
+                    if self.is_struct(&ret) {
+                        if self.passes(&ret) != abi::Pass::None {
+                            self.record_struct_slot(slot, ret.clone());
+                        }
+                    } else {
+                        let merged = match self.stack_types.get(&slot) {
+                            Some(existing)
+                                if is_ref(existing) && is_ref(&ret) && *existing != ret =>
+                            {
+                                self.common_ref_type(existing, &ret)
+                            }
+                            _ => ret.clone(),
+                        };
+                        self.stack_types.insert(slot, merged);
+                    }
                 }
                 let Ok(Some((_, types))) = self.call_params(op) else {
                     continue;
@@ -503,6 +525,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     let arg = op.get_in(at);
                     let instance = m.flags & 0x10 == 0;
+                    let param_offset = usize::from(instance);
                     // A value type's method takes the value by reference.
                     let ty = if k == 0 && instance {
                         match self.rt.metadata.type_def(m.declaring_type) {
@@ -518,6 +541,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             }
                             _ => continue,
                         }
+                    } else if op.code() == OpCode::Call
+                        && k >= param_offset
+                        && !matches!(ty, Ty::Ptr(_))
+                        && !is_ref(ty)
+                        && self.rt.fully_shared_param(
+                            self.target(op),
+                            method,
+                            (k - param_offset) as u32,
+                        )
+                    {
+                        Ty::Ptr(Box::new(ty.clone()))
                     } else {
                         ty.clone()
                     };

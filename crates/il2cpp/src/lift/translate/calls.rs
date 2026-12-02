@@ -141,7 +141,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             } else {
                 match self.callee(op) {
-                    Ok(Some(c)) => self.passes(&c.ret) == abi::Pass::Indirect,
+                    Ok(Some(c)) => {
+                        !self.rt.fully_shared_ret(self.target(op), c.method)
+                            && self.passes(&c.ret) == abi::Pass::Indirect
+                    }
                     _ => false,
                 }
             };
@@ -411,9 +414,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             fail!("a call shared generic code makes for its type arguments");
         }
         let m = self.rt.metadata.method(method).ok_or("callee method")?;
-        // Fully shared code takes values of its type parameters by
-        // address: a call that passes or gets one as a value type differs.
+        // Fully shared code takes values of its type parameters by address:
+        // make sure we have the placeholder spec describing its ABI.
         if self.rt.fully_shared.contains(&target)
+            && !self.rt.fully_shared_specs.contains_key(&(target, method))
             && let Some(s) = spec.as_ref()
         {
             let types = (0..u32::from(m.parameter_count))
@@ -1444,15 +1448,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             fail!("a call to unknown code at {target:#x}")
         };
         let m = self.rt.metadata.method(callee.method).ok_or("method")?;
+        // Under full generic sharing, a return of a type parameter (or generic
+        // struct containing one) travels via an extra `void*` output parameter
+        // right before `MethodInfo*`, instead of in registers or `x8`.
+        let shared_ret = self.rt.fully_shared_ret(target, callee.method);
         // A struct result too big for registers goes to memory the first
-        // argument points to.
-        let hidden = self.passes(&callee.ret) == abi::Pass::Indirect;
+        // argument points to (`x8`).
+        let hidden = !shared_ret && self.passes(&callee.ret) == abi::Pass::Indirect;
         let first = 1 + i32::from(hidden);
         let mut args: Vec<VarnodeId> = (first..op.num_input()).map(|i| op.get_in(i)).collect();
         // The hidden MethodInfo argument.
         if !args.is_empty() {
             args.pop();
         }
+        let shared_ret_buf = if shared_ret { args.pop() } else { None };
         let expected = usize::from(m.parameter_count) + usize::from(!callee.is_static);
         if args.len() != expected {
             fail!(
@@ -1465,9 +1474,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let mut param_types = Vec::new();
         // Which arguments go by reference.
         let mut by_ref = Vec::new();
+        // Which arguments are passed by `void*` address under full generic sharing.
+        let mut shared_param = Vec::new();
         if !callee.is_static {
             param_types.push(None);
             by_ref.push(true);
+            shared_param.push(false);
         }
         for p in 0..u32::from(m.parameter_count) {
             let param = self
@@ -1476,6 +1488,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .parameter(m.parameter_start + p)
                 .ok_or("parameter")?;
             by_ref.push(self.rt.registration.type_use(param.type_index).by_ref);
+            shared_param.push(self.rt.fully_shared_param(target, callee.method, p));
             let (class, generic) = callee.spec.as_ref().map_or((Vec::new(), Vec::new()), |s| {
                 (s.class_args.clone(), s.method_args.clone())
             });
@@ -1549,6 +1562,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             for (k, &arg) in args.iter().enumerate().skip(1) {
                 if let Some(t) = param_types[k].clone()
                     && !by_ref[k]
+                    && !shared_param[k]
                     && self.is_struct(&t)
                     && self.passes(&t) != abi::Pass::Indirect
                     && let parts::StructOf::Fields(parts) = self.struct_of(arg, &t)?
@@ -1561,6 +1575,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let want = param_types[k].clone();
                 match want {
                     _ if filled.contains_key(&k) => self.asm.ldloc(filled[&k]),
+                    Some(t) if shared_param[k] && !is_ref(&t) => {
+                        if self.is_struct(&t) {
+                            self.struct_at(arg, &t)?;
+                        } else {
+                            let place = self
+                                .place_of(arg)?
+                                .ok_or("a fully shared argument's value")?;
+                            self.load_place(&place)?;
+                        }
+                    }
                     Some(t) if by_ref[k] && self.is_struct(&t) => {
                         self.load(arg, Some(&Ty::Ptr(Box::new(t))))?
                     }
@@ -1586,6 +1610,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         for (k, &arg) in args.iter().enumerate() {
             if let Some(t) = param_types[k].clone()
                 && !by_ref[k]
+                && !shared_param[k]
                 && self.is_struct(&t)
                 && self.passes(&t) != abi::Pass::Indirect
                 && let parts::StructOf::Fields(parts) = self.struct_of(arg, &t)?
@@ -1629,6 +1654,22 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.place_address(&place)?;
                 continue;
             }
+            // A value type passed by `void*` address under full generic sharing
+            // (reference types are passed directly as `Il2CppObject*`).
+            if let Some(t) = want.as_ref()
+                && shared_param[k]
+                && !is_ref(t)
+            {
+                if self.is_struct(t) {
+                    self.struct_at(arg, t)?;
+                } else {
+                    let place = self
+                        .place_of(arg)?
+                        .ok_or("a fully shared argument's value")?;
+                    self.load_place(&place)?;
+                }
+                continue;
+            }
             // The address of a struct, which a field of it shares.
             if let Some(t) = want.as_ref()
                 && by_ref[k]
@@ -1652,6 +1693,38 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.load(arg, want.as_ref())?;
         }
         self.asm.call(token, false, args.len() as i32, returns);
+        if let Some(ret_buf) = shared_ret_buf {
+            let ret = callee.ret.clone();
+            if self.is_struct(&ret) {
+                let place = match self.addr_of(ret_buf)? {
+                    Some(a) => self.place_at_any(a)?,
+                    None => None,
+                }
+                .and_then(|p| self.place_of_type(p, &ret))
+                .ok_or("where a struct result goes")?;
+                return self.store_struct(&place, &ret);
+            }
+            let place = self
+                .place_of(ret_buf)?
+                .ok_or("where a fully shared result goes")?;
+            if let Place::Stack(slot) = place {
+                let local = self.stack_local(slot, Some(&ret))?;
+                if let Some(lt) = self.local_types.get(&local)
+                    && *lt != ret
+                    && !(is_ref(lt) && is_ref(&ret) && self.assignable_ref(&ret, lt))
+                {
+                    fail!("one stack slot reused for values of different types");
+                }
+                self.asm.stloc(local);
+                return Ok(());
+            }
+            let tmp = self.temp(&ret);
+            self.asm.stloc(tmp);
+            return self.store_place(&place, |t| {
+                t.asm.ldloc(tmp);
+                Ok(())
+            });
+        }
         if hidden {
             let ret = callee.ret.clone();
             let place = match self.addr_of(op.get_in(1))? {

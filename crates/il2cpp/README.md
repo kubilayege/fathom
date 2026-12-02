@@ -197,9 +197,13 @@ every non-generic type of the sample games this gives the registration's
 offsets, except fixed buffers and explicit layouts, which the registration
 has. Generic class methods are lifted from the code their reference-type
 instances share, and calls of generic instances get prototypes with their
-type arguments put in. Code shared by every instance, value types
-included, takes values of type parameters by address; calls of it that
-pass one fail.
+type arguments put in. Calls to fully shared generic bodies
+(`_gshared` / `__Il2CppFullySharedGeneric*`) lift using the full-sharing
+ABI: value-type arguments for generic parameters are read through their
+passed-by-address pointers while reference-type arguments pass directly,
+and generic return values are stored into the `il2cppRetVal` output
+buffer placed immediately before `MethodInfo*` (widening reused return
+stack slots across reference types).
 
 Interface calls are dispatched inline: the code walks the object's class
 for the interface's offset and asks the runtime when it finds none. The
@@ -315,14 +319,14 @@ Status on December 1, 2026:
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
   | Bee Colony | 3,774 | 5,007 |
-  | Gift Sort | 7,144 | 8,940 |
+  | Gift Sort | 7,343 | 8,940 |
   | Color Grass | 12,485 | 16,143 |
   | Cat Block Jam | 28,929 | 32,536 |
   | Tap Arrow | 200 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)
-  that uses private fields, calls of fully shared generic
-  code, or exception-handling / `try` blocks.
+  that uses private fields, structs whose bytes merge or pack across
+  operations, or exception-handling / `try` blocks.
 
 ## Limits
 

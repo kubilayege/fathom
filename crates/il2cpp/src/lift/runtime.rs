@@ -286,6 +286,10 @@ pub struct Runtime<'a> {
     /// included (full generic sharing): it takes values of its type
     /// parameters by address, not the way the instance's signature says.
     pub fully_shared: HashSet<u64>,
+    /// TypeDef indices of IL2CPP's `__Il2CppFullySharedGeneric*` placeholders.
+    pub placeholders: HashSet<u32>,
+    /// The placeholder `MethodSpec` compiled at a fully shared `(address, method)`.
+    pub fully_shared_specs: HashMap<(u64, u32), crate::registration::MethodSpec>,
     /// Every known function start, sorted.
     starts: Vec<u64>,
     internals: HashMap<u64, Helper>,
@@ -379,6 +383,7 @@ impl<'a> Runtime<'a> {
             })
             .collect();
         let mut fully_shared = HashSet::new();
+        let mut fully_shared_specs = HashMap::new();
         let mut class_method_code = HashMap::new();
         let mut instance_code = HashMap::new();
         for (spec, address) in registration.generic_method_bodies() {
@@ -390,6 +395,7 @@ impl<'a> Runtime<'a> {
                     .any(|t| mentions(t, &placeholders))
             {
                 fully_shared.insert(address);
+                fully_shared_specs.entry((address, s.method)).or_insert(s);
             }
             if let Some(s) = registration.method_spec(spec)
                 && !s.method_args.is_empty()
@@ -458,6 +464,8 @@ impl<'a> Runtime<'a> {
             class_method_code,
             instance_code,
             fully_shared,
+            placeholders,
+            fully_shared_specs,
             starts: starts.into_iter().collect(),
             internals: HashMap::new(),
             helpers: RefCell::new(HashMap::new()),
@@ -513,6 +521,61 @@ impl<'a> Runtime<'a> {
             .map(|&(_, a)| runtime.unwrap(a));
         runtime.cas8 = runtime.find_cas8();
         runtime
+    }
+
+    /// Whether `ty` (after substituting a fully shared body's placeholder args)
+    /// is passed/returned via a `void*` buffer under IL2CPP's full generic
+    /// sharing ABI (`__Il2CppFullySharedGeneric*` or a generic value type
+    /// instantiated with one).
+    pub fn is_fully_shared_type(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Def { def, .. } => self.placeholders.contains(def),
+            Ty::GenericInst {
+                def,
+                value_type: true,
+                args,
+            } => {
+                self.placeholders.contains(def) || args.iter().any(|a| self.is_fully_shared_type(a))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a call to `(target, method)` returns its result through an extra
+    /// `void*` output buffer parameter immediately before `MethodInfo*`.
+    pub fn fully_shared_ret(&self, target: u64, method: u32) -> bool {
+        let Some(bs) = self.fully_shared_specs.get(&(target, method)) else {
+            return false;
+        };
+        let Some(m) = self.metadata.method(method) else {
+            return false;
+        };
+        let ret_ty = super::layout::subst(
+            &self.registration.ty(m.return_type),
+            &bs.class_args,
+            &bs.method_args,
+        );
+        self.is_fully_shared_type(&ret_ty)
+    }
+
+    /// Whether metadata parameter `param_index` (0-based, excluding `this`) of
+    /// `(target, method)` is passed by `void*` address under full generic sharing.
+    pub fn fully_shared_param(&self, target: u64, method: u32, param_index: u32) -> bool {
+        let Some(bs) = self.fully_shared_specs.get(&(target, method)) else {
+            return false;
+        };
+        let Some(m) = self.metadata.method(method) else {
+            return false;
+        };
+        let Some(p) = self.metadata.parameter(m.parameter_start + param_index) else {
+            return false;
+        };
+        let u = self.registration.type_use(p.type_index);
+        if u.by_ref {
+            return false;
+        }
+        let p_ty = super::layout::subst(&u.ty, &bs.class_args, &bs.method_args);
+        self.is_fully_shared_type(&p_ty)
     }
 
     /// The global a function returns the first word of: `adrp xN, page;

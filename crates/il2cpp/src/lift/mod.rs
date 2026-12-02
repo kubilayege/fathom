@@ -278,6 +278,44 @@ impl<'a> Lifter<'a> {
         })
     }
 
+    /// The prototype of a fully shared generic body at `target` for `method`.
+    fn fully_shared_proto(&self, target: u64, method: u32) -> Option<Proto> {
+        let bs = self.runtime.fully_shared_specs.get(&(target, method))?;
+        let sig = self.signature(method)?;
+        let layouts = &self.runtime.layouts;
+        let at = |t: &TypeUse| TypeUse {
+            ty: layout::subst(&t.ty, &bs.class_args, &bs.method_args),
+            by_ref: t.by_ref,
+            attrs: t.attrs,
+        };
+        let offset = usize::from(!sig.is_static);
+        let mut params: Vec<Slot> = sig
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if i == 0 && !sig.is_static {
+                    p.slot.clone()
+                } else if self
+                    .runtime
+                    .fully_shared_param(target, method, (i - offset) as u32)
+                {
+                    Slot::Pointer
+                } else {
+                    slot(layouts, &at(&p.ty))
+                }
+            })
+            .collect();
+        let ret = if self.runtime.fully_shared_ret(target, method) {
+            params.push(Slot::Pointer);
+            Slot::Void
+        } else {
+            slot(layouts, &at(&sig.ret))
+        };
+        params.push(Slot::Pointer);
+        Some(Proto { ret, params })
+    }
+
     fn define_callees(&mut self, targets: Vec<u64>) -> crate::Result<()> {
         for target in targets {
             if !self.defined.insert(target) {
@@ -304,7 +342,7 @@ impl<'a> Lifter<'a> {
                         .map(|&s| {
                             if shared {
                                 let m = self.runtime.registration.method_spec(s)?.method;
-                                self.proto(m)
+                                self.fully_shared_proto(target, m).or_else(|| self.proto(m))
                             } else {
                                 self.spec_proto(s)
                             }

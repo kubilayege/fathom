@@ -256,11 +256,24 @@ fn copies(stmts: &mut Vec<Stmt>, whole: &str) {
         // holds a reference (IL stores into a struct only by address).
         let by_reference = occurrences(use_text, &name).first().is_some_and(|&at| {
             let before = use_text[..at].trim_end();
+            let after = use_text[at + name.len()..].trim_start();
+            let direct_assign = (after.starts_with('=') && !after.starts_with("=="))
+                || after.starts_with("++")
+                || after.starts_with("--")
+                || matches!(
+                    after.as_bytes(),
+                    [
+                        b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^',
+                        b'=',
+                        ..
+                    ] | [b'<' | b'>', b'<' | b'>', b'=', ..]
+                );
             let target = !is_temporary(&name) && assigned_through(&use_text[at + name.len()..]);
             before.ends_with("ref")
                 || before.ends_with("out")
                 || before.ends_with(" in")
                 || before.ends_with('&')
+                || direct_assign
                 || target
         });
         // A local copied from another variable is a copy (of a struct,
@@ -427,5 +440,13 @@ mod tests {
         let whole = printed(&stmts);
         fold_temporaries(&mut stmts, &whole);
         assert_eq!(printed(&stmts), "l0.Visits += 3;");
+    }
+
+    #[test]
+    fn does_not_inline_into_assignment_lhs() {
+        let mut stmts = lines(&["object l0 = (object)(A());", "l0 = (object)(B());"]);
+        let whole = printed(&stmts);
+        fold_temporaries(&mut stmts, &whole);
+        assert_eq!(stmts.len(), 2);
     }
 }

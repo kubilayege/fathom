@@ -1545,13 +1545,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         return Ok(Some(self.sig.ret.ty.clone()));
                     }
                     OpCode::Call | OpCode::Callind => {
-                        if let Some((_, types)) = self.call_params(op)?
+                        if let Some((method, types)) = self.call_params(op)?
                             && let Ok(slots) = self.arg_slots(use_op, &types)
                         {
+                            let instance = self
+                                .rt
+                                .metadata
+                                .method(method)
+                                .is_some_and(|md| md.flags & 0x10 == 0);
+                            let param_offset = usize::from(instance);
                             for (k, t) in types.iter().enumerate() {
+                                let is_shared_ptr = op.code() == OpCode::Call
+                                    && k >= param_offset
+                                    && !is_ref(t)
+                                    && self.rt.fully_shared_param(
+                                        self.target(op),
+                                        method,
+                                        (k - param_offset) as u32,
+                                    );
                                 if slots[k] < op.num_input()
                                     && op.get_in(slots[k]) == m
                                     && !matches!(t, Ty::Ptr(_))
+                                    && !is_shared_ptr
                                 {
                                     return Ok(Some(t.clone()));
                                 }
