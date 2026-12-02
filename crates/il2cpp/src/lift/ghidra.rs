@@ -2,16 +2,25 @@
 //! prototypes the metadata gives them, analysed into SSA p-code.
 
 use crate::Result;
+use crate::image::EhSite;
 use ghidra_decompiler::address::Address;
 use ghidra_decompiler::architecture::Architecture;
 use ghidra_decompiler::database::{Database, SymbolId};
-use ghidra_decompiler::flow::{ERROR_BADDATA, ERROR_UNIMPLEMENTED};
+use ghidra_decompiler::flow::{ERROR_BADDATA, ERROR_UNIMPLEMENTED, FlowInfo};
 use ghidra_decompiler::fspec::{FuncProto, PrototypePieces};
 use ghidra_decompiler::funcdata::Funcdata;
-use ghidra_decompiler::op::OpId;
+use ghidra_decompiler::op::{OpId, PcodeOp};
+use ghidra_decompiler::opcodes::OpCode;
 use ghidra_decompiler::program::Program;
 use ghidra_decompiler::types::{TypeId, TypeMetatype};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+
+/// Sentinel unmapped RAM address loaded as the opaque condition of synthetic
+/// exception-dispatch `Cbranch` edges injected after throwing calls.
+pub const EH_COND_ADDR: u64 = 0xffff_0000_0000_0010;
+/// Sentinel unmapped RAM address loaded into `x0` at the entry of each
+/// landing pad to decouple the incoming unwind exception from normal values.
+pub const EH_EX_ADDR: u64 = 0xffff_0000_0000_0018;
 
 /// How a value travels in a call, as far as register assignment goes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -234,12 +243,14 @@ impl Session {
 
     /// Analyses the function at `address` (defined first), whose code runs
     /// for `length` bytes and whose branches at `tail_calls` leave it, and
-    /// hands the result to `read`.
+    /// hands the result to `read`. When `eh_sites` is non-empty, landing pads
+    /// with `action > 0` are included in the CFG via synthetic exception edges.
     pub fn analyze<R>(
         &mut self,
         address: u64,
         length: u64,
         tail_calls: &[u64],
+        eh_sites: &[EhSite],
         read: impl FnOnce(&Funcdata, &Architecture, &CallRegisters) -> R,
     ) -> Result<R> {
         let symbol = *self.defined.get(&address).ok_or("function not defined")?;
@@ -301,13 +312,59 @@ impl Session {
                         .get_override()
                         .insert_proto_override(&at, Box::new(proto));
                 }
+                let mut injected_eh = false;
                 if length > 0 {
-                    function.follow_flow(&first, &first.add(length as i64 - 1), architecture)?;
+                    if eh_sites.is_empty() {
+                        function.follow_flow(
+                            &first,
+                            &first.add(length as i64 - 1),
+                            architecture,
+                        )?;
+                    } else {
+                        injected_eh = follow_flow_with_eh(
+                            function,
+                            &first,
+                            address,
+                            length,
+                            eh_sites,
+                            architecture,
+                        )?;
+                    }
                 }
-                let analysis = architecture.with_current_action(|action, architecture| {
+                let mut analysis = architecture.with_current_action(|action, architecture| {
                     action.reset(function, architecture);
                     action.perform(function, architecture)
                 });
+                // Ghidra's ActionRestartGroup calls clear_analysis and re-runs
+                // plain follow_flow (without our EH landing pads) when it
+                // learns a dead-code delay or prototype override. Because
+                // those overrides persist in `function.get_override()`,
+                // re-running follow_flow_with_eh once after a restart keeps
+                // both the learned overrides and the EH CFG intact.
+                if injected_eh {
+                    for _ in 0..3 {
+                        if analysis.is_err() || has_eh_sentinel(function) {
+                            break;
+                        }
+                        architecture.clear_analysis(function);
+                        follow_flow_with_eh(
+                            function,
+                            &first,
+                            address,
+                            length,
+                            eh_sites,
+                            architecture,
+                        )?;
+                        analysis = architecture.with_current_action(|action, architecture| {
+                            action.reset(function, architecture);
+                            action.perform(function, architecture)
+                        });
+                    }
+                    if analysis.is_ok() && !has_eh_sentinel(function) {
+                        architecture.clear_analysis(function);
+                        return Ok(Err("exception handling analysis restarted".to_string()));
+                    }
+                }
                 let out = analysis
                     .map(|_| {
                         let calls = call_registers(function, architecture);
@@ -325,4 +382,205 @@ impl Session {
             Err(_) => Err("the decompiler panicked".into()),
         }
     }
+}
+
+fn has_eh_sentinel(f: &Funcdata) -> bool {
+    let mut cur = f.begin_op_alive();
+    while let Some(o) = cur {
+        let op = f.op(o);
+        for i in 0..op.num_input() {
+            let vn = f.vn(op.get_in(i));
+            if vn.get_space().is_some_and(|s| s.get_name() == "ram")
+                && matches!(vn.get_offset(), EH_COND_ADDR | EH_EX_ADDR)
+            {
+                return true;
+            }
+        }
+        cur = f.obank.next_in_list(o, PcodeOp::INSERT_LIST);
+    }
+    false
+}
+
+/// Runs `FlowInfo` over both the normal function entry and every `action > 0`
+/// exception landing pad in `eh_sites`, wiring synthetic exception-dispatch
+/// edges from covered calls to their landing pads before building basic blocks.
+/// Returns `true` when at least one synthetic EH edge was injected.
+fn follow_flow_with_eh(
+    function: &mut Funcdata,
+    first: &Address,
+    address: u64,
+    length: u64,
+    eh_sites: &[EhSite],
+    architecture: &mut Architecture,
+) -> ghidra_decompiler::error::Result<bool> {
+    let space = first
+        .get_space()
+        .cloned()
+        .ok_or_else(|| ghidra_decompiler::error::Error::Lowlevel("missing code space".into()))?;
+    let ram = architecture
+        .manager
+        .get_default_data_space()
+        .unwrap_or_else(|| space.clone());
+    let catch_lps: BTreeSet<u64> = eh_sites
+        .iter()
+        .filter(|s| s.action > 0)
+        .map(|s| s.landing_pad)
+        .collect();
+    if catch_lps.is_empty() {
+        function.follow_flow(first, &first.add(length as i64 - 1), architecture)?;
+        return Ok(false);
+    }
+    let end_va = address + length;
+    for &lp in &catch_lps {
+        if lp < address || lp >= end_va {
+            return Err(ghidra_decompiler::error::Error::Lowlevel(format!(
+                "landing pad {lp:#x} out of function bounds [{address:#x}, {end_va:#x})"
+            )));
+        }
+    }
+    let fl = architecture.flowoptions;
+    let mut flow = FlowInfo::new(function);
+    let last = first.add(length as i64 - 1);
+    flow.set_range(first, &last);
+    flow.set_flags(fl);
+    flow.set_maximum_instructions(architecture.max_instructions);
+    flow.generate_ops(function, architecture)?;
+    for &lp in &catch_lps {
+        let lp_addr = Address::new(space.clone(), lp);
+        function.baseaddr = lp_addr;
+        flow.generate_ops(function, architecture)?;
+    }
+    function.baseaddr = first.clone();
+
+    // Register locations for incoming unwind arguments (x0 = exception object,
+    // x1/w1 = type selector).
+    let (x0_addr, x1_addr) = {
+        let tr = architecture.translate.as_ref().ok_or_else(|| {
+            ghidra_decompiler::error::Error::Lowlevel("missing translator".into())
+        })?;
+        let r0 = tr.get_register("x0")?;
+        let r1 = tr.get_register("x1")?;
+        let s0 = r0.space.ok_or_else(|| {
+            ghidra_decompiler::error::Error::Lowlevel("missing x0 register space".into())
+        })?;
+        let s1 = r1.space.ok_or_else(|| {
+            ghidra_decompiler::error::Error::Lowlevel("missing x1 register space".into())
+        })?;
+        (Address::new(s0, r0.offset), Address::new(s1, r1.offset))
+    };
+
+    // Prepend `x0 = Load(ram, EH_EX_ADDR); x1 = 1` to each catch landing pad
+    // so Ghidra decouples `x0` from normal return values and constant-folds
+    // the `w1 == 1` selector check.
+    for &lp in &catch_lps {
+        let lp_addr = Address::new(space.clone(), lp);
+        let lp_first = flow.target(&lp_addr, function)?;
+        let mut prev = None;
+        let mut cur = function.obank.begin_dead();
+        while let Some(op) = cur {
+            if op == lp_first {
+                break;
+            }
+            prev = Some(op);
+            cur = function.obank.next_in_list(op, PcodeOp::INSERT_LIST);
+        }
+        let Some(prev_op) = prev else {
+            return Err(ghidra_decompiler::error::Error::Lowlevel(
+                "landing pad coincides with function entry".into(),
+            ));
+        };
+        let load_ex = function.new_op(2, &lp_addr);
+        function.op_set_opcode(load_ex, OpCode::Load, architecture);
+        let ram_vn = function.new_varnode_space(&ram, architecture);
+        let ex_addr_vn = function.new_constant(8, EH_EX_ADDR, architecture);
+        function.op_set_input(load_ex, ram_vn, 0)?;
+        function.op_set_input(load_ex, ex_addr_vn, 1)?;
+        let _ = function.new_varnode_out(8, &x0_addr, load_ex, architecture)?;
+
+        let set_sel = function.new_op(1, &lp_addr);
+        function.op_set_opcode(set_sel, OpCode::Copy, architecture);
+        let one_vn = function.new_constant(8, 1, architecture);
+        function.op_set_input(set_sel, one_vn, 0)?;
+        let _ = function.new_varnode_out(8, &x1_addr, set_sel, architecture)?;
+
+        function.op_dead_insert_after(load_ex, prev_op)?;
+        function.op_dead_insert_after(set_sel, load_ex)?;
+        function.op_mut(lp_first).clear_flag(PcodeOp::STARTBASIC);
+        function.op_mark_start_basic(load_ex);
+        function.op_mark_start_instruction(load_ex);
+        flow.update_target(lp_first, load_ex, function);
+    }
+
+    // Split basic blocks at every `action > 0` call-site start so instructions
+    // before a `try` block stay in a separate basic block outside `try`.
+    for site in eh_sites {
+        if site.action > 0 && site.start > address && site.start < end_va {
+            let start_addr = Address::new(space.clone(), site.start);
+            if let Ok(op) = flow.target(&start_addr, function) {
+                function.op_mark_start_basic(op);
+            }
+        }
+    }
+
+    // Collect every call covered by an `action > 0` call-site and insert a
+    // synthetic conditional branch to its landing pad immediately after it.
+    let mut edges: Vec<(OpId, Address, u64)> = Vec::new();
+    let mut cur = function.obank.begin_dead();
+    while let Some(op) = cur {
+        let next = function.obank.next_in_list(op, PcodeOp::INSERT_LIST);
+        let pcop = function.op(op);
+        if matches!(pcop.code(), OpCode::Call | OpCode::Callind) {
+            let call_addr = pcop.get_addr().clone();
+            let va = call_addr.get_offset();
+            if let Some(site) = eh_sites
+                .iter()
+                .find(|s| s.action > 0 && va >= s.start && va < s.end)
+            {
+                edges.push((op, call_addr, site.landing_pad));
+            }
+        }
+        cur = next;
+    }
+
+    let edge_count = edges.len();
+    for (call_op, call_addr, lp) in edges {
+        let next_dead = function.obank.next_in_list(call_op, PcodeOp::INSERT_LIST);
+        let fallthru = if let Some(n) = next_dead
+            && !function.op(n).is_instruction_start()
+        {
+            n
+        } else {
+            flow.target(&call_addr.add(4), function)?
+        };
+        let cond_op = function.new_op(2, &call_addr);
+        function.op_set_opcode(cond_op, OpCode::Load, architecture);
+        let ram_vn = function.new_varnode_space(&ram, architecture);
+        let cond_addr_vn = function.new_constant(8, EH_COND_ADDR, architecture);
+        function.op_set_input(cond_op, ram_vn, 0)?;
+        function.op_set_input(cond_op, cond_addr_vn, 1)?;
+        let cond_out = function.new_unique_out(1, cond_op, architecture)?;
+
+        let cbranch = function.new_op(2, &call_addr);
+        function.op_set_opcode(cbranch, OpCode::Cbranch, architecture);
+        let lp_addr = Address::new(space.clone(), lp);
+        let lp_ref = function.new_code_ref(&lp_addr, architecture);
+        function.op_set_input(cbranch, lp_ref, 0)?;
+        function.op_set_input(cbranch, cond_out, 1)?;
+
+        function.op_dead_insert_after(cond_op, call_op)?;
+        function.op_dead_insert_after(cbranch, cond_op)?;
+        function.op_mark_start_basic(fallthru);
+    }
+
+    function.size = flow.get_size();
+    flow.generate_blocks(function, architecture)?;
+    function.flags |= Funcdata::BLOCKS_GENERATED;
+    function.switch_over_jump_tables(&flow, architecture)?;
+    if flow.has_unimplemented() {
+        function.flags |= Funcdata::UNIMPLEMENTED_PRESENT;
+    }
+    if flow.has_bad_data() {
+        function.flags |= Funcdata::BADDATA_PRESENT;
+    }
+    Ok(edge_count > 0)
 }

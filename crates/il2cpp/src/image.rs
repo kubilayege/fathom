@@ -9,6 +9,7 @@ const ET_DYN: u16 = 3;
 const EM_AARCH64: u16 = 183;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
 const PT_GNU_RELRO: u32 = 0x6474_e552;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
@@ -30,9 +31,29 @@ struct Segment {
     executable: bool,
 }
 
+/// One call-site entry from an ELF function's `.gcc_except_table` LSDA whose
+/// landing pad is non-zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EhSite {
+    pub start: u64,
+    pub end: u64,
+    pub landing_pad: u64,
+    pub action: u64,
+}
+
+/// Exception-handling metadata recovered from `PT_GNU_EH_FRAME` for a function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EhInfo {
+    pub pc_begin: u64,
+    pub pc_end: u64,
+    pub sites: Vec<EhSite>,
+}
+
 pub struct Image<'a> {
     data: &'a [u8],
     segments: Vec<Segment>,
+    /// Address range of `.eh_frame_hdr` (`PT_GNU_EH_FRAME`).
+    eh_frame_hdr: Option<(u64, u64)>,
     /// Address range marked read-only after relocation (`PT_GNU_RELRO`).
     relro: Option<(u64, u64)>,
     /// A slot the loader rewrites: `Some` is a local pointer, `None` depends on a symbol.
@@ -62,6 +83,7 @@ impl<'a> Image<'a> {
         }
         let mut segments = Vec::new();
         let mut dynamic = None;
+        let mut eh_frame_hdr = None;
         let mut relro = None;
         for index in 0..count {
             let at = index
@@ -82,6 +104,7 @@ impl<'a> Image<'a> {
                     executable: flags & PF_X != 0,
                 }),
                 PT_DYNAMIC => dynamic = Some((address, file_size)),
+                PT_GNU_EH_FRAME => eh_frame_hdr = Some((address, file_size)),
                 PT_GNU_RELRO => relro = Some((address, file_size)),
                 _ => {}
             }
@@ -89,6 +112,7 @@ impl<'a> Image<'a> {
         let mut image = Self {
             data,
             segments,
+            eh_frame_hdr,
             relro,
             relocated: HashMap::new(),
         };
@@ -454,5 +478,381 @@ impl<'a> Image<'a> {
             }
         }
         found
+    }
+
+    /// Reads an unsigned LEB128 integer at virtual address `va`, returning
+    /// `(value, next_va)`.
+    fn read_uleb(&self, mut va: u64) -> Option<(u64, u64)> {
+        let mut res = 0u64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let b = self.bytes(va, 1)?[0];
+            va += 1;
+            res |= u64::from(b & 0x7f).checked_shl(shift)?;
+            if b & 0x80 == 0 {
+                return Some((res, va));
+            }
+            shift += 7;
+        }
+        None
+    }
+
+    /// Reads a signed LEB128 integer at virtual address `va`, returning
+    /// `(value, next_va)`.
+    fn read_sleb(&self, mut va: u64) -> Option<(i64, u64)> {
+        let mut res = 0i64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let b = self.bytes(va, 1)?[0];
+            va += 1;
+            res |= i64::from(b & 0x7f).wrapping_shl(shift);
+            shift += 7;
+            if b & 0x80 == 0 {
+                if shift < 64 && (b & 0x40) != 0 {
+                    res |= !0i64 << shift;
+                }
+                return Some((res, va));
+            }
+        }
+        None
+    }
+
+    /// Decodes a DWARF `.eh_frame` / LSDA encoded pointer at `va`.
+    fn read_eh_ptr(&self, va: u64, enc: u8, datarel_base: u64) -> Option<(Option<u64>, u64)> {
+        if enc == 0xff {
+            return Some((None, va));
+        }
+        let (signed, raw_u, raw_s, next) = match enc & 0x0f {
+            0x00 | 0x04 => (false, self.u64_at(va)?, 0i64, va + 8),
+            0x01 => {
+                let (v, n) = self.read_uleb(va)?;
+                (false, v, 0, n)
+            }
+            0x02 => (
+                false,
+                u64::from(u16::from_le_bytes(self.bytes(va, 2)?.try_into().ok()?)),
+                0,
+                va + 2,
+            ),
+            0x03 => (false, u64::from(self.u32_at(va)?), 0, va + 4),
+            0x09 => {
+                let (v, n) = self.read_sleb(va)?;
+                (true, 0, v, n)
+            }
+            0x0a => (
+                true,
+                0,
+                i64::from(i16::from_le_bytes(self.bytes(va, 2)?.try_into().ok()?)),
+                va + 2,
+            ),
+            0x0b => (true, 0, i64::from(self.u32_at(va)? as i32), va + 4),
+            0x0c => (true, 0, self.u64_at(va)? as i64, va + 8),
+            _ => return None,
+        };
+        let is_zero = if signed { raw_s == 0 } else { raw_u == 0 };
+        let rel = enc & 0x70;
+        if is_zero && rel != 0 {
+            return Some((Some(0), next));
+        }
+        let mut res = match rel {
+            0x00 => {
+                if signed {
+                    raw_s as u64
+                } else {
+                    raw_u
+                }
+            }
+            0x10 => {
+                if signed {
+                    va.wrapping_add_signed(raw_s)
+                } else {
+                    va.wrapping_add(raw_u)
+                }
+            }
+            0x30 => {
+                if signed {
+                    datarel_base.wrapping_add_signed(raw_s)
+                } else {
+                    datarel_base.wrapping_add(raw_u)
+                }
+            }
+            _ => return None,
+        };
+        if enc & 0x80 != 0 {
+            res = self.pointer(res).or_else(|| self.u64_at(res))?;
+        }
+        Some((Some(res), next))
+    }
+
+    /// Parses the `.eh_frame_hdr` / `.eh_frame` FDE and `.gcc_except_table`
+    /// LSDA for the function containing `address`.
+    pub fn eh_info(&self, address: u64) -> Option<EhInfo> {
+        let (eh_va, _eh_sz) = self.eh_frame_hdr?;
+        let hdr = self.bytes(eh_va, 4)?;
+        if hdr[0] != 1 {
+            return None;
+        }
+        let eh_ptr_enc = hdr[1];
+        let cnt_enc = hdr[2];
+        let tbl_enc = hdr[3];
+        let (_, pos) = self.read_eh_ptr(eh_va + 4, eh_ptr_enc, eh_va)?;
+        let (Some(fde_cnt), tbl_va) = self.read_eh_ptr(pos, cnt_enc, eh_va)? else {
+            return None;
+        };
+        // Standard 8-byte `(sdata4 pc_rel, sdata4 fde_rel)` datarel binary-search table.
+        if tbl_enc != 0x3b || fde_cnt == 0 {
+            return None;
+        }
+        let mut lo = 0u64;
+        let mut hi = fde_cnt;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let pc_rel = self.u32_at(tbl_va + mid * 8)? as i32;
+            let fn_va = eh_va.wrapping_add_signed(i64::from(pc_rel));
+            if fn_va <= address {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            return None;
+        }
+        let idx = lo - 1;
+        let fde_rel = self.u32_at(tbl_va + idx * 8 + 4)? as i32;
+        let fde_va = eh_va.wrapping_add_signed(i64::from(fde_rel));
+        let fde_len = self.u32_at(fde_va)?;
+        if fde_len == 0 || fde_len == u32::MAX {
+            return None;
+        }
+        let cie_delta = self.u32_at(fde_va + 4)?;
+        if cie_delta == 0 {
+            return None;
+        }
+        let cie_va = (fde_va + 4).checked_sub(u64::from(cie_delta))?;
+        if self.u32_at(cie_va + 4)? != 0 {
+            return None;
+        }
+        // CIE: length(4), cie_id(4), version(1), augmentation(NUL-terminated).
+        let cie_version = self.bytes(cie_va + 8, 1)?[0];
+        let mut p = cie_va + 9;
+        let mut aug = Vec::new();
+        for _ in 0..16 {
+            let b = self.bytes(p, 1)?[0];
+            p += 1;
+            if b == 0 {
+                break;
+            }
+            aug.push(b);
+        }
+        if cie_version >= 4 {
+            // address_size(1), segment_selector_size(1)
+            let _ = self.bytes(p, 2)?;
+            p += 2;
+        }
+        let (_, p) = self.read_uleb(p)?; // code_alignment_factor
+        let (_, p) = self.read_sleb(p)?; // data_alignment_factor
+        let mut p = if cie_version == 1 {
+            let _ = self.bytes(p, 1)?;
+            p + 1
+        } else {
+            self.read_uleb(p)?.1
+        }; // return_address_register
+        let mut fde_enc = 0x1bu8;
+        let mut lsda_enc = 0xffu8;
+        if aug.first() == Some(&b'z') {
+            let (_, next) = self.read_uleb(p)?;
+            p = next;
+            for &ch in &aug[1..] {
+                match ch {
+                    b'R' => {
+                        fde_enc = self.bytes(p, 1)?[0];
+                        p += 1;
+                    }
+                    b'L' => {
+                        lsda_enc = self.bytes(p, 1)?[0];
+                        p += 1;
+                    }
+                    b'P' => {
+                        let penc = self.bytes(p, 1)?[0];
+                        let (_, next) = self.read_eh_ptr(p + 1, penc, eh_va)?;
+                        p = next;
+                    }
+                    b'S' | b'B' => {}
+                    _ => return None,
+                }
+            }
+        }
+        let (Some(pc_begin), fp) = self.read_eh_ptr(fde_va + 8, fde_enc, eh_va)? else {
+            return None;
+        };
+        let (Some(pc_range), mut fp) = self.read_eh_ptr(fp, fde_enc & 0x0f, eh_va)? else {
+            return None;
+        };
+        let pc_end = pc_begin.checked_add(pc_range)?;
+        if address < pc_begin || address >= pc_end {
+            return None;
+        }
+        let mut sites = Vec::new();
+        if lsda_enc != 0xff && aug.first() == Some(&b'z') {
+            let (alen, next) = self.read_uleb(fp)?;
+            fp = next;
+            if alen > 0
+                && let (Some(lsda_va), _) = self.read_eh_ptr(fp, lsda_enc, eh_va)?
+                && lsda_va != 0
+            {
+                let lp_start_enc = self.bytes(lsda_va, 1)?[0];
+                let (lp_start_opt, lp) = self.read_eh_ptr(lsda_va + 1, lp_start_enc, eh_va)?;
+                let lp_start = lp_start_opt.unwrap_or(pc_begin);
+                let ttype_enc = self.bytes(lp, 1)?[0];
+                let mut lp = lp + 1;
+                if ttype_enc != 0xff {
+                    let (_, next) = self.read_uleb(lp)?;
+                    lp = next;
+                }
+                let cs_enc = self.bytes(lp, 1)?[0];
+                let (cs_len, mut lp) = self.read_uleb(lp + 1)?;
+                let cs_end = lp.checked_add(cs_len)?;
+                while lp < cs_end {
+                    let (Some(cs_s), n1) = self.read_eh_ptr(lp, cs_enc, eh_va)? else {
+                        break;
+                    };
+                    let (Some(cs_l), n2) = self.read_eh_ptr(n1, cs_enc, eh_va)? else {
+                        break;
+                    };
+                    let (Some(cs_lp), n3) = self.read_eh_ptr(n2, cs_enc, eh_va)? else {
+                        break;
+                    };
+                    let (cs_act, n4) = self.read_uleb(n3)?;
+                    lp = n4;
+                    if cs_lp != 0 {
+                        sites.push(EhSite {
+                            start: pc_begin.wrapping_add(cs_s),
+                            end: pc_begin.wrapping_add(cs_s).wrapping_add(cs_l),
+                            landing_pad: lp_start.wrapping_add(cs_lp),
+                            action: cs_act,
+                        });
+                    }
+                }
+            }
+        }
+        Some(EhInfo {
+            pc_begin,
+            pc_end,
+            sites,
+        })
+    }
+
+    /// Whether the function at `address` has an ELF `.eh_frame` exception
+    /// table with at least one non-zero landing pad.
+    pub fn has_eh_handlers(&self, address: u64) -> bool {
+        self.eh_info(address).is_some_and(|e| !e.sites.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_image(data: &[u8], eh_frame_hdr: Option<(u64, u64)>) -> Image<'_> {
+        Image {
+            data,
+            segments: vec![Segment {
+                address: 0x1000,
+                offset: 0,
+                file_size: data.len() as u64,
+                writable: false,
+                executable: true,
+            }],
+            eh_frame_hdr,
+            relro: None,
+            relocated: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn leb128_and_eh_ptr_decoding() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[0xe5, 0x8e, 0x26]); // uleb128 = 624485
+        buf.extend_from_slice(&[0xc0, 0xbb, 0x78]); // sleb128 = -123456
+        buf.extend_from_slice(&(-16i32).to_le_bytes()); // pcrel sdata4
+        let img = test_image(&buf, None);
+        assert_eq!(img.read_uleb(0x1000), Some((624_485, 0x1003)));
+        assert_eq!(img.read_sleb(0x1003), Some((-123_456, 0x1006)));
+        // DW_EH_PE_pcrel | DW_EH_PE_sdata4 (0x1b) at 0x1006 with -16 -> 0x0ff6
+        assert_eq!(
+            img.read_eh_ptr(0x1006, 0x1b, 0x1000),
+            Some((Some(0x0ff6), 0x100a))
+        );
+        // DW_EH_PE_omit (0xff) consumes 0 bytes.
+        assert_eq!(img.read_eh_ptr(0x1006, 0xff, 0x1000), Some((None, 0x1006)));
+    }
+
+    #[test]
+    fn eh_info_decodes_fde_and_lsda_call_sites() {
+        // Layout inside segment starting at VA 0x1000:
+        // 0x1000: .eh_frame_hdr (20 bytes)
+        // 0x1020: CIE (version 1, "zPLR")
+        // 0x1040: FDE for [0x1200, 0x1280) with LSDA at 0x1080
+        // 0x1080: LSDA with 2 call sites (one without LP, one with LP at 0x1260, action 1)
+        let mut buf = vec![0u8; 0x100];
+        let put_u32 = |b: &mut [u8], off: usize, v: u32| {
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // .eh_frame_hdr at off 0 (VA 0x1000): version=1, eh_ptr=pcrel sdata4, cnt=udata4, tbl=datarel sdata4
+        buf[0..4].copy_from_slice(&[1, 0x1b, 0x03, 0x3b]);
+        put_u32(&mut buf, 4, 0x1c); // eh_frame_ptr relative to 0x1004 -> 0x1020
+        put_u32(&mut buf, 8, 1); // fde_count = 1
+        put_u32(&mut buf, 12, 0x200); // func_pc - eh_va = 0x1200 - 0x1000
+        put_u32(&mut buf, 16, 0x40); // fde_va - eh_va = 0x1040 - 0x1000
+
+        // CIE at off 0x20 (VA 0x1020)
+        put_u32(&mut buf, 0x20, 20); // length
+        put_u32(&mut buf, 0x24, 0); // cie_id = 0
+        buf[0x28] = 1; // version 1
+        buf[0x29..0x2e].copy_from_slice(b"zPLR\0");
+        buf[0x2e] = 4; // code_alignment_factor
+        buf[0x2f] = 0x78; // data_alignment_factor = -8
+        buf[0x30] = 30; // return_address_register (x30)
+        buf[0x31] = 7; // augmentation length
+        buf[0x32] = 0x1b; // P encoding: pcrel sdata4
+        put_u32(&mut buf, 0x33, 0); // personality placeholder
+        buf[0x37] = 0x1b; // L encoding: pcrel sdata4
+        buf[0x38] = 0x1b; // R encoding: pcrel sdata4
+
+        // FDE at off 0x40 (VA 0x1040)
+        put_u32(&mut buf, 0x40, 24); // length
+        put_u32(&mut buf, 0x44, 0x24); // cie_delta = 0x1044 - 0x1020 = 0x24
+        put_u32(&mut buf, 0x48, 0x1b8); // pc_begin = 0x1048 + 0x1b8 = 0x1200
+        put_u32(&mut buf, 0x4c, 0x80); // pc_range = 0x80 -> pc_end = 0x1280
+        buf[0x50] = 4; // augmentation length
+        put_u32(&mut buf, 0x51, 0x2f); // lsda = 0x1051 + 0x2f = 0x1080
+
+        // LSDA at off 0x80 (VA 0x1080)
+        buf[0x80] = 0xff; // lp_start omitted -> pc_begin (0x1200)
+        buf[0x81] = 0xff; // ttype omitted
+        buf[0x82] = 0x01; // call-site encoding = uleb128
+        buf[0x83] = 8; // call-site table length = 8 bytes
+        // Site 1: start=+0x00, len=+0x10, lp=0 (skipped), action=0
+        buf[0x84..0x88].copy_from_slice(&[0x00, 0x10, 0x00, 0x00]);
+        // Site 2: start=+0x10, len=+0x20, lp=+0x60, action=1
+        buf[0x88..0x8c].copy_from_slice(&[0x10, 0x20, 0x60, 0x01]);
+
+        let img = test_image(&buf, Some((0x1000, 20)));
+        assert!(img.has_eh_handlers(0x1200));
+        assert_eq!(
+            img.eh_info(0x1214),
+            Some(EhInfo {
+                pc_begin: 0x1200,
+                pc_end: 0x1280,
+                sites: vec![EhSite {
+                    start: 0x1210,
+                    end: 0x1230,
+                    landing_pad: 0x1260,
+                    action: 1,
+                }],
+            })
+        );
+        assert_eq!(img.eh_info(0x1280), None);
     }
 }

@@ -2,6 +2,19 @@
 //! stack depth tracked for `maxstack`.
 
 use fathom_cil::Token;
+use fathom_cil::write::Clause;
+
+/// An exception clause recorded by label indices and resolved in [`Asm::finish`].
+#[derive(Clone, Copy, Debug)]
+pub struct ClauseLabels {
+    /// 0 catch, 2 finally.
+    pub flags: u32,
+    pub try_start: usize,
+    pub try_end: usize,
+    pub handler_start: usize,
+    pub handler_end: usize,
+    pub class_or_filter: u32,
+}
 
 #[derive(Default)]
 pub struct Asm {
@@ -10,6 +23,7 @@ pub struct Asm {
     labels: Vec<Option<u32>>,
     /// (where the 4-byte offset goes, label, offset counted from).
     fixups: Vec<(usize, usize, u32)>,
+    clauses: Vec<ClauseLabels>,
     depth: i32,
     pub max_depth: i32,
 }
@@ -277,6 +291,32 @@ impl Asm {
         self.byte(0x7a, 1, 0);
     }
 
+    pub fn rethrow(&mut self) {
+        self.wide(0x1a, 0, 0);
+        self.depth = 0;
+    }
+
+    pub fn leave(&mut self, label: usize) {
+        self.branch(0xdd, label, 0);
+        self.depth = 0;
+    }
+
+    pub fn endfinally(&mut self) {
+        self.byte(0xdc, 0, 0);
+        self.depth = 0;
+    }
+
+    /// Records the exception object that the runtime pushes onto the
+    /// evaluation stack on entry to a `catch` handler.
+    pub fn enter_catch(&mut self) {
+        self.depth = 1;
+        self.max_depth = self.max_depth.max(1);
+    }
+
+    pub fn add_clause(&mut self, clause: ClauseLabels) {
+        self.clauses.push(clause);
+    }
+
     /// Where the next instruction goes.
     pub fn position(&self) -> usize {
         self.code.len()
@@ -317,16 +357,35 @@ impl Asm {
         }
     }
 
-    /// Resolves branches; fails on a label never placed.
-    pub fn finish(mut self) -> Result<(Vec<u8>, u16), String> {
+    /// Resolves branches and exception clauses; fails on a label never placed.
+    pub fn finish(mut self) -> Result<(Vec<u8>, u16, Vec<Clause>), String> {
         for &(at, label, from) in &self.fixups {
             let target = self.labels[label].ok_or("a branch to a block never written")?;
             let delta = target as i64 - i64::from(from);
             self.code[at..at + 4].copy_from_slice(&(delta as i32).to_le_bytes());
         }
+        let mut clauses = Vec::with_capacity(self.clauses.len());
+        for c in &self.clauses {
+            let ts = self.labels[c.try_start].ok_or("try start label never placed")?;
+            let te = self.labels[c.try_end].ok_or("try end label never placed")?;
+            let hs = self.labels[c.handler_start].ok_or("handler start label never placed")?;
+            let he = self.labels[c.handler_end].ok_or("handler end label never placed")?;
+            if te <= ts || he <= hs {
+                return Err("empty exception handling region".into());
+            }
+            clauses.push(Clause {
+                flags: c.flags,
+                try_offset: ts,
+                try_length: te - ts,
+                handler_offset: hs,
+                handler_length: he - hs,
+                class_or_filter: c.class_or_filter,
+            });
+        }
         Ok((
             self.code,
             self.max_depth.clamp(1, u16::MAX as i32) as u16 + 1,
+            clauses,
         ))
     }
 }

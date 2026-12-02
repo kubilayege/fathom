@@ -23,6 +23,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     pub(super) fn compute_sem(&mut self, v: VarnodeId) -> R<Sem> {
+        if self
+            .eh
+            .as_ref()
+            .is_some_and(|eh| eh.catch_ex_loads.contains_key(&v))
+        {
+            return Ok(Sem::Value);
+        }
         let n = self.f.vn(v);
         if n.is_constant() {
             return Ok(Sem::Value);
@@ -479,12 +486,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         if op.num_input() >= 2 =>
                     {
                         let arg = input(1);
-                        let usage = match self.sem(arg)? {
-                            Sem::UsageAddr(g) => self.rt.usage(g),
-                            _ => self.constant(arg).and_then(|g| self.rt.usage(g)),
-                        };
-                        usage.map_or(Sem::Ignore, Sem::Usage)
+                        match self.sem(arg)? {
+                            Sem::UsageAddr(g) => self.rt.usage(g).map_or(Sem::Ignore, Sem::Usage),
+                            Sem::StringAddr
+                                if self.rt.helper(target) == Some(Helper::MetadataInitInline) =>
+                            {
+                                Sem::Value
+                            }
+                            _ => self
+                                .constant(arg)
+                                .and_then(|g| self.rt.usage(g))
+                                .map_or(Sem::Ignore, Sem::Usage),
+                        }
                     }
+                    Some(
+                        Helper::CxaBeginCatch
+                        | Helper::CxaAllocateException
+                        | Helper::IsAssignableFrom,
+                    ) => Sem::Ignore,
                     Some(Helper::MethodRgctxInit | Helper::ClassInitReturn)
                         if op.num_input() >= 2 =>
                     {
@@ -1270,6 +1289,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     pub(super) fn compute_ty(&mut self, v: VarnodeId) -> R<Option<Ty>> {
+        if let Some((ri, ai)) = self
+            .eh
+            .as_ref()
+            .and_then(|eh| eh.catch_ex_loads.get(&v).copied())
+            && let Some(eh::HandlerKind::Catches(arms)) =
+                self.eh.as_ref().map(|eh| &eh.regions[ri].handler)
+        {
+            return Ok(Some(arms[ai].catch_ty.clone()));
+        }
         let n = self.f.vn(v);
         if !n.is_constant() {
             match self.sem(v)? {
@@ -1427,6 +1455,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Some(c) => Some(c.ret.clone()),
                     None => match self.rt.helper(target) {
                         Some(Helper::Box) => Some(Ty::Primitive(kind::OBJECT)),
+                        Some(Helper::MetadataInitInline)
+                            if op.num_input() >= 2
+                                && self.sem(op.get_in(1))? == Sem::StringAddr =>
+                        {
+                            Some(Ty::Primitive(kind::STRING))
+                        }
                         Some(Helper::IsInst) => self.class_ty_of(op.get_in(2))?,
                         Some(Helper::ObjectNew | Helper::NewArray) => {
                             self.class_ty_of(op.get_in(1))?

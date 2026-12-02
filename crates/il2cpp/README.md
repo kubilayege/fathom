@@ -249,10 +249,14 @@ their stack offsets; reference-type merges widen locals to a common class or
 interface supertype with `castclass` downcasts on reads (copying rewritten
 `this` or narrowed parameters into a local at entry); and class-hierarchy depth
 guards fold across twin pure fail-arms (`csel` for `x as T`), non-branching
-`cset` tests (`x is T`), and tail-duplicated returns; and recovered ARM64
+`cset` tests (`x is T`), and tail-duplicated returns; recovered ARM64
 jump tables (`Branchind`) lift to CIL `switch` (dense 0-based or offset-based,
 unwrapping 8-byte `IntZext`/`IntSext` of 4-byte switch values) or equality
-chains (sparse or 64-bit).
+chains (sparse or 64-bit); and ELF `.eh_frame` / `.gcc_except_table` landing
+pads are analysed alongside normal flow and lowered to ECMA-335 `try`/`catch`
+and `try`/`finally` clauses (`leave`, `endfinally`, `rethrow`, and
+clang-duplicated `finally` cleanup), failing closed whenever an exception
+handler cannot be modelled soundly.
 
 Values are written as expressions where the compiled code computes them
 for one later use in the same block: the value stays on the IL stack, as
@@ -331,18 +335,21 @@ Status on December 2, 2026:
   fields, returns, and structs containing empty struct fields) and
   **`AbstractVirtuals.cs`** (abstract classes, multi-level abstract
   hierarchies, generic abstract classes, `is`-narrowed abstract calls, and
-  `System.Type.Name` resolved via tag-0 and tag-6 vtable slots):
+  `System.Type.Name` resolved via tag-0 and tag-6 vtable slots) and
+  **`Exceptions.cs`** (swallowing and typed `try`/`catch`, bare `throw;`,
+  `try`/`finally` with ref-parameter updates, `using` disposal, and `foreach`
+  enumerator disposal on both normal and exception paths):
   the recompiled programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 3,994 | 5,007 |
-  | Gift Sort | 7,672 | 8,940 |
-  | Color Grass | 12,937 | 16,143 |
-  | Cat Block Jam | 29,366 | 32,536 |
-  | Tap Arrow | 201 | 237 |
+  | Bee Colony | 3,978 | 5,007 |
+  | Gift Sort | 7,657 | 8,940 |
+  | Color Grass | 12,850 | 16,143 |
+  | Cat Block Jam | 29,234 | 32,536 |
+  | Tap Arrow | 200 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)
   that uses private fields, structs whose bytes merge or pack across

@@ -63,10 +63,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         && op.get_out().is_some_and(|o| {
                             !self.f.vn(o).descend().is_empty()
                                 && !self.only_method_info(o)
-                                && matches!(
+                                && (matches!(
                                     self.sem(o),
                                     Ok(Sem::Usage(Usage::String(_) | Usage::Field(..)))
-                                )
+                                ) || (op.num_input() >= 2
+                                    && matches!(self.sem(op.get_in(1)), Ok(Sem::StringAddr))))
                         });
                     if (!metadata_value && self.is_metadata_init(op)?)
                         || self.upkeep(op)?.is_some()
@@ -227,7 +228,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     pub fn run(mut self) -> R<Body> {
         let f = self.f;
-        let by_block = crate::lift::dump::ops_by_block(f);
+        let mut by_block = crate::lift::dump::ops_by_block(f);
         self.build_classes();
         // Written varnodes per high variable, for merged types.
         for ops in by_block.values() {
@@ -361,8 +362,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         // Successors after dropping implied checks.
         let mut successors: HashMap<i32, Vec<i32>> = HashMap::new();
+        let eh_detected = if !self.eh_sites.is_empty() {
+            Some(self.detect_eh_edges(&blocks, &by_block, &by_index)?)
+        } else {
+            None
+        };
         self.find_stack_types(&all_blocks, &by_block)?;
         let mut forced: HashMap<i32, i32> = self.find_dispatches(&blocks, &by_block)?;
+        if let Some((ref eh_edges, _, _)) = eh_detected {
+            for (&b, &(normal, _)) in eh_edges {
+                forced.insert(b, normal);
+            }
+        }
         // An interface call on what another returns walks that object's
         // class: the walk is understood once the other call is found.
         // Stack struct slots (such as an enumerator's Current) and
@@ -394,6 +405,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.sem_memo.clear();
         self.ty_memo.clear();
         self.find_inductions(&merges, false)?;
+        let mut transferred_eh_seeds: HashMap<i32, i32> = HashMap::new();
         for &b in &blocks {
             let index = self.block_index(b);
             let fb = f.block(b);
@@ -673,12 +685,46 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     });
                     let skip_to_keep =
                         drop_next == Some(keep) && self.skippable(&dropped, drop_forced)?;
-                    if self.raises(&dropped) || skip_to_keep {
+                    let drop_pure_trampoline = drop_next.is_some()
+                        && dropped.iter().all(|&o| {
+                            matches!(
+                                f.op(o).code(),
+                                OpCode::Copy
+                                    | OpCode::Cast
+                                    | OpCode::Indirect
+                                    | OpCode::Multiequal
+                                    | OpCode::Branch
+                            )
+                        });
+                    let raise_block = if self.raises(&dropped) {
+                        Some(drop)
+                    } else if drop_pure_trampoline
+                        && let Some(dn) = drop_next
+                        && self.raises(by_block.get(&dn).unwrap_or(&empty))
+                    {
+                        Some(dn)
+                    } else {
+                        None
+                    };
+                    if raise_block.is_some() || skip_to_keep {
                         forced.insert(index, keep);
+                        if let Some(rb) = raise_block
+                            && let Some((ref eh_edges, _, _)) = eh_detected
+                            && let Some(&(_, lp)) = eh_edges.get(&rb)
+                        {
+                            // Keep the block that actually executes the
+                            // null/bounds-checked CIL instruction inside the
+                            // `try` region guarding `lp`.
+                            transferred_eh_seeds.insert(keep, lp);
+                        }
                         // A cast: an `isinst` whose null result raises
                         // InvalidCastException.
-                        if self.raises_named(&dropped, "InvalidCastException")
-                            && let Some(&last) = by_block.get(&index).and_then(|ops| ops.last())
+                        if raise_block.is_some_and(|rb| {
+                            self.raises_named(
+                                by_block.get(&rb).unwrap_or(&empty),
+                                "InvalidCastException",
+                            )
+                        }) && let Some(&last) = by_block.get(&index).and_then(|ops| ops.last())
                             && f.op(last).code() == OpCode::Cbranch
                             && let Some(cond) = self.def(f.op(last).get_in(1))
                             && matches!(cond.code(), OpCode::IntEqual | OpCode::IntNotequal)
@@ -770,25 +816,48 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 },
             );
         }
-        // Blocks reached from the entry.
+        // Blocks reached from the entry (or tree-ordered with EH regions).
         let entry = self.block_index(blocks[0]);
-        let mut reached = HashSet::new();
-        let mut work = vec![entry];
-        while let Some(b) = work.pop() {
-            if reached.insert(b) {
-                work.extend(successors.get(&b).cloned().unwrap_or_default());
-            }
-        }
-        let mut order: Vec<i32> = blocks
-            .iter()
-            .map(|&b| self.block_index(b))
-            .filter(|b| reached.contains(b))
-            .collect();
-        order.sort_unstable();
-        if order.first() != Some(&entry) {
-            order.retain(|&b| b != entry);
-            order.insert(0, entry);
-        }
+        let mut order: Vec<i32> =
+            if let Some((eh_edges, eh_cbranch_ops, lp_begin_ops)) = eh_detected {
+                let plan = self.plan_eh(
+                    entry,
+                    &blocks,
+                    &mut by_block,
+                    &by_index,
+                    &mut successors,
+                    eh_edges,
+                    eh_cbranch_ops,
+                    lp_begin_ops,
+                    &transferred_eh_seeds,
+                )?;
+                let ord = plan.order.clone();
+                self.dropped.extend(plan.dropped_ops.iter().copied());
+                self.eh = Some(plan);
+                self.sem_memo.clear();
+                self.ty_memo.clear();
+                ord
+            } else {
+                let mut reached = HashSet::new();
+                let mut work = vec![entry];
+                while let Some(b) = work.pop() {
+                    if reached.insert(b) {
+                        work.extend(successors.get(&b).cloned().unwrap_or_default());
+                    }
+                }
+                let mut ord: Vec<i32> = blocks
+                    .iter()
+                    .map(|&b| self.block_index(b))
+                    .filter(|b| reached.contains(b))
+                    .collect();
+                ord.sort_unstable();
+                if ord.first() != Some(&entry) {
+                    ord.retain(|&b| b != entry);
+                    ord.insert(0, entry);
+                }
+                ord
+            };
+        let _ = &mut order;
         for &b in &order {
             let label = self.asm.label();
             self.labels.insert(b, label);
@@ -836,11 +905,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         self.find_dead_args(&order, &by_block)?;
         // Variables kept on the stack, which code may read through their
-        // address: every value given them is kept.
+        // address: every value given them is kept (except EH `active_ex` /
+        // `__activeExceptionsCount` bookkeeping slots).
         let stack_highs: HashSet<u32> = self
             .members
             .iter()
-            .filter(|(_, ms)| ms.iter().any(|&m| self.space(m) == "stack"))
+            .filter(|(h, ms)| {
+                ms.iter().any(|&m| self.space(m) == "stack")
+                    && !self
+                        .eh
+                        .as_ref()
+                        .is_some_and(|eh| eh.active_ex_highs.contains(*h))
+            })
             .map(|(&h, _)| h)
             .collect();
         // What the kept effects read, transitively.
@@ -928,7 +1004,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 .map(|i| op.get_in(i)),
                         )
                     }
-                    OpCode::Cbranch if !forced.contains_key(&b) => work.push(op.get_in(1)),
+                    OpCode::Cbranch
+                        if !forced.contains_key(&b)
+                            && successors.get(&b).is_some_and(|s| s.len() > 1)
+                            && !self
+                                .eh
+                                .as_ref()
+                                .is_some_and(|eh| eh.endfinally_ops.contains(&o)) =>
+                    {
+                        work.push(op.get_in(1))
+                    }
                     // A store into a stack slot right before a call, which
                     // Ghidra folds into the call's effect on the slot: the
                     // slot may be read through its address.
@@ -945,6 +1030,22 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let mut members = self.members.get(&h).cloned().unwrap_or_default();
             members.push(v);
             for m in members {
+                if self
+                    .eh
+                    .as_ref()
+                    .is_some_and(|eh| eh.catch_ex_loads.contains_key(&m))
+                {
+                    continue;
+                }
+                if let Some(ptr) = self.eh.as_ref().and_then(|eh| {
+                    eh.finally_reloads
+                        .values()
+                        .flatten()
+                        .find_map(|&(out, p)| (out == m).then_some(p))
+                }) {
+                    work.push(ptr);
+                    continue;
+                }
                 if let Some(op) = self.def(m)
                     && !matches!(op.code(), OpCode::Call | OpCode::Callind | OpCode::Indirect)
                 {
@@ -957,6 +1058,41 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
+        // Allocate locals for live caught exceptions in `catch` handlers.
+        if let Some(mut eh) = self.eh.take() {
+            for (ri, r) in eh.regions.iter_mut().enumerate() {
+                if let eh::HandlerKind::Catches(arms) = &mut r.handler {
+                    for (ai, arm) in arms.iter_mut().enumerate() {
+                        let used = eh
+                            .catch_ex_loads
+                            .iter()
+                            .any(|(&v, &(r_i, a_i))| r_i == ri && a_i == ai && self.is_needed(v));
+                        if used {
+                            let l = self.temp(&arm.catch_ty);
+                            arm.ex_local = Some(l);
+                        }
+                    }
+                }
+            }
+            self.eh = Some(eh);
+        }
+        // Pre-allocate region boundary labels when EH is active.
+        let mut slot_start_labels: HashMap<eh::RegionSlot, usize> = HashMap::new();
+        let mut slot_end_labels: HashMap<eh::RegionSlot, usize> = HashMap::new();
+        if let Some(ref eh) = self.eh {
+            for slots in eh.boundary_before.values() {
+                for &s in slots {
+                    slot_start_labels
+                        .entry(s)
+                        .or_insert_with(|| self.asm.label());
+                }
+            }
+            for slots in eh.boundary_after.values() {
+                for &s in slots {
+                    slot_end_labels.entry(s).or_insert_with(|| self.asm.label());
+                }
+            }
+        }
         for (a, v) in init_from_arg {
             if self.key(v).is_some_and(|h| self.needed.contains(&h))
                 && let Holder::Local(l) = self.holder_of(v)?
@@ -966,8 +1102,47 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         let empty = Vec::new();
-        for &b in &order {
+        for (pos, &b) in order.iter().enumerate() {
+            if let Some(slots) = self
+                .eh
+                .as_ref()
+                .and_then(|eh| eh.boundary_before.get(&pos).cloned())
+            {
+                // Place outermost start labels first; emit catch entry prelude
+                // right after the catch handler's start label (before `b`'s own
+                // branch label so loops starting at `b` don't re-run `stloc`/`pop`).
+                for &slot in slots.iter().rev() {
+                    self.asm.place(slot_start_labels[&slot]);
+                }
+                for &slot in slots.iter().rev() {
+                    if let (ri, Some(ai)) = slot
+                        && let Some(eh::HandlerKind::Catches(arms)) =
+                            self.eh.as_ref().map(|eh| &eh.regions[ri].handler)
+                    {
+                        self.asm.enter_catch();
+                        match arms[ai].ex_local {
+                            Some(l) => self.asm.stloc(l),
+                            None => self.asm.pop(),
+                        }
+                    }
+                }
+            }
             self.asm.place(self.labels[&b]);
+            if let Some(reloads) = self
+                .eh
+                .as_ref()
+                .and_then(|eh| eh.finally_reloads.get(&b).cloned())
+            {
+                for (phi_out, ptr) in reloads {
+                    if self.is_needed(phi_out) {
+                        let place = self
+                            .place_of(ptr)?
+                            .ok_or("finally reload from unknown address")?;
+                        self.load_place(&place)?;
+                        self.store_direct(phi_out)?;
+                    }
+                }
+            }
             let ops = by_block.get(&b).unwrap_or(&empty).clone();
             let mut ended = false;
             for &o in &ops {
@@ -983,19 +1158,42 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         e
                     }
                 })?;
+                if ended {
+                    break;
+                }
             }
             self.spill();
             if !ended {
                 // Falls through to its single successor.
                 match successors.get(&b).map(Vec::as_slice) {
                     Some([next]) => {
-                        let label = self.labels[next];
-                        self.asm.br(label);
+                        self.emit_jump(b, *next);
                     }
                     _ => fail!("block {b} ends without a branch"),
                 }
             }
+            if let Some(slots) = self
+                .eh
+                .as_ref()
+                .and_then(|eh| eh.boundary_after.get(&pos).cloned())
+            {
+                for &slot in &slots {
+                    self.asm.place(slot_end_labels[&slot]);
+                }
+            }
         }
+        // Emit the shared return trampoline outside all EH regions when any
+        // `Return` appeared inside a `try` or `catch` region.
+        if let Some((ret_label, ret_local)) = self.eh.as_ref().and_then(|eh| eh.ret_trampoline) {
+            self.asm.place(ret_label);
+            if let Some(l) = ret_local {
+                self.asm.ldloc(l);
+                self.asm.ret(true);
+            } else {
+                self.asm.ret(false);
+            }
+        }
+        self.register_eh_clauses(&slot_start_labels, &slot_end_labels)?;
         // Every `Sem::Uninit` merged into a live value variable must have
         // actually received its constructed object on its emitted path.
         let emitted: HashSet<i32> = order.iter().copied().collect();
@@ -1035,7 +1233,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         let max_stack = self.asm.max_depth;
-        let (code, _) = std::mem::take(&mut self.asm).finish()?;
+        let (code, _, clauses) = std::mem::take(&mut self.asm).finish()?;
         let locals = if self.locals.is_empty() {
             0
         } else {
@@ -1048,7 +1246,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             max_stack: (max_stack + 2).clamp(8, 0xffff) as u16,
             locals,
             init_locals: true,
-            clauses: Vec::new(),
+            clauses,
         })
     }
 
@@ -1245,13 +1443,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             }
                             self.written_uninits.insert(v);
                         } else if code == OpCode::Indirect {
-                            if self.folded_stack_store(op) && self.key(v) != self.key(op.get_in(0))
-                            {
+                            if self.folded_stack_store(op) {
                                 let slot = self.f.vn(v).get_offset();
                                 let want = self.ty(v)?;
                                 let local = self.stack_local(slot, want.as_ref())?;
-                                self.load(holder, want.as_ref())?;
-                                self.asm.stloc(local);
+                                if self.holder_of(holder).ok() != Some(Holder::Local(local)) {
+                                    self.load(holder, want.as_ref())?;
+                                    self.asm.stloc(local);
+                                }
                                 self.written_uninits.insert(v);
                             } else if self.key(v) == self.key(op.get_in(0))
                                 && self.written_uninits.contains(&op.get_in(0))
@@ -1309,10 +1508,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             OpCode::Indirect if self.folded_stack_store(op) => {
                 let v = out.unwrap();
                 let value = op.get_in(0);
-                if self.key(value) != self.key(v) {
-                    let slot = self.f.vn(v).get_offset();
-                    let want = self.ty(value)?;
-                    let local = self.stack_local(slot, want.as_ref())?;
+                let slot = self.f.vn(v).get_offset();
+                let want = self.ty(value)?;
+                let local = self.stack_local(slot, want.as_ref())?;
+                if self.holder_of(value).ok() != Some(Holder::Local(local)) {
                     self.load(value, want.as_ref())?;
                     self.asm.stloc(local);
                 }
@@ -1351,6 +1550,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             OpCode::Load => {
                 let v = out.unwrap();
+                if let Some((ri, ai)) = self
+                    .eh
+                    .as_ref()
+                    .and_then(|eh| eh.catch_ex_loads.get(&v).copied())
+                {
+                    if let Some(eh::HandlerKind::Catches(arms)) =
+                        self.eh.as_ref().map(|eh| &eh.regions[ri].handler)
+                        && let Some(l) = arms[ai].ex_local
+                    {
+                        self.asm.ldloc(l);
+                        self.store(v)?;
+                    }
+                    return Ok(false);
+                }
                 if self.sem(op.get_in(1))? == Sem::StringAddr {
                     match self.slot_of(op.get_in(1))? {
                         Holder::Arg(a) => self.asm.ldarg(a),
@@ -1475,33 +1688,56 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                 }
             }
-            OpCode::Call => return self.call(op).map(|_| false),
+            OpCode::Call => {
+                if self
+                    .eh
+                    .as_ref()
+                    .is_some_and(|eh| eh.rethrow_calls.contains(&o))
+                {
+                    self.asm.rethrow();
+                    return Ok(true);
+                }
+                let is_raise = matches!(
+                    self.rt.helper(self.target(op)),
+                    Some(Helper::Raise | Helper::RaiseNamed(_))
+                );
+                self.call(op)?;
+                return Ok(is_raise);
+            }
             OpCode::Callind => return self.call_indirect(op).map(|_| false),
             OpCode::Branch => {
-                let next = successors
+                let next = *successors
                     .get(&block)
                     .and_then(|s| s.first())
                     .ok_or("branch")?;
-                let label = self.labels[next];
-                self.asm.br(label);
+                self.emit_jump(block, next);
                 return Ok(true);
             }
             OpCode::Cbranch => {
+                if self
+                    .eh
+                    .as_ref()
+                    .is_some_and(|eh| eh.endfinally_ops.contains(&o))
+                {
+                    self.asm.endfinally();
+                    return Ok(true);
+                }
                 let outs = successors.get(&block).cloned().unwrap_or_default();
                 if forced || outs.len() == 1 {
-                    let label = self.labels[&outs[0]];
-                    self.asm.br(label);
+                    self.emit_jump(block, outs[0]);
                     return Ok(true);
                 }
                 let (false_out, true_out) = (outs[0], outs[1]);
                 self.condition(op.get_in(1))?;
-                let (t, fl) = (self.labels[&true_out], self.labels[&false_out]);
+                let mut trampolines = Vec::new();
+                let t = self.branch_label(block, true_out, &mut trampolines);
                 if op.is_boolean_flip() {
                     self.asm.brfalse(t);
                 } else {
                     self.asm.brtrue(t);
                 }
-                self.asm.br(fl);
+                self.emit_jump(block, false_out);
+                self.emit_trampolines(&trampolines);
                 return Ok(true);
             }
             OpCode::Branchind => {
@@ -1509,23 +1745,49 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 return Ok(true);
             }
             OpCode::Return => {
+                let in_eh = self.eh.as_ref().is_some_and(|eh| eh.in_region(block));
+                if in_eh && op.get_halt_type() != 0 {
+                    self.asm.ldnull();
+                    self.asm.throw();
+                    return Ok(true);
+                }
                 let ret = self.sig.ret.ty.clone();
-                if self.returns_indirect() {
+                let has_val = if self.returns_indirect() {
                     let l = self.result_local(&ret);
                     self.asm.ldloc(l);
-                    self.asm.ret(true);
+                    true
                 } else if self.is_struct(&ret) && self.is_empty_struct(&ret) {
                     let l = self.fill(&ret, &[])?;
                     self.asm.ldloc(l);
-                    self.asm.ret(true);
+                    true
                 } else if op.num_input() > 1 && self.is_struct(&ret) {
                     self.build_struct(op.get_in(1), &ret)?;
-                    self.asm.ret(true);
+                    true
                 } else if op.num_input() > 1 {
                     self.load(op.get_in(1), Some(&ret))?;
-                    self.asm.ret(true);
+                    true
                 } else {
-                    self.asm.ret(false);
+                    false
+                };
+                if in_eh {
+                    let (ret_label, ret_local) =
+                        match self.eh.as_ref().and_then(|eh| eh.ret_trampoline) {
+                            Some(pair) => pair,
+                            None => {
+                                let lbl = self.asm.label();
+                                let loc = has_val.then(|| self.temp(&ret));
+                                if let Some(eh) = self.eh.as_mut() {
+                                    eh.ret_trampoline = Some((lbl, loc));
+                                }
+                                (lbl, loc)
+                            }
+                        };
+                    if let Some(l) = ret_local {
+                        self.asm.stloc(l);
+                    }
+                    self.asm.leave(ret_label);
+                } else {
+                    self.asm.ret(has_val);
                 }
                 return Ok(true);
             }

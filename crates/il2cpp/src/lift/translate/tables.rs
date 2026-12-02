@@ -614,8 +614,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     ) -> R<()> {
         let outs = successors.get(&block).cloned().unwrap_or_default();
         if forced || outs.len() == 1 {
-            let next = outs.first().ok_or("indirect branch")?;
-            self.asm.br(self.labels[next]);
+            let next = *outs.first().ok_or("indirect branch")?;
+            self.emit_jump(block, next);
             return Ok(());
         }
         let op = self.op(o);
@@ -765,11 +765,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let Some(def) = default_block else {
                 fail!("an empty jump table");
             };
-            self.asm.br(self.labels[&def]);
+            self.emit_jump(block, def);
             return Ok(());
         }
         let default_target = default_block.unwrap_or_else(|| *cases.values().next().unwrap());
-        let default_label = self.labels[&default_target];
+        let mut trampolines = Vec::new();
+        let default_label = self.branch_label(block, default_target, &mut trampolines);
         let (&min_val, _) = cases.iter().next().unwrap();
         let (&max_val, _) = cases.iter().next_back().unwrap();
         let span = (max_val as i128 - min_val as i128) as u128;
@@ -781,16 +782,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let len = (max_val as usize) + 1;
             let mut table = vec![default_label; len];
             for (&val, &target) in &cases {
-                table[val as usize] = self.labels[&target];
+                table[val as usize] = self.branch_label(block, target, &mut trampolines);
             }
             self.load(switch_var, Some(&want))?;
             self.asm.switch(&table);
-            self.asm.br(default_label);
+            self.emit_jump(block, default_target);
         } else if size <= 4 && span <= max_dense {
             let len = (span as usize) + 1;
             let mut table = vec![default_label; len];
             for (&val, &target) in &cases {
-                table[(val - min_val) as usize] = self.labels[&target];
+                table[(val - min_val) as usize] =
+                    self.branch_label(block, target, &mut trampolines);
             }
             self.load(switch_var, Some(&want))?;
             if min_val != 0 {
@@ -798,7 +800,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.asm.binary(0x59); // sub
             }
             self.asm.switch(&table);
-            self.asm.br(default_label);
+            self.emit_jump(block, default_target);
         } else {
             let tmp = self.temp(&want);
             self.load(switch_var, Some(&want))?;
@@ -807,6 +809,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if target == default_target {
                     continue;
                 }
+                let lbl = self.branch_label(block, target, &mut trampolines);
                 self.asm.ldloc(tmp);
                 if size == 8 {
                     self.asm.ldc_i8(val);
@@ -814,10 +817,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     self.asm.ldc_i4(val as i32);
                 }
                 self.asm.compare(1); // ceq
-                self.asm.brtrue(self.labels[&target]);
+                self.asm.brtrue(lbl);
             }
-            self.asm.br(default_label);
+            self.emit_jump(block, default_target);
         }
+        self.emit_trampolines(&trampolines);
         Ok(())
     }
 }

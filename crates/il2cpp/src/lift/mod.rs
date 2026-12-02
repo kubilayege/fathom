@@ -413,6 +413,35 @@ impl<'a> Lifter<'a> {
                         ret: Slot::Pointer,
                         params: vec![Slot::Pointer, Slot::Pointer, Slot::Pointer],
                     }),
+                    Some(Helper::IsAssignableFrom) => Some(Proto {
+                        ret: Slot::Int(1),
+                        params: vec![Slot::Pointer, Slot::Pointer],
+                    }),
+                    Some(Helper::CxaBeginCatch) => Some(Proto {
+                        ret: Slot::Pointer,
+                        params: vec![Slot::Pointer],
+                    }),
+                    Some(
+                        Helper::CxaEndCatch
+                        | Helper::CxaRethrow
+                        | Helper::Terminate
+                        | Helper::Abort,
+                    ) => Some(Proto {
+                        ret: Slot::Void,
+                        params: Vec::new(),
+                    }),
+                    Some(Helper::CxaAllocateException) => Some(Proto {
+                        ret: Slot::Pointer,
+                        params: vec![Slot::Int(8)],
+                    }),
+                    Some(Helper::CxaThrow) => Some(Proto {
+                        ret: Slot::Void,
+                        params: vec![Slot::Pointer, Slot::Pointer, Slot::Pointer],
+                    }),
+                    Some(Helper::UnwindResume) => Some(Proto {
+                        ret: Slot::Void,
+                        params: vec![Slot::Pointer],
+                    }),
                     Some(Helper::Libm(m)) => Some(match m {
                         MathFn::Unary { single, .. } | MathFn::Abs { single } => {
                             let f = Slot::Float(if single { 4 } else { 8 });
@@ -485,6 +514,12 @@ impl<'a> Lifter<'a> {
                 .or_else(|| self.runtime.class_method_code.get(&method))
                 .ok_or("no code")?,
         };
+        let eh_sites = self
+            .runtime
+            .image
+            .eh_info(address)
+            .map(|e| e.sites)
+            .unwrap_or_default();
         // The decompiler's time grows faster than the code: past this, one
         // body can take minutes.
         let max = std::env::var("FATHOM_LIFT_MAX_CODE")
@@ -536,31 +571,32 @@ impl<'a> Lifter<'a> {
             });
             let started = std::time::Instant::now();
             let mut call_proto_req: Option<translate::CallProtoRequest> = None;
-            let result = self
-                .session
-                .analyze(address, length, &tails, |f, arch, calls| {
-                    if dump {
-                        eprintln!("== {} at {address:#x}\n{}", m.name, dump::function(f, arch));
-                    }
-                    Translator::new(
-                        f,
-                        arch,
-                        e,
-                        runtime,
-                        &sig,
-                        layout,
-                        templates,
-                        owner,
-                        method,
-                        calls,
-                        shared,
-                        &rgctx,
-                        &class_rgctx,
-                        &fixed,
-                        &mut call_proto_req,
-                    )
-                    .run()
-                })?;
+            let result =
+                self.session
+                    .analyze(address, length, &tails, &eh_sites, |f, arch, calls| {
+                        if dump {
+                            eprintln!("== {} at {address:#x}\n{}", m.name, dump::function(f, arch));
+                        }
+                        Translator::new(
+                            f,
+                            arch,
+                            e,
+                            runtime,
+                            &sig,
+                            layout,
+                            templates,
+                            owner,
+                            method,
+                            calls,
+                            shared,
+                            &rgctx,
+                            &class_rgctx,
+                            &fixed,
+                            &eh_sites,
+                            &mut call_proto_req,
+                        )
+                        .run()
+                    })?;
             let kind = match &result {
                 Err(r) if r.starts_with("NEEDCTOR:") => "asked for constructor templates",
                 Err(r) if r.starts_with("NEEDCALLPROTO:") || r.starts_with("NEEDCALLSPEC:") => {
@@ -708,9 +744,11 @@ impl<'a> Lifter<'a> {
         let length = self.runtime.extent(address);
         let runtime = &self.runtime;
         let started = std::time::Instant::now();
-        let template = self.session.analyze(address, length, &tails, |f, arch, _| {
-            ctors::extract(f, arch, &sig, runtime)
-        });
+        let template = self
+            .session
+            .analyze(address, length, &tails, &[], |f, arch, _| {
+                ctors::extract(f, arch, &sig, runtime)
+            });
         let entry = self
             .stats
             .analyses

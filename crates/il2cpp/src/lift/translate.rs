@@ -50,6 +50,8 @@ mod builtins;
 mod calls;
 mod coalesce;
 mod dispatch;
+mod eh;
+mod eh_emit;
 mod flow;
 mod parts;
 mod places;
@@ -624,6 +626,10 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     constructed: HashSet<VarnodeId>,
     /// `Sem::Uninit` varnodes whose variable has received the constructed object.
     written_uninits: HashSet<VarnodeId>,
+    /// ELF `.eh_frame` call sites for this method (empty when no EH handlers).
+    eh_sites: &'x [crate::image::EhSite],
+    /// Validated exception handling plan when `eh_sites` is non-empty.
+    eh: Option<eh::EhPlan>,
     /// Optional substituted prototype request for an indirect call re-analysis.
     call_proto_req: &'e mut Option<CallProtoRequest>,
 }
@@ -663,6 +669,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         rgctx: &'x [(i32, u32)],
         class_rgctx: &'x [(i32, u32)],
         fixed_calls: &'x HashSet<u64>,
+        eh_sites: &'x [crate::image::EhSite],
         call_proto_req: &'e mut Option<CallProtoRequest>,
     ) -> Self {
         Self {
@@ -725,6 +732,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             dropped: HashSet::new(),
             constructed: HashSet::new(),
             written_uninits: HashSet::new(),
+            eh_sites,
+            eh: None,
             call_proto_req,
         }
     }
@@ -971,7 +980,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     // ---- blocks ----------------------------------------------------------
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Holder {
     Arg(u16),
     Local(u16),

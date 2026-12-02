@@ -87,8 +87,9 @@ fn main() {
                     }
                 }
                 let length = runtime.extent(address);
+                let eh_sites = image.eh_info(address).map(|e| e.sites).unwrap_or_default();
                 let text = session
-                    .analyze(address, length, &tails, |f, a, _| {
+                    .analyze(address, length, &tails, &eh_sites, |f, a, _| {
                         fathom_il2cpp::lift::dump::function(f, a)
                     })
                     .unwrap();

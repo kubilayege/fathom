@@ -1,0 +1,270 @@
+// IL2CPP round-trip test: try/catch, typed catches, rethrow, try/finally,
+// using disposal, and foreach enumerator disposal on both normal and
+// exception paths.
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+
+public sealed class TrackedResource : IDisposable
+{
+    public readonly string Name;
+    public int DisposeCount;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public TrackedResource(string name)
+    {
+        Name = name;
+        Console.WriteLine("open:" + name);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public int Use(int mode)
+    {
+        Console.WriteLine("use:" + Name + ":" + mode);
+        if (mode < 0)
+        {
+            throw new InvalidOperationException("bad-" + Name);
+        }
+        return mode * 10;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void Dispose()
+    {
+        DisposeCount++;
+        Console.WriteLine("dispose:" + Name + ":" + DisposeCount);
+    }
+}
+
+public sealed class TrackedRange : IEnumerable<int>
+{
+    private readonly string name;
+    private readonly int count;
+
+    public TrackedRange(string name, int count)
+    {
+        this.name = name;
+        this.count = count;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public IEnumerator<int> GetEnumerator()
+    {
+        return new Enumerator(name, count);
+    }
+
+    IEnumerator IEnumerable.GetEnumerator()
+    {
+        return GetEnumerator();
+    }
+
+    private sealed class Enumerator : IEnumerator<int>
+    {
+        private readonly string name;
+        private readonly int count;
+        private int index = -1;
+
+        public Enumerator(string name, int count)
+        {
+            this.name = name;
+            this.count = count;
+            Console.WriteLine("enum-open:" + name);
+        }
+
+        public int Current => index;
+        object IEnumerator.Current => index;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public bool MoveNext()
+        {
+            index++;
+            return index < count;
+        }
+
+        public void Reset()
+        {
+            index = -1;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public void Dispose()
+        {
+            Console.WriteLine("enum-dispose:" + name + ":" + index);
+        }
+    }
+}
+
+public static class Program
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int MaybeThrow(int kind)
+    {
+        if (kind == 1)
+        {
+            throw new InvalidOperationException("inv-op");
+        }
+        if (kind == 2)
+        {
+            throw new ArgumentException("bad-arg");
+        }
+        if (kind == 3)
+        {
+            throw new FormatException("bad-fmt");
+        }
+        return kind + 100;
+    }
+
+    // 1. Swallowing catch returning a fallback value.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int SwallowFallback(int kind)
+    {
+        try
+        {
+            return MaybeThrow(kind);
+        }
+        catch
+        {
+            return -1;
+        }
+    }
+
+    // 2. Typed multi-catch with non-matching exception propagating out.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static string TypedCatch(int kind)
+    {
+        try
+        {
+            int v = MaybeThrow(kind);
+            return "ok:" + v;
+        }
+        catch (InvalidOperationException ex)
+        {
+            return "inv:" + ex.Message;
+        }
+        catch (ArgumentException ex)
+        {
+            return "arg:" + ex.Message;
+        }
+    }
+
+    // 3. Bare rethrow preserving exception type and message.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int LogAndRethrow(int kind)
+    {
+        try
+        {
+            return MaybeThrow(kind);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("saw:" + ex.Message);
+            throw;
+        }
+    }
+
+    // 4. try/finally updating observable state on both normal and throwing paths.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int TryFinallyValue(int kind, ref int log)
+    {
+        try
+        {
+            log += 1;
+            int v = MaybeThrow(kind);
+            log += 2;
+            return v;
+        }
+        finally
+        {
+            log += 10;
+            Console.WriteLine("finally:" + log);
+        }
+    }
+
+    // 5. using statement on normal exit, early return, and exception exit.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int UsingResource(string name, int mode)
+    {
+        using (var r = new TrackedResource(name))
+        {
+            if (mode == 0)
+            {
+                return 7;
+            }
+            return r.Use(mode);
+        }
+    }
+
+    // 6. foreach over IDisposable enumerator with normal exit, early break, and throw.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int SumRange(string name, int count, int breakAt, int throwAt)
+    {
+        int sum = 0;
+        foreach (int x in new TrackedRange(name, count))
+        {
+            if (x == breakAt)
+            {
+                break;
+            }
+            if (x == throwAt)
+            {
+                throw new InvalidOperationException("boom@" + x);
+            }
+            sum += x;
+        }
+        return sum;
+    }
+
+    // 7. Outer catch wrapper to test propagated exceptions cleanly.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RunProtected(string tag, Action action)
+    {
+        try
+        {
+            action();
+            Console.WriteLine(tag + ":done");
+        }
+        catch (FormatException ex)
+        {
+            Console.WriteLine(tag + ":fmt:" + ex.Message);
+        }
+        catch (InvalidOperationException ex)
+        {
+            Console.WriteLine(tag + ":inv:" + ex.Message);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine(tag + ":other:" + ex.Message);
+        }
+    }
+
+    public static void Main()
+    {
+        Console.WriteLine("swallow0=" + SwallowFallback(0));
+        Console.WriteLine("swallow1=" + SwallowFallback(1));
+        Console.WriteLine("swallow3=" + SwallowFallback(3));
+
+        Console.WriteLine("typed0=" + TypedCatch(0));
+        Console.WriteLine("typed1=" + TypedCatch(1));
+        Console.WriteLine("typed2=" + TypedCatch(2));
+        RunProtected("typed3", () => Console.WriteLine(TypedCatch(3)));
+
+        Console.WriteLine("rethrow0=" + LogAndRethrow(0));
+        RunProtected("rethrow1", () => LogAndRethrow(1));
+        RunProtected("rethrow3", () => LogAndRethrow(3));
+
+        int log = 0;
+        Console.WriteLine("fin0=" + TryFinallyValue(0, ref log) + ",log=" + log);
+        int log2 = 0;
+        RunProtected("fin1", () => TryFinallyValue(1, ref log2));
+        Console.WriteLine("fin1.log=" + log2);
+
+        Console.WriteLine("using0=" + UsingResource("a", 0));
+        Console.WriteLine("using2=" + UsingResource("b", 2));
+        RunProtected("using-1", () => UsingResource("c", -1));
+
+        Console.WriteLine("foreach-all=" + SumRange("r1", 4, -1, -1));
+        Console.WriteLine("foreach-brk=" + SumRange("r2", 5, 3, -1));
+        RunProtected("foreach-err", () => SumRange("r3", 5, -1, 2));
+    }
+}

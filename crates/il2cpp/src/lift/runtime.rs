@@ -48,6 +48,24 @@ pub enum Helper {
     /// 64-bit atomic compare-exchange `(location, value, comparand) -> prev`
     /// (`il2cpp_codegen_atomic_compare_exchange_pointer` and `long` CAS).
     CompareExchange64,
+    /// `il2cpp_class_is_assignable_from(Il2CppClass* klass, Il2CppClass* oklass) -> bool`.
+    IsAssignableFrom,
+    /// `__cxa_begin_catch(void* unwind_ex) -> void*` (returns `&Il2CppExceptionWrapper`).
+    CxaBeginCatch,
+    /// `__cxa_end_catch()`.
+    CxaEndCatch,
+    /// `__cxa_allocate_exception(size_t size) -> void*`.
+    CxaAllocateException,
+    /// `__cxa_throw(void* ex, void* tinfo, void (*dest)(void*))` (noreturn).
+    CxaThrow,
+    /// `__cxa_rethrow()` (noreturn).
+    CxaRethrow,
+    /// `_Unwind_Resume(void* unwind_ex)` (noreturn).
+    UnwindResume,
+    /// `std::terminate()` (`_ZSt9terminatev`, noreturn).
+    Terminate,
+    /// `abort()` (noreturn).
+    Abort,
     /// A C `libm` function reached through a PLT stub.
     Libm(MathFn),
 }
@@ -432,6 +450,15 @@ impl<'a> Runtime<'a> {
             ("il2cpp_runtime_class_init", Helper::ClassInit),
             ("il2cpp_raise_exception", Helper::Raise),
             ("il2cpp_gc_wbarrier_set_field", Helper::WriteBarrier),
+            ("il2cpp_class_is_assignable_from", Helper::IsAssignableFrom),
+            ("__cxa_begin_catch", Helper::CxaBeginCatch),
+            ("__cxa_end_catch", Helper::CxaEndCatch),
+            ("__cxa_allocate_exception", Helper::CxaAllocateException),
+            ("__cxa_throw", Helper::CxaThrow),
+            ("__cxa_rethrow", Helper::CxaRethrow),
+            ("_Unwind_Resume", Helper::UnwindResume),
+            ("_ZSt9terminatev", Helper::Terminate),
+            ("abort", Helper::Abort),
         ];
         let runtime_symbols = image.dynamic_symbols();
         for &(name, address) in &runtime_symbols {
@@ -445,6 +472,8 @@ impl<'a> Runtime<'a> {
             starts.insert(address);
             if let Some(math) = MathFn::from_symbol(name) {
                 plt_helpers.insert(address, Helper::Libm(math));
+            } else if let Some((_, helper)) = exports.iter().find(|(n, _)| *n == name) {
+                plt_helpers.insert(address, *helper);
             }
         }
         let method_addresses = methods
@@ -680,6 +709,13 @@ impl<'a> Runtime<'a> {
                     self.exception_name(callee, 0, &mut visited) == Some("NullReferenceException")
                 }) {
                     Some(Helper::NullCheck)
+                } else if self.arch.is_class_init_guard(self.image, inner, &|callee| {
+                    let unwrapped = self.arch.unwrap(self.image, callee);
+                    self.internals.get(&unwrapped) == Some(&Helper::ClassInit)
+                }) {
+                    Some(Helper::ClassInit)
+                } else if self.is_cxa_raise(inner) {
+                    Some(Helper::Raise)
                 } else {
                     None
                 }
@@ -695,6 +731,41 @@ impl<'a> Runtime<'a> {
             });
         self.helpers.borrow_mut().insert(target, found);
         found
+    }
+
+    /// Whether `address` is `Exception::Rethrow` / `il2cpp_codegen_raise_exception`:
+    /// a short noreturn helper (<= 16 instructions) that calls
+    /// `__cxa_allocate_exception` and ends with `__cxa_throw`.
+    fn is_cxa_raise(&self, address: u64) -> bool {
+        let end = self
+            .image
+            .eh_info(address)
+            .filter(|e| e.pc_begin == address && e.pc_end > address)
+            .map_or(address + self.extent(address), |e| e.pc_end);
+        let len = end.saturating_sub(address);
+        if len < 16 || len > 64 || self.arch.leaves(self.image, address, end) {
+            return false;
+        }
+        let Some(last) = self.arch.last_call(self.image, end) else {
+            return false;
+        };
+        let last_inner = self.unwrap(last);
+        if self
+            .internals
+            .get(&last_inner)
+            .or_else(|| self.internals.get(&last))
+            != Some(&Helper::CxaThrow)
+        {
+            return false;
+        }
+        let (targets, _) = self.arch.calls(self.image, address, end);
+        targets.into_iter().any(|t| {
+            let inner = self.unwrap(t);
+            self.internals
+                .get(&inner)
+                .or_else(|| self.internals.get(&t))
+                == Some(&Helper::CxaAllocateException)
+        })
     }
 
     /// The runtime exception a raiser creates: a short call chain loads
@@ -753,13 +824,25 @@ impl<'a> Runtime<'a> {
             return false;
         }
         let result = match self.helper(target) {
-            Some(Helper::Raise | Helper::RaiseNamed(_)) => true,
+            Some(
+                Helper::Raise
+                | Helper::RaiseNamed(_)
+                | Helper::CxaThrow
+                | Helper::CxaRethrow
+                | Helper::UnwindResume
+                | Helper::Terminate
+                | Helper::Abort,
+            ) => true,
             Some(_) => false,
             None => {
                 // No way out of the code but through a raiser: no `ret`,
                 // no tail branch or indirect jump out, and the last
                 // instruction calls one.
-                let end = target + self.extent(target);
+                let end = self
+                    .image
+                    .eh_info(target)
+                    .filter(|e| e.pc_begin == target && e.pc_end > target)
+                    .map_or(target + self.extent(target), |e| e.pc_end);
                 !self.arch.leaves(self.image, target, end)
                     && end >= target + 4
                     && self

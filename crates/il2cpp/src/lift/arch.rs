@@ -146,6 +146,18 @@ pub trait Arch: Sync {
     /// stays inside each function.
     fn unpatch_veneers(&self, _image: &Image, _bytes: &mut [u8]) {}
 
+    /// Whether the code at `address` is an outlined `ClassInit` guard:
+    /// loads a 32-bit flag from `x0`, returns when non-zero, and calls/tail-branches
+    /// to `is_class_init` when zero.
+    fn is_class_init_guard(
+        &self,
+        _image: &Image,
+        _address: u64,
+        _is_class_init: &dyn Fn(u64) -> bool,
+    ) -> bool {
+        false
+    }
+
     /// Decodes a float-rounding or float-to-int instruction at `address`.
     /// Ghidra's AArch64 SLEIGH lowers every `frint*` and `fcvt*` to
     /// `OpCode::FloatTrunc`; reading the instruction word recovers the
@@ -363,6 +375,12 @@ impl Arch for Arm64 {
                         break 'outer;
                     };
                     if is_bl(word) {
+                        // A second call right after (such as `__clang_call_terminate`
+                        // calling `__cxa_begin_catch` then `std::terminate`) is not a
+                        // thin wrapper around the first call.
+                        if code_word(image, at + 4).is_some_and(is_bl) {
+                            break 'outer;
+                        }
                         address = branch_target(word, at);
                         continue 'outer;
                     }
@@ -763,6 +781,46 @@ impl Arch for Arm64 {
                 && code_word(image, address + (imm as u64) * 4) == Some(0xd65f_03c0)
             {
                 return raises_at(address + 4);
+            }
+        }
+        false
+    }
+
+    fn is_class_init_guard(
+        &self,
+        image: &Image,
+        address: u64,
+        is_class_init: &dyn Fn(u64) -> bool,
+    ) -> bool {
+        // `ldr wR, [x0, #imm]` (unsigned offset 32-bit load, Rn = x0).
+        let Some(w0) = code_word(image, address) else {
+            return false;
+        };
+        if w0 & 0xffc0_03e0 != 0xb940_0000 {
+            return false;
+        }
+        let rt = w0 & 0x1f;
+        let Some(w1) = code_word(image, address + 4) else {
+            return false;
+        };
+        let calls_init = |at: u64| -> bool {
+            let Some(w) = code_word(image, at) else {
+                return false;
+            };
+            is_b(w) && is_class_init(branch_target(w, at))
+        };
+        // Form A: `cbz wR, +8; ret; b class_init`
+        if w1 & 0xff00_001f == (0x3400_0000 | rt) {
+            let imm = (((w1 >> 5) & 0x7_ffff) as i32) << 13 >> 13;
+            if imm == 2 && code_word(image, address + 8) == Some(0xd65f_03c0) {
+                return calls_init(address + 12);
+            }
+        }
+        // Form B: `cbnz wR, +8; b class_init; ret`
+        if w1 & 0xff00_001f == (0x3500_0000 | rt) {
+            let imm = (((w1 >> 5) & 0x7_ffff) as i32) << 13 >> 13;
+            if imm == 2 && code_word(image, address + 12) == Some(0xd65f_03c0) {
+                return calls_init(address + 8);
             }
         }
         false

@@ -832,10 +832,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     pub(super) fn call(&mut self, op: &PcodeOp) -> R<()> {
         let target = self.target(op);
         if self.is_metadata_init(op)? {
-            if let Some(v) = op.get_out()
-                && let Sem::Usage(Usage::String(index)) = self.sem(v)?
-            {
-                self.emit_merged_string(v, index)?;
+            if let Some(v) = op.get_out() {
+                if let Sem::Usage(Usage::String(index)) = self.sem(v)? {
+                    self.emit_merged_string(v, index)?;
+                } else if op.num_input() >= 2 && self.sem(op.get_in(1))? == Sem::StringAddr {
+                    match self.slot_of(op.get_in(1))? {
+                        Holder::Arg(a) => self.asm.ldarg(a),
+                        Holder::Local(l) => self.asm.ldloc(l),
+                    }
+                    self.store(v)?;
+                }
             }
             return Ok(());
         }
