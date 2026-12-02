@@ -451,6 +451,7 @@ pub fn simplify(stmts: &mut Vec<Stmt>) {
         recover_loops(stmts);
         tidy_ifs(stmts);
         duplicate_small_returns(stmts);
+        combine_if_gotos(stmts);
         drop_unreachable(stmts);
         if *stmts == before {
             break;
@@ -1544,6 +1545,358 @@ fn duplicate_small_returns(stmts: &mut Vec<Stmt>) {
     }
 }
 
+/// A condition as an operand of `||`: parenthesized when it holds an operator
+/// that binds less tightly (or `&&`, for clarity).
+fn or_operand(cond: &str) -> String {
+    let cond = strip_parens(cond);
+    let bytes = cond.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    let mut loose = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'&' if depth == 0 && bytes.get(i + 1) == Some(&b'&') => loose = true,
+            b'?' | b'=' if depth == 0 => {
+                let next = bytes.get(i + 1).copied();
+                let prev = if i > 0 { bytes[i - 1] } else { b' ' };
+                let comparison = bytes[i] == b'='
+                    && (next == Some(b'=') || matches!(prev, b'=' | b'!' | b'<' | b'>'));
+                let member = bytes[i] == b'?' && matches!(next, Some(b'.') | Some(b'['));
+                if !comparison && !member {
+                    loose = true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if loose {
+        format!("({cond})")
+    } else {
+        cond.to_string()
+    }
+}
+
+/// Whether any top-level statement in `stmts` declares a local variable (e.g.
+/// `T v0 = ...;` or `ref T v0 = ...;`) or is opaque `Raw`.
+fn contains_local_decl(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Raw(_) => true,
+        Stmt::Line(text) => {
+            let trimmed = text.trim();
+            if trimmed.starts_with("ref ") {
+                return true;
+            }
+            if let Some((lhs, _)) = trimmed.split_once(" = ")
+                && has_top_level_space(lhs.trim())
+            {
+                return true;
+            }
+            false
+        }
+        _ => false,
+    })
+}
+
+fn count_target_refs(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Goto(label) => {
+                *counts.entry(label.clone()).or_insert(0) += 1;
+            }
+            Stmt::Line(text) => {
+                for part in text.split("goto ").skip(1) {
+                    let label: String = part
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    *counts.entry(label).or_insert(0) += 1;
+                }
+            }
+            Stmt::Raw(lines) => {
+                for text in lines {
+                    for part in text.split("goto ").skip(1) {
+                        let label: String = part
+                            .chars()
+                            .take_while(|c| c.is_alphanumeric() || *c == '_')
+                            .collect();
+                        *counts.entry(label).or_insert(0) += 1;
+                    }
+                }
+            }
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                count_target_refs(then, counts);
+                count_target_refs(otherwise, counts);
+            }
+            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => count_target_refs(body, counts),
+            Stmt::Switch { cases, .. } => {
+                for (_, body) in cases {
+                    count_target_refs(body, counts);
+                }
+            }
+            Stmt::Try { body, handlers, .. } => {
+                count_target_refs(body, counts);
+                for (_, body) in handlers {
+                    count_target_refs(body, counts);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Combines `if (c1) { goto L; } if (c2) { goto L; } ...` guard chains:
+/// - Into `if (!c1 && !c2) { A; } else { B; }` when jumping to a shared `else`
+///   arm `L: B; L_end:` after `A; goto L_end;`.
+/// - Into `if (!c1 && !c2) { A; }` when jumping past `A` to `L:` (or an
+///   enclosing `outer_after` label).
+/// - Into `if (c1 || c2) { J; }` when two adjacent guards share any single
+///   jump statement `J` (`goto L`, `break`, `continue`, or a simple `return`).
+fn combine_if_gotos(stmts: &mut Vec<Stmt>) {
+    let mut ref_counts = HashMap::new();
+    count_target_refs(stmts, &mut ref_counts);
+    combine_if_gotos_in(stmts, &[], &ref_counts);
+}
+
+fn guard_goto(stmt: &Stmt) -> Option<(&str, &str)> {
+    if let Stmt::If {
+        cond,
+        then,
+        otherwise,
+    } = stmt
+        && otherwise.is_empty()
+        && let [Stmt::Goto(target)] = then.as_slice()
+    {
+        Some((cond.as_str(), target.as_str()))
+    } else {
+        None
+    }
+}
+
+fn combine_if_gotos_in(
+    stmts: &mut Vec<Stmt>,
+    outer_after: &[String],
+    ref_counts: &HashMap<String, usize>,
+) {
+    let mut index = 0;
+    while index < stmts.len() {
+        // Check if `stmts[index..]` starts with a chain of 1+ `if (c_i) { goto L; }`.
+        if let Some((_, first_target)) = guard_goto(&stmts[index]) {
+            let target = first_target.to_string();
+            let mut chain_end = index + 1;
+            while chain_end < stmts.len()
+                && guard_goto(&stmts[chain_end]).is_some_and(|(_, t)| t == target)
+            {
+                chain_end += 1;
+            }
+            let chain_len = chain_end - index;
+
+            // Locate `target` in `stmts[chain_end..]` (or in `outer_after`).
+            let local_target = stmts[chain_end..]
+                .iter()
+                .position(|s| matches!(s, Stmt::Label(l) if l == &target))
+                .map(|rel| chain_end + rel);
+            let outer_hit = local_target.is_none() && outer_after.contains(&target);
+
+            // Rule C3: `if (c1) { goto L_else; } ... A; goto L_end; L_else: B; L_end:`
+            // when `L_else` has no other incoming jumps anywhere in the method.
+            let mut handled = false;
+            if let Some(else_pos) = local_target
+                && else_pos > chain_end
+                && ref_counts.get(&target).copied() == Some(chain_len)
+            {
+                let a_slice = &stmts[chain_end..else_pos];
+                let mut a_labels = HashSet::new();
+                collect_labels(a_slice, &mut a_labels);
+                if a_labels.is_empty()
+                    && !contains_local_decl(a_slice)
+                    && let Some(Stmt::Goto(end_label)) = a_slice.last()
+                    && end_label != &target
+                {
+                    let end_label = end_label.clone();
+                    // Skip any consecutive labels at `else_pos`.
+                    let mut b_start = else_pos + 1;
+                    while b_start < stmts.len() && matches!(stmts[b_start], Stmt::Label(_)) {
+                        b_start += 1;
+                    }
+                    // Only safe if `else_pos` had no *other* label jumped to from outside.
+                    if b_start == else_pos + 1 {
+                        let b_end = stmts[b_start..]
+                            .iter()
+                            .position(|s| matches!(s, Stmt::Label(l) if l == &end_label))
+                            .map(|rel| b_start + rel)
+                            .or_else(|| outer_after.contains(&end_label).then_some(stmts.len()));
+                        if let Some(end_pos) = b_end
+                            && end_pos > b_start
+                        {
+                            let b_slice = &stmts[b_start..end_pos];
+                            let mut b_labels = HashSet::new();
+                            collect_labels(b_slice, &mut b_labels);
+                            if b_labels.is_empty() && !contains_local_decl(b_slice) {
+                                let cond = stmts[index..chain_end]
+                                    .iter()
+                                    .map(|s| {
+                                        let (c, _) = guard_goto(s).unwrap();
+                                        and_operand(&negate(c))
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(" && ");
+                                let mut then_body: Vec<Stmt> = stmts[chain_end..else_pos].to_vec();
+                                then_body.pop(); // drop `goto L_end;`
+                                let else_body: Vec<Stmt> = stmts[b_start..end_pos].to_vec();
+                                stmts.splice(
+                                    index..end_pos,
+                                    [Stmt::If {
+                                        cond,
+                                        then: then_body,
+                                        otherwise: else_body,
+                                    }],
+                                );
+                                handled = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Rule C2: `if (c1) { goto L; } ... A; L:` (or `L` in `outer_after`)
+            // -> `if (!c1 && !c2) { A; }`.
+            if !handled
+                && let Some(end_pos) = local_target.or(outer_hit.then_some(stmts.len()))
+                && end_pos > chain_end
+            {
+                let a_slice = &stmts[chain_end..end_pos];
+                let mut a_labels = HashSet::new();
+                collect_labels(a_slice, &mut a_labels);
+                if a_labels.is_empty() && !contains_local_decl(a_slice) {
+                    let cond = stmts[index..chain_end]
+                        .iter()
+                        .map(|s| {
+                            let (c, _) = guard_goto(s).unwrap();
+                            and_operand(&negate(c))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" && ");
+                    let then_body: Vec<Stmt> = stmts[chain_end..end_pos].to_vec();
+                    stmts.splice(
+                        index..end_pos,
+                        [Stmt::If {
+                            cond,
+                            then: then_body,
+                            otherwise: Vec::new(),
+                        }],
+                    );
+                    handled = true;
+                }
+            }
+
+            // Rule C1: `if (c1) { goto L; } if (c2) { goto L; }` -> `if (c1 || c2) { goto L; }`.
+            if !handled && chain_len >= 2 {
+                let cond = stmts[index..chain_end]
+                    .iter()
+                    .map(|s| {
+                        let (c, _) = guard_goto(s).unwrap();
+                        or_operand(c)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                stmts.splice(
+                    index..chain_end,
+                    [Stmt::If {
+                        cond,
+                        then: vec![Stmt::Goto(target)],
+                        otherwise: Vec::new(),
+                    }],
+                );
+            }
+        } else if index + 1 < stmts.len() {
+            // Also merge adjacent `if (c1) { J } if (c2) { J }` for identical
+            // `break;` / `continue;` / pure 1-line `return`.
+            let merge_pair = match (&stmts[index], &stmts[index + 1]) {
+                (
+                    Stmt::If {
+                        cond: c1,
+                        then: t1,
+                        otherwise: o1,
+                    },
+                    Stmt::If {
+                        cond: c2,
+                        then: t2,
+                        otherwise: o2,
+                    },
+                ) if o1.is_empty()
+                    && o2.is_empty()
+                    && t1 == t2
+                    && match t1.as_slice() {
+                        [Stmt::Break | Stmt::Continue] => true,
+                        [Stmt::Line(l)] => classify_return_line(l).is_some_and(|(_, p)| p),
+                        _ => false,
+                    } =>
+                {
+                    Some(format!("{} || {}", or_operand(c1), or_operand(c2)))
+                }
+                _ => None,
+            };
+            if let Some(merged_cond) = merge_pair {
+                if let Stmt::If { cond, .. } = &mut stmts[index] {
+                    *cond = merged_cond;
+                }
+                stmts.remove(index + 1);
+                continue;
+            }
+        }
+
+        let child_after = if index + 1 < stmts.len() {
+            leading_labels(stmts, index + 1)
+        } else {
+            outer_after.to_vec()
+        };
+        match &mut stmts[index] {
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                combine_if_gotos_in(then, &child_after, ref_counts);
+                combine_if_gotos_in(otherwise, &child_after, ref_counts);
+            }
+            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => {
+                combine_if_gotos_in(body, &[], ref_counts);
+            }
+            Stmt::Switch { cases, .. } => {
+                for (_, body) in cases {
+                    combine_if_gotos_in(body, &[], ref_counts);
+                }
+            }
+            Stmt::Try { body, handlers, .. } => {
+                combine_if_gotos_in(body, &child_after, ref_counts);
+                for (header, body) in handlers {
+                    let h_after = if header == "finally" {
+                        &[][..]
+                    } else {
+                        &child_after[..]
+                    };
+                    combine_if_gotos_in(body, h_after, ref_counts);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+}
+
 /// In a loop whose body starts with label L, `goto L` is `continue`, except
 /// inside nested loops, where it would continue those.
 fn loop_top_continues(stmts: &mut [Stmt]) {
@@ -1755,8 +2108,8 @@ mod tests {
         let text = out.join("\n");
         assert!(!text.contains("goto"), "{text}");
 
-        // Across a `finally`, an early `goto L_ret` to `return x;` must NOT be
-        // inlined into `try` because `finally` may mutate `x` first.
+        // Across a `finally`, `goto L_ret` to `return x;` must NOT be inlined
+        // into `try` because `finally` may mutate `x` before `return x;`.
         let mut with_finally = vec![
             Stmt::Try {
                 head: "try".into(),
@@ -1770,6 +2123,7 @@ mod tests {
                 ],
                 handlers: vec![("finally".into(), vec![Stmt::Line("x = 2;".into())])],
             },
+            Stmt::Line("After();".into()),
             Stmt::Label("L_ret".into()),
             Stmt::Line("return x;".into()),
         ];
@@ -1804,5 +2158,59 @@ mod tests {
         assert!(!is_safe_return_prefix("int v0 = Compute();"));
         assert!(!is_safe_return_prefix("ref int v0 = ref arr[0];"));
         assert!(is_safe_return_prefix("l1 = arr[i + 1];"));
+    }
+
+    #[test]
+    fn combines_if_guard_chains_into_and_else_and_or() {
+        // C3: `if (!a) goto L_else; if (!b) goto L_else; A; goto L_end; L_else: B; L_end:`
+        let mut stmts = vec![
+            Stmt::If {
+                cond: "!a".into(),
+                then: vec![Stmt::Goto("L_else".into())],
+                otherwise: vec![],
+            },
+            Stmt::If {
+                cond: "!b".into(),
+                then: vec![Stmt::Goto("L_else".into())],
+                otherwise: vec![],
+            },
+            Stmt::Line("DoA();".into()),
+            Stmt::Goto("L_end".into()),
+            Stmt::Label("L_else".into()),
+            Stmt::Line("DoB();".into()),
+            Stmt::Label("L_end".into()),
+            Stmt::Line("After();".into()),
+        ];
+        simplify(&mut stmts);
+        let mut out = Vec::new();
+        print(&stmts, 0, &mut out);
+        let text = out.join("\n");
+        assert!(!text.contains("goto"), "{text}");
+        assert!(text.contains("if (a && b)"), "{text}");
+        assert!(text.contains("else"), "{text}");
+
+        // C2 across outer_after: `if (a) { if (b) goto L; A; } L:` -> `if (a && !b) { A; }`
+        let mut stmts2 = vec![
+            Stmt::If {
+                cond: "a".into(),
+                then: vec![
+                    Stmt::If {
+                        cond: "b".into(),
+                        then: vec![Stmt::Goto("L_done".into())],
+                        otherwise: vec![],
+                    },
+                    Stmt::Line("DoA();".into()),
+                ],
+                otherwise: vec![],
+            },
+            Stmt::Label("L_done".into()),
+            Stmt::Line("After();".into()),
+        ];
+        simplify(&mut stmts2);
+        let mut out2 = Vec::new();
+        print(&stmts2, 0, &mut out2);
+        let text2 = out2.join("\n");
+        assert!(!text2.contains("goto"), "{text2}");
+        assert!(text2.contains("if (a && !(b))"), "{text2}");
     }
 }
