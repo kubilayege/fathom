@@ -45,12 +45,16 @@ macro_rules! fail {
 }
 
 mod analysis;
+mod arith;
+mod builtins;
 mod calls;
+mod coalesce;
 mod dispatch;
 mod flow;
 mod parts;
 mod places;
 mod stack;
+mod tables;
 mod values;
 
 /// Where `Il2CppClass` keeps what compiled code reads.
@@ -578,7 +582,7 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     /// Coalesced multi-op writes to non-settable structs (zeroing,
     /// whole-struct copy, or leaf-constructor construction): the last op in
     /// the run emits `Some(...)`, earlier ops in the run emit nothing (`None`).
-    struct_writes: HashMap<OpId, Option<parts::CoalescedWrite>>,
+    struct_writes: HashMap<OpId, Option<coalesce::CoalescedWrite>>,
     /// Non-stack varnodes whose only uses were consumed by `struct_writes`
     /// and are no longer read by the coalesced replacement.
     coalesced_dead: HashSet<VarnodeId>,
