@@ -796,6 +796,31 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.plan_constructors(&order, &by_block)?;
         self.find_stack_types(&order, &by_block)?;
         self.find_zeroings(&order, &by_block);
+        self.find_struct_writes(&order, &by_block)?;
+        if !self.struct_writes.is_empty() {
+            let mut cw_used: HashSet<VarnodeId> = HashSet::new();
+            for cw in self.struct_writes.values().flatten() {
+                let mut tmp = Vec::new();
+                self.coalesced_write_inputs(cw, &mut tmp);
+                cw_used.extend(tmp);
+            }
+            for &b in &order {
+                for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+                    if let Some(v) = f.op(o).get_out()
+                        && self.space(v) != "stack"
+                        && self.space(v) != "ram"
+                        && !cw_used.contains(&v)
+                        && !f.vn(v).descend().is_empty()
+                        && f.vn(v)
+                            .descend()
+                            .iter()
+                            .all(|u| self.struct_writes.contains_key(u))
+                    {
+                        self.coalesced_dead.insert(v);
+                    }
+                }
+            }
+        }
         for &b in &order {
             for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
                 let op = self.op(o);
@@ -826,6 +851,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if self.dropped.contains(&o) {
                     continue;
                 }
+                if let Some(cw) = self.struct_writes.get(&o) {
+                    if let Some(w) = cw {
+                        self.coalesced_write_inputs(w, &mut work);
+                    }
+                    continue;
+                }
                 if let Some((_, args)) = self.plans.get(&o).or(self.base_plans.get(&o)) {
                     work.extend(args.iter().copied());
                     continue;
@@ -835,6 +866,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 if let Some(out) = op.get_out()
                     && op.code() != OpCode::Indirect
+                    && !self.coalesced_dead.contains(&out)
                     && self.key(out).is_some_and(|h| stack_highs.contains(&h))
                 {
                     work.push(out);
@@ -1016,6 +1048,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if self.dropped.contains(&o) {
             return Ok(false);
         }
+        if let Some(cw) = self.struct_writes.get(&o).cloned() {
+            if let Some(w) = cw {
+                self.emit_coalesced_struct_write(w)?;
+            }
+            return Ok(false);
+        }
         if let Some((ctor, args)) = self.base_plans.get(&o).cloned() {
             let m = self.rt.metadata.method(ctor).ok_or("constructor")?;
             self.asm.ldarg(0);
@@ -1078,7 +1116,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             // varnodes do not show: its writes stay. Otherwise a value no
             // op reads, or whose variable nothing needs, is dead.
             if self.space(v) != "stack"
-                && (self.f.vn(v).descend().is_empty()
+                && (self.coalesced_dead.contains(&v)
+                    || self.f.vn(v).descend().is_empty()
                     || self.key(v).is_none_or(|h| !self.needed.contains(&h)))
             {
                 return Ok(false);
@@ -1086,6 +1125,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             // The bytes of a struct kept on the stack: its fields.
             if self.space(v) == "stack" && self.struct_slot_at(self.f.vn(v).get_offset()).is_some()
             {
+                if self.is_stack_self_view(op) {
+                    return Ok(false);
+                }
                 if let Some(&zeroing) = self.current.and_then(|c| self.zeroings.get(&c)) {
                     if let Some(start) = zeroing {
                         self.zero_slot(start)?;

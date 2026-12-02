@@ -575,6 +575,13 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     /// first sets it to `default` (Some, with the struct's start), the
     /// others do nothing.
     zeroings: HashMap<OpId, Option<u64>>,
+    /// Coalesced multi-op writes to non-settable structs (zeroing,
+    /// whole-struct copy, or leaf-constructor construction): the last op in
+    /// the run emits `Some(...)`, earlier ops in the run emit nothing (`None`).
+    struct_writes: HashMap<OpId, Option<parts::CoalescedWrite>>,
+    /// Non-stack varnodes whose only uses were consumed by `struct_writes`
+    /// and are no longer read by the coalesced replacement.
+    coalesced_dead: HashSet<VarnodeId>,
     /// Pointers stepping through arrays, by high variable.
     inductions: HashMap<u32, Induction>,
     /// Varnodes that start (`counter = 0`) or step (`counter++`) one.
@@ -680,6 +687,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             struct_slots: Default::default(),
             result_local: None,
             zeroings: HashMap::new(),
+            struct_writes: HashMap::new(),
+            coalesced_dead: HashSet::new(),
             dead_args: HashSet::new(),
             block_guard: HashMap::new(),
             current: None,

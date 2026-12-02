@@ -37,6 +37,22 @@ pub(super) enum StructOf {
     Fields(Vec<Part>),
 }
 
+/// A multi-op write to a non-settable struct coalesced into one whole-struct
+/// assignment (`default`, copy, or constructor fill).
+#[derive(Clone, Debug)]
+pub(super) struct CoalescedWrite {
+    pub(super) place: Place,
+    pub(super) ty: Ty,
+    pub(super) kind: CoalescedKind,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum CoalescedKind {
+    Default,
+    Copy(Place),
+    Fields(Vec<Part>),
+}
+
 impl Translator<'_, '_, '_, '_> {
     /// Whether `v` carries a struct's bytes: packed, a load of several
     /// fields, or a whole struct value.
@@ -1598,6 +1614,38 @@ impl Translator<'_, '_, '_, '_> {
         }
     }
 
+    /// Whether `op` is a pure Ghidra SSA view slice or reassembly of the exact
+    /// same stack bytes (`stack[a+c]:k = Subpiece stack[a]:n, #c` or
+    /// `stack[a]:(n1+n2) = Piece stack[a+n2]:n1, stack[a]:n2`).
+    pub(super) fn is_stack_self_view(&self, op: &PcodeOp) -> bool {
+        let Some(out) = op.get_out() else {
+            return false;
+        };
+        if self.space(out) != "stack" {
+            return false;
+        }
+        let out_off = self.f.vn(out).get_offset();
+        match op.code() {
+            OpCode::Subpiece => {
+                let src = op.get_in(0);
+                self.space(src) == "stack"
+                    && self
+                        .constant(op.get_in(1))
+                        .is_some_and(|c| out_off == self.f.vn(src).get_offset().wrapping_add(c))
+            }
+            OpCode::Piece => {
+                let high = op.get_in(0);
+                let low = op.get_in(1);
+                self.space(high) == "stack"
+                    && self.space(low) == "stack"
+                    && self.f.vn(low).get_offset() == out_off
+                    && self.f.vn(high).get_offset()
+                        == out_off.wrapping_add(self.f.vn(low).get_size() as u64)
+            }
+            _ => false,
+        }
+    }
+
     /// Sets the struct kept on the stack at `start` to `default`.
     pub(super) fn zero_slot(&mut self, start: u64) -> R<()> {
         let ty = self
@@ -1610,5 +1658,922 @@ impl Translator<'_, '_, '_, '_> {
         let token = self.e.type_def_or_ref(&ty);
         self.asm.initobj(token);
         Ok(())
+    }
+
+    fn same_vn(&self, a: VarnodeId, b: VarnodeId) -> bool {
+        self.root(a) == self.root(b) || (self.key(a).is_some() && self.key(a) == self.key(b))
+    }
+
+    fn same_place(&self, a: &Place, b: &Place) -> bool {
+        match (a, b) {
+            (Place::Stack(x), Place::Stack(y)) => x == y,
+            (Place::Slot { start: s1, ty: t1 }, Place::Slot { start: s2, ty: t2 }) => {
+                s1 == s2 && t1 == t2
+            }
+            (Place::Value { v: v1, ty: t1 }, Place::Value { v: v2, ty: t2 }) => {
+                t1 == t2 && self.same_vn(*v1, *v2)
+            }
+            (Place::Local { local: l1, ty: t1 }, Place::Local { local: l2, ty: t2 }) => {
+                l1 == l2 && t1 == t2
+            }
+            (Place::Result { ty: t1 }, Place::Result { ty: t2 }) => t1 == t2,
+            (
+                Place::Field {
+                    owner: o1,
+                    field: f1,
+                    owner_ty: ot1,
+                    ty: t1,
+                    object: ob1,
+                },
+                Place::Field {
+                    owner: o2,
+                    field: f2,
+                    owner_ty: ot2,
+                    ty: t2,
+                    object: ob2,
+                },
+            ) => o1 == o2 && f1 == f2 && ot1 == ot2 && t1 == t2 && self.same_vn(*ob1, *ob2),
+            (
+                Place::Static {
+                    owner: o1,
+                    field: f1,
+                    owner_ty: ot1,
+                    ty: t1,
+                },
+                Place::Static {
+                    owner: o2,
+                    field: f2,
+                    owner_ty: ot2,
+                    ty: t2,
+                },
+            ) => o1 == o2 && f1 == f2 && ot1 == ot2 && t1 == t2,
+            (Place::Pointee { arg: a1, ty: t1 }, Place::Pointee { arg: a2, ty: t2 }) => {
+                a1 == a2 && t1 == t2
+            }
+            (
+                Place::Inner {
+                    outer: out1,
+                    owner: o1,
+                    field: f1,
+                    owner_ty: ot1,
+                    ty: t1,
+                },
+                Place::Inner {
+                    outer: out2,
+                    owner: o2,
+                    field: f2,
+                    owner_ty: ot2,
+                    ty: t2,
+                },
+            ) => o1 == o2 && f1 == f2 && ot1 == ot2 && t1 == t2 && self.same_place(out1, out2),
+            (
+                Place::Element {
+                    array: a1,
+                    index: i1,
+                    constant: c1,
+                    element: e1,
+                },
+                Place::Element {
+                    array: a2,
+                    index: i2,
+                    constant: c2,
+                    element: e2,
+                },
+            ) => {
+                c1 == c2
+                    && e1 == e2
+                    && self.same_vn(*a1, *a2)
+                    && match (i1, i2) {
+                        (None, None) => true,
+                        (Some(Index::Counter(x)), Some(Index::Counter(y))) => x == y,
+                        (Some(Index::Value(x)), Some(Index::Value(y))) => self.same_vn(*x, *y),
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    fn place_stack_range(&self, p: &Place) -> Option<(i64, i64)> {
+        let mut cur = p;
+        while let Place::Inner { outer, .. } = cur {
+            cur = outer;
+        }
+        if let Place::Slot { start, ty } = cur {
+            let s = *start as i64;
+            return Some((s, s.wrapping_add(self.size_of(ty))));
+        }
+        None
+    }
+
+    /// Enclosing non-settable struct places covering `[addr, addr + size)`,
+    /// ordered from outermost to innermost: `(place, struct_ty, rel_offset)`.
+    fn nonsettable_struct_ancestors(&mut self, addr: &Addr, size: i64) -> R<Vec<(Place, Ty, i64)>> {
+        if size <= 0 {
+            return Ok(Vec::new());
+        }
+        let root: Option<(Place, Ty, i64)> = match &addr.base {
+            Base::Stack(slot) if addr.index.is_none() => {
+                let at = slot.wrapping_add(addr.offset as u64);
+                if (at as i64) < 0 {
+                    self.struct_slot_at(at).map(|(start, ty)| {
+                        (
+                            Place::Slot {
+                                start,
+                                ty: ty.clone(),
+                            },
+                            ty,
+                            at.wrapping_sub(start) as i64,
+                        )
+                    })
+                } else {
+                    None
+                }
+            }
+            Base::Result if addr.index.is_none() => {
+                let ty = self.sig.ret.ty.clone();
+                self.is_struct(&ty)
+                    .then(|| (Place::Result { ty: ty.clone() }, ty, addr.offset))
+            }
+            Base::ArgPointee(a) if addr.index.is_none() => {
+                let ty = self.sig.params[usize::from(*a)].ty.ty.clone();
+                self.is_struct(&ty).then(|| {
+                    (
+                        Place::Pointee {
+                            arg: *a,
+                            ty: ty.clone(),
+                        },
+                        ty,
+                        addr.offset,
+                    )
+                })
+            }
+            Base::Object(o) => {
+                let Some(raw_ty) = self.ty(*o)? else {
+                    return Ok(Vec::new());
+                };
+                let ty = self.generic_param_constraint(&raw_ty).unwrap_or(raw_ty);
+                match &ty {
+                    Ty::SzArray(element) if addr.offset >= 0x20 => {
+                        let elem_size = self.element_size(element);
+                        let (index, scale) = match addr.index {
+                            Some((i, s)) => (Some(i), s),
+                            None => (None, elem_size),
+                        };
+                        if scale == elem_size && self.is_struct(element) {
+                            let rest = (addr.offset - 0x20) % elem_size;
+                            let element = (**element).clone();
+                            Some((
+                                Place::Element {
+                                    array: *o,
+                                    index,
+                                    constant: (addr.offset - 0x20) / elem_size,
+                                    element: element.clone(),
+                                },
+                                element,
+                                rest,
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    _ if addr.index.is_none() => {
+                        let found = self.containing_field(&ty, addr.offset).or_else(|| {
+                            self.instance_field(&ty, addr.offset)
+                                .map(|(ow, f, oty, fty)| (ow, f, oty, fty, addr.offset))
+                        });
+                        found.filter(|(_, _, _, fty, _)| self.is_struct(fty)).map(
+                            |(owner, field, owner_ty, fty, start)| {
+                                (
+                                    Place::Field {
+                                        owner,
+                                        field,
+                                        owner_ty,
+                                        ty: fty.clone(),
+                                        object: *o,
+                                    },
+                                    fty,
+                                    addr.offset - start,
+                                )
+                            },
+                        )
+                    }
+                    _ => None,
+                }
+            }
+            Base::Statics(ty) if addr.index.is_none() => {
+                let found = self.containing_static(ty, addr.offset).or_else(|| {
+                    self.static_field(ty, addr.offset)
+                        .map(|(ow, f, oty, fty)| (ow, f, oty, fty, addr.offset))
+                });
+                found.filter(|(_, _, _, fty, _)| self.is_struct(fty)).map(
+                    |(owner, field, owner_ty, fty, start)| {
+                        (
+                            Place::Static {
+                                owner,
+                                field,
+                                owner_ty,
+                                ty: fty.clone(),
+                            },
+                            fty,
+                            addr.offset - start,
+                        )
+                    },
+                )
+            }
+            _ => None,
+        };
+        let Some((mut cur_place, mut cur_ty, mut cur_rel)) = root else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for _ in 0..8 {
+            if !self.is_struct(&cur_ty) {
+                break;
+            }
+            let total = self.size_of(&cur_ty);
+            if cur_rel < 0 || cur_rel + size > total {
+                break;
+            }
+            if !self.fields_settable(&cur_ty) {
+                out.push((cur_place.clone(), cur_ty.clone(), cur_rel));
+            }
+            let Some((def, fields)) = self.struct_fields(&cur_ty) else {
+                break;
+            };
+            let next = fields.into_iter().find(|&(_, foff, ref fty)| {
+                self.is_struct(fty) && foff <= cur_rel && cur_rel + size <= foff + self.size_of(fty)
+            });
+            let Some((field, foff, fty)) = next else {
+                break;
+            };
+            cur_place = Place::Inner {
+                outer: Box::new(cur_place),
+                owner: def,
+                field,
+                owner_ty: cur_ty,
+                ty: fty.clone(),
+            };
+            cur_ty = fty;
+            cur_rel -= foff;
+        }
+        Ok(out)
+    }
+
+    fn has_accessible_ctor(&self, ty: &Ty) -> bool {
+        let owner = match ty {
+            Ty::Def {
+                def,
+                value_type: true,
+            }
+            | Ty::GenericInst {
+                def,
+                value_type: true,
+                ..
+            } => *def,
+            _ => return false,
+        };
+        let Some(d) = self.rt.metadata.type_def(owner) else {
+            return false;
+        };
+        if d.namespace == "System" && d.name == "Nullable`1" {
+            return true;
+        }
+        for mi in d.method_start..d.method_start + u32::from(d.method_count) {
+            if let Some(m) = self.rt.metadata.method(mi)
+                && m.name == ".ctor"
+                && m.flags & 0x10 == 0
+                && m.parameter_count > 0
+                && self.accessible(owner, u32::from(m.flags & 7))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Byte range `(root_object_vn, start_offset, end_offset)` when `p` is an
+    /// instance field (or inner struct inside one) of a heap object.
+    fn place_object_range(&mut self, p: &Place) -> R<Option<(VarnodeId, i64, i64)>> {
+        let mut cur = p;
+        while let Place::Inner { outer, .. } = cur {
+            cur = outer;
+        }
+        let Place::Field {
+            owner,
+            field,
+            owner_ty,
+            ty,
+            object,
+        } = cur
+        else {
+            return Ok(None);
+        };
+        let Some(l) = self.rt.layouts.of(owner_ty) else {
+            return Ok(None);
+        };
+        let Some((_, off, _)) = l.fields.iter().find(|(f, _, _)| f == field) else {
+            return Ok(None);
+        };
+        let _ = owner;
+        let s = i64::from(*off);
+        Ok(Some((*object, s, s + self.size_of(ty))))
+    }
+
+    /// Conservative alias test between a struct `Place` and a `Store` to
+    /// `(store_addr, store_size)`. Returns `false` only when the two are
+    /// provably disjoint (distinct memory regions, or non-overlapping fields
+    /// of the exact same object).
+    fn place_may_alias_store(
+        &mut self,
+        p: &Place,
+        store_addr: Option<&Addr>,
+        store_size: i64,
+    ) -> R<bool> {
+        let Some(sa) = store_addr else {
+            return Ok(true);
+        };
+        if let Some((ps, pe)) = self.place_stack_range(p) {
+            return Ok(match &sa.base {
+                Base::Stack(slot) if sa.index.is_none() => {
+                    let s = slot.wrapping_add(sa.offset as u64) as i64;
+                    let e = s.wrapping_add(store_size);
+                    s < pe && ps < e
+                }
+                Base::Object(_) | Base::Statics(_) => false,
+                _ => true,
+            });
+        }
+        let mut root = p;
+        while let Place::Inner { outer, .. } = root {
+            root = outer;
+        }
+        if let Place::Pointee { arg, .. } = root
+            && !self.sig.params[usize::from(*arg)].ty.by_ref
+        {
+            // By-value indirect struct parameter lives in the caller's stack
+            // copy; heap objects, statics, and our own stack slots cannot alias it.
+            return Ok(!matches!(
+                sa.base,
+                Base::Object(_) | Base::Statics(_) | Base::Stack(_)
+            ));
+        }
+        if let Some((obj, ps, pe)) = self.place_object_range(p)? {
+            return Ok(match &sa.base {
+                Base::Stack(_) | Base::Statics(_) => false,
+                Base::Object(sobj) if sa.index.is_none() && self.same_vn(obj, *sobj) => {
+                    sa.offset < pe && ps < sa.offset + store_size
+                }
+                _ => true,
+            });
+        }
+        if let Place::Static {
+            owner: o1,
+            field: f1,
+            ..
+        } = root
+        {
+            return Ok(match &sa.base {
+                Base::Stack(_) | Base::Object(_) => false,
+                Base::Statics(sty) if sa.index.is_none() => {
+                    let same_field = self
+                        .containing_static(sty, sa.offset)
+                        .or_else(|| {
+                            self.static_field(sty, sa.offset)
+                                .map(|(ow, f, ot, ft)| (ow, f, ot, ft, sa.offset))
+                        })
+                        .is_none_or(|(o2, f2, ..)| o2 == *o1 && f2 == *f1);
+                    same_field
+                }
+                _ => true,
+            });
+        }
+        Ok(true)
+    }
+
+    fn whole_source_of_parts(
+        &mut self,
+        target: &Place,
+        ty: &Ty,
+        leaves: &[(i64, Place, Ty)],
+        parts: &[Part],
+        op_pos: &HashMap<OpId, usize>,
+        mem_writes: &[(usize, Option<(Addr, i64)>)],
+        run_op_positions: &HashSet<usize>,
+    ) -> R<Option<Place>> {
+        let mut src_places: Vec<(Place, Option<usize>)> = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                Part::Place(p) => src_places.push((p.clone(), None)),
+                Part::Wide { load, place, .. } => {
+                    let Some(def) = self.f.vn(*load).get_def() else {
+                        return Ok(None);
+                    };
+                    let Some(&pos) = op_pos.get(&def) else {
+                        return Ok(None);
+                    };
+                    src_places.push((place.clone(), Some(pos)));
+                }
+                Part::Value(v) => {
+                    let Some(def) = self.f.vn(*v).get_def() else {
+                        return Ok(None);
+                    };
+                    let dop = self.op(def);
+                    if dop.code() != OpCode::Load {
+                        return Ok(None);
+                    }
+                    let Some(&pos) = op_pos.get(&def) else {
+                        return Ok(None);
+                    };
+                    let Some(p) = self.place_of(dop.get_in(1))? else {
+                        return Ok(None);
+                    };
+                    src_places.push((p, Some(pos)));
+                }
+                Part::Const(..) => return Ok(None),
+            }
+        }
+        let Some((first_p, _)) = src_places.first() else {
+            return Ok(None);
+        };
+        let Some(whole) = self.enclosing(first_p, ty) else {
+            return Ok(None);
+        };
+        let earliest_load = src_places.iter().filter_map(|(_, pos)| *pos).min();
+        if let Some(load_pos) = earliest_load {
+            if self.same_place(&whole, target) {
+                return Ok(None);
+            }
+            for (wpos, winfo) in mem_writes {
+                if *wpos > load_pos && !run_op_positions.contains(wpos) {
+                    let (sa, sz) = match winfo {
+                        Some((a, s)) => (Some(a), *s),
+                        None => (None, 0),
+                    };
+                    if self.place_may_alias_store(&whole, sa, sz)? {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let same = leaves
+            .iter()
+            .zip(&src_places)
+            .all(|((offset, _, leaf_ty), (at, _))| {
+                self.inside(whole.clone(), ty, *offset)
+                    .is_some_and(|expected| self.same_place(&expected, at))
+                    && self.place_ty(at).as_ref() == Some(leaf_ty)
+            });
+        Ok(same.then_some(whole))
+    }
+
+    /// Finds runs of partial writes (`Store`, stack `Copy`/`Cast`/`Piece`/
+    /// `Subpiece`, or folded `Indirect`) in one basic block that cover every
+    /// leaf field of a non-settable struct and coalesces them into a single
+    /// whole-struct `default`, copy, or leaf-constructor assignment.
+    pub(super) fn find_struct_writes(
+        &mut self,
+        order: &[i32],
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+    ) -> R<()> {
+        struct Run {
+            place: Place,
+            ty: Ty,
+            leaves: Vec<(i64, Place, Ty)>,
+            ops: Vec<(OpId, i64, i64, VarnodeId, bool)>,
+            covered: Vec<bool>,
+            read_highs: HashSet<u32>,
+            read_stack_ranges: Vec<(i64, i64)>,
+            target_stack_range: Option<(i64, i64)>,
+        }
+
+        let collect_vn_reads = |t: &Self,
+                                v: VarnodeId,
+                                highs: &mut HashSet<u32>,
+                                stack_ranges: &mut Vec<(i64, i64)>| {
+            let n = t.f.vn(v);
+            if n.is_constant() {
+                return;
+            }
+            if t.space(v) == "stack" {
+                let s = n.get_offset() as i64;
+                stack_ranges.push((s, s.wrapping_add(i64::from(n.get_size()))));
+            } else if let Some(h) = t.key(v) {
+                highs.insert(h);
+            }
+        };
+
+        for &b in order {
+            let Some(ops) = by_block.get(&b) else {
+                continue;
+            };
+            let op_pos: HashMap<OpId, usize> =
+                ops.iter().enumerate().map(|(i, &o)| (o, i)).collect();
+            let mut runs: Vec<Run> = Vec::new();
+            let mut mem_writes: Vec<(usize, Option<(Addr, i64)>)> = Vec::new();
+
+            for (pos, &o) in ops.iter().enumerate() {
+                let op = self.op(o);
+                let code = op.code();
+                if self.dropped.contains(&o)
+                    || self.zeroings.contains_key(&o)
+                    || self.plans.contains_key(&o)
+                    || self.base_plans.contains_key(&o)
+                {
+                    if matches!(code, OpCode::Call | OpCode::Callind) && !self.dropped.contains(&o)
+                    {
+                        runs.clear();
+                        mem_writes.push((pos, None));
+                    }
+                    continue;
+                }
+                if code == OpCode::Multiequal
+                    || (code == OpCode::Indirect && !self.folded_stack_store(op))
+                    || self.is_stack_self_view(op)
+                {
+                    continue;
+                }
+                // GC write barriers do not mutate managed memory or registers.
+                if code == OpCode::Call && self.upkeep(op)?.is_some() {
+                    continue;
+                }
+                if matches!(code, OpCode::Call | OpCode::Callind | OpCode::Callother) {
+                    runs.clear();
+                    mem_writes.push((pos, None));
+                    continue;
+                }
+
+                // Extract candidate partial write `(addr, wsize, val, use_op)`.
+                let write_info: Option<(Addr, i64, VarnodeId, bool)> = if code == OpCode::Store {
+                    let val = op.get_in(2);
+                    let wsize = i64::from(self.f.vn(val).get_size());
+                    self.addr_of(op.get_in(1))?
+                        .map(|addr| (addr, wsize, val, false))
+                } else if let Some(out) = op.get_out()
+                    && self.space(out) == "stack"
+                    && (matches!(
+                        code,
+                        OpCode::Copy | OpCode::Cast | OpCode::Piece | OpCode::Subpiece
+                    ) || (code == OpCode::Indirect && self.folded_stack_store(op)))
+                {
+                    let slot = self.f.vn(out).get_offset();
+                    let wsize = i64::from(self.f.vn(out).get_size());
+                    let use_op = matches!(code, OpCode::Piece | OpCode::Subpiece);
+                    let val = if use_op { out } else { op.get_in(0) };
+                    Some((
+                        Addr {
+                            base: Base::Stack(slot),
+                            offset: 0,
+                            index: None,
+                        },
+                        wsize,
+                        val,
+                        use_op,
+                    ))
+                } else {
+                    None
+                };
+
+                let ancestors = match &write_info {
+                    Some((addr, wsize, _, _)) => self.nonsettable_struct_ancestors(addr, *wsize)?,
+                    None => Vec::new(),
+                };
+
+                // Invalidate runs disturbed by `o`.
+                if !runs.is_empty() {
+                    let out_vn = op.get_out();
+                    let out_high = out_vn.and_then(|v| self.key(v));
+                    let out_stack = out_vn.filter(|&v| self.space(v) == "stack").map(|v| {
+                        let n = self.f.vn(v);
+                        let s = n.get_offset() as i64;
+                        (s, s.wrapping_add(i64::from(n.get_size())))
+                    });
+                    let mut load_stack = None;
+                    if code == OpCode::Load
+                        && let Some(la) = self.addr_of(op.get_in(1))?
+                        && let Base::Stack(slot) = la.base
+                    {
+                        let s = slot.wrapping_add(la.offset as u64) as i64;
+                        let sz = out_vn.map_or(8, |v| i64::from(self.f.vn(v).get_size()));
+                        load_stack = Some((s, s.wrapping_add(sz)));
+                    }
+                    let store_pair = (code == OpCode::Store)
+                        .then(|| write_info.as_ref().map(|(a, s, _, _)| (a, *s)));
+
+                    runs.retain(|run| {
+                        let targets_this = ancestors
+                            .iter()
+                            .any(|(p, t, _)| t == &run.ty && self.same_place(p, &run.place));
+                        // A memory Store to an address that may alias `run.place`
+                        // ends the run; provably disjoint stores (e.g. another field
+                        // of the same object) leave the run intact.
+                        if let Some(sp) = store_pair
+                            && !targets_this
+                        {
+                            let (sa, sz) = match sp {
+                                Some((a, s)) => (Some(a), s),
+                                None => (None, 0),
+                            };
+                            if self
+                                .place_may_alias_store(&run.place, sa, sz)
+                                .unwrap_or(true)
+                            {
+                                return false;
+                            }
+                        }
+                        if !targets_this {
+                            if let Some(h) = out_high
+                                && run.read_highs.contains(&h)
+                            {
+                                return false;
+                            }
+                            if let Some((os, oe)) = out_stack {
+                                if run
+                                    .read_stack_ranges
+                                    .iter()
+                                    .any(|&(rs, re)| os < re && rs < oe)
+                                {
+                                    return false;
+                                }
+                                if let Some((ts, te)) = run.target_stack_range
+                                    && os < te
+                                    && ts < oe
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                        // Reading from the run's stack target ends the run.
+                        if let Some((ts, te)) = run.target_stack_range {
+                            for i in 0..op.num_input() {
+                                let iv = op.get_in(i);
+                                if self.space(iv) == "stack" {
+                                    let n = self.f.vn(iv);
+                                    let is = n.get_offset() as i64;
+                                    let ie = is.wrapping_add(i64::from(n.get_size()));
+                                    if is < te && ts < ie {
+                                        return false;
+                                    }
+                                }
+                            }
+                            if let Some((ls, le)) = load_stack
+                                && ls < te
+                                && ts < le
+                            {
+                                return false;
+                            }
+                        } else if code == OpCode::Load && load_stack.is_none() {
+                            if let Ok(Some(lp)) = self.place_of(op.get_in(1)) {
+                                if self.same_place(&lp, &run.place)
+                                    || self
+                                        .enclosing(&lp, &run.ty)
+                                        .is_some_and(|e| self.same_place(&e, &run.place))
+                                {
+                                    return false;
+                                }
+                            } else {
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                }
+
+                if ancestors.is_empty() {
+                    if code == OpCode::Store {
+                        let info = write_info.map(|(a, s, _, _)| (a, s));
+                        mem_writes.push((pos, info));
+                    }
+                    continue;
+                }
+
+                let Some((store_addr_opt, wsize, val, use_op)) = write_info else {
+                    continue;
+                };
+
+                for (target_place, target_ty, rel_off) in &ancestors {
+                    let existing = runs
+                        .iter_mut()
+                        .find(|r| r.ty == *target_ty && self.same_place(&r.place, target_place));
+                    let run = match existing {
+                        Some(r) => r,
+                        None => {
+                            let size = self.size_of(target_ty);
+                            if size <= 0 {
+                                continue;
+                            }
+                            let probe = Place::Local {
+                                local: u16::MAX,
+                                ty: target_ty.clone(),
+                            };
+                            let Some(leaves) = self.leaves(probe, target_ty) else {
+                                continue;
+                            };
+                            let target_stack_range = self.place_stack_range(target_place);
+                            runs.push(Run {
+                                place: target_place.clone(),
+                                ty: target_ty.clone(),
+                                leaves,
+                                ops: Vec::new(),
+                                covered: vec![false; size as usize],
+                                read_highs: HashSet::new(),
+                                read_stack_ranges: Vec::new(),
+                                target_stack_range,
+                            });
+                            runs.last_mut().unwrap()
+                        }
+                    };
+                    for k in 0..wsize {
+                        if let Some(c) = run.covered.get_mut((*rel_off + k) as usize) {
+                            *c = true;
+                        }
+                    }
+                    run.ops.push((o, *rel_off, wsize, val, use_op));
+                    if use_op {
+                        for i in 0..op.num_input() {
+                            collect_vn_reads(
+                                self,
+                                op.get_in(i),
+                                &mut run.read_highs,
+                                &mut run.read_stack_ranges,
+                            );
+                        }
+                    } else {
+                        collect_vn_reads(
+                            self,
+                            val,
+                            &mut run.read_highs,
+                            &mut run.read_stack_ranges,
+                        );
+                    }
+                    if code == OpCode::Store {
+                        collect_vn_reads(
+                            self,
+                            op.get_in(1),
+                            &mut run.read_highs,
+                            &mut run.read_stack_ranges,
+                        );
+                    }
+                }
+
+                // Check completed runs, preferring the outermost non-settable struct.
+                let mut completed_idx: Option<(usize, CoalescedKind)> = None;
+                for (ri, run) in runs.iter().enumerate() {
+                    if run.ops.len() < 2 {
+                        continue;
+                    }
+                    let whole = run.leaves.iter().all(|(off, _, t)| {
+                        (0..self.size_of(t)).all(|k| {
+                            run.covered
+                                .get((*off + k) as usize)
+                                .copied()
+                                .unwrap_or(false)
+                        })
+                    });
+                    if !whole {
+                        continue;
+                    }
+                    if run
+                        .ops
+                        .iter()
+                        .any(|(wop, ..)| self.struct_writes.contains_key(wop))
+                    {
+                        continue;
+                    }
+                    let mut parts = Vec::with_capacity(run.leaves.len());
+                    let mut ok = true;
+                    for (leaf_off, _, leaf_ty) in &run.leaves {
+                        let w = self.size_of(leaf_ty);
+                        let writer = run.ops.iter().rev().find(|&&(_, ro, ws, _, _)| {
+                            ro <= *leaf_off && *leaf_off + w <= ro + ws
+                        });
+                        let Some(&(wop, ro, _, wval, w_use_op)) = writer else {
+                            ok = false;
+                            break;
+                        };
+                        let part = if w_use_op {
+                            self.part_of_op(self.op(wop), *leaf_off - ro, w)?
+                        } else {
+                            self.part(wval, *leaf_off - ro, w)?
+                        };
+                        match part {
+                            Some(p) => parts.push(p),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let run_op_positions: HashSet<usize> = run
+                        .ops
+                        .iter()
+                        .filter_map(|&(wop, ..)| op_pos.get(&wop).copied())
+                        .collect();
+                    let kind = if !parts.is_empty()
+                        && parts.iter().all(|p| matches!(p, Part::Const(0, _)))
+                    {
+                        Some(CoalescedKind::Default)
+                    } else if let Some(src) = self.whole_source_of_parts(
+                        &run.place,
+                        &run.ty,
+                        &run.leaves,
+                        &parts,
+                        &op_pos,
+                        &mem_writes,
+                        &run_op_positions,
+                    )? {
+                        Some(CoalescedKind::Copy(src))
+                    } else if self.has_accessible_ctor(&run.ty) {
+                        Some(CoalescedKind::Fields(parts))
+                    } else {
+                        None
+                    };
+                    if let Some(k) = kind {
+                        completed_idx = Some((ri, k));
+                        break;
+                    }
+                }
+
+                if let Some((ri, kind)) = completed_idx {
+                    let run = runs.remove(ri);
+                    let claimed: HashSet<OpId> = run.ops.iter().map(|&(wop, ..)| wop).collect();
+                    let last = run.ops.last().unwrap().0;
+                    for &(wop, ..) in &run.ops[..run.ops.len() - 1] {
+                        self.struct_writes.insert(wop, None);
+                    }
+                    self.struct_writes.insert(
+                        last,
+                        Some(CoalescedWrite {
+                            place: run.place,
+                            ty: run.ty,
+                            kind,
+                        }),
+                    );
+                    runs.retain(|r| !r.ops.iter().any(|(wop, ..)| claimed.contains(wop)));
+                }
+                if code == OpCode::Store {
+                    mem_writes.push((pos, Some((store_addr_opt, wsize))));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn coalesced_write_inputs(&self, w: &CoalescedWrite, work: &mut Vec<VarnodeId>) {
+        fn push_place(p: &Place, work: &mut Vec<VarnodeId>) {
+            match p {
+                Place::Value { v, .. } | Place::Field { object: v, .. } | Place::Length(v) => {
+                    work.push(*v);
+                }
+                Place::Element { array, index, .. } => {
+                    work.push(*array);
+                    if let Some(Index::Value(i)) = index {
+                        work.push(*i);
+                    }
+                }
+                Place::Inner { outer, .. } => push_place(outer, work),
+                _ => {}
+            }
+        }
+        push_place(&w.place, work);
+        match &w.kind {
+            CoalescedKind::Default => {}
+            CoalescedKind::Copy(src) => push_place(src, work),
+            CoalescedKind::Fields(parts) => {
+                for part in parts {
+                    match part {
+                        Part::Value(v) => work.push(*v),
+                        Part::Place(p) => push_place(p, work),
+                        Part::Wide { load, place, .. } => {
+                            work.push(*load);
+                            push_place(place, work);
+                        }
+                        Part::Const(..) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn emit_coalesced_struct_write(&mut self, w: CoalescedWrite) -> R<()> {
+        match w.kind {
+            CoalescedKind::Default => self.store_default(&w.place, &w.ty),
+            CoalescedKind::Copy(src) => {
+                if self.same_place(&src, &w.place) {
+                    return Ok(());
+                }
+                self.store_place(&w.place, |t| t.load_struct(&src, &w.ty))
+            }
+            CoalescedKind::Fields(parts) => {
+                let local = self.fill(&w.ty, &parts)?;
+                self.store_place(&w.place, |t| {
+                    t.asm.ldloc(local);
+                    Ok(())
+                })
+            }
+        }
     }
 }

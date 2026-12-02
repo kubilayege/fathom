@@ -20,6 +20,9 @@ public class Holder
     public TimeSpan Delay;
     public CancellationToken Token;
     public int? Maybe;
+    public long? BigMaybe;
+    public KeyValuePair<string, int> Entry;
+    public Guid? OptGuid;
     public PairVal Pair;
 }
 
@@ -54,16 +57,42 @@ public static class Program
         h.Delay = default(TimeSpan);
         h.Token = default(CancellationToken);
         h.Maybe = default(int?);
+        h.BigMaybe = default(long?);
+        h.Entry = default(KeyValuePair<string, int>);
+        h.OptGuid = default(Guid?);
         h.Pair = default(PairVal);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    static void FillHolder(Holder h, long ticks, int val)
+    static void FillHolder(Holder h, long ticks, int val, string label, Guid? g)
     {
         h.Stamp = new DateTime(ticks);
         h.Delay = new TimeSpan(ticks);
         h.Maybe = new int?(val);
+        h.BigMaybe = new long?(ticks);
+        h.Entry = new KeyValuePair<string, int>(label, val);
+        h.OptGuid = g;
         h.Pair = new PairVal(val, ticks);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static Guid? MakeOptGuid(bool has, int seed)
+    {
+        return has ? new Guid?(new Guid(seed, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)) : default(Guid?);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string ConsumeOptGuid(Guid? g)
+    {
+        return g.HasValue ? g.Value.ToString() : "none";
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string ForwardOptGuid(bool has, int seed)
+    {
+        Guid? g = MakeOptGuid(has, seed);
+        Guid? copy = g;
+        return ConsumeOptGuid(copy);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -82,10 +111,13 @@ public static class Program
         Console.WriteLine(FormatNullable(MakeNullable(true, 42)));
 
         var h = new Holder();
-        FillHolder(h, 1234567L, 9);
-        Console.WriteLine(h.Stamp.Ticks + " " + h.Delay.Ticks + " " + FormatNullable(h.Maybe) + " " + h.Pair.A + "," + h.Pair.B);
+        Guid? g = MakeOptGuid(true, 7);
+        FillHolder(h, 1234567L, 9, "tag", g);
+        Console.WriteLine(h.Stamp.Ticks + " " + h.Delay.Ticks + " " + FormatNullable(h.Maybe) + " " + h.BigMaybe.GetValueOrDefault() + " " + h.Entry.Key + "=" + h.Entry.Value + " " + ConsumeOptGuid(h.OptGuid) + " " + h.Pair.A + "," + h.Pair.B);
         ResetHolder(h);
-        Console.WriteLine(h.Stamp.Ticks + " " + h.Delay.Ticks + " " + FormatNullable(h.Maybe) + " " + h.Pair.A + "," + h.Pair.B);
+        Console.WriteLine(h.Stamp.Ticks + " " + h.Delay.Ticks + " " + FormatNullable(h.Maybe) + " " + h.BigMaybe.HasValue + " " + (h.Entry.Key == null) + ":" + h.Entry.Value + " " + ConsumeOptGuid(h.OptGuid) + " " + h.Pair.A + "," + h.Pair.B);
+        Console.WriteLine(ForwardOptGuid(true, 99));
+        Console.WriteLine(ForwardOptGuid(false, 99));
         Console.WriteLine(ReadKvp("score", 77));
     }
 }

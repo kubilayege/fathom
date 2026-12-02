@@ -224,9 +224,13 @@ whose fields C# cannot set one by one (read-only, or private to another
 assembly) that gets all its bytes at once is copied whole, zeroed via
 `default` (`initobj`), constructed via an accessible leaf constructor
 (`Arch::struct_ctor_stores`, plus `Nullable<T>` constructor/getter fallbacks
-when inlined), or filled through public setters; wide loads of such structs
-snapshot the whole struct into a local, and zero-stores into layout padding
-are dropped. Outlined `NullCheck` helpers (`cbz`/`cbnz` to
+when inlined), or filled through public setters; multi-op writes to such
+structs (split `Store`s, stack `Copy`/`Piece`/`Subpiece` sequences, and
+folded `Indirect`s, skipping GC write barriers and Ghidra stack
+self-view `Subpiece`/`Piece` ops while tracking disjoint-field aliasing)
+coalesce into one `default`, whole-struct copy, or constructor
+assignment; wide loads of such structs snapshot the whole struct into a
+local, and zero-stores into layout padding are dropped. Outlined `NullCheck` helpers (`cbz`/`cbnz` to
 `NullReferenceException`) are recognised structurally and dropped like
 inline null checks. String-literal merges also fold `string` static and
 field addresses (such as `string.Empty` via `il2cpp_defaults`); conditional
@@ -323,10 +327,10 @@ Status on December 1, 2026:
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 3,775 | 5,007 |
-  | Gift Sort | 7,344 | 8,940 |
-  | Color Grass | 12,485 | 16,143 |
-  | Cat Block Jam | 28,993 | 32,536 |
+  | Bee Colony | 3,878 | 5,007 |
+  | Gift Sort | 7,414 | 8,940 |
+  | Color Grass | 12,618 | 16,143 |
+  | Cat Block Jam | 29,240 | 32,536 |
   | Tap Arrow | 200 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)
