@@ -9,6 +9,7 @@ const ET_DYN: u16 = 3;
 const EM_AARCH64: u16 = 183;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_GNU_RELRO: u32 = 0x6474_e552;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const DT_NULL: u64 = 0;
@@ -32,6 +33,8 @@ struct Segment {
 pub struct Image<'a> {
     data: &'a [u8],
     segments: Vec<Segment>,
+    /// Address range marked read-only after relocation (`PT_GNU_RELRO`).
+    relro: Option<(u64, u64)>,
     /// A slot the loader rewrites: `Some` is a local pointer, `None` depends on a symbol.
     relocated: HashMap<u64, Option<u64>>,
 }
@@ -59,6 +62,7 @@ impl<'a> Image<'a> {
         }
         let mut segments = Vec::new();
         let mut dynamic = None;
+        let mut relro = None;
         for index in 0..count {
             let at = index
                 .checked_mul(entry_size)
@@ -78,12 +82,14 @@ impl<'a> Image<'a> {
                     executable: flags & PF_X != 0,
                 }),
                 PT_DYNAMIC => dynamic = Some((address, file_size)),
+                PT_GNU_RELRO => relro = Some((address, file_size)),
                 _ => {}
             }
         }
         let mut image = Self {
             data,
             segments,
+            relro,
             relocated: HashMap::new(),
         };
         let mut tags: HashMap<u64, u64> = HashMap::new();
@@ -141,6 +147,28 @@ impl<'a> Image<'a> {
             .iter()
             .map(|segment| (segment.address, segment.offset, segment.file_size))
             .collect()
+    }
+
+    /// Whether `address` has a dynamic relocation entry.
+    pub fn is_relocated(&self, address: u64) -> bool {
+        self.relocated.contains_key(&address)
+    }
+
+    /// Whether `[address, address + size)` is backed by the file and immutable
+    /// at runtime (non-writable `PT_LOAD` or `PT_GNU_RELRO`).
+    pub fn is_readonly(&self, address: u64, size: u64) -> bool {
+        let Some(end) = address.checked_add(size) else {
+            return false;
+        };
+        let in_relro = self.relro.is_some_and(|(start, len)| {
+            start
+                .checked_add(len)
+                .is_some_and(|rend| address >= start && end <= rend)
+        });
+        self.segments.iter().any(|s| {
+            let seg_end = s.address.saturating_add(s.file_size);
+            address >= s.address && end <= seg_end && (!s.writable || in_relro)
+        })
     }
 
     /// Executable loaded segments as (address, file offset, size).

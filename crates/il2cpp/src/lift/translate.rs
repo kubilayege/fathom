@@ -546,6 +546,9 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     rgctx: &'x [(i32, u32)],
     /// This method's declaring class's runtime generic context entries (kind, index).
     class_rgctx: &'x [(i32, u32)],
+    /// Single-predecessor CFG parent and optional `(cbranch_op, went_true)`
+    /// guard for each basic block, used to bound `.rodata` switch tables.
+    block_guard: HashMap<BlockId, (BlockId, Option<(OpId, bool)>)>,
     /// The type definition the method belongs to.
     owner: u32,
     /// The method definition being lifted.
@@ -633,6 +636,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             result_local: None,
             zeroings: HashMap::new(),
             dead_args: HashSet::new(),
+            block_guard: HashMap::new(),
             current: None,
             castclass: HashSet::new(),
             tests: HashMap::new(),

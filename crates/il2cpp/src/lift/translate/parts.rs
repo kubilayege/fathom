@@ -460,14 +460,25 @@ impl Translator<'_, '_, '_, '_> {
             if self.struct_value(v)?.as_ref() == Some(ty) {
                 return Ok(StructOf::Whole);
             }
-            if self.struct_variable(v)?.as_ref() == Some(ty)
-                && let Holder::Local(local) = self.holder_of(v)?
-                && self.local_types.get(&local) == Some(ty)
-            {
-                return Ok(StructOf::At(Place::Local {
-                    local,
-                    ty: ty.clone(),
-                }));
+            if self.struct_variable(v)?.as_ref() == Some(ty) {
+                match self.holder_of(v)? {
+                    Holder::Local(local) if self.local_types.get(&local) == Some(ty) => {
+                        return Ok(StructOf::At(Place::Local {
+                            local,
+                            ty: ty.clone(),
+                        }));
+                    }
+                    Holder::Arg(arg)
+                        if !self.sig.params[usize::from(arg)].ty.by_ref
+                            && &self.sig.params[usize::from(arg)].ty.ty == ty =>
+                    {
+                        return Ok(StructOf::At(Place::Pointee {
+                            arg,
+                            ty: ty.clone(),
+                        }));
+                    }
+                    _ => {}
+                }
             }
         }
         let probe = Place::Local {

@@ -1,6 +1,7 @@
 //! The function as a whole: blocks and their branches, the ops' code, and
 //! the conditions and arithmetic in it.
 
+use super::values::RodataTable;
 use super::*;
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
@@ -287,6 +288,38 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let by_index: HashMap<i32, BlockId> =
             blocks.iter().map(|&b| (self.block_index(b), b)).collect();
         let all_blocks: Vec<i32> = blocks.iter().map(|&b| self.block_index(b)).collect();
+        // Record unique-predecessor Cbranch guards for `.rodata` switch tables.
+        let mut pred_counts: HashMap<BlockId, usize> = HashMap::new();
+        for &b in &blocks {
+            let fb = f.block(b);
+            for i in 0..fb.size_out() {
+                *pred_counts.entry(fb.get_out(i)).or_default() += 1;
+            }
+        }
+        for &b in &blocks {
+            let fb = f.block(b);
+            let idx = self.block_index(b);
+            let last_cbranch = by_block
+                .get(&idx)
+                .and_then(|ops| ops.last().copied())
+                .filter(|&o| f.op(o).code() == OpCode::Cbranch);
+            if fb.size_out() == 2
+                && let Some(cb) = last_cbranch
+            {
+                let (false_b, true_b) = (fb.get_out(0), fb.get_out(1));
+                if pred_counts.get(&false_b) == Some(&1) {
+                    self.block_guard.insert(false_b, (b, Some((cb, false))));
+                }
+                if pred_counts.get(&true_b) == Some(&1) {
+                    self.block_guard.insert(true_b, (b, Some((cb, true))));
+                }
+            } else if fb.size_out() == 1 {
+                let next_b = fb.get_out(0);
+                if pred_counts.get(&next_b) == Some(&1) {
+                    self.block_guard.insert(next_b, (b, None));
+                }
+            }
+        }
         // Successors after dropping implied checks.
         let mut successors: HashMap<i32, Vec<i32>> = HashMap::new();
         self.find_stack_types(&all_blocks, &by_block)?;
@@ -815,32 +848,44 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     return Ok(false);
                 }
                 Sem::UsageAddr(at) => {
-                    if let Some(Usage::String(index)) = self.rt.usage(at) {
-                        let h = self.key(v);
-                        let mut feeds_merge = false;
-                        let descends: Vec<OpId> = self.f.vn(v).descend().to_vec();
-                        for d in descends {
-                            let dop = self.f.op(d);
-                            if dop.code() == OpCode::Multiequal
-                                && let Some(m) = dop.get_out()
-                                && self.key(m) == h
-                                && self.sem(m)? == Sem::StringAddr
-                            {
-                                feeds_merge = true;
-                                break;
-                            }
+                    if let Some(Usage::String(index)) = self.rt.usage(at)
+                        && self.feeds_string_addr(v)?
+                    {
+                        let text = self
+                            .rt
+                            .metadata
+                            .string_literal(index)
+                            .ok_or("string literal")?
+                            .to_string();
+                        let token = self.e.builder.user_string(&text);
+                        self.asm.ldstr(token);
+                        self.store_direct(v)?;
+                    }
+                    return Ok(false);
+                }
+                Sem::Statics(_) | Sem::Addr(_) => {
+                    if self.feeds_string_addr(v)?
+                        && let Some(p) = self.place_of(v)?
+                    {
+                        self.load_place(&p)?;
+                        self.store_direct(v)?;
+                    }
+                    return Ok(false);
+                }
+                Sem::StringAddr => {
+                    if code == OpCode::Load
+                        && let Some(RodataTable::Strings { index, literals }) =
+                            self.rodata_table(op)
+                    {
+                        self.emit_rodata_strings(v, index, &literals)?;
+                    } else if matches!(code, OpCode::Copy | OpCode::Cast)
+                        && self.key(v) != self.key(op.get_in(0))
+                    {
+                        match self.slot_of(op.get_in(0))? {
+                            Holder::Arg(a) => self.asm.ldarg(a),
+                            Holder::Local(l) => self.asm.ldloc(l),
                         }
-                        if feeds_merge {
-                            let text = self
-                                .rt
-                                .metadata
-                                .string_literal(index)
-                                .ok_or("string literal")?
-                                .to_string();
-                            let token = self.e.builder.user_string(&text);
-                            self.asm.ldstr(token);
-                            self.store_direct(v)?;
-                        }
+                        self.store_direct(v)?;
                     }
                     return Ok(false);
                 }
@@ -935,6 +980,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
             OpCode::Indirect | OpCode::Multiequal => {}
+            OpCode::Piece
+                if out.is_some_and(|v| self.space(v) == "stack")
+                    && self.emit_stack_piece(out.unwrap(), op)? => {}
             OpCode::Copy | OpCode::Cast => {
                 let v = out.unwrap();
                 let src = op.get_in(0);
@@ -1005,7 +1053,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             None => self.load_place(&p)?,
                         }
                     }
-                    None => fail!("a load from an address not understood"),
+                    None => {
+                        if let Some((idx, cases, ty)) = self.conditional_places(op.get_in(1))? {
+                            self.emit_conditional_load(idx, &cases, &ty)?;
+                        } else if let Some(RodataTable::Scalars {
+                            index,
+                            size,
+                            values,
+                        }) = self.rodata_table(op)
+                        {
+                            self.emit_rodata_scalars(v, index, size, &values)?;
+                        } else {
+                            fail!("a load from an address not understood");
+                        }
+                    }
                 }
                 self.store(v)?;
             }
@@ -1049,6 +1110,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     None => {
                         let store_size = i64::from(self.f.vn(value).get_size());
+                        if let Some((idx, cases, _)) = self.conditional_places(op.get_in(1))? {
+                            self.emit_conditional_store(idx, &cases, value)?;
+                            return Ok(false);
+                        }
                         if self.is_zero(value)
                             && let Some(a) = self.addr_of(op.get_in(1))?
                             && self.is_padding(&a, store_size)?
@@ -1617,6 +1682,237 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.store_direct(v)?;
         }
         Ok(())
+    }
+
+    pub(super) fn feeds_string_addr(&mut self, v: VarnodeId) -> R<bool> {
+        let h = self.key(v);
+        let descends: Vec<OpId> = self.f.vn(v).descend().to_vec();
+        for d in descends {
+            let dop = self.f.op(d);
+            if dop.code() == OpCode::Multiequal
+                && let Some(m) = dop.get_out()
+                && self.key(m) == h
+                && self.sem(m)? == Sem::StringAddr
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn emit_rodata_strings(&mut self, v: VarnodeId, index: VarnodeId, literals: &[u32]) -> R<()> {
+        let labels: Vec<usize> = (0..literals.len()).map(|_| self.asm.label()).collect();
+        let end = self.asm.label();
+        self.load(index, Some(&Ty::Primitive(kind::I4)))?;
+        if self.f.vn(index).get_size() == 8 {
+            self.asm.unary(0x69); // conv.i4
+        }
+        self.asm.switch(&labels);
+        self.asm.ldnull();
+        self.store_direct(v)?;
+        self.asm.br(end);
+        for (label, &str_idx) in labels.into_iter().zip(literals) {
+            self.asm.place(label);
+            let text = self
+                .rt
+                .metadata
+                .string_literal(str_idx)
+                .ok_or("string literal")?
+                .to_string();
+            let token = self.e.builder.user_string(&text);
+            self.asm.ldstr(token);
+            self.store_direct(v)?;
+            self.asm.br(end);
+        }
+        self.asm.place(end);
+        Ok(())
+    }
+
+    fn emit_rodata_scalars(
+        &mut self,
+        v: VarnodeId,
+        index: VarnodeId,
+        size: i32,
+        values: &[u64],
+    ) -> R<()> {
+        let ty = self
+            .ty(v)?
+            .or_else(|| self.use_type(v, 0).ok().flatten())
+            .unwrap_or_else(|| int_ty(size));
+        let tmp = self.temp(&ty);
+        let labels: Vec<usize> = (0..values.len()).map(|_| self.asm.label()).collect();
+        let end = self.asm.label();
+        self.load(index, Some(&Ty::Primitive(kind::I4)))?;
+        if self.f.vn(index).get_size() == 8 {
+            self.asm.unary(0x69); // conv.i4
+        }
+        self.asm.switch(&labels);
+        self.push_scalar_const(0, size, &ty);
+        self.asm.stloc(tmp);
+        self.asm.br(end);
+        for (label, &val) in labels.into_iter().zip(values) {
+            self.asm.place(label);
+            self.push_scalar_const(val, size, &ty);
+            self.asm.stloc(tmp);
+            self.asm.br(end);
+        }
+        self.asm.place(end);
+        self.asm.ldloc(tmp);
+        Ok(())
+    }
+
+    fn push_scalar_const(&mut self, val: u64, size: i32, ty: &Ty) {
+        match ty {
+            Ty::Primitive(kind::R4) => self.asm.ldc_r4(f32::from_bits(val as u32)),
+            Ty::Primitive(kind::R8) => self.asm.ldc_r8(f64::from_bits(val)),
+            Ty::Primitive(kind::I8 | kind::U8) => self.asm.ldc_i8(val as i64),
+            Ty::Primitive(kind::I1) => self.asm.ldc_i4(val as i8 as i32),
+            Ty::Primitive(kind::I2) => self.asm.ldc_i4(val as i16 as i32),
+            _ if size == 8 => self.asm.ldc_i8(val as i64),
+            _ => self.asm.ldc_i4(val as i32),
+        }
+    }
+
+    fn emit_conditional_load(&mut self, idx: VarnodeId, cases: &[(i64, Place)], ty: &Ty) -> R<()> {
+        let tmp = self.temp(ty);
+        let end = self.asm.label();
+        let wide = self.f.vn(idx).get_size() == 8;
+        for (i, (off, place)) in cases.iter().enumerate() {
+            if i + 1 < cases.len() {
+                let next = self.asm.label();
+                self.load(idx, None)?;
+                if wide {
+                    self.asm.ldc_i8(*off);
+                } else {
+                    self.asm.ldc_i4(*off as i32);
+                }
+                self.asm.compare(1); // ceq
+                self.asm.brfalse(next);
+                self.load_place(place)?;
+                self.asm.stloc(tmp);
+                self.asm.br(end);
+                self.asm.place(next);
+            } else {
+                self.load_place(place)?;
+                self.asm.stloc(tmp);
+            }
+        }
+        self.asm.place(end);
+        self.asm.ldloc(tmp);
+        Ok(())
+    }
+
+    fn emit_conditional_store(
+        &mut self,
+        idx: VarnodeId,
+        cases: &[(i64, Place)],
+        value: VarnodeId,
+    ) -> R<()> {
+        let end = self.asm.label();
+        let wide = self.f.vn(idx).get_size() == 8;
+        for (i, (off, place)) in cases.iter().enumerate() {
+            let pty = self.place_ty(place);
+            if i + 1 < cases.len() {
+                let next = self.asm.label();
+                self.load(idx, None)?;
+                if wide {
+                    self.asm.ldc_i8(*off);
+                } else {
+                    self.asm.ldc_i4(*off as i32);
+                }
+                self.asm.compare(1); // ceq
+                self.asm.brfalse(next);
+                self.store_place(place, |t| t.load(value, pty.as_ref()))?;
+                self.asm.br(end);
+                self.asm.place(next);
+            } else {
+                self.store_place(place, |t| t.load(value, pty.as_ref()))?;
+            }
+        }
+        self.asm.place(end);
+        Ok(())
+    }
+
+    /// Handles `OpCode::Piece` writing to a combined stack varnode whose byte
+    /// sub-ranges correspond to individual scalar `stack_types` locals (e.g.
+    /// two adjacent `int` locals merged by Ghidra into one 8-byte stack slot).
+    /// Returns `Ok(true)` if handled cleanly.
+    fn emit_stack_piece(&mut self, out: VarnodeId, op: &PcodeOp) -> R<bool> {
+        let start = self.f.vn(out).get_offset();
+        let total = u64::from(self.f.vn(out).get_size() as u32);
+        let mut pieces: Vec<(u64, i32, VarnodeId)> = Vec::new();
+        let mut stack = vec![(start, op)];
+        while let Some((base, pop)) = stack.pop() {
+            let high = pop.get_in(0);
+            let low = pop.get_in(1);
+            let low_size = self.f.vn(low).get_size();
+            let high_size = self.f.vn(high).get_size();
+            let high_off = base.wrapping_add(low_size as u64);
+            for (off, vn, sz) in [(base, low, low_size), (high_off, high, high_size)] {
+                if let Some(dop) = self.def(vn)
+                    && dop.code() == OpCode::Piece
+                {
+                    stack.push((off, dop));
+                } else {
+                    pieces.push((off, sz, vn));
+                }
+            }
+        }
+        // Check that every non-self-copy piece matches a typed scalar stack slot
+        // (or is a constant 0 writing padding between scalar slots).
+        let is_self_copy = |t: &Self, off: u64, sz: i32, vn: VarnodeId| -> bool {
+            let rel = off.wrapping_sub(start);
+            if t.space(vn) == "stack"
+                && t.f.vn(vn).get_offset() == off
+                && t.f.vn(vn).get_size() == sz
+            {
+                return true;
+            }
+            if let Some(dop) = t.def(vn)
+                && dop.code() == OpCode::Subpiece
+                && t.space(dop.get_in(0)) == "stack"
+                && t.f.vn(dop.get_in(0)).get_offset() == start
+                && t.constant(dop.get_in(1)) == Some(rel)
+            {
+                return true;
+            }
+            false
+        };
+        let mut writes: Vec<(u64, Ty, VarnodeId)> = Vec::new();
+        for (off, sz, vn) in pieces {
+            if is_self_copy(self, off, sz, vn) {
+                continue;
+            }
+            if let Some(ty) = self.stack_types.get(&off).cloned()
+                && self.size_of(&ty) == i64::from(sz)
+            {
+                writes.push((off, ty, vn));
+            } else if self.is_zero(vn)
+                && !self.stack_types.iter().any(|(&k, t)| {
+                    let ks = self.size_of(t) as u64;
+                    off < k.wrapping_add(ks) && k < off.wrapping_add(sz as u64)
+                })
+            {
+                // Zeroing padding bytes next to a narrow scalar local.
+                continue;
+            } else {
+                return Ok(false);
+            }
+        }
+        // Also ensure at least one known scalar slot lies within [start, start+total).
+        let has_slot = self
+            .stack_types
+            .keys()
+            .any(|&k| k.wrapping_sub(start) < total);
+        if !has_slot {
+            return Ok(false);
+        }
+        for (off, ty, vn) in writes {
+            let local = self.stack_local(off, Some(&ty))?;
+            self.load(vn, Some(&ty))?;
+            self.asm.stloc(local);
+        }
+        Ok(true)
     }
 
     pub(super) fn is_needed(&self, v: VarnodeId) -> bool {

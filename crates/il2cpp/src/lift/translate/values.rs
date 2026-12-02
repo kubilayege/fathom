@@ -3,6 +3,23 @@
 
 use super::*;
 
+/// A constant lookup table read from an immutable section (`.rodata` /
+/// `PT_GNU_RELRO`), bounded by a dominating unsigned range check.
+#[derive(Clone, Debug)]
+pub(super) enum RodataTable {
+    /// Table of pointers to `Usage::String` slots (e.g. switch returning strings).
+    Strings {
+        index: VarnodeId,
+        literals: Vec<u32>,
+    },
+    /// Table of scalar constants (1, 2, 4, or 8 bytes per entry).
+    Scalars {
+        index: VarnodeId,
+        size: i32,
+        values: Vec<u64>,
+    },
+}
+
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     pub(super) fn sem(&mut self, v: VarnodeId) -> R<Sem> {
         if let Some(s) = self.sem_overrides.get(&v) {
@@ -138,17 +155,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let mut kind: Option<Sem> = None;
                 let mut plain = Vec::new();
                 let mut all_string_addrs = op.num_input() > 0;
+                let mut has_string_addr = false;
                 for i in 0..op.num_input() {
                     let x = input(i);
                     let sx = self.sem(x)?;
-                    if !matches!(
-                        sx,
-                        Sem::UsageAddr(at)
-                            if self.space(x) != "ram"
-                                && self.def(x).is_some()
-                                && self.key(x) == h
-                                && matches!(self.rt.usage(at), Some(Usage::String(_)))
-                    ) {
+                    let same_var =
+                        self.space(x) != "ram" && self.def(x).is_some() && self.key(x) == h;
+                    if same_var {
+                        match &sx {
+                            Sem::UsageAddr(at)
+                                if matches!(self.rt.usage(*at), Some(Usage::String(_))) =>
+                            {
+                                has_string_addr = true;
+                            }
+                            Sem::StringAddr => {
+                                has_string_addr = true;
+                            }
+                            Sem::Statics(_) | Sem::Addr(_)
+                                if self.place_of(x)?.and_then(|p| self.place_ty(&p))
+                                    == Some(Ty::Primitive(kind::STRING)) => {}
+                            _ => all_string_addrs = false,
+                        }
+                    } else {
                         all_string_addrs = false;
                     }
                     match sx {
@@ -208,7 +236,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         },
                     }
                 }
-                if all_string_addrs {
+                if all_string_addrs && has_string_addr {
                     return Ok(Sem::StringAddr);
                 }
                 match kind {
@@ -241,6 +269,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     && let Some(u) = self.rt.usage(c)
                 {
                     return Ok(Sem::Usage(u));
+                }
+                if matches!(self.rodata_table(op), Some(RodataTable::Strings { .. })) {
+                    return Ok(Sem::StringAddr);
                 }
                 match self.sem(ptr)? {
                     Sem::UsageAddr(at) => Sem::Usage(self.rt.usage(at).ok_or("usage")?),
@@ -1050,6 +1081,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 Sem::Usage(Usage::String(_)) | Sem::StringAddr => {
                     return Ok(Some(Ty::Primitive(kind::STRING)));
                 }
+                Sem::UsageAddr(at) if matches!(self.rt.usage(at), Some(Usage::String(_))) => {
+                    return Ok(Some(Ty::Primitive(kind::STRING)));
+                }
+                Sem::Statics(_) | Sem::Addr(_) if self.feeds_string_addr(v)? => {
+                    return Ok(Some(Ty::Primitive(kind::STRING)));
+                }
                 Sem::Uninit(ty) => return Ok(Some(ty)),
                 Sem::Packed | Sem::Wide(_) => {
                     if let Some(t) = self.whole_stack_struct(v) {
@@ -1157,7 +1194,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 _ => match self.place_of(op.get_in(1))? {
                     Some(Place::Length(_)) => Some(Ty::Primitive(kind::I4)),
                     Some(p) => self.place_ty(&p),
-                    None => None,
+                    None => self.conditional_places(op.get_in(1))?.map(|(_, _, ty)| ty),
                 },
             },
             OpCode::Call => {
@@ -1317,5 +1354,293 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         Ok(None)
+    }
+
+    /// Collects the small set of constant integer offsets a `Multiequal`
+    /// selects between (e.g. Clang's `csel` over field offsets for
+    /// `cond ? obj.a : obj.b`).
+    fn const_offsets(&self, v: VarnodeId, depth: usize, out: &mut Vec<i64>) -> bool {
+        if depth > 4 || out.len() > 8 {
+            return false;
+        }
+        if let Some(c) = self.constant(v) {
+            let val = c as i64;
+            if !out.contains(&val) {
+                out.push(val);
+            }
+            return out.len() <= 8;
+        }
+        let Some(op) = self.def(v) else {
+            return false;
+        };
+        match op.code() {
+            OpCode::Copy | OpCode::Cast | OpCode::IntZext | OpCode::IntSext => {
+                self.const_offsets(op.get_in(0), depth + 1, out)
+            }
+            OpCode::Multiequal if op.num_input() >= 2 => {
+                (0..op.num_input()).all(|i| self.const_offsets(op.get_in(i), depth + 1, out))
+                    && out.len() <= 8
+            }
+            _ => false,
+        }
+    }
+
+    /// Resolves `base + offset_var * scale` when `offset_var` merges a small
+    /// set of constant field offsets on a single object/struct/statics base
+    /// that all name compatible places.
+    pub(super) fn conditional_places(
+        &mut self,
+        addr_vn: VarnodeId,
+    ) -> R<Option<(VarnodeId, Vec<(i64, Place)>, Ty)>> {
+        let Some(Addr {
+            base,
+            offset,
+            index: Some((Index::Value(idx), scale)),
+        }) = self.addr_of(addr_vn)?
+        else {
+            return Ok(None);
+        };
+        if !matches!(
+            base,
+            Base::Object(_) | Base::Statics(_) | Base::Stack(_) | Base::ArgPointee(_)
+        ) {
+            return Ok(None);
+        }
+        let mut offs = Vec::new();
+        if !self.const_offsets(idx, 0, &mut offs) || offs.len() < 2 {
+            return Ok(None);
+        }
+        let mut cases = Vec::with_capacity(offs.len());
+        let mut common: Option<Ty> = None;
+        for c in offs {
+            let Some(p) = self.place_at(Addr {
+                base: base.clone(),
+                offset: offset.wrapping_add(c.wrapping_mul(scale)),
+                index: None,
+            })?
+            else {
+                return Ok(None);
+            };
+            let Some(ty) = self.place_ty(&p) else {
+                return Ok(None);
+            };
+            common = match common {
+                None => Some(ty),
+                Some(prev) if prev == ty => Some(prev),
+                Some(prev) if is_ref(&prev) && is_ref(&ty) => Some(Ty::Primitive(kind::OBJECT)),
+                _ => return Ok(None),
+            };
+            cases.push((c, p));
+        }
+        Ok(common.map(|ty| (idx, cases, ty)))
+    }
+
+    /// Extracts `(table_base, index, scale)` from a pointer into a constant
+    /// address table (`Ptradd(const, idx, scale)` or `IntAdd(const, idx << s)`).
+    fn table_index_addr(&self, mut ptr: VarnodeId) -> Option<(u64, VarnodeId, i64)> {
+        for _ in 0..4 {
+            let op = self.def(ptr)?;
+            match op.code() {
+                OpCode::Copy | OpCode::Cast => ptr = op.get_in(0),
+                OpCode::Ptradd => {
+                    let base = self.constant(op.get_in(0))?;
+                    let scale = self.constant(op.get_in(2))? as i64;
+                    return Some((base, op.get_in(1), scale));
+                }
+                OpCode::IntAdd => {
+                    let (a, b) = (op.get_in(0), op.get_in(1));
+                    let (base, var) = if let Some(c) = self.constant(a) {
+                        (c, b)
+                    } else if let Some(c) = self.constant(b) {
+                        (c, a)
+                    } else {
+                        return None;
+                    };
+                    let (idx, scale) = self.scaled_index(var);
+                    return Some((base, idx, scale));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn scaled_index(&self, mut v: VarnodeId) -> (VarnodeId, i64) {
+        for _ in 0..4 {
+            let Some(op) = self.def(v) else { break };
+            match op.code() {
+                OpCode::Copy | OpCode::Cast => v = op.get_in(0),
+                OpCode::IntLeft => {
+                    if let Some(s) = self.constant(op.get_in(1))
+                        && s <= 3
+                    {
+                        return (op.get_in(0), 1i64 << s);
+                    }
+                    break;
+                }
+                OpCode::IntMult => {
+                    if let Some(s) = self.constant(op.get_in(1))
+                        && matches!(s, 1 | 2 | 4 | 8)
+                    {
+                        return (op.get_in(0), s as i64);
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        (v, 1)
+    }
+
+    fn unwrap_index(&self, mut v: VarnodeId) -> VarnodeId {
+        for _ in 0..4 {
+            let Some(op) = self.def(v) else { break };
+            match op.code() {
+                OpCode::Copy | OpCode::Cast | OpCode::IntZext | OpCode::IntSext => {
+                    v = op.get_in(0);
+                }
+                _ => break,
+            }
+        }
+        v
+    }
+
+    /// Finds an unsigned upper bound `len` (`2 <= len <= 64`) on `idx`
+    /// established by a dominating `Cbranch` above `block`.
+    fn dominating_upper_bound(&self, block: BlockId, idx: VarnodeId) -> Option<u64> {
+        let same_var = |a: VarnodeId, b: VarnodeId| -> bool {
+            let (ua, ub) = (self.unwrap_index(a), self.unwrap_index(b));
+            ua == ub
+                || self.root(ua) == self.root(ub)
+                || (self.key(ua).is_some() && self.key(ua) == self.key(ub))
+        };
+        let mut cur = block;
+        for _ in 0..4 {
+            let &(parent, guard) = self.block_guard.get(&cur)?;
+            if let Some((cbranch_id, went_true)) = guard {
+                let cbranch = self.op(cbranch_id);
+                let mut eff_true = if cbranch.is_boolean_flip() {
+                    !went_true
+                } else {
+                    went_true
+                };
+                let mut cond_vn = cbranch.get_in(1);
+                for _ in 0..3 {
+                    if let Some(dop) = self.def(cond_vn) {
+                        match dop.code() {
+                            OpCode::Copy | OpCode::Cast => cond_vn = dop.get_in(0),
+                            OpCode::BoolNegate => {
+                                eff_true = !eff_true;
+                                cond_vn = dop.get_in(0);
+                            }
+                            _ => break,
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(cond) = self.def(cond_vn) {
+                    let bound = match cond.code() {
+                        OpCode::IntLess => {
+                            let (a, b) = (cond.get_in(0), cond.get_in(1));
+                            if eff_true && same_var(a, idx) {
+                                self.constant(b)
+                            } else if !eff_true && same_var(b, idx) {
+                                self.constant(a).and_then(|c| c.checked_add(1))
+                            } else {
+                                None
+                            }
+                        }
+                        OpCode::IntLessequal => {
+                            let (a, b) = (cond.get_in(0), cond.get_in(1));
+                            if eff_true && same_var(a, idx) {
+                                self.constant(b).and_then(|c| c.checked_add(1))
+                            } else if !eff_true && same_var(b, idx) {
+                                self.constant(a)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(len) = bound
+                        && (2..=64).contains(&len)
+                    {
+                        return Some(len);
+                    }
+                }
+            }
+            cur = parent;
+        }
+        None
+    }
+
+    /// Recognises a `Load` from an immutable `.rodata` / `PT_GNU_RELRO`
+    /// constant table bounded by a dominating range check.
+    pub(super) fn rodata_table(&self, op: &PcodeOp) -> Option<RodataTable> {
+        if op.code() != OpCode::Load {
+            return None;
+        }
+        let out = op.get_out()?;
+        let load_size = self.f.vn(out).get_size();
+        if !matches!(load_size, 1 | 2 | 4 | 8) {
+            return None;
+        }
+        let (base, raw_idx, scale) = self.table_index_addr(op.get_in(1))?;
+        if scale != i64::from(load_size) {
+            return None;
+        }
+        let idx = self.unwrap_index(raw_idx);
+        let len = self.dominating_upper_bound(op.get_parent()?, idx)?;
+        let total = len.checked_mul(load_size as u64)?;
+        if !self.rt.image.is_readonly(base, total) {
+            return None;
+        }
+        // Check for a pointer table of `Usage::String` addresses first.
+        if load_size == 8 {
+            let mut literals = Vec::with_capacity(len as usize);
+            let mut all_strings = true;
+            for i in 0..len {
+                let entry_addr = base + i * 8;
+                let Some(slot) = self.rt.image.pointer(entry_addr) else {
+                    all_strings = false;
+                    break;
+                };
+                if let Some(Usage::String(str_idx)) = self.rt.usage(slot) {
+                    literals.push(str_idx);
+                } else {
+                    all_strings = false;
+                    break;
+                }
+            }
+            if all_strings {
+                return Some(RodataTable::Strings {
+                    index: idx,
+                    literals,
+                });
+            }
+        }
+        // Otherwise: a table of non-relocated scalar constants.
+        let mut values = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            let entry_addr = base + i * (load_size as u64);
+            if self.rt.image.is_relocated(entry_addr) {
+                return None;
+            }
+            let bytes = self.rt.image.bytes(entry_addr, load_size as u64)?;
+            let val = match load_size {
+                1 => u64::from(bytes[0]),
+                2 => u64::from(u16::from_le_bytes(bytes.try_into().ok()?)),
+                4 => u64::from(u32::from_le_bytes(bytes.try_into().ok()?)),
+                8 => u64::from_le_bytes(bytes.try_into().ok()?),
+                _ => return None,
+            };
+            values.push(val);
+        }
+        Some(RodataTable::Scalars {
+            index: idx,
+            size: load_size,
+            values,
+        })
     }
 }

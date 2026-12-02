@@ -234,26 +234,45 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             {
                 return self.build_struct(v, w);
             }
-            // A variable that keeps a struct read as a number: if it is a
-            // single-field struct of the same size (e.g. `TimeSpan`), read
-            // its field (or getter); otherwise C# has no such conversion.
+            // A variable or parameter that keeps a struct read as a number: if
+            // it is a single-field struct of the same size (e.g. `TimeSpan`),
+            // read its field (or getter); otherwise C# has no such conversion.
             Sem::Value
                 if want.is_some_and(|w| !self.is_struct(w) && !has_generic(w))
-                    && matches!(self.holder_of(v)?, Holder::Local(l)
-                        if self.local_types.get(&l).is_some_and(|t| self.is_struct(t))) =>
+                    && match self.holder_of(v)? {
+                        Holder::Local(l) => {
+                            self.local_types.get(&l).is_some_and(|t| self.is_struct(t))
+                        }
+                        Holder::Arg(a) => {
+                            let p = &self.sig.params[usize::from(a)].ty;
+                            !p.by_ref && self.is_struct(&p.ty)
+                        }
+                    } =>
             {
-                if let Holder::Local(l) = self.holder_of(v)?
-                    && let Some(st) = self.local_types.get(&l).cloned()
+                let place_and_ty = match self.holder_of(v)? {
+                    Holder::Local(l) => self.local_types.get(&l).cloned().map(|st| {
+                        (
+                            Place::Local {
+                                local: l,
+                                ty: st.clone(),
+                            },
+                            st,
+                        )
+                    }),
+                    Holder::Arg(a) => {
+                        let st = self.sig.params[usize::from(a)].ty.ty.clone();
+                        Some((
+                            Place::Pointee {
+                                arg: a,
+                                ty: st.clone(),
+                            },
+                            st,
+                        ))
+                    }
+                };
+                if let Some((outer, st)) = place_and_ty
                     && self.size_of(&st) == i64::from(n.get_size())
-                    && let Some(p) = self.leaf(
-                        Place::Local {
-                            local: l,
-                            ty: st.clone(),
-                        },
-                        &st,
-                        0,
-                        i64::from(n.get_size()),
-                    )
+                    && let Some(p) = self.leaf(outer, &st, 0, i64::from(n.get_size()))
                 {
                     return self.emit_part(&p, want);
                 }

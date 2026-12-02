@@ -627,6 +627,37 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     pub(super) fn static_field(&self, ty: &Ty, offset: i64) -> Option<(u32, u32, Ty, Ty)> {
+        let def_ty;
+        let ty = match ty {
+            Ty::Primitive(k) => {
+                let name = match *k {
+                    kind::STRING => "String",
+                    kind::OBJECT => "Object",
+                    kind::BOOLEAN => "Boolean",
+                    kind::CHAR => "Char",
+                    kind::I1 => "SByte",
+                    kind::U1 => "Byte",
+                    kind::I2 => "Int16",
+                    kind::U2 => "UInt16",
+                    kind::I4 => "Int32",
+                    kind::U4 => "UInt32",
+                    kind::I8 => "Int64",
+                    kind::U8 => "UInt64",
+                    kind::R4 => "Single",
+                    kind::R8 => "Double",
+                    kind::I => "IntPtr",
+                    kind::U => "UIntPtr",
+                    _ => return None,
+                };
+                let def = self.rt.library_type(name)?;
+                def_ty = Ty::Def {
+                    def,
+                    value_type: !matches!(*k, kind::STRING | kind::OBJECT),
+                };
+                &def_ty
+            }
+            other => other,
+        };
         match ty {
             Ty::Def { def, .. } => {
                 let d = self.rt.metadata.type_def(*def)?;

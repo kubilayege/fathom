@@ -155,6 +155,18 @@ impl Asm {
         self.branch(0x39, label, 1);
     }
 
+    pub fn switch(&mut self, labels: &[usize]) {
+        self.byte(0x45, 1, 0);
+        self.code
+            .extend_from_slice(&(labels.len() as u32).to_le_bytes());
+        let from = (self.code.len() + labels.len() * 4) as u32;
+        for &label in labels {
+            let at = self.code.len();
+            self.code.extend_from_slice(&[0; 4]);
+            self.fixups.push((at, label, from));
+        }
+    }
+
     /// A binary arithmetic or comparison op: `add` 0x58, `sub` 0x59,
     /// `mul` 0x5a, `div` 0x5b, `div.un` 0x5c, `rem` 0x5d, `rem.un` 0x5e,
     /// `and` 0x5f, `or` 0x60, `xor` 0x61, `shl` 0x62, `shr` 0x63,
