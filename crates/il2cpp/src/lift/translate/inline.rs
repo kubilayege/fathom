@@ -47,22 +47,161 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let empty = Vec::new();
         let mut active_ops: HashSet<OpId> = HashSet::new();
         let mut op_block: HashMap<OpId, i32> = HashMap::new();
-        let mut op_pos: HashMap<OpId, usize> = HashMap::new();
         for &b in order {
-            for (pos, &o) in by_block.get(&b).unwrap_or(&empty).iter().enumerate() {
+            for &o in by_block.get(&b).unwrap_or(&empty) {
                 if !self.dropped.contains(&o) {
                     active_ops.insert(o);
                     op_block.insert(o, b);
-                    op_pos.insert(o, pos);
                 }
             }
         }
 
-        // Count definitions per high variable and identify variables that are
-        // merged, pinned to arguments/stack/EH, or snapshotted.
+        // Group straight-line block chains (`b1 -> b2` where `b1`'s sole
+        // emitted successor is `b2`, `b2`'s sole emitted predecessor is `b1`,
+        // neither is separated by an EH region boundary, and `b2` has no
+        // `Multiequal`) into linear superblocks. `forced` branches (dropped
+        // `ClassInit`, `NullCheck`, and bounds checks) emit no control flow, so
+        // such chains execute strictly linearly.
+        let order_idx: HashMap<i32, usize> =
+            order.iter().enumerate().map(|(idx, &b)| (b, idx)).collect();
+        let entry_block = order.first().copied();
+        let mut emitted_succs: HashMap<i32, Vec<i32>> = HashMap::new();
+        for &b in order {
+            let succs: Vec<i32> = if let Some(&f) = forced.get(&b) {
+                vec![f]
+            } else {
+                successors
+                    .get(&b)
+                    .map(|s| {
+                        s.iter()
+                            .copied()
+                            .filter(|t| order_idx.contains_key(t))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            emitted_succs.insert(b, succs);
+        }
+        // Only count reachable blocks as predecessors so skipped `ClassInit` /
+        // `NullCheck` blocks (bypassed via `forced`) do not prevent merging.
+        let mut reachable: HashSet<i32> = HashSet::new();
+        let mut bfs: Vec<i32> = Vec::new();
+        if let Some(entry) = entry_block {
+            reachable.insert(entry);
+            bfs.push(entry);
+        }
+        if let Some(ref eh) = self.eh {
+            for &idx in eh.boundary_before.keys() {
+                if let Some(&b) = order.get(idx)
+                    && reachable.insert(b)
+                {
+                    bfs.push(b);
+                }
+            }
+        }
+        while let Some(b) = bfs.pop() {
+            if let Some(succs) = emitted_succs.get(&b) {
+                for &s in succs {
+                    if reachable.insert(s) {
+                        bfs.push(s);
+                    }
+                }
+            }
+        }
+        let mut emitted_preds: HashMap<i32, Vec<i32>> = HashMap::new();
+        for &b in order {
+            if !reachable.contains(&b) {
+                continue;
+            }
+            if let Some(succs) = emitted_succs.get(&b) {
+                for &s in succs {
+                    emitted_preds.entry(s).or_default().push(b);
+                }
+            }
+        }
+        let can_merge = |cur: i32, next: i32| -> bool {
+            if Some(next) == entry_block || cur == next || !reachable.contains(&cur) {
+                return false;
+            }
+            if emitted_succs.get(&cur).map(Vec::as_slice) != Some(&[next]) {
+                return false;
+            }
+            if emitted_preds.get(&next).map(Vec::as_slice) != Some(&[cur]) {
+                return false;
+            }
+            let (Some(&ci), Some(&ni)) = (order_idx.get(&cur), order_idx.get(&next)) else {
+                return false;
+            };
+            if self.eh.as_ref().is_some_and(|eh| {
+                eh.boundary_after.contains_key(&ci) || eh.boundary_before.contains_key(&ni)
+            }) {
+                return false;
+            }
+            !by_block.get(&next).is_some_and(|os| {
+                os.iter().any(|&o| {
+                    let op = self.op(o);
+                    op.code() == OpCode::Multiequal
+                        && op.get_out().is_some_and(|v| self.space(v) != "ram")
+                })
+            })
+        };
+        let mut merged_into_pred: HashSet<i32> = HashSet::new();
+        for &b in order {
+            if let Some([next]) = emitted_succs.get(&b).map(Vec::as_slice)
+                && can_merge(b, *next)
+            {
+                merged_into_pred.insert(*next);
+            }
+        }
+        let mut visited_blocks: HashSet<i32> = HashSet::new();
+        let mut superblocks: Vec<Vec<OpId>> = Vec::new();
+        let mut op_sb: HashMap<OpId, (usize, usize)> = HashMap::new();
+        let mut push_chain = |start: i32, visited: &mut HashSet<i32>| {
+            let mut sb_ops = Vec::new();
+            let sb_idx = superblocks.len();
+            let mut cur = start;
+            loop {
+                if !visited.insert(cur) {
+                    break;
+                }
+                for &o in by_block.get(&cur).unwrap_or(&empty) {
+                    if !self.dropped.contains(&o) {
+                        op_sb.insert(o, (sb_idx, sb_ops.len()));
+                        sb_ops.push(o);
+                    }
+                }
+                if let Some([next]) = emitted_succs.get(&cur).map(Vec::as_slice)
+                    && can_merge(cur, *next)
+                    && !visited.contains(next)
+                {
+                    cur = *next;
+                } else {
+                    break;
+                }
+            }
+            superblocks.push(sb_ops);
+        };
+        for &b in order {
+            if !merged_into_pred.contains(&b) && !visited_blocks.contains(&b) {
+                push_chain(b, &mut visited_blocks);
+            }
+        }
+        // Fallback for any isolated cycle of single-pred/single-succ blocks.
+        for &b in order {
+            if !visited_blocks.contains(&b) {
+                push_chain(b, &mut visited_blocks);
+            }
+        }
+
+        // Count definitions per high variable and identify variables pinned to
+        // arguments, stack slots, snapshots, inductions, or EH reloads.
         let mut def_count: HashMap<u32, usize> = HashMap::new();
         let mut pinned_highs: HashSet<u32> = HashSet::new();
+        let mut multiequal_highs: HashSet<u32> = HashSet::new();
         for &h in self.arg_of_high.keys() {
+            pinned_highs.insert(h);
+        }
+        for &h in self.inductions.keys() {
             pinned_highs.insert(h);
         }
         for (&h, ms) in &self.members {
@@ -104,7 +243,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         // nodes before copy propagation inspects later ops.
                         let _ = self.sem(out);
                         if let Some(h) = self.key(out) {
-                            pinned_highs.insert(h);
+                            multiequal_highs.insert(h);
                         }
                     }
                     continue;
@@ -127,28 +266,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
 
-        // Phase 1: SSA copy propagation for single-def `Copy`/`Cast` ops whose
-        // source variable is never overwritten while the copy is live.
+        // Phase 1: SSA copy propagation for `Copy`/`Cast` ops whose source
+        // variable is never overwritten while the copy is live.
         self.plan_copy_aliases(
-            order,
-            by_block,
+            &superblocks,
             &active_ops,
-            &op_block,
-            &op_pos,
+            &op_sb,
             &def_count,
             &pinned_highs,
+            &multiequal_highs,
         )?;
 
-        // Phase 2: SSA deferred single-use expression inlining within each block.
+        // Phase 2: SSA deferred single-use expression inlining within each
+        // linear superblock.
         self.plan_deferred_exprs(
             order,
             by_block,
+            &superblocks,
             successors,
             forced,
             &active_ops,
             &op_block,
-            &op_pos,
-            &def_count,
+            &op_sb,
             &pinned_highs,
         )?;
         Ok(())
@@ -157,17 +296,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     #[allow(clippy::too_many_arguments)]
     fn plan_copy_aliases(
         &mut self,
-        order: &[i32],
-        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        superblocks: &[Vec<OpId>],
         active_ops: &HashSet<OpId>,
-        op_block: &HashMap<OpId, i32>,
-        op_pos: &HashMap<OpId, usize>,
+        op_sb: &HashMap<OpId, (usize, usize)>,
         def_count: &HashMap<u32, usize>,
         pinned_highs: &HashSet<u32>,
+        multiequal_highs: &HashSet<u32>,
     ) -> R<()> {
-        let empty = Vec::new();
-        for &b in order {
-            let ops = by_block.get(&b).unwrap_or(&empty);
+        for (sb_idx, ops) in superblocks.iter().enumerate() {
             for (i, &o) in ops.iter().enumerate() {
                 if self.dropped.contains(&o)
                     || self.struct_writes.contains_key(&o)
@@ -189,7 +325,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     continue;
                 }
                 let Some(h_v) = self.key(v) else { continue };
-                if pinned_highs.contains(&h_v) || def_count.get(&h_v).copied().unwrap_or(0) != 1 {
+                if pinned_highs.contains(&h_v) {
+                    continue;
+                }
+                // Never alias a varnode that feeds a `Multiequal` (directly or
+                // through `Indirect`): `edge_copies` skips copying when an
+                // input shares the merge's high variable.
+                if self.feeds_multiequal(v, active_ops) {
                     continue;
                 }
                 let raw_src = op.get_in(0);
@@ -223,9 +365,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let src_immutable = if let Some(h_src) = self.key(src) {
                     let dc = def_count.get(&h_src).copied().unwrap_or(0);
                     if self.arg_of_high.contains_key(&h_src) {
-                        dc == 0
+                        dc == 0 && !multiequal_highs.contains(&h_src)
                     } else {
-                        !pinned_highs.contains(&h_src) && dc <= 1
+                        !pinned_highs.contains(&h_src)
+                            && !multiequal_highs.contains(&h_src)
+                            && dc <= 1
                     }
                 } else {
                     self.f.vn(src).is_input()
@@ -234,24 +378,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     let Some(h_src) = self.key(src) else {
                         continue;
                     };
-                    // Allow same-block copy propagation when every active use
-                    // of `v` is in block `b` after `i` with no intervening
+                    // Allow same-superblock copy propagation when every use of
+                    // `v` is in this superblock after `i` with no intervening
                     // write to `h_src`.
                     let mut max_use: Option<usize> = None;
                     let mut all_local = true;
                     for &u in self.f.vn(v).descend() {
+                        if self.dropped.contains(&u) || self.struct_writes.contains_key(&u) {
+                            all_local = false;
+                            break;
+                        }
                         if !active_ops.contains(&u) {
                             continue;
                         }
-                        if op_block.get(&u) != Some(&b) {
-                            all_local = false;
-                            break;
-                        }
-                        let Some(&up) = op_pos.get(&u) else {
+                        let Some(&(usb, up)) = op_sb.get(&u) else {
                             all_local = false;
                             break;
                         };
-                        if up <= i || self.op(u).code() == OpCode::Multiequal {
+                        if usb != sb_idx || up <= i || self.op(u).code() == OpCode::Multiequal {
                             all_local = false;
                             break;
                         }
@@ -284,17 +428,43 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(())
     }
 
+    fn feeds_multiequal(&self, root: VarnodeId, active_ops: &HashSet<OpId>) -> bool {
+        let mut work = vec![root];
+        let mut seen = HashSet::new();
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            for &u in self.f.vn(v).descend() {
+                if !active_ops.contains(&u) {
+                    continue;
+                }
+                let uop = self.op(u);
+                if uop.code() == OpCode::Multiequal {
+                    return true;
+                }
+                if uop.code() == OpCode::Indirect
+                    && !self.folded_stack_store(uop)
+                    && let Some(out) = uop.get_out()
+                {
+                    work.push(out);
+                }
+            }
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn plan_deferred_exprs(
         &mut self,
         order: &[i32],
         by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        superblocks: &[Vec<OpId>],
         successors: &HashMap<i32, Vec<i32>>,
         forced: &HashMap<i32, i32>,
         active_ops: &HashSet<OpId>,
         op_block: &HashMap<OpId, i32>,
-        op_pos: &HashMap<OpId, usize>,
-        def_count: &HashMap<u32, usize>,
+        op_sb: &HashMap<OpId, (usize, usize)>,
         pinned_highs: &HashSet<u32>,
     ) -> R<()> {
         let empty = Vec::new();
@@ -408,14 +578,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
 
-        // Walk each block forward so any deferred child op's effect level and
-        // read-set automatically propagate into its parent op before the parent
-        // itself is considered for deferral!
+        // Walk each linear superblock forward so any deferred child op's effect
+        // level and read-set automatically propagate into its parent op before
+        // the parent itself is considered for deferral.
         let mut tree_effect: HashMap<OpId, Effect> = HashMap::new();
         let mut tree_reads: HashMap<OpId, (HashSet<u32>, bool)> = HashMap::new();
 
-        for &b in order {
-            let ops = by_block.get(&b).unwrap_or(&empty);
+        for (sb_idx, ops) in superblocks.iter().enumerate() {
             for (i, &def) in ops.iter().enumerate() {
                 if self.dropped.contains(&def)
                     || self.inline_skip.contains(&def)
@@ -437,7 +606,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     continue;
                 }
                 let Some(h_v) = self.key(v) else { continue };
-                if pinned_highs.contains(&h_v) || def_count.get(&h_v).copied().unwrap_or(0) != 1 {
+                if pinned_highs.contains(&h_v) {
                     continue;
                 }
                 if self.sem(v).ok() != Some(Sem::Value) {
@@ -452,7 +621,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 };
 
                 // Find all effective emitting users of `v` (including through
-                // copy aliases and transparent non-emitting `Sem::Addr` chains).
+                // copy aliases and transparent non-emitting `Sem::Addr`/`Klass`
+                // chains).
                 let Ok(Some(users)) = self.effective_users(
                     v,
                     &alias_group,
@@ -468,15 +638,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     continue;
                 }
                 let user = users[0];
-                if op_block.get(&user) != Some(&b) {
-                    continue;
-                }
-                let Some(&j) = op_pos.get(&user) else {
+                let Some(&(usb, j)) = op_sb.get(&user) else {
                     continue;
                 };
-                if j <= i {
+                if usb != sb_idx || j <= i {
                     continue;
                 }
+                let Some(&user_blk) = op_block.get(&user) else {
+                    continue;
+                };
 
                 // Compute transitive effect & reads of `def` (including any
                 // already-deferred children whose user is `def`).
@@ -498,7 +668,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
 
                 if !self
-                    .valid_defer_target(user, b, eff, successors, forced)
+                    .valid_defer_target(user, user_blk, eff, successors, forced)
                     .unwrap_or(false)
                 {
                     continue;
@@ -508,7 +678,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 // moving `def` (with transitive effect `eff`) to `user`.
                 let mut ok = true;
                 for &mid in &ops[i + 1..j] {
-                    if self.dropped.contains(&mid) {
+                    if self.dropped.contains(&mid)
+                        || matches!(self.struct_writes.get(&mid), Some(None))
+                        || matches!(self.zeroings.get(&mid), Some(None))
+                    {
                         continue;
                     }
                     // Copy-aliased ops emit nothing; deferred ops STILL execute
@@ -516,11 +689,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     if self.inline_skip.contains(&mid) && !self.deferred_ops.contains(&mid) {
                         continue;
                     }
+                    if self.is_noop_op(mid) {
+                        continue;
+                    }
                     let mid_eff = tree_effect
                         .get(&mid)
                         .copied()
                         .or_else(|| op_effect.get(&mid).copied())
                         .unwrap_or(Effect::SideEffect);
+                    // A local stack-struct `initobj` zeroing never modifies heap
+                    // memory or throws, so a pure heap `ReadsMem` op that does
+                    // not read stack/byref can safely cross it.
+                    let is_local_zeroing = matches!(self.zeroings.get(&mid), Some(Some(_)));
                     match eff {
                         Effect::Pure => {
                             if reads_stack && mid_eff == Effect::SideEffect {
@@ -529,7 +709,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             }
                         }
                         Effect::ReadsMem => {
-                            if mid_eff == Effect::SideEffect {
+                            if mid_eff == Effect::SideEffect && !(is_local_zeroing && !reads_stack)
+                            {
                                 ok = false;
                                 break;
                             }
@@ -563,7 +744,55 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(())
     }
 
+    fn is_noop_op(&mut self, o: OpId) -> bool {
+        let op = self.op(o);
+        if matches!(
+            op.code(),
+            OpCode::Call
+                | OpCode::Callind
+                | OpCode::Store
+                | OpCode::Return
+                | OpCode::Branch
+                | OpCode::Cbranch
+                | OpCode::Branchind
+                | OpCode::Multiequal
+                | OpCode::Indirect
+        ) {
+            return false;
+        }
+        let Some(out) = op.get_out() else {
+            return false;
+        };
+        if self.space(out) == "stack" || self.space(out) == "ram" {
+            return false;
+        }
+        if !self.is_needed(out) || self.coalesced_dead.contains(&out) {
+            return true;
+        }
+        !self.induction_start.contains_key(&out)
+            && !self.induction_step.contains_key(&out)
+            && matches!(
+                self.sem(out).ok(),
+                Some(
+                    Sem::Addr(_)
+                        | Sem::Statics(_)
+                        | Sem::Klass(_)
+                        | Sem::VSlot { .. }
+                        | Sem::GenericVirtual { .. }
+                        | Sem::ClassField { .. }
+                        | Sem::ClassTy(_)
+                        | Sem::MethodSlot(_)
+                        | Sem::Ignore
+                )
+            )
+    }
+
     fn intrinsic_effect(&mut self, o: OpId) -> R<Effect> {
+        if matches!(self.struct_writes.get(&o), Some(None))
+            || matches!(self.zeroings.get(&o), Some(None))
+        {
+            return Ok(Effect::Pure);
+        }
         if self.struct_writes.contains_key(&o)
             || self.plans.contains_key(&o)
             || self.base_plans.contains_key(&o)
@@ -881,13 +1110,33 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     continue;
                 }
-                if uop.code() == OpCode::Call
-                    && matches!(
+                if uop.code() == OpCode::Call {
+                    if matches!(
                         self.rt.helper(self.target(uop)),
                         Some(Helper::NullCheck | Helper::WriteBarrier | Helper::ClassInit)
-                    )
-                {
-                    continue;
+                    ) {
+                        continue;
+                    }
+                    // Transparent runtime dispatch lookups (interface/generic
+                    // virtual method lookup) emit no C# code of their own.
+                    if let Some(out) = uop.get_out()
+                        && (self.upkeep(uop).ok().flatten().is_some()
+                            || self.rt.helper(self.target(uop))
+                                == Some(Helper::GetGenericVirtualMethod))
+                        && matches!(
+                            self.sem(out).ok(),
+                            Some(
+                                Sem::VSlot { .. }
+                                    | Sem::GenericVirtual { .. }
+                                    | Sem::Klass(_)
+                                    | Sem::ClassField { .. }
+                                    | Sem::Ignore
+                            )
+                        )
+                    {
+                        work.push(out);
+                        continue;
+                    }
                 }
                 // Check if `u` is a transparent non-emitting address/vslot op,
                 // or a dead op with no downstream active uses.
@@ -917,6 +1166,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             Some(
                                 Sem::Addr(_)
                                     | Sem::Statics(_)
+                                    | Sem::Klass(_)
                                     | Sem::VSlot { .. }
                                     | Sem::GenericVirtual { .. }
                                     | Sem::ClassField { .. }
@@ -949,15 +1199,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         continue;
                     }
                     // Even when `u` IS emitted (`is_needed(out)`), `linear()` /
-                    // `scaled()` / `unwrap_index()` or `part_of_op()` can strip
-                    // `u` from an address, table index, or packed struct arg
-                    // and load `v` a second time.
-                    if matches!(
+                    // `scaled()` / `unwrap_index()`, `part_of_op()`, or
+                    // `masked_bool()` can strip `u` and reload `v` a second
+                    // time. Check each stripping family precisely so plain
+                    // arithmetic before a scalar `Callind` is not rejected.
+                    let stripped_addr = matches!(
                         uop.code(),
                         OpCode::IntMult
                             | OpCode::IntLeft
-                            | OpCode::IntRight
                             | OpCode::IntAdd
+                            | OpCode::IntZext
+                            | OpCode::IntSext
+                            | OpCode::Copy
+                            | OpCode::Cast
+                    ) && self.feeds_addr(out, active_ops);
+                    let stripped_packed = matches!(
+                        uop.code(),
+                        OpCode::IntLeft
+                            | OpCode::IntRight
                             | OpCode::IntOr
                             | OpCode::IntAnd
                             | OpCode::IntZext
@@ -966,23 +1225,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             | OpCode::Subpiece
                             | OpCode::Copy
                             | OpCode::Cast
-                    ) && self.feeds_addr_or_packed(out, active_ops)
-                    {
+                    ) && self.feeds_packed(out, active_ops);
+                    let stripped_bool =
+                        matches!(uop.code(), OpCode::IntZext | OpCode::Copy | OpCode::Cast)
+                            && self.feeds_masked_bool(out, active_ops);
+                    if stripped_addr || stripped_packed || stripped_bool {
                         return Ok(None);
                     }
                 }
                 if uop.code() == OpCode::Store {
-                    // Wide or struct stores (`store_fields`) may read `value`
-                    // multiple times (once per field).
+                    // Wide/struct stores (`store_fields`) and conditional
+                    // stores may evaluate both their address (base/index) and
+                    // their value operand multiple times (once per field/arm).
                     let value = uop.get_in(2);
-                    if value == v
-                        && (self.structy(value).unwrap_or(true)
-                            || self.place_of(uop.get_in(1)).ok().flatten().is_none_or(|p| {
-                                !matches!(p, Place::Stack(_))
-                                    && self.place_ty(&p).is_some_and(|t| {
-                                        i64::from(self.f.vn(value).get_size()) > self.size_of(&t)
-                                    })
-                            }))
+                    if self.structy(value).unwrap_or(true)
+                        || self.place_of(uop.get_in(1)).ok().flatten().is_none_or(|p| {
+                            !matches!(p, Place::Stack(_))
+                                && self.place_ty(&p).is_some_and(|t| {
+                                    i64::from(self.f.vn(value).get_size()) > self.size_of(&t)
+                                })
+                        })
                     {
                         return Ok(None);
                     }
@@ -1037,12 +1299,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(Some(users))
     }
 
-    /// Returns true if `root` flows (possibly through index-scaling, extension,
-    /// or bit-packing ops) into a `Sem::Addr`, `Sem::Packed`, `Load`/`Store`
-    /// address operand, wide/struct `Store`, or struct-taking `Call`/`Return`
-    /// where `linear()` / `scaled()` / `unwrap_index()` / `part_of_op()` may
+    /// Returns true if `root` flows into a `Sem::Addr` or a `Load`/`Store`
+    /// address operand where `linear()` / `scaled()` / `unwrap_index()` may
     /// strip the op and reload its input directly.
-    fn feeds_addr_or_packed(&mut self, root: VarnodeId, active_ops: &HashSet<OpId>) -> bool {
+    fn feeds_addr(&mut self, root: VarnodeId, active_ops: &HashSet<OpId>) -> bool {
         let mut work = vec![(root, 0usize)];
         let mut seen = HashSet::new();
         while let Some((v, depth)) = work.pop() {
@@ -1058,13 +1318,50 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if matches!(uop.code(), OpCode::Load | OpCode::Store) && uop.get_in(1) == v {
                     return true;
                 }
+                if let Some(out) = uop.get_out() {
+                    if matches!(self.sem(out).ok(), Some(Sem::Addr(_))) {
+                        return true;
+                    }
+                    if matches!(
+                        uop.code(),
+                        OpCode::IntMult
+                            | OpCode::IntLeft
+                            | OpCode::IntAdd
+                            | OpCode::Ptradd
+                            | OpCode::Ptrsub
+                            | OpCode::IntZext
+                            | OpCode::IntSext
+                            | OpCode::Copy
+                            | OpCode::Cast
+                    ) {
+                        work.push((out, depth + 1));
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns true if `root` flows (through bit-packing / extension ops) into
+    /// a `Sem::Packed`, wide/struct `Store`, or struct-taking `Call`/`Return`
+    /// where `part_of_op()` may strip the op and reload its input directly.
+    fn feeds_packed(&mut self, root: VarnodeId, active_ops: &HashSet<OpId>) -> bool {
+        let mut work = vec![(root, 0usize)];
+        let mut seen = HashSet::new();
+        while let Some((v, depth)) = work.pop() {
+            if depth > 6 || !seen.insert(v) {
+                continue;
+            }
+            let descend: Vec<OpId> = self.f.vn(v).descend().to_vec();
+            for u in descend {
+                if !active_ops.contains(&u) {
+                    continue;
+                }
+                let uop = self.op(u);
                 if uop.code() == OpCode::Store
                     && uop.get_in(2) == v
                     && self.structy(v).unwrap_or(true)
                 {
-                    return true;
-                }
-                if uop.code() == OpCode::IntAnd && self.masked_bool(uop).ok().flatten().is_some() {
                     return true;
                 }
                 if uop.code() == OpCode::Return && self.is_struct(&self.sig.ret.ty) {
@@ -1093,20 +1390,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if let Some(out) = uop.get_out() {
                     if matches!(
                         self.sem(out).ok(),
-                        Some(Sem::Addr(_) | Sem::Packed | Sem::Wide(_) | Sem::Uninit(_))
+                        Some(Sem::Packed | Sem::Wide(_) | Sem::Uninit(_))
                     ) {
                         return true;
                     }
                     if matches!(
                         uop.code(),
-                        OpCode::IntMult
-                            | OpCode::IntLeft
+                        OpCode::IntLeft
                             | OpCode::IntRight
-                            | OpCode::IntAdd
                             | OpCode::IntOr
                             | OpCode::IntAnd
-                            | OpCode::Ptradd
-                            | OpCode::Ptrsub
                             | OpCode::IntZext
                             | OpCode::IntSext
                             | OpCode::Piece
@@ -1122,10 +1415,38 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         false
     }
 
+    /// Returns true if `root` flows into a `masked_bool()` `IntAnd` that may
+    /// strip `IntZext`/`Copy`/`Cast` and reload its input directly.
+    fn feeds_masked_bool(&mut self, root: VarnodeId, active_ops: &HashSet<OpId>) -> bool {
+        let mut work = vec![(root, 0usize)];
+        let mut seen = HashSet::new();
+        while let Some((v, depth)) = work.pop() {
+            if depth > 4 || !seen.insert(v) {
+                continue;
+            }
+            let descend: Vec<OpId> = self.f.vn(v).descend().to_vec();
+            for u in descend {
+                if !active_ops.contains(&u) {
+                    continue;
+                }
+                let uop = self.op(u);
+                if uop.code() == OpCode::IntAnd && self.masked_bool(uop).ok().flatten().is_some() {
+                    return true;
+                }
+                if matches!(uop.code(), OpCode::IntZext | OpCode::Copy | OpCode::Cast)
+                    && let Some(out) = uop.get_out()
+                {
+                    work.push((out, depth + 1));
+                }
+            }
+        }
+        false
+    }
+
     /// Collects the transitive read-set (high variables and whether any stack
     /// slot / `byref` arg is read) and transitive effect level of `op`,
-    /// recursively following transparent `Sem::Addr` ops and already-deferred
-    /// child ops.
+    /// recursively following transparent `Sem::Addr`/`Klass` ops and
+    /// already-deferred child ops.
     fn collect_op_reads(
         &mut self,
         root: OpId,
@@ -1157,7 +1478,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if self.f.vn(v).is_constant() {
                     continue;
                 }
-                if self.space(v) == "stack" || self.byref_arg(v)?.is_some() {
+                if self.space(v) == "stack" || self.byref_arg(v).ok().flatten().is_some() {
                     *reads_stack = true;
                 }
                 if let Some(&child_def) = self.deferred_vn.get(&v) {
@@ -1172,14 +1493,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 if let Some(d) = self.f.vn(v).get_def()
                     && matches!(
-                        self.sem(v)?,
-                        Sem::Addr(_)
-                            | Sem::Statics(_)
-                            | Sem::VSlot { .. }
-                            | Sem::GenericVirtual { .. }
-                            | Sem::ClassField { .. }
-                            | Sem::ClassTy(_)
-                            | Sem::MethodSlot(_)
+                        self.sem(v).ok(),
+                        Some(
+                            Sem::Addr(_)
+                                | Sem::Statics(_)
+                                | Sem::Klass(_)
+                                | Sem::VSlot { .. }
+                                | Sem::GenericVirtual { .. }
+                                | Sem::ClassField { .. }
+                                | Sem::ClassTy(_)
+                                | Sem::MethodSlot(_)
+                        )
                     )
                 {
                     work_ops.push(d);
