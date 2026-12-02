@@ -137,7 +137,10 @@ fn struct_slot(layouts: &Layouts, ty: &Ty, name: String) -> Option<Slot> {
         end = offset + slot_size(s)?;
     }
     if fields.is_empty() {
-        return None;
+        // C++ / IL2CPP gives an empty value type (such as `UniTaskVoid`,
+        // `ValueTuple`, or an empty event struct) a 1-byte dummy member so it
+        // passes and returns in a single 1-byte integer register under AAPCS64.
+        return (l.size == 1).then(|| Slot::Struct(name, vec![(0, Slot::Int(1))], 1));
     }
     Some(Slot::Struct(name, fields, l.size))
 }

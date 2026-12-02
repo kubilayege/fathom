@@ -67,10 +67,15 @@ impl Translator<'_, '_, '_, '_> {
                 self.part(v, 0, size)?.is_none()
             }
             Sem::Wide(_) => true,
-            // A struct of one field is that field.
+            // A struct of one field is that field; an empty struct has no
+            // scalar bytes of its own (packing it with other fields is Packed).
             Sem::Value => {
-                let size = i64::from(self.f.vn(v).get_size());
-                self.struct_value(v)?.is_some() && self.part(v, 0, size)?.is_none()
+                if self.ty(v)?.is_some_and(|t| self.is_empty_struct(&t)) {
+                    true
+                } else {
+                    let size = i64::from(self.f.vn(v).get_size());
+                    self.struct_value(v)?.is_some() && self.part(v, 0, size)?.is_none()
+                }
             }
             _ => false,
         })
@@ -221,6 +226,9 @@ impl Translator<'_, '_, '_, '_> {
             Sem::Value => {
                 if let Some(t) = self.struct_value(v)? {
                     return Ok(self.leaf(Place::Value { v, ty: t.clone() }, &t, offset, size));
+                }
+                if self.ty(v)?.is_some_and(|t| self.is_empty_struct(&t)) {
+                    return Ok(None);
                 }
                 if let Some(op) = self.def(v)
                     && op.code() == OpCode::Copy
@@ -551,11 +559,26 @@ impl Translator<'_, '_, '_, '_> {
         Ok(StructOf::Fields(parts))
     }
 
+    /// Whether `ty` is a value type with no scalar leaf fields (e.g.
+    /// `UniTaskVoid`, `ValueTuple`, or an empty event tag struct).
+    pub(super) fn is_empty_struct(&self, ty: &Ty) -> bool {
+        self.is_struct(ty)
+            && self
+                .leaves(
+                    Place::Local {
+                        local: u16::MAX,
+                        ty: ty.clone(),
+                    },
+                    ty,
+                )
+                .is_some_and(|l| l.is_empty())
+    }
+
     /// A new local of struct type `ty` with its fields set to `parts`.
     pub(super) fn fill(&mut self, ty: &Ty, parts: &[Part]) -> R<u16> {
-        // An all-zero struct is `default(T)`, even when its fields are
+        // An empty or all-zero struct is `default(T)`, even when its fields are
         // read-only or private to another assembly.
-        if !parts.is_empty() && parts.iter().all(|p| matches!(p, Part::Const(0, _))) {
+        if parts.is_empty() || parts.iter().all(|p| matches!(p, Part::Const(0, _))) {
             let local = self.temp(ty);
             self.asm.ldloca(local);
             let token = self.e.type_def_or_ref(ty);
@@ -1549,6 +1572,9 @@ impl Translator<'_, '_, '_, '_> {
             let Some(leaves) = self.leaves(probe, &ty) else {
                 continue;
             };
+            if leaves.is_empty() {
+                continue;
+            }
             let size = self.size_of(&ty) as u64;
             // Whether the stack bytes of `v` overlap the struct's.
             let inside = |t: &Self, v: VarnodeId| {

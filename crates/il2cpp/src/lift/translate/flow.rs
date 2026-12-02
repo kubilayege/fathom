@@ -1382,6 +1382,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         }) = self.rodata_table(op)
                         {
                             self.emit_rodata_scalars(v, index, size, &values)?;
+                        } else if let Some(a) = self.addr_of(op.get_in(1))?
+                            && let Some(ep) = self.place_at_any(a)?
+                            && let Some(ety) = self.place_ty(&ep)
+                            && self.is_empty_struct(&ety)
+                        {
+                            let local = self.fill(&ety, &[])?;
+                            self.asm.ldloc(local);
                         } else {
                             fail!("a load from an address not understood");
                         }
@@ -1433,11 +1440,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             self.emit_conditional_store(idx, &cases, value)?;
                             return Ok(false);
                         }
-                        if self.is_zero(value)
-                            && let Some(a) = self.addr_of(op.get_in(1))?
-                            && self.is_padding(&a, store_size)?
-                        {
-                            return Ok(false);
+                        if let Some(a) = self.addr_of(op.get_in(1))? {
+                            if let Some(ep) = self.place_at_any(a.clone())?
+                                && let Some(ety) = self.place_ty(&ep)
+                                && self.is_empty_struct(&ety)
+                            {
+                                self.store_default(&ep, &ety)?;
+                                return Ok(false);
+                            }
+                            if self.is_zero(value) && self.is_padding(&a, store_size)? {
+                                return Ok(false);
+                            }
                         }
                         fail!("a store to an address not understood")
                     }
@@ -1480,6 +1493,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let ret = self.sig.ret.ty.clone();
                 if self.returns_indirect() {
                     let l = self.result_local(&ret);
+                    self.asm.ldloc(l);
+                    self.asm.ret(true);
+                } else if self.is_struct(&ret) && self.is_empty_struct(&ret) {
+                    let l = self.fill(&ret, &[])?;
                     self.asm.ldloc(l);
                     self.asm.ret(true);
                 } else if op.num_input() > 1 && self.is_struct(&ret) {

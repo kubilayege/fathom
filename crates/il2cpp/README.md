@@ -184,6 +184,10 @@ struct's bytes is taken apart field by field (`translate/parts.rs`):
 - A stack area is a struct local when a struct method's receiver, a `ref`
   or copied argument, a result's memory or a struct value's bytes are kept
   there.
+- A struct with no instance fields (`UniTaskVoid`, `ValueTuple`, empty tag
+  structs), which IL2CPP lays out as a 1-byte dummy member under AAPCS64,
+  lifts to `default(T)` (`initobj`) on loads, stores, returns, and packed
+  values.
 - Readonly fields this code writes outside a constructor lose `initonly`,
   as IL allows: C# would make copies the code does not. A field of a
   struct behind an auto-property is changed through a copy of the
@@ -282,7 +286,7 @@ A method that uses something the lifter does not model fails and keeps
 Android IL2CPP player with Unity, lifts them back, and compares what the
 recompiled C# prints with the original.
 
-Status on December 1, 2026:
+Status on December 2, 2026:
 
 - **`Basics.cs`**, **`Objects.cs`** (type tests, casts, `out` parameters),
   **`Delegates.cs`**, **`Generics.cs`** (generic methods lifted from shared
@@ -318,19 +322,21 @@ Status on December 1, 2026:
   (AAPCS64 incoming stack parameters for scalars, HFAs, `ref`/`out`, and
   indirect structs), **`ClassMergesAndCasts.cs`** (reference-type merges
   across base classes, interfaces, and sibling/unrelated classes; `x as T`,
-  `this as T`, and `x is T` depth-guard fail-arms and tail-duplicated returns)
-  and **`Switches.cs`** (ARM64 jump-table switches on dense integers, enums,
-  negative bases, and non-zero offsets):
+  `this as T`, and `x is T` depth-guard fail-arms and tail-duplicated returns),
+  **`Switches.cs`** (ARM64 jump-table switches on dense integers, enums,
+  negative bases, and non-zero offsets) and **`EmptyStructs.cs`** (empty
+  value types such as `UniTaskVoid`-like tokens, `ValueTuple`, empty struct
+  fields, returns, and structs containing empty struct fields):
   the recompiled programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 3,878 | 5,007 |
-  | Gift Sort | 7,414 | 8,940 |
-  | Color Grass | 12,618 | 16,143 |
-  | Cat Block Jam | 29,240 | 32,536 |
+  | Bee Colony | 3,982 | 5,007 |
+  | Gift Sort | 7,481 | 8,940 |
+  | Color Grass | 12,865 | 16,143 |
+  | Cat Block Jam | 29,249 | 32,536 |
   | Tap Arrow | 200 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)

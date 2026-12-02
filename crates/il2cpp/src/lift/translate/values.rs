@@ -1427,7 +1427,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 _ => match self.place_of(op.get_in(1))? {
                     Some(Place::Length(_)) => Some(Ty::Primitive(kind::I4)),
                     Some(p) => self.place_ty(&p),
-                    None => self.conditional_places(op.get_in(1))?.map(|(_, _, ty)| ty),
+                    None => self
+                        .conditional_places(op.get_in(1))?
+                        .map(|(_, _, ty)| ty)
+                        .or_else(|| {
+                            let a = self.addr_of(op.get_in(1)).ok().flatten()?;
+                            let ep = self.place_at_any(a).ok().flatten()?;
+                            self.place_ty(&ep).filter(|t| self.is_empty_struct(t))
+                        }),
                 },
             },
             OpCode::Call => {
