@@ -263,25 +263,62 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             id = f.obank.next_in_list(o, PcodeOp::INSERT_LIST);
         }
+        let mut init_from_arg: Vec<(u16, VarnodeId)> = Vec::new();
         for v in inputs {
             if let Some(Some(a)) = self.input_arg(v).ok()
                 && let Some(h) = self.key(v)
             {
-                // C# cannot assign `this` of a class: a variable it shares
-                // with values computed in the body is not it.
+                // C# cannot assign `this` of a class: if `this` shares its high
+                // variable with a value written in the body (e.g. `this as T`
+                // setting the register to null), copy `this` into a local at
+                // entry instead of writing `starg 0`.
+                let param = &self.sig.params[usize::from(a)].ty;
+                let mut needs_widened_local = false;
                 if a == 0 && !self.sig.is_static {
-                    for &m in self.members.get(&h).map(Vec::as_slice).unwrap_or(&[]) {
-                        if self.def(m).is_some_and(|d| {
-                            !matches!(
-                                d.code(),
-                                OpCode::Multiequal | OpCode::Copy | OpCode::Cast | OpCode::Indirect
-                            )
-                        }) {
+                    let members = self.members.get(&h).cloned().unwrap_or_default();
+                    let written = members.iter().any(|&m| {
+                        self.def(m).is_some_and(|d| {
+                            !matches!(d.code(), OpCode::Multiequal | OpCode::Indirect)
+                        })
+                    });
+                    if written {
+                        if param.by_ref {
                             fail!("a merge of this with another value");
+                        }
+                        needs_widened_local = true;
+                    }
+                }
+                // If a non-`this` reference parameter shares its high variable
+                // with a value of a type not assignable to the parameter (e.g.
+                // merged with a base class or sibling class), keep the high
+                // variable in a widened local initialised from the argument at
+                // method entry instead of overwriting the argument directly.
+                if !needs_widened_local
+                    && (a != 0 || self.sig.is_static)
+                    && !param.by_ref
+                    && is_ref(&param.ty)
+                {
+                    let p_ty = param.ty.clone();
+                    for &m in self.members.get(&h).cloned().unwrap_or_default().iter() {
+                        if let Some(mt) = self.ty(m)?
+                            && is_ref(&mt)
+                            && !self.assignable_ref(&mt, &p_ty)
+                        {
+                            needs_widened_local = true;
+                            break;
                         }
                     }
                 }
-                self.arg_of_high.insert(h, a);
+                if needs_widened_local {
+                    if !init_from_arg
+                        .iter()
+                        .any(|(_, prev)| self.key(*prev) == Some(h))
+                    {
+                        init_from_arg.push((a, v));
+                    }
+                } else {
+                    self.arg_of_high.insert(h, a);
+                }
             }
         }
         self.find_inductions(&merges, true)?;
@@ -371,28 +408,247 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 && f.op(last).code() == OpCode::Cbranch
                 && let Some((object, class)) = self.depth_check(f.op(last).get_in(1))?
             {
+                let empty_ops = Vec::new();
+                let pure_fail = |ops: &[OpId]| -> bool {
+                    ops.iter().all(|&o| {
+                        let op = f.op(o);
+                        matches!(
+                            op.code(),
+                            OpCode::Copy | OpCode::Cast | OpCode::Branch | OpCode::Indirect
+                        )
+                    })
+                };
+                let unwrap_phi = |t: &Self, mut v: VarnodeId| -> VarnodeId {
+                    for _ in 0..8 {
+                        match t.def(v) {
+                            Some(op) if matches!(op.code(), OpCode::Copy | OpCode::Cast) => {
+                                v = op.get_in(0);
+                            }
+                            _ => break,
+                        }
+                    }
+                    v
+                };
+                let same_phi_val = |t: &Self, v1: VarnodeId, v2: VarnodeId| -> bool {
+                    let a = unwrap_phi(t, v1);
+                    let b = unwrap_phi(t, v2);
+                    match (t.constant(a), t.constant(b)) {
+                        (Some(c1), Some(c2)) => c1 == c2,
+                        (None, None) => {
+                            t.root(a) == t.root(b) || (t.key(a).is_some() && t.key(a) == t.key(b))
+                        }
+                        _ => false,
+                    }
+                };
+                let pure_return = |ops: &[OpId]| -> Option<VarnodeId> {
+                    let &last = ops.last()?;
+                    let ret = f.op(last);
+                    if ret.code() != OpCode::Return || ret.num_input() < 2 {
+                        return None;
+                    }
+                    let ok = ops[..ops.len() - 1].iter().all(|&o| {
+                        matches!(
+                            f.op(o).code(),
+                            OpCode::Copy | OpCode::Cast | OpCode::Indirect | OpCode::Multiequal
+                        )
+                    });
+                    ok.then(|| ret.get_in(1))
+                };
+                let unwrap_bool = |t: &Self, mut v: VarnodeId| -> VarnodeId {
+                    for _ in 0..8 {
+                        match t.def(v) {
+                            Some(op)
+                                if matches!(
+                                    op.code(),
+                                    OpCode::Copy | OpCode::Cast | OpCode::IntZext
+                                ) =>
+                            {
+                                v = op.get_in(0);
+                            }
+                            Some(op)
+                                if op.code() == OpCode::IntAnd
+                                    && t.constant(op.get_in(1)) == Some(1) =>
+                            {
+                                v = op.get_in(0);
+                            }
+                            _ => break,
+                        }
+                    }
+                    v
+                };
+                let pred_index = |t: &Self, join: i32, pred: i32| -> Option<i32> {
+                    let jb = f.block(by_index[&join]);
+                    (0..jb.size_in())
+                        .find(|&i| t.block_index(jb.get_in(i)) == pred)
+                        .map(|i| i as i32)
+                };
                 let mut keep = None;
                 for (k, d) in [(outs[0], outs[1]), (outs[1], outs[0])] {
-                    let Some(&test_last) = by_block.get(&k).and_then(|ops| ops.last()) else {
-                        continue;
-                    };
-                    let test_branch = f.op(test_last);
-                    if test_branch.code() != OpCode::Cbranch {
-                        continue;
-                    }
-                    let Some(cond) = self.def(test_branch.get_in(1)) else {
-                        continue;
-                    };
+                    let k_ops = by_block.get(&k).unwrap_or(&empty_ops);
+                    let d_ops = by_block.get(&d).unwrap_or(&empty_ops);
                     let tb = f.block(by_index[&k]);
                     let test_outs: Vec<i32> = (0..tb.size_out())
                         .map(|i| self.block_index(tb.get_out(i)))
                         .collect();
-                    if let Some((o, c)) = self.type_test(cond)?
+                    let db = f.block(by_index[&d]);
+                    let d_outs: Vec<i32> = (0..db.size_out())
+                        .map(|i| self.block_index(db.get_out(i)))
+                        .collect();
+                    // Case 1: `k` ends with a Cbranch on the type test.
+                    if let Some(&test_last) = k_ops.last()
+                        && f.op(test_last).code() == OpCode::Cbranch
+                        && let Some(cond) = self.def(f.op(test_last).get_in(1))
+                        && let Some((o, c)) = self.type_test(cond)?
                         && c == class
                         && self.key(o) == self.key(self.root(object))
-                        && test_outs.contains(&d)
                     {
-                        keep = Some(k);
+                        if test_outs.contains(&d) {
+                            keep = Some(k);
+                            break;
+                        }
+                        // Twin pure fail-arms (e.g. ARM64 `csel` for `x as K`):
+                        // `d` and one arm `f` of `k` both purely materialize the
+                        // same value (typically `null`) into the same join block.
+                        if d_outs.len() == 1 && pure_fail(d_ops) {
+                            let join = d_outs[0];
+                            if let Some(idx_d) = pred_index(&self, join, d) {
+                                let join_ops = by_block.get(&join).unwrap_or(&empty_ops);
+                                for &f_arm in &test_outs {
+                                    let fb_arm = f.block(by_index[&f_arm]);
+                                    if fb_arm.size_out() == 1
+                                        && self.block_index(fb_arm.get_out(0)) == join
+                                        && pure_fail(by_block.get(&f_arm).unwrap_or(&empty_ops))
+                                        && let Some(idx_f) = pred_index(&self, join, f_arm)
+                                        && join_ops.iter().all(|&jo| {
+                                            let jop = f.op(jo);
+                                            if jop.code() != OpCode::Multiequal
+                                                || jop
+                                                    .get_out()
+                                                    .is_none_or(|ov| self.space(ov) == "ram")
+                                            {
+                                                return true;
+                                            }
+                                            same_phi_val(
+                                                &self,
+                                                jop.get_in(idx_d),
+                                                jop.get_in(idx_f),
+                                            )
+                                        })
+                                    {
+                                        keep = Some(k);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        // Tail-duplicated return (e.g. `return x as K`): `d`
+                        // returns a constant directly while `f_arm -> join`
+                        // returns the same constant via a Multiequal in `join`.
+                        if keep.is_none()
+                            && d_outs.is_empty()
+                            && let Some(ret_d) = pure_return(d_ops)
+                        {
+                            for &f_arm in &test_outs {
+                                let fb_arm = f.block(by_index[&f_arm]);
+                                if fb_arm.size_out() == 1
+                                    && pure_fail(by_block.get(&f_arm).unwrap_or(&empty_ops))
+                                {
+                                    let join = self.block_index(fb_arm.get_out(0));
+                                    let join_ops = by_block.get(&join).unwrap_or(&empty_ops);
+                                    if let Some(ret_j) = pure_return(join_ops)
+                                        && let Some(idx_f) = pred_index(&self, join, f_arm)
+                                    {
+                                        let ret_f = match self.def(unwrap_phi(&self, ret_j)) {
+                                            Some(op) if op.code() == OpCode::Multiequal => {
+                                                op.get_in(idx_f)
+                                            }
+                                            _ => ret_j,
+                                        };
+                                        if same_phi_val(&self, ret_d, ret_f) {
+                                            keep = Some(k);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if keep.is_some() {
+                            break;
+                        }
+                    }
+                    // Case 2: non-branching `cset` value test (`bool b = x is K`):
+                    // either `k` and `d` both flow to `join`, or both return
+                    // directly (tail-duplicated `return x is K`).
+                    let side_effect_free = k_ops.iter().all(|&ko| {
+                        !matches!(
+                            f.op(ko).code(),
+                            OpCode::Call | OpCode::Callind | OpCode::Store | OpCode::Cbranch
+                        )
+                    });
+                    if side_effect_free
+                        && ((test_outs.len() == 1 && d_outs == test_outs && pure_fail(d_ops))
+                            || (test_outs.is_empty()
+                                && d_outs.is_empty()
+                                && pure_return(d_ops).is_some()))
+                    {
+                        let mut found_test = None;
+                        for &ko in k_ops {
+                            let kop = f.op(ko);
+                            if let Some((o, c)) = self.type_test(kop)?
+                                && c == class
+                                && self.key(o) == self.key(self.root(object))
+                                && let Some(tout) = kop.get_out()
+                            {
+                                found_test = Some((tout, kop.code()));
+                                break;
+                            }
+                        }
+                        if let Some((tout, tcode)) = found_test {
+                            let fail_const = if tcode == OpCode::IntEqual {
+                                0u64
+                            } else {
+                                1u64
+                            };
+                            if test_outs.is_empty() {
+                                if let (Some(ret_d), Some(&last_k)) =
+                                    (pure_return(d_ops), k_ops.last())
+                                    && f.op(last_k).code() == OpCode::Return
+                                    && f.op(last_k).num_input() >= 2
+                                    && unwrap_bool(&self, f.op(last_k).get_in(1)) == tout
+                                    && self.constant(unwrap_phi(&self, ret_d)) == Some(fail_const)
+                                {
+                                    keep = Some(k);
+                                    break;
+                                }
+                            } else {
+                                let join = d_outs[0];
+                                if let (Some(idx_d), Some(idx_k)) =
+                                    (pred_index(&self, join, d), pred_index(&self, join, k))
+                                {
+                                    let join_ops = by_block.get(&join).unwrap_or(&empty_ops);
+                                    let ok = join_ops.iter().all(|&jo| {
+                                        let jop = f.op(jo);
+                                        if jop.code() != OpCode::Multiequal
+                                            || jop
+                                                .get_out()
+                                                .is_none_or(|ov| self.space(ov) == "ram")
+                                        {
+                                            return true;
+                                        }
+                                        let vd = jop.get_in(idx_d);
+                                        let vk = jop.get_in(idx_k);
+                                        same_phi_val(&self, vd, vk)
+                                            || (unwrap_bool(&self, vk) == tout
+                                                && self.constant(unwrap_phi(&self, vd))
+                                                    == Some(fail_const))
+                                    });
+                                    if ok {
+                                        keep = Some(k);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 let Some(keep) = keep else {
@@ -637,6 +893,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     work.extend((0..op.num_input()).map(|i| op.get_in(i)));
                 }
+            }
+        }
+        for (a, v) in init_from_arg {
+            if self.key(v).is_some_and(|h| self.needed.contains(&h))
+                && let Holder::Local(l) = self.holder_of(v)?
+            {
+                self.asm.ldarg(a);
+                self.asm.stloc(l);
             }
         }
         let empty = Vec::new();

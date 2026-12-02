@@ -229,9 +229,13 @@ field addresses (such as `string.Empty` via `il2cpp_defaults`); conditional
 field offsets (`cond ? obj.a : obj.b`) expand to guarded field loads/stores;
 bounded `.rodata` / `PT_GNU_RELRO` string and scalar lookup tables lift to
 CIL `switch` dispatch; combined scalar stack `Piece` writes split back into
-their individual stack locals; and incoming AAPCS64 stack parameters (scalars,
-references, `ref`/`out`, by-value structs, indirect structs, and trailing
-`MethodInfo*`) resolve directly from their stack offsets.
+their individual stack locals; and incoming AAPCS64 stack parameters (scalars, references, `ref`/`out`, by-value
+structs, indirect structs, and trailing `MethodInfo*`) resolve directly from
+their stack offsets; reference-type merges widen locals to a common class or
+interface supertype with `castclass` downcasts on reads (copying rewritten
+`this` or narrowed parameters into a local at entry); and class-hierarchy depth
+guards fold across twin pure fail-arms (`csel` for `x as T`), non-branching
+`cset` tests (`x is T`), and tail-duplicated returns.
 
 Values are written as expressions where the compiled code computes them
 for one later use in the same block: the value stays on the IL stack, as
@@ -299,18 +303,21 @@ Status on December 1, 2026:
   merges, `TimeSpan` single-field merges, padding zero-store elision),
   **`TablesAndMerges.cs`** (`string.Empty`/static-field merges with string
   literals, conditional field offsets, `.rodata` string and scalar lookup
-  tables, combined scalar stack `Piece` writes) and **`StackParams.cs`**
+  tables, combined scalar stack `Piece` writes), **`StackParams.cs`**
   (AAPCS64 incoming stack parameters for scalars, HFAs, `ref`/`out`, and
-  indirect structs): the recompiled programs print the same as the originals.
+  indirect structs) and **`ClassMergesAndCasts.cs`** (reference-type merges
+  across base classes, interfaces, and sibling/unrelated classes; `x as T`,
+  `this as T`, and `x is T` depth-guard fail-arms and tail-duplicated returns):
+  the recompiled programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 3,759 | 5,007 |
-  | Gift Sort | 7,134 | 8,940 |
-  | Color Grass | 12,431 | 16,143 |
-  | Cat Block Jam | 28,879 | 32,536 |
+  | Bee Colony | 3,774 | 5,007 |
+  | Gift Sort | 7,144 | 8,940 |
+  | Color Grass | 12,485 | 16,143 |
+  | Cat Block Jam | 28,929 | 32,536 |
   | Tap Arrow | 200 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)

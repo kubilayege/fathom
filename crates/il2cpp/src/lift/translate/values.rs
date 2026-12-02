@@ -975,51 +975,240 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         false
     }
 
+    /// Whether `ty` is a reference interface type.
+    pub(super) fn is_interface_ty(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Def {
+                def,
+                value_type: false,
+            }
+            | Ty::GenericInst {
+                def,
+                value_type: false,
+                ..
+            } => self
+                .rt
+                .metadata
+                .type_def(*def)
+                .is_some_and(|d| d.flags & 0x20 != 0),
+            _ => false,
+        }
+    }
+
+    /// Canonicalizes `System.Object` and `System.String` defs to their primitive
+    /// forms so hierarchy comparisons match both representations.
+    fn canonical_ref(&self, ty: &Ty) -> Ty {
+        if let Ty::Def {
+            def,
+            value_type: false,
+        } = ty
+            && let Some(d) = self.rt.metadata.type_def(*def)
+            && d.namespace == "System"
+        {
+            if d.name == "Object" {
+                return Ty::Primitive(kind::OBJECT);
+            }
+            if d.name == "String" {
+                return Ty::Primitive(kind::STRING);
+            }
+        }
+        ty.clone()
+    }
+
+    /// The instantiated class inheritance chain of reference type `ty`, starting
+    /// at `ty` and ending at `System.Object`.
+    fn base_chain(&self, ty: &Ty) -> Vec<Ty> {
+        let mut chain = Vec::new();
+        let mut cur = self.canonical_ref(ty);
+        for _ in 0..64 {
+            chain.push(cur.clone());
+            let next = match &cur {
+                Ty::Primitive(kind::OBJECT) => break,
+                Ty::Primitive(kind::STRING) => Ty::Primitive(kind::OBJECT),
+                Ty::SzArray(_) | Ty::Array(..) => match self.rt.library_type("Array") {
+                    Some(def) => Ty::Def {
+                        def,
+                        value_type: false,
+                    },
+                    None => Ty::Primitive(kind::OBJECT),
+                },
+                Ty::Def {
+                    def,
+                    value_type: false,
+                } => {
+                    let Some(d) = self.rt.metadata.type_def(*def) else {
+                        break;
+                    };
+                    if d.parent == NONE {
+                        Ty::Primitive(kind::OBJECT)
+                    } else {
+                        self.canonical_ref(&self.rt.registration.ty(d.parent))
+                    }
+                }
+                Ty::GenericInst {
+                    def,
+                    value_type: false,
+                    args,
+                } => {
+                    let Some(d) = self.rt.metadata.type_def(*def) else {
+                        break;
+                    };
+                    if d.parent == NONE {
+                        Ty::Primitive(kind::OBJECT)
+                    } else {
+                        self.canonical_ref(&subst(&self.rt.registration.ty(d.parent), args, &[]))
+                    }
+                }
+                _ => break,
+            };
+            if chain.contains(&next) {
+                break;
+            }
+            cur = next;
+        }
+        if chain.last() != Some(&Ty::Primitive(kind::OBJECT)) {
+            chain.push(Ty::Primitive(kind::OBJECT));
+        }
+        chain
+    }
+
+    /// Whether reference type `ty` implements interface `want`.
+    fn implements_interface(&self, ty: &Ty, want: &Ty, depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let ty = self.canonical_ref(ty);
+        let want = self.canonical_ref(want);
+        if ty == want {
+            return true;
+        }
+        // Check array generic interfaces (`IList<T>`, `ICollection<T>`, `IEnumerable<T>`,
+        // `IReadOnlyList<T>`, `IReadOnlyCollection<T>`).
+        if let Ty::SzArray(elem) = &ty
+            && let Ty::GenericInst {
+                def,
+                value_type: false,
+                args,
+            } = &want
+            && args.len() == 1
+            && self.canonical_ref(&args[0]) == self.canonical_ref(elem)
+            && self.rt.metadata.type_def(*def).is_some_and(|d| {
+                d.namespace == "System.Collections.Generic"
+                    && matches!(
+                        d.name,
+                        "IList`1"
+                            | "ICollection`1"
+                            | "IEnumerable`1"
+                            | "IReadOnlyList`1"
+                            | "IReadOnlyCollection`1"
+                    )
+            })
+        {
+            return true;
+        }
+        let mut to_check = self.base_chain(&ty);
+        if let Ty::Primitive(kind::STRING) = &ty
+            && let Some(def) = self.rt.library_type("String")
+        {
+            to_check.push(Ty::Def {
+                def,
+                value_type: false,
+            });
+        }
+        for c in to_check {
+            let (def, class_args): (u32, &[Ty]) = match &c {
+                Ty::Def {
+                    def,
+                    value_type: false,
+                } => (*def, &[]),
+                Ty::GenericInst {
+                    def,
+                    value_type: false,
+                    args,
+                } => (*def, args.as_slice()),
+                _ => continue,
+            };
+            let Some(d) = self.rt.metadata.type_def(def) else {
+                continue;
+            };
+            for i in 0..u32::from(d.interfaces_count) {
+                let Some(idx) = self.rt.metadata.interface(d.interfaces_start + i) else {
+                    continue;
+                };
+                let it = self.canonical_ref(&subst(&self.rt.registration.ty(idx), class_args, &[]));
+                if it == want || self.implements_interface(&it, &want, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a reference of type `from` is implicitly assignable to `to`.
+    pub(super) fn assignable_ref(&self, from: &Ty, to: &Ty) -> bool {
+        let from = self.canonical_ref(from);
+        let to = self.canonical_ref(to);
+        if from == to || to == Ty::Primitive(kind::OBJECT) {
+            return true;
+        }
+        if self.is_interface_ty(&to) {
+            return self.implements_interface(&from, &to, 0);
+        }
+        self.base_chain(&from).contains(&to)
+    }
+
+    /// A common reference supertype to which both `a` and `b` are assignable.
+    pub(super) fn common_ref_type(&self, a: &Ty, b: &Ty) -> Ty {
+        let a = self.canonical_ref(a);
+        let b = self.canonical_ref(b);
+        if self.assignable_ref(&a, &b) {
+            return b;
+        }
+        if self.assignable_ref(&b, &a) {
+            return a;
+        }
+        let chain_a = self.base_chain(&a);
+        let chain_b = self.base_chain(&b);
+        for t in chain_a {
+            if chain_b.contains(&t) {
+                return t;
+            }
+        }
+        Ty::Primitive(kind::OBJECT)
+    }
+
+    /// After pushing a value of static type `have`, casts it down to `want`
+    /// when `have` is not implicitly assignable to `want` and the cast is a
+    /// valid reference downcast or interface cast.
+    pub(super) fn downcast_from(&mut self, have: &Ty, want: Option<&Ty>) -> R<()> {
+        let Some(want) = want else {
+            return Ok(());
+        };
+        if !is_ref(have) || !is_ref(want) {
+            return Ok(());
+        }
+        if self.assignable_ref(have, want) {
+            return Ok(());
+        }
+        if self.assignable_ref(want, have)
+            || self.is_interface_ty(have)
+            || self.is_interface_ty(want)
+        {
+            let token = self.e.type_def_or_ref(want);
+            self.asm.castclass(token);
+        }
+        Ok(())
+    }
+
     /// After pushing `v`, casts it down to `want` when `want` is a class
     /// deriving from the type `v` has: the code reached here only with
     /// such an object (it read a field or called a method of `want`
     /// through it), so the cast never fails.
     pub(super) fn downcast(&mut self, v: VarnodeId, want: Option<&Ty>) -> R<()> {
-        if let Some(want @ Ty::Primitive(kind::STRING)) = want {
-            if self.ty(v)? == Some(Ty::Primitive(kind::OBJECT)) {
-                let token = self.e.type_def_or_ref(want);
-                self.asm.castclass(token);
-            }
-            return Ok(());
-        }
-        let Some(
-            want @ (Ty::Def {
-                def: w,
-                value_type: false,
-            }
-            | Ty::GenericInst {
-                def: w,
-                value_type: false,
-                ..
-            }),
-        ) = want
-        else {
-            return Ok(());
-        };
         let Some(have) = self.ty(v)? else {
             return Ok(());
         };
-        if have == *want {
-            return Ok(());
-        }
-        let below = match &have {
-            Ty::Primitive(kind::OBJECT) => true,
-            Ty::Def {
-                def,
-                value_type: false,
-            } => *def != *w && self.derives(*w, *def),
-            _ => false,
-        };
-        if below {
-            let token = self.e.type_def_or_ref(want);
-            self.asm.castclass(token);
-        }
-        Ok(())
+        self.downcast_from(&have, want)
     }
 
     /// `i * s + c` (or with `i << k`) as ((i, s), c).
@@ -1198,11 +1387,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     };
                     match &found {
                         None => found = Some(t),
-                        // The variable would need the type both derive
-                        // from, and the code before the merge may use
-                        // each as what it is.
                         Some(f) if is_ref(f) && is_ref(&t) && *f != t => {
-                            fail!("a merge of values of different classes")
+                            found = Some(self.common_ref_type(f, &t));
                         }
                         Some(_) => {}
                     }

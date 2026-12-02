@@ -5,56 +5,6 @@
 use super::*;
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
-    /// Whether no value can be of both reference types `a` and `b`: two
-    /// classes (not interfaces) neither derives from, or an array and a
-    /// class other than its bases.
-    pub(super) fn unrelated(&self, a: &Ty, b: &Ty) -> bool {
-        let class = |t: &Ty| match t {
-            Ty::Def {
-                def,
-                value_type: false,
-            }
-            | Ty::GenericInst {
-                def,
-                value_type: false,
-                ..
-            } => self
-                .rt
-                .metadata
-                .type_def(*def)
-                .filter(|d| d.flags & 0x20 == 0)
-                .map(|_| *def),
-            _ => None,
-        };
-        let is_object = |def: u32| {
-            self.rt
-                .metadata
-                .type_def(def)
-                .is_some_and(|d| d.namespace == "System" && d.name == "Object")
-        };
-        let array_base = |def: u32| {
-            self.rt
-                .metadata
-                .type_def(def)
-                .is_some_and(|d| d.namespace == "System" && matches!(d.name, "Array" | "Object"))
-        };
-        match (a, b) {
-            (Ty::Primitive(kind::STRING), Ty::Primitive(kind::STRING)) => false,
-            (Ty::Primitive(kind::STRING), Ty::SzArray(_) | Ty::Array(..))
-            | (Ty::SzArray(_) | Ty::Array(..), Ty::Primitive(kind::STRING)) => true,
-            (Ty::Primitive(kind::STRING), other) | (other, Ty::Primitive(kind::STRING)) => {
-                class(other).is_some_and(|d| !is_object(d))
-            }
-            (Ty::SzArray(_) | Ty::Array(..), other) | (other, Ty::SzArray(_) | Ty::Array(..)) => {
-                class(other).is_some_and(|d| !array_base(d))
-            }
-            _ => match (class(a), class(b)) {
-                (Some(x), Some(y)) => !self.derives(x, y) && !self.derives(y, x),
-                _ => false,
-            },
-        }
-    }
-
     pub(super) fn sig_of(&mut self, ty: &Ty) -> TypeSig {
         self.e.sig(ty)
     }
@@ -123,6 +73,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 {
                     ty = st;
                     break;
+                }
+            }
+        }
+        // When a high variable holds references of different classes or
+        // interfaces across branches, declare the local with their common
+        // supertype so every branch stores cleanly and readers downcast.
+        if is_ref(&ty)
+            && let Some(ms) = self.members.get(&h).cloned()
+        {
+            for m in ms {
+                if let Some(mt) = self.ty(m)?
+                    && is_ref(&mt)
+                    && mt != ty
+                {
+                    ty = self.common_ref_type(&ty, &mt);
                 }
             }
         }
@@ -295,11 +260,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                 }
                 if holder != v {
-                    match self.slot_of(holder)? {
-                        Holder::Arg(a) => self.asm.ldarg(a),
-                        Holder::Local(l) => self.asm.ldloc(l),
-                    }
-                    return self.downcast(holder, want);
+                    return match self.slot_of(holder)? {
+                        Holder::Arg(a) => {
+                            self.asm.ldarg(a);
+                            let p = self.sig.params[usize::from(a)].ty.ty.clone();
+                            self.downcast_from(&p, want)
+                        }
+                        Holder::Local(l) => {
+                            self.asm.ldloc(l);
+                            if let Some(lt) = self.local_types.get(&l).cloned() {
+                                self.downcast_from(&lt, want)
+                            } else {
+                                self.downcast(holder, want)
+                            }
+                        }
+                    };
                 }
             }
             // The address of a struct, as the type a `ref` wants.
@@ -426,7 +401,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return self.downcast(v, want);
         }
         match self.slot_of(v)? {
-            Holder::Arg(a) => self.asm.ldarg(a),
+            Holder::Arg(a) => {
+                self.asm.ldarg(a);
+                let p = self.sig.params[usize::from(a)].ty.ty.clone();
+                self.downcast_from(&p, want)
+            }
             Holder::Local(l) => {
                 if want.is_some_and(is_ref)
                     && self
@@ -436,10 +415,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 {
                     fail!("a number used as a reference");
                 }
-                self.asm.ldloc(l)
+                self.asm.ldloc(l);
+                if let Some(lt) = self.local_types.get(&l).cloned() {
+                    self.downcast_from(&lt, want)
+                } else {
+                    self.downcast(v, want)
+                }
             }
         }
-        self.downcast(v, want)
     }
 
     /// The local a stack slot lives in: the high variable Ghidra made of
@@ -492,7 +475,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             fail!("the result of a call that returns nothing used as a value");
         }
         if let (Some(d), Some(t)) = (declared, self.ty(v)?) {
-            if self.unrelated(&d, &t) {
+            if is_ref(&d) && is_ref(&t) && !self.assignable_ref(&t, &d) {
                 fail!("one variable for references of unrelated classes");
             }
             // Nor a reference and a number.

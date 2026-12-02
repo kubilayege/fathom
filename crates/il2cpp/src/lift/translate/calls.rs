@@ -303,6 +303,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // A MethodInfo the code there may take: one of the methods compiled
         // there, or an instance of one. The register may also still hold
         // the MethodInfo of an earlier call when the callee never reads it.
+        let merged_hint = matches!(hint, Sem::Mixed(_))
+            || (op.num_input() > 1
+                && self.def(self.root(last)).is_some_and(|d| {
+                    d.code() == OpCode::Load && matches!(self.sem(d.get_in(1)), Ok(Sem::Mixed(_)))
+                }));
         let unnamed = candidates.is_empty() && specs.is_empty();
         let hint = match hint {
             Sem::Usage(Usage::Method(m)) if unnamed || candidates.contains(&m) => hint,
@@ -330,6 +335,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             _ if candidates.len() + specs.len() == 1 => match candidates.first() {
                 Some(&m) => (m, None),
                 None => {
+                    if merged_hint {
+                        fail!("a call of a generic method with merged type arguments");
+                    }
                     let spec = self
                         .rt
                         .registration
