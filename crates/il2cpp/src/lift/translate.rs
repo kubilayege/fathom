@@ -578,12 +578,17 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     /// The type of each stack slot whose address a call takes for a `ref`
     /// or `out` parameter.
     stack_types: HashMap<u64, Ty>,
-    /// Values the code checks for null (in block order): receivers of the
-    /// calls that follow.
-    null_checked: Vec<(i32, VarnodeId)>,
+    /// Values the code checks for null: `(block, check_op, value)`, where
+    /// `check_op` is `None` for an end-of-block dropped `Cbranch` null check
+    /// and `Some(op)` for an in-block `Helper::NullCheck` call.
+    null_checked: Vec<(i32, Option<OpId>, VarnodeId)>,
     /// The receiver a call's null check names, for a call whose receiver
     /// register the caller left unset.
     receivers: HashMap<OpId, VarnodeId>,
+    /// Stack-allocated `Il2CppFakeBox<T>` receivers passed to `System.Enum` /
+    /// `System.ValueType` / `System.Object` instance calls:
+    /// `call_op -> (boxed value type T, payload value varnode, receiver input slot)`.
+    fake_boxes: HashMap<OpId, (Ty, VarnodeId, i32)>,
     /// The op being written.
     current: Option<OpId>,
     /// `IsInst` calls whose null result raises: casts.
@@ -810,6 +815,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             tests: HashMap::new(),
             null_checked: Vec::new(),
             receivers: HashMap::new(),
+            fake_boxes: HashMap::new(),
             stack_types: HashMap::new(),
             classes: HashMap::new(),
             inductions: HashMap::new(),

@@ -1214,9 +1214,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             self.load_place(&place)?;
                         }
                     }
-                    Some(t) if by_ref[k] && self.is_struct(&t) => {
-                        self.load(arg, Some(&Ty::Ptr(Box::new(t))))?
-                    }
+                    Some(t) if by_ref[k] => self.load(arg, Some(&Ty::Ptr(Box::new(t))))?,
                     Some(t) if self.is_struct(&t) => {
                         if self.passes(&t) == abi::Pass::Indirect {
                             self.struct_at(arg, &t)?;
@@ -1248,10 +1246,29 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 filled.insert(k, local);
             }
         }
+        let mut constrained_ty: Option<Ty> = None;
         for (k, &arg) in args.iter().enumerate() {
             let want = param_types[k].clone();
             if let Some(&local) = filled.get(&k) {
                 self.asm.ldloc(local);
+                continue;
+            }
+            if k == 0
+                && !callee.is_static
+                && let Some((boxed_ty, val_vn, _)) =
+                    self.current.and_then(|c| self.fake_boxes.get(&c)).cloned()
+            {
+                if m.flags & 0x40 != 0 {
+                    let tmp = self.temp(&boxed_ty);
+                    self.load(val_vn, Some(&boxed_ty))?;
+                    self.asm.stloc(tmp);
+                    self.asm.ldloca(tmp);
+                    constrained_ty = Some(boxed_ty);
+                } else {
+                    self.load(val_vn, Some(&boxed_ty))?;
+                    let box_tok = self.e.type_def_or_ref(&boxed_ty);
+                    self.asm.box_(box_tok);
+                }
                 continue;
             }
             if self
@@ -1283,6 +1300,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.place_address(&place)?;
                 continue;
             }
+            // Never emit a constant null or raw stack/managed address as the
+            // receiver of an instance call on a reference type.
+            if k == 0 && !callee.is_static && !value_receiver {
+                if self.f.vn(arg).is_constant() {
+                    fail!("a call whose receiver is null");
+                }
+                if matches!(self.sem(arg)?, Sem::Addr(_) | Sem::Statics(_)) {
+                    fail!("a managed address used as an object reference");
+                }
+            }
             // A value type passed by `void*` address under full generic sharing
             // (reference types are passed directly as `Il2CppObject*`).
             if let Some(t) = want.as_ref()
@@ -1299,10 +1326,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 continue;
             }
-            // The address of a struct, which a field of it shares.
+            // A `ref` / `out` argument: pass its pointer type so `load`
+            // recognises the managed address as intentional.
             if let Some(t) = want.as_ref()
                 && by_ref[k]
-                && self.is_struct(t)
             {
                 self.load(arg, Some(&Ty::Ptr(Box::new(t.clone()))))?;
                 continue;
@@ -1321,7 +1348,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             self.load(arg, want.as_ref())?;
         }
-        self.asm.call(token, false, args.len() as i32, returns);
+        if let Some(cty) = constrained_ty {
+            let ctok = self.e.type_def_or_ref(&cty);
+            self.asm.constrained(ctok);
+            self.asm.call(token, true, args.len() as i32, returns);
+        } else {
+            self.asm.call(token, false, args.len() as i32, returns);
+        }
         if let Some(ret_buf) = shared_ret_buf {
             let ret = callee.ret.clone();
             if self.is_struct(&ret) {
@@ -1412,10 +1445,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     .ok_or("parameter")?;
                 let ty = subst(&self.rt.registration.ty(param.type_index), &class, &[]);
                 let by_ref = self.rt.registration.type_use(param.type_index).by_ref;
+                if by_ref {
+                    self.load(arg, Some(&Ty::Ptr(Box::new(ty.clone()))))?;
+                    continue;
+                }
                 if self.is_struct(&ty) {
-                    if by_ref {
-                        self.load(arg, Some(&Ty::Ptr(Box::new(ty.clone()))))?;
-                    } else if self.passes(&ty) == abi::Pass::Indirect {
+                    if self.passes(&ty) == abi::Pass::Indirect {
                         self.struct_at(arg, &ty)?;
                     } else if self.passes(&ty) == abi::Pass::None {
                         fail!("a delegate invoked with a struct of unknown layout");
@@ -1523,6 +1558,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         {
             self.unset_receiver(declared.first().ok_or("receiver")?)?;
         } else {
+            if self.f.vn(args[0]).is_constant() {
+                fail!("a call whose receiver is null");
+            }
+            if declared.first().is_some_and(is_ref)
+                && matches!(self.sem(args[0])?, Sem::Addr(_) | Sem::Statics(_))
+            {
+                fail!("a managed address used as an object reference");
+            }
             self.load(args[0], None)?;
         }
         for p in 0..u32::from(method.parameter_count) {
@@ -1545,10 +1588,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 continue;
             }
             let arg = args[p as usize + 1];
+            if by_ref {
+                self.load(arg, Some(&Ty::Ptr(Box::new(ty.clone()))))?;
+                continue;
+            }
             if self.is_struct(&ty) {
-                if by_ref {
-                    self.load(arg, Some(&Ty::Ptr(Box::new(ty.clone()))))?;
-                } else if self.passes(&ty) == abi::Pass::Indirect {
+                if self.passes(&ty) == abi::Pass::Indirect {
                     self.struct_at(arg, &ty)?;
                 } else if self.passes(&ty) == abi::Pass::None {
                     fail!("a virtual call that passes a struct of unknown layout");

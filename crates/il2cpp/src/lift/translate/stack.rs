@@ -327,9 +327,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             // The address of a field or element: a managed pointer.
             Sem::Addr(_) | Sem::Statics(_) => {
+                if want.is_some_and(is_ref) {
+                    fail!("a managed address used as an object reference");
+                }
                 return match self.place_of(v)? {
                     Some(Place::Stack(slot)) => {
-                        let local = self.stack_local(slot, want)?;
+                        let inner = match want {
+                            Some(Ty::Ptr(inner)) => Some(inner.as_ref()),
+                            other => other,
+                        };
+                        let local = self.stack_local(slot, inner)?;
                         self.asm.ldloca(local);
                         Ok(())
                     }

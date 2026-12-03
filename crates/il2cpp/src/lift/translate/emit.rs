@@ -613,6 +613,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     let l = self.result_local(&ret);
                     self.asm.ldloc(l);
                     true
+                } else if self.sig.ret.by_ref && op.num_input() > 1 {
+                    self.load(op.get_in(1), Some(&Ty::Ptr(Box::new(ret.clone()))))?;
+                    true
                 } else if self.is_struct(&ret) && self.is_empty_struct(&ret) {
                     let l = self.fill(&ret, &[])?;
                     self.asm.ldloc(l);

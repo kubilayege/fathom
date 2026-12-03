@@ -25,6 +25,37 @@ public class Holder
 {
     public Point Where;
     public long Count;
+    public Shade Tone;
+}
+
+public class Worker
+{
+    public int Scale;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public int IgnoreThis(int x)
+    {
+        return x * 3 + 1;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public int UseThis(int x)
+    {
+        return x + Scale;
+    }
+}
+
+public class Panel
+{
+    public Worker Helper;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public int Run(int x)
+    {
+        int a = Helper.IgnoreThis(x);
+        int b = Helper.UseThis(a);
+        return a + b;
+    }
 }
 
 public static class Program
@@ -49,11 +80,19 @@ public static class Program
         return where + "/" + count;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string EnumOps(Holder a, Holder b)
+    {
+        return a.Tone.ToString() + ":" + b.Tone.ToString() + ":" + a.Tone.CompareTo(b.Tone);
+    }
+
     public static void Main()
     {
         Console.WriteLine(Describe(true, 42, Shade.Dark));
         object[] packed = Pack(2.5, new Point { X = 3, Y = 4 });
         Console.WriteLine(packed[0] + " " + packed[1]);
         Console.WriteLine(FromFields(new Holder { Where = new Point { X = 7, Y = 8 }, Count = 9 }));
+        Console.WriteLine(EnumOps(new Holder { Tone = Shade.Dark }, new Holder { Tone = Shade.Light }));
+        Console.WriteLine(new Panel { Helper = new Worker { Scale = 10 } }.Run(4));
     }
 }

@@ -891,7 +891,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         }
                         // A null check: the value is about to be a call's
                         // receiver.
-                        if let Some(&last) = by_block.get(&index).and_then(|ops| ops.last())
+                        if raise_block.is_some_and(|rb| {
+                            self.raises_named(
+                                by_block.get(&rb).unwrap_or(&empty),
+                                "NullReferenceException",
+                            )
+                        }) && let Some(&last) = by_block.get(&index).and_then(|ops| ops.last())
                             && f.op(last).code() == OpCode::Cbranch
                             && let Some(cond) = self.def(f.op(last).get_in(1))
                             && matches!(cond.code(), OpCode::IntEqual | OpCode::IntNotequal)
@@ -904,7 +909,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                     && self.f.vn(y).get_offset() == 0
                                     && !self.f.vn(x).is_constant()
                                 {
-                                    self.null_checked.push((index, x));
+                                    self.null_checked.push((index, None, x));
                                 }
                             }
                         }
@@ -1124,7 +1129,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
-        self.find_dead_args(&order, &by_block)?;
+        self.plan_fake_boxes(&order, &by_block)?;
+        self.find_dead_args(&order, &by_block, &successors)?;
         self.plan_merged_place_addrs(&order, &by_block, &by_index, &successors)?;
         // Variables kept on the stack, which code may read through their
         // address: every value given them is kept (except EH `active_ex` /
@@ -1165,6 +1171,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 if let Some(&receiver) = self.receivers.get(&o) {
                     work.push(receiver);
+                }
+                if let Some(&(_, val, _)) = self.fake_boxes.get(&o) {
+                    work.push(val);
                 }
                 if let Some(out) = op.get_out()
                     && op.code() != OpCode::Indirect
@@ -1224,9 +1233,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         } else {
                             op.num_input()
                         };
+                        let fake_recv = self.fake_boxes.get(&o).map(|fb| fb.2);
                         work.extend(
                             (1..end)
-                                .filter(|&i| !self.dead_args.contains(&(o, i)))
+                                .filter(|&i| {
+                                    !self.dead_args.contains(&(o, i)) && fake_recv != Some(i)
+                                })
                                 .map(|i| op.get_in(i)),
                         )
                     }

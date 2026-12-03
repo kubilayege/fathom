@@ -1477,15 +1477,427 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
     }
 
+    /// Finds the value written to stack offset `target_off` at or before `pos`
+    /// in `ops` (either via an attached `Indirect` or a preceding `Copy`/`Cast`/`Store`).
+    fn find_fake_box_write(
+        &mut self,
+        ops: &[OpId],
+        pos: usize,
+        ind_by_off: &HashMap<u64, (OpId, VarnodeId)>,
+        target_off: u64,
+        want_size: Option<i32>,
+    ) -> Option<(VarnodeId, Vec<OpId>)> {
+        if let Some(&(io, src)) = ind_by_off.get(&target_off) {
+            let out = self.op(io).get_out()?;
+            if want_size.is_none_or(|sz| self.f.vn(out).get_size() == sz) {
+                let mut ops_used = vec![io];
+                if self.space(src) == "stack"
+                    && self.f.vn(src).get_offset() == target_off
+                    && let Some(d) = self.f.vn(src).get_def()
+                {
+                    let dop = self.op(d);
+                    if matches!(dop.code(), OpCode::Copy | OpCode::Cast) {
+                        ops_used.push(d);
+                        return Some((dop.get_in(0), ops_used));
+                    }
+                }
+                return Some((src, ops_used));
+            }
+        }
+        for &po in ops[..pos].iter().rev() {
+            let pop = self.op(po);
+            if matches!(pop.code(), OpCode::Copy | OpCode::Cast)
+                && let Some(out) = pop.get_out()
+                && self.space(out) == "stack"
+                && self.f.vn(out).get_offset() == target_off
+                && want_size.is_none_or(|sz| self.f.vn(out).get_size() == sz)
+            {
+                return Some((pop.get_in(0), vec![po]));
+            }
+            if pop.code() == OpCode::Store
+                && let Ok(Sem::Addr(Addr {
+                    base: Base::Stack(sb),
+                    offset: so,
+                    index: None,
+                })) = self.sem(pop.get_in(1))
+                && sb.wrapping_add(so as u64) == target_off
+                && want_size.is_none_or(|sz| self.f.vn(pop.get_in(2)).get_size() == sz)
+            {
+                return Some((pop.get_in(2), vec![po]));
+            }
+        }
+        None
+    }
+
+    /// Recognises IL2CPP's stack-allocated `Il2CppFakeBox<T>` passed as the
+    /// receiver (`x0`) of an instance call on a reference type (`System.Enum`,
+    /// `System.ValueType`, `System.Object`):
+    ///
+    /// - `stack[slot + 0x00]` (8 B): `Il2CppClass*` of a value type `T`
+    /// - `stack[slot + 0x08]` (8 B): monitor sentinel `-1L` (`0xffff_ffff_ffff_ffff`) or `0`
+    /// - `stack[slot + 0x10]` (`size_of(T)` B): payload value of type `T`
+    ///
+    /// Records the call in `self.fake_boxes` so emission lowers it to
+    /// `constrained. T; callvirt` (for virtual methods) or `box T; call` (for
+    /// non-virtual methods), and drops the dead fake-box header/payload stack
+    /// writes when nothing else reads them.
+    pub(super) fn plan_fake_boxes(
+        &mut self,
+        order: &[i32],
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+    ) -> R<()> {
+        let empty = Vec::new();
+        for &b in order {
+            let ops = by_block.get(&b).unwrap_or(&empty);
+            for (pos, &o) in ops.iter().enumerate() {
+                if self.dropped.contains(&o)
+                    || self.plans.contains_key(&o)
+                    || self.base_plans.contains_key(&o)
+                {
+                    continue;
+                }
+                let op = self.op(o);
+                if op.code() != OpCode::Call {
+                    continue;
+                }
+                let Ok(Some(callee)) = self.callee(op) else {
+                    continue;
+                };
+                if callee.is_static {
+                    continue;
+                }
+                let Some(m) = self.rt.metadata.method(callee.method) else {
+                    continue;
+                };
+                let class = callee.spec.as_ref().map_or(&[][..], |s| &s.class_args);
+                let Some(owner_ty) = self.owner_ty(m.declaring_type, class) else {
+                    continue;
+                };
+                if !is_ref(&owner_ty) {
+                    continue;
+                }
+                let abi_method = self
+                    .callee_overrides
+                    .get(&op_key(op))
+                    .map_or(callee.method, |(_, orig)| *orig);
+                let hidden = !self.rt.fully_shared_ret(self.target(op), abi_method)
+                    && self.passes(&callee.ret) == abi::Pass::Indirect;
+                let recv_slot = 1 + i32::from(hidden);
+                if recv_slot >= op.num_input() {
+                    continue;
+                }
+                let recv = op.get_in(recv_slot);
+                let Sem::Addr(Addr {
+                    base: Base::Stack(base_slot),
+                    offset,
+                    index: None,
+                }) = self.sem(recv)?
+                else {
+                    continue;
+                };
+                let slot = base_slot.wrapping_add(offset as u64);
+                let call_addr = op.get_addr().get_offset();
+
+                // Gather Indirect ops immediately attached to `o` on stack slots
+                // `[slot, slot + 0x10 + ...]`.
+                let mut ind_by_off: HashMap<u64, (OpId, VarnodeId)> = HashMap::new();
+                for &io in ops[..pos].iter().rev() {
+                    let iop = self.op(io);
+                    if iop.code() != OpCode::Indirect || iop.get_addr().get_offset() != call_addr {
+                        break;
+                    }
+                    if let Some(out) = iop.get_out()
+                        && self.space(out) == "stack"
+                    {
+                        ind_by_off.insert(self.f.vn(out).get_offset(), (io, iop.get_in(0)));
+                    }
+                }
+
+                // 1. Check `slot + 0x00` holds `Il2CppClass*` of a value type `T`.
+                let Some((klass_vn, klass_ops)) =
+                    self.find_fake_box_write(ops, pos, &ind_by_off, slot, Some(8))
+                else {
+                    continue;
+                };
+                let boxed_ty = match self.sem(klass_vn)? {
+                    Sem::Usage(Usage::Class(idx)) => self.rt.registration.ty(idx),
+                    Sem::ClassTy(ty) => ty,
+                    _ => continue,
+                };
+                if is_ref(&boxed_ty) || self.is_struct(&boxed_ty) {
+                    continue;
+                }
+                let Ok(val_size) = i32::try_from(self.size_of(&boxed_ty)) else {
+                    continue;
+                };
+                if val_size <= 0 {
+                    continue;
+                }
+
+                // 2. Check `slot + 0x08` holds monitor sentinel `-1L` (or `0`).
+                let Some((mon_vn, mon_ops)) =
+                    self.find_fake_box_write(ops, pos, &ind_by_off, slot.wrapping_add(8), Some(8))
+                else {
+                    continue;
+                };
+                if !matches!(self.constant(mon_vn), Some(u64::MAX | 0)) {
+                    continue;
+                }
+
+                // 3. Check `slot + 0x10` holds the payload value of size `val_size`.
+                let Some((val_vn, val_ops)) = self.find_fake_box_write(
+                    ops,
+                    pos,
+                    &ind_by_off,
+                    slot.wrapping_add(16),
+                    Some(val_size),
+                ) else {
+                    continue;
+                };
+                if self.space(val_vn) == "stack"
+                    && self.f.vn(val_vn).get_offset() == slot.wrapping_add(16)
+                {
+                    // Uninitialized stack slot at +0x10; not a real value.
+                    continue;
+                }
+
+                // Drop fake-box header/payload stack write ops that have no
+                // non-Indirect readers outside the fake-box call.
+                let all_ind: HashSet<OpId> = klass_ops
+                    .iter()
+                    .chain(&mon_ops)
+                    .chain(&val_ops)
+                    .copied()
+                    .collect();
+                for &wo in &all_ind {
+                    let wop = self.op(wo);
+                    if wop.code() == OpCode::Indirect {
+                        self.dropped.insert(wo);
+                        if let Some(out) = wop.get_out() {
+                            self.coalesced_dead.insert(out);
+                        }
+                    } else if let Some(out) = wop.get_out() {
+                        let used_elsewhere = self.f.vn(out).descend().iter().any(|&u| {
+                            !all_ind.contains(&u)
+                                && !self.dropped.contains(&u)
+                                && self.op(u).code() != OpCode::Indirect
+                        });
+                        if !used_elsewhere {
+                            self.dropped.insert(wo);
+                            self.coalesced_dead.insert(out);
+                        }
+                    } else if wop.code() == OpCode::Store {
+                        self.dropped.insert(wo);
+                    }
+                }
+
+                self.fake_boxes.insert(o, (boxed_ty, val_vn, recv_slot));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks whether candidate receiver `v` is soundly defined and live with
+    /// an un-clobbered value before call `(call_blk, call_pos)` for parameter
+    /// type `param`.
+    #[allow(clippy::too_many_arguments)]
+    fn is_valid_receiver_at(
+        &mut self,
+        v: VarnodeId,
+        param: &Ty,
+        call_blk: i32,
+        call_pos: usize,
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        preds: &HashMap<i32, Vec<i32>>,
+        live_blocks: &HashSet<i32>,
+        idom: &HashMap<i32, i32>,
+    ) -> R<bool> {
+        if self.f.vn(v).is_constant() || self.coalesced_dead.contains(&v) {
+            return Ok(false);
+        }
+        let Some(t) = self.ty(v)? else {
+            return Ok(false);
+        };
+        if !is_ref(&t) || !self.fits(&t, param) {
+            return Ok(false);
+        }
+        // Unwrap transparent Copy/Cast/non-folded-Indirect chains to find the
+        // real defining op (or function parameter) and verify every step in
+        // the chain dominates `(call_blk, call_pos)` and is not dropped.
+        let mut cur = v;
+        let mut def_loc: Option<(i32, usize, OpId)> = None;
+        let mut base_v = v;
+        for _ in 0..16 {
+            if self.f.vn(cur).is_constant() || self.coalesced_dead.contains(&cur) {
+                return Ok(false);
+            }
+            let Some(dop_id) = self.f.vn(cur).get_def() else {
+                // Must be a genuine function parameter, not an undefined reg.
+                if !self
+                    .key(cur)
+                    .is_some_and(|h| self.arg_of_high.contains_key(&h))
+                {
+                    return Ok(false);
+                }
+                base_v = cur;
+                def_loc = None;
+                break;
+            };
+            if self.dropped.contains(&dop_id) {
+                return Ok(false);
+            }
+            let dop = self.op(dop_id);
+            let Some(pblk) = dop.get_parent() else {
+                return Ok(false);
+            };
+            let dblk = self.block_index(pblk);
+            if !live_blocks.contains(&dblk) || !eh::dominates(idom, dblk, call_blk) {
+                return Ok(false);
+            }
+            let Some(dpos) = by_block
+                .get(&dblk)
+                .and_then(|ops| ops.iter().position(|&x| x == dop_id))
+            else {
+                return Ok(false);
+            };
+            if dblk == call_blk && dpos >= call_pos {
+                return Ok(false);
+            }
+            if matches!(dop.code(), OpCode::Copy | OpCode::Cast)
+                || (dop.code() == OpCode::Indirect && !self.folded_stack_store(dop))
+            {
+                cur = dop.get_in(0);
+                continue;
+            }
+            base_v = cur;
+            def_loc = Some((dblk, dpos, dop_id));
+            break;
+        }
+        // Verify that the CIL local for `v` (`self.key(v)`) is not overwritten
+        // by another op on any path from `def_loc` (or method entry) to
+        // `(call_blk, call_pos)`.
+        if let Some(h) = self.key(v) {
+            let writes_h = |u: OpId| -> bool {
+                if self.dropped.contains(&u) {
+                    return false;
+                }
+                if def_loc.is_some_and(|(_, _, dop)| dop == u) {
+                    return false;
+                }
+                let uop = self.op(u);
+                if uop.code() == OpCode::Indirect && !self.folded_stack_store(uop) {
+                    return false;
+                }
+                let Some(out) = uop.get_out() else {
+                    return false;
+                };
+                out != v && out != base_v && self.key(out) == Some(h)
+            };
+            let empty = Vec::new();
+            let call_ops = by_block.get(&call_blk).unwrap_or(&empty);
+            match def_loc {
+                Some((dblk, dpos, _)) if dblk == call_blk => {
+                    if call_ops[dpos + 1..call_pos].iter().copied().any(writes_h) {
+                        return Ok(false);
+                    }
+                }
+                _ => {
+                    if call_ops[..call_pos].iter().copied().any(writes_h) {
+                        return Ok(false);
+                    }
+                    let stop_blk = def_loc.map(|(dblk, _, _)| dblk);
+                    let mut visited: HashSet<i32> = HashSet::new();
+                    let mut work: Vec<i32> = preds
+                        .get(&call_blk)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                        .to_vec();
+                    let mut hit_def_blk = false;
+                    let mut revisited_call_blk = false;
+                    while let Some(pb) = work.pop() {
+                        if Some(pb) == stop_blk {
+                            hit_def_blk = true;
+                            continue;
+                        }
+                        if pb == call_blk {
+                            revisited_call_blk = true;
+                            continue;
+                        }
+                        if !visited.insert(pb) {
+                            continue;
+                        }
+                        if by_block
+                            .get(&pb)
+                            .unwrap_or(&empty)
+                            .iter()
+                            .copied()
+                            .any(writes_h)
+                        {
+                            return Ok(false);
+                        }
+                        if let Some(ps) = preds.get(&pb) {
+                            work.extend(ps.iter().copied());
+                        }
+                    }
+                    if hit_def_blk
+                        && let Some((dblk, dpos, _)) = def_loc
+                        && by_block
+                            .get(&dblk)
+                            .unwrap_or(&empty)
+                            .get(dpos + 1..)
+                            .unwrap_or(&[])
+                            .iter()
+                            .copied()
+                            .any(writes_h)
+                    {
+                        return Ok(false);
+                    }
+                    if revisited_call_blk && call_ops[call_pos..].iter().copied().any(writes_h) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Finds call arguments the caller never set: the register still holds
     /// a value of a type the parameter cannot take.
     pub(super) fn find_dead_args(
         &mut self,
         order: &[i32],
         by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        successors: &HashMap<i32, Vec<i32>>,
     ) -> R<()> {
+        let empty = Vec::new();
+        // Record in-block outlined `Helper::NullCheck(x)` calls alongside
+        // dropped `Cbranch` null checks so dead-receiver recovery sees both.
         for &b in order {
-            for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+            for &o in by_block.get(&b).unwrap_or(&empty) {
+                if self.dropped.contains(&o) {
+                    continue;
+                }
+                let op = self.op(o);
+                if op.code() == OpCode::Call
+                    && self.rt.helper(self.target(op)) == Some(Helper::NullCheck)
+                    && op.num_input() >= 2
+                {
+                    let x = op.get_in(1);
+                    if !self.f.vn(x).is_constant() {
+                        self.null_checked.push((b, Some(o), x));
+                    }
+                }
+            }
+        }
+
+        // Lazy CFG dominators & predecessor map (built only if a dead receiver
+        // is encountered). Include synthetic EH edges from `try_blocks` to
+        // handler entries so blocks inside `catch`/`finally` have sound idoms.
+        let mut dom_cache: Option<(HashSet<i32>, HashMap<i32, i32>, HashMap<i32, Vec<i32>>)> = None;
+
+        for &b in order {
+            let ops = by_block.get(&b).unwrap_or(&empty);
+            for (call_pos, &o) in ops.iter().enumerate() {
                 let op = self.op(o);
                 if !matches!(op.code(), OpCode::Call | OpCode::Callind)
                     || self.plans.contains_key(&o)
@@ -1499,48 +1911,196 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let Ok(slots) = self.arg_slots(o, &types) else {
                     continue;
                 };
+                let is_instance = types.len() > op_params(self, op)?;
                 for (k, param) in types.iter().enumerate() {
                     let slot = slots[k];
                     if slot >= op.num_input() {
                         break;
+                    }
+                    // A `FakeBox` call already supplies its own receiver.
+                    if k == 0 && self.fake_boxes.contains_key(&o) {
+                        continue;
                     }
                     // A struct's bytes come in pieces of other types.
                     if self.is_struct(param) {
                         continue;
                     }
                     let arg = op.get_in(slot);
-                    if self.f.vn(arg).is_constant() {
-                        continue;
-                    }
-                    let dead = match self.sem(arg)? {
-                        // A register clobbered by an earlier call (or merged
-                        // with one on an init path): the callee never reads it.
-                        Sem::Ignore => true,
-                        Sem::Value | Sem::Uninit(_) => {
-                            let tested = self.tested(arg);
-                            self.ty(arg)?.is_some_and(|actual| {
-                                !self.fits(&actual, param)
-                                    && !tested
-                                        .iter()
-                                        .any(|&k| self.fits(&self.rt.registration.ty(k), param))
-                            })
+                    let is_receiver = k == 0 && is_instance;
+                    let dead = if self.f.vn(arg).is_constant() {
+                        // A constant (0 / null) in the receiver slot of an
+                        // instance call on a reference type is never a valid
+                        // receiver; treat it as unset so we recover the real
+                        // receiver or fail closed.
+                        is_receiver && is_ref(param)
+                    } else {
+                        match self.sem(arg)? {
+                            // A register clobbered by an earlier call (or merged
+                            // with one on an init path): the callee never reads it.
+                            Sem::Ignore => true,
+                            Sem::Value | Sem::Uninit(_) => {
+                                let tested = self.tested(arg);
+                                self.ty(arg)?.is_some_and(|actual| {
+                                    !self.fits(&actual, param)
+                                        && !tested
+                                            .iter()
+                                            .any(|&k| self.fits(&self.rt.registration.ty(k), param))
+                                })
+                            }
+                            _ => false,
                         }
-                        _ => false,
                     };
                     if dead {
                         self.dead_args.insert((o, slot));
-                        // The receiver the code null-checked last before
-                        // the call, when one fits.
-                        if k == 0 && types.len() > op_params(self, op)? {
-                            let mut found = None;
-                            for (block, v) in self.null_checked.clone() {
-                                if block <= b
-                                    && let Ok(Some(t)) = self.ty(v)
-                                    && self.fits(&t, param)
+                        if is_receiver {
+                            let (live_blocks, idom, preds) = dom_cache.get_or_insert_with(|| {
+                                let live: HashSet<i32> = order.iter().copied().collect();
+                                let mut dom_succs = successors.clone();
+                                if let Some(eh) = &self.eh {
+                                    for reg in &eh.regions {
+                                        let entries: Vec<i32> = match &reg.handler {
+                                            eh::HandlerKind::Catches(arms) => {
+                                                arms.iter().map(|a| a.entry).collect()
+                                            }
+                                            eh::HandlerKind::Finally(fin) => vec![fin.entry],
+                                        };
+                                        for &tb in &reg.try_blocks {
+                                            let s = dom_succs.entry(tb).or_default();
+                                            for &e in &entries {
+                                                if !s.contains(&e) {
+                                                    s.push(e);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let entry = order.first().copied().unwrap_or(0);
+                                let (_, _, idom) = eh::compute_dominators(entry, &live, &dom_succs);
+                                let mut preds: HashMap<i32, Vec<i32>> = HashMap::new();
+                                for (&src, dsts) in &dom_succs {
+                                    if !live.contains(&src) {
+                                        continue;
+                                    }
+                                    for &dst in dsts {
+                                        if live.contains(&dst) {
+                                            preds.entry(dst).or_default().push(src);
+                                        }
+                                    }
+                                }
+                                (live, idom, preds)
+                            });
+                            let live_blocks = live_blocks.clone();
+                            let idom = idom.clone();
+                            let preds = preds.clone();
+
+                            // For virtual calls (`Callind`), the vtable lookup
+                            // itself names the exact receiver object.
+                            let mut found: Option<VarnodeId> = None;
+                            if op.code() == OpCode::Callind {
+                                let vslot_obj = match self.sem(op.get_in(0))? {
+                                    Sem::VSlot { object, .. }
+                                    | Sem::GenericVirtual { object, .. } => Some(object),
+                                    _ => None,
+                                };
+                                if let Some(obj) = vslot_obj
+                                    && self.is_valid_receiver_at(
+                                        obj,
+                                        param,
+                                        b,
+                                        call_pos,
+                                        by_block,
+                                        &preds,
+                                        &live_blocks,
+                                        &idom,
+                                    )?
                                 {
-                                    found = Some(v);
+                                    found = Some(obj);
                                 }
                             }
+
+                            // Otherwise walk up the dominator chain from `b` to
+                            // find the nearest dominating null-checked value
+                            // that is soundly defined and un-clobbered before `o`.
+                            if found.is_none() {
+                                let checks = self.null_checked.clone();
+                                // 1. Earlier in-block `Helper::NullCheck` calls
+                                // in `b` (never end-of-block Cbranch in `b`!).
+                                let mut in_blk: Vec<(usize, VarnodeId)> = checks
+                                    .iter()
+                                    .filter_map(|&(cb, cop, v)| {
+                                        if cb != b {
+                                            return None;
+                                        }
+                                        let cop = cop?;
+                                        let cpos = ops.iter().position(|&x| x == cop)?;
+                                        (cpos < call_pos).then_some((cpos, v))
+                                    })
+                                    .collect();
+                                in_blk.sort_by_key(|&(cpos, _)| std::cmp::Reverse(cpos));
+                                for (_, v) in in_blk {
+                                    if self.is_valid_receiver_at(
+                                        v,
+                                        param,
+                                        b,
+                                        call_pos,
+                                        by_block,
+                                        &preds,
+                                        &live_blocks,
+                                        &idom,
+                                    )? {
+                                        found = Some(v);
+                                        break;
+                                    }
+                                }
+
+                                // 2. Strict dominators of `b`, nearest first.
+                                let mut cur = b;
+                                while found.is_none() {
+                                    let Some(&parent) = idom.get(&cur) else {
+                                        break;
+                                    };
+                                    if parent == cur {
+                                        break;
+                                    }
+                                    cur = parent;
+                                    let cur_ops = by_block.get(&cur).unwrap_or(&empty);
+                                    // End-of-block Cbranch null checks execute
+                                    // last in `cur`, so check them before
+                                    // earlier in-block NullCheck calls.
+                                    let mut cands: Vec<(usize, VarnodeId)> = checks
+                                        .iter()
+                                        .filter_map(|&(cb, cop, v)| {
+                                            if cb != cur {
+                                                return None;
+                                            }
+                                            let rank = match cop {
+                                                None => cur_ops.len(),
+                                                Some(cop) => {
+                                                    cur_ops.iter().position(|&x| x == cop)?
+                                                }
+                                            };
+                                            Some((rank, v))
+                                        })
+                                        .collect();
+                                    cands.sort_by_key(|&(rank, _)| std::cmp::Reverse(rank));
+                                    for (_, v) in cands {
+                                        if self.is_valid_receiver_at(
+                                            v,
+                                            param,
+                                            b,
+                                            call_pos,
+                                            by_block,
+                                            &preds,
+                                            &live_blocks,
+                                            &idom,
+                                        )? {
+                                            found = Some(v);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
                             if let Some(v) = found {
                                 self.receivers.insert(o, v);
                             }
@@ -1567,12 +2127,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     pub(super) fn unset_arg(&mut self, param: &Ty, receiver: bool) -> R<()> {
         if receiver {
             // Only this method's own `this`, when its class is or derives
-            // from the callee's.
+            // from the callee's (and never pass a value-type `ref this` where
+            // a reference-type receiver is expected).
             let callee_owner = match param {
                 Ty::Def { def, .. } | Ty::GenericInst { def, .. } => *def,
                 _ => fail!("a call whose receiver the caller did not set"),
             };
             if self.sig.is_static
+                || (self.sig.params.first().is_some_and(|p| p.ty.by_ref) && is_ref(param))
                 || !(self.owner == callee_owner || self.derives_from(callee_owner))
             {
                 fail!("a call whose receiver the caller did not set");

@@ -575,6 +575,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     continue;
                 }
+                if let Some(&(_, val, _)) = self.fake_boxes.get(&o) {
+                    extra_users
+                        .entry(self.resolve_alias(val))
+                        .or_default()
+                        .push(o);
+                }
                 if let Some(&recv) = self.receivers.get(&o) {
                     let in_inputs = (1..uop.num_input()).any(|k| {
                         uop.get_in(k) == recv
@@ -1342,9 +1348,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         c
                     }
                 } else if uop.code() == OpCode::Call {
+                    let fake_recv = self.fake_boxes.get(&u).map(|fb| fb.2);
                     let mut c = 0usize;
                     for k in 1..uop.num_input() {
-                        if uop.get_in(k) == v && !self.dead_args.contains(&(u, k)) {
+                        if uop.get_in(k) == v
+                            && !self.dead_args.contains(&(u, k))
+                            && fake_recv != Some(k)
+                        {
                             c += 1;
                         }
                     }
@@ -1530,7 +1540,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             ));
             for k in start..op.num_input() {
                 if matches!(op.code(), OpCode::Call | OpCode::Callind)
-                    && self.dead_args.contains(&(o, k))
+                    && (self.dead_args.contains(&(o, k))
+                        || self.fake_boxes.get(&o).is_some_and(|fb| fb.2 == k))
                 {
                     continue;
                 }

@@ -305,6 +305,11 @@ impl Asm {
         self.code.extend_from_slice(&token.0.to_le_bytes());
     }
 
+    pub fn constrained(&mut self, token: Token) {
+        self.wide(0x16, 0, 0);
+        self.code.extend_from_slice(&token.0.to_le_bytes());
+    }
+
     pub fn ldtoken(&mut self, token: Token) {
         self.token(0xd0, token, 0, 1);
     }

@@ -1386,7 +1386,7 @@ fn region_entries(
     entries
 }
 
-fn compute_dominators(
+pub(super) fn compute_dominators(
     entry: i32,
     live_blocks: &HashSet<i32>,
     successors: &HashMap<i32, Vec<i32>>,
@@ -1468,7 +1468,7 @@ fn intersect_dom(
     a
 }
 
-fn dominates(idom: &HashMap<i32, i32>, dom: i32, mut node: i32) -> bool {
+pub(super) fn dominates(idom: &HashMap<i32, i32>, dom: i32, mut node: i32) -> bool {
     loop {
         if node == dom {
             return true;
