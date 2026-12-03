@@ -55,6 +55,7 @@ mod eh_emit;
 mod eh_parse;
 mod emit;
 mod flow;
+mod inductions;
 mod inline;
 mod merged_places;
 mod parts;
@@ -318,11 +319,23 @@ enum Index {
 
 /// A pointer the compiler steps through an array instead of indexing it:
 /// `p = merge(base + offset, p + step)`.
+/// A pointer stepped through an array (`p = base + off; p += step`).
 #[derive(Clone, Debug)]
 struct Induction {
     base: Base,
     offset: i64,
     step: i64,
+}
+
+/// A scaled integer byte-offset induction (`off = start; off += step`) added
+/// to an array base to step through struct/element arrays.
+#[derive(Clone, Debug)]
+pub(super) struct IntInduction {
+    pub merge: VarnodeId,
+    pub start: i64,
+    pub step: i64,
+    pub starts: Vec<VarnodeId>,
+    pub steps: Vec<VarnodeId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -621,6 +634,16 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     packed_merge_stores: HashMap<VarnodeId, VarnodeId>,
     /// Pointers stepping through arrays, by high variable.
     inductions: HashMap<u32, Induction>,
+    /// Scaled integer byte-offset inductions (`off = c; off += step`), by high variable.
+    int_inductions: HashMap<u32, IntInduction>,
+    /// Step varnodes of `int_inductions`, excluded from direct `Addr` substitution.
+    int_induction_step_vns: HashSet<VarnodeId>,
+    /// Active `int_inductions` that also have non-address integer reads (so
+    /// their integer local must still be emitted alongside `counter(h)`).
+    int_induction_keep_value: HashSet<u32>,
+    /// Scaled induction counters whose `counter++` is deferred to block exit
+    /// because an address-consuming op in the same block runs after the step.
+    block_end_counter_steps: HashMap<i32, Vec<u32>>,
     /// Varnodes that start (`counter = 0`) or step (`counter++`) one.
     induction_start: HashMap<VarnodeId, u32>,
     induction_step: HashMap<VarnodeId, u32>,
@@ -768,6 +791,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             stack_types: HashMap::new(),
             classes: HashMap::new(),
             inductions: HashMap::new(),
+            int_inductions: HashMap::new(),
+            int_induction_step_vns: HashSet::new(),
+            int_induction_keep_value: HashSet::new(),
+            block_end_counter_steps: HashMap::new(),
             induction_start: HashMap::new(),
             induction_step: HashMap::new(),
             counters: HashMap::new(),

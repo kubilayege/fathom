@@ -59,13 +59,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.finish_newobj(op.get_in(1))?;
             return Ok(false);
         }
-        // A stepping pointer starts or steps: its counter does.
+        // A stepping pointer (or scaled array byte-offset induction) starts or
+        // steps: its counter does.
         if let Some(v) = out {
             if let Some(&h) = self.induction_start.get(&v) {
                 let c = self.counter(h);
                 self.asm.ldc_i4(0);
                 self.asm.stloc(c);
-                return Ok(false);
+                if !self.int_induction_keep_value.contains(&h) {
+                    return Ok(false);
+                }
             }
             if let Some(&h) = self.induction_step.get(&v) {
                 let c = self.counter(h);
@@ -73,7 +76,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.asm.ldc_i4(1);
                 self.asm.binary(0x58);
                 self.asm.stloc(c);
-                return Ok(false);
+                if !self.int_induction_keep_value.contains(&h) {
+                    return Ok(false);
+                }
             }
         }
         // Values of skipped computations, and ones nothing reads, need no
@@ -525,9 +530,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             OpCode::Callind => return self.call_indirect(op).map(|_| false),
             OpCode::Branch => {
-                if self.has_edge_place_loads(block) {
+                if self.has_edge_place_loads(block)
+                    || self.block_end_counter_steps.contains_key(&block)
+                {
                     self.spill();
                 }
+                self.emit_block_end_counter_steps(block);
                 let next = *successors
                     .get(&block)
                     .and_then(|s| s.first())
@@ -544,9 +552,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     self.asm.endfinally();
                     return Ok(true);
                 }
-                if self.has_edge_place_loads(block) {
+                if self.has_edge_place_loads(block)
+                    || self.block_end_counter_steps.contains_key(&block)
+                {
                     self.spill();
                 }
+                self.emit_block_end_counter_steps(block);
                 let outs = successors.get(&block).cloned().unwrap_or_default();
                 if forced || outs.len() == 1 {
                     self.emit_jump(block, outs[0])?;

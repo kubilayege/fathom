@@ -140,7 +140,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }) {
                 return false;
             }
-            if self.edge_place_loads.contains_key(&(cur, next)) {
+            if self.edge_place_loads.contains_key(&(cur, next))
+                || self.block_end_counter_steps.contains_key(&cur)
+            {
                 return false;
             }
             !by_block.get(&next).is_some_and(|os| {
@@ -207,7 +209,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         for &h in self.arg_of_high.keys() {
             pinned_highs.insert(h);
         }
-        for &h in self.inductions.keys() {
+        for &h in self.inductions.keys().chain(self.induction_start.values()) {
             pinned_highs.insert(h);
         }
         for (&h, ms) in &self.members {

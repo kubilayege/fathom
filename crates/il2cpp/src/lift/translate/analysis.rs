@@ -1,97 +1,9 @@
-//! Passes over the whole function before any code is written: stepping
-//! pointers, inlined constructors, what stack slots hold, and arguments
-//! nothing reads.
+//! Passes over the whole function before any code is written: inlined
+//! constructors, what stack slots hold, and arguments nothing reads.
 
 use super::*;
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
-    /// Finds pointers stepped through arrays: a merge of an address with
-    /// itself plus a constant.
-    pub(super) fn find_inductions(&mut self, merges: &[OpId], lenient: bool) -> R<()> {
-        for &o in merges {
-            let op = self.op(o);
-            let Some(m) = op.get_out() else { continue };
-            let Some(h) = self.key(m) else { continue };
-            if self.inductions.contains_key(&h) {
-                continue;
-            }
-            let mut steps = Vec::new();
-            let mut starts = Vec::new();
-            for i in 0..op.num_input() {
-                let x = op.get_in(i);
-                let r = self.root(x);
-                let from_self = |v: VarnodeId| self.key(v) == Some(h);
-                let step = self.def(r).and_then(|d| match d.code() {
-                    OpCode::Ptradd if from_self(d.get_in(0)) => Some(
-                        self.constant(d.get_in(1))? as i64 * self.constant(d.get_in(2))? as i64,
-                    ),
-                    OpCode::IntAdd if from_self(d.get_in(0)) => {
-                        self.constant(d.get_in(1)).map(|c| c as i64)
-                    }
-                    OpCode::IntAdd if from_self(d.get_in(1)) => {
-                        self.constant(d.get_in(0)).map(|c| c as i64)
-                    }
-                    _ => None,
-                });
-                match step {
-                    Some(s) => steps.push((x, s)),
-                    None => starts.push(x),
-                }
-            }
-            if steps.is_empty()
-                || starts.is_empty()
-                || steps.iter().any(|&(_, s)| s != steps[0].1 || s <= 0)
-            {
-                continue;
-            }
-            let mut start: Option<Addr> = None;
-            let mut ok = true;
-            for &x in &starts {
-                if self.f.vn(x).get_def().is_none() {
-                    ok = false;
-                    break;
-                }
-                let sem = match self.sem(x) {
-                    Ok(sem) => sem,
-                    // Not known yet (an object an interface call not yet
-                    // found returns, say).
-                    Err(_) if lenient => {
-                        ok = false;
-                        break;
-                    }
-                    Err(e) => return Err(e),
-                };
-                match sem {
-                    Sem::Addr(a) if a.index.is_none() && start.as_ref().is_none_or(|s| *s == a) => {
-                        start = Some(a)
-                    }
-                    _ => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            let (true, Some(start)) = (ok, start) else {
-                continue;
-            };
-            self.inductions.insert(
-                h,
-                Induction {
-                    base: start.base,
-                    offset: start.offset,
-                    step: steps[0].1,
-                },
-            );
-            for &x in &starts {
-                self.induction_start.insert(x, h);
-            }
-            for &(x, _) in &steps {
-                self.induction_step.insert(x, h);
-            }
-        }
-        Ok(())
-    }
-
     /// Finds base constructor calls on new objects of a derived class (an
     /// inlined constructor) and works out which constructor ran.
     pub(super) fn plan_constructors(

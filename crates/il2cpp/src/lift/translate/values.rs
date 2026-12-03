@@ -704,7 +704,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let Some(op) = self.def(v) else {
             return Ok(None);
         };
-        let (base, mut offset, mut index) = match op.code() {
+        let (base, mut offset, mut index, scaled_raw) = match op.code() {
             OpCode::Ptrsub
                 if self.register(op.get_in(0)).as_deref() == Some(self.rt.arch.stack_pointer()) =>
             {
@@ -715,19 +715,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }));
             }
             OpCode::Ptrsub => match self.constant(op.get_in(1)) {
-                Some(c) => (op.get_in(0), c as i64, None),
+                Some(c) => (op.get_in(0), c as i64, None, None),
                 None => return Ok(None),
             },
             OpCode::Ptradd => {
                 let scale = self.constant(op.get_in(2)).unwrap_or(1) as i64;
                 match self.constant(op.get_in(1)) {
-                    Some(c) => (op.get_in(0), c as i64 * scale, None),
+                    Some(c) => (op.get_in(0), c as i64 * scale, None, None),
                     None => {
-                        let (index, offset) = self.linear(op.get_in(1));
+                        let raw = op.get_in(1);
+                        let (index, offset) = self.linear(raw);
                         (
                             op.get_in(0),
                             offset * scale,
                             index.map(|(i, s)| (Index::Value(i), s * scale)),
+                            Some(raw),
                         )
                     }
                 }
@@ -735,8 +737,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             OpCode::IntAdd => {
                 let (a, b) = (op.get_in(0), op.get_in(1));
                 match (self.constant(a), self.constant(b)) {
-                    (_, Some(c)) => (a, c as i64, None),
-                    (Some(c), _) => (b, c as i64, None),
+                    (_, Some(c)) => (a, c as i64, None, None),
+                    (Some(c), _) => (b, c as i64, None, None),
                     _ => {
                         // base + index * scale + offset
                         let (base, scaled) =
@@ -746,7 +748,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 (b, a)
                             };
                         let (index, offset) = self.linear(scaled);
-                        (base, offset, index.map(|(i, s)| (Index::Value(i), s)))
+                        (
+                            base,
+                            offset,
+                            index.map(|(i, s)| (Index::Value(i), s)),
+                            Some(scaled),
+                        )
                     }
                 }
             }
@@ -789,6 +796,38 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         {
             offset += slot * s;
             index = None;
+        }
+        // A scaled integer byte-offset induction (`off = c; off += step`)
+        // added to an `SzArray` base becomes `Index::Counter(ih)` with scale
+        // `step * s`.
+        if let Some((Index::Value(i), s)) = index
+            && !scaled_raw.is_some_and(|raw| self.int_induction_step_vns.contains(&self.root(raw)))
+            && let ir = self.root(i)
+            && let Some(ih) = self.key(ir)
+            && let Some(ind) = self.int_inductions.get(&ih).cloned()
+            && ir == ind.merge
+        {
+            let arr_vn = match self.sem(base)? {
+                Sem::Addr(Addr {
+                    base: Base::Object(o),
+                    index: None,
+                    ..
+                }) => Some(o),
+                _ => match self.base_of(base)? {
+                    Some(Base::Object(o)) => Some(o),
+                    _ => None,
+                },
+            };
+            if let Some(arr) = arr_vn
+                && let Some(Ty::SzArray(elem)) = self.ty(arr)?
+            {
+                let elem_size = self.size_of(&elem);
+                let new_scale = ind.step.wrapping_mul(s);
+                if s != elem_size && new_scale == elem_size {
+                    offset = offset.wrapping_add(ind.start.wrapping_mul(s));
+                    index = Some((Index::Counter(ih), new_scale));
+                }
+            }
         }
         // Nested address arithmetic.
         if let Sem::Addr(inner) = self.sem(base)? {

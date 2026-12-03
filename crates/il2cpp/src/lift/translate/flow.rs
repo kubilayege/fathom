@@ -476,6 +476,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         self.find_inductions(&merges, true)?;
+        self.find_int_inductions(&merges, &by_block);
         let graph = f.block(f.get_basic_blocks());
         let blocks: Vec<BlockId> = (0..graph.get_size()).map(|i| graph.get_block(i)).collect();
         let by_index: HashMap<i32, BlockId> =
@@ -1285,6 +1286,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.eh = Some(eh);
         }
         // Pre-emission SSA copy propagation and single-use expression inlining.
+        self.activate_int_inductions(&order, &by_block, &successors)?;
         self.plan_inlines(&order, &by_block, &successors, &forced)?;
         self.plan_packed_merge_stores(&order, &by_block)?;
         // Pre-allocate region boundary labels when EH is active.
@@ -1375,6 +1377,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             self.spill();
             if !ended {
+                self.emit_block_end_counter_steps(b);
                 // Falls through to its single successor.
                 match successors.get(&b).map(Vec::as_slice) {
                     Some([next]) => {

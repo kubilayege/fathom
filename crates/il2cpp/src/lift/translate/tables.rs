@@ -787,9 +787,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         forced: bool,
     ) -> R<()> {
         let outs = successors.get(&block).cloned().unwrap_or_default();
-        if self.has_edge_place_loads(block) {
+        if self.has_edge_place_loads(block) || self.block_end_counter_steps.contains_key(&block) {
             self.spill();
         }
+        self.emit_block_end_counter_steps(block);
         if forced || outs.len() == 1 {
             let next = *outs.first().ok_or("indirect branch")?;
             self.emit_jump(block, next)?;

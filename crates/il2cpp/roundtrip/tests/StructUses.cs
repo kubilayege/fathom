@@ -59,11 +59,19 @@ public struct BigTheme
     public Quad C;
 }
 
+public struct Coord3
+{
+    public int X;
+    public int Y;
+    public int Z;
+}
+
 public class Holder
 {
     public Quad Rotation { get; set; }
     public Id Current;
     public Mixed[] Items = new Mixed[3];
+    public Coord3[] Coords = new Coord3[4];
     public Wide Large;
 
     public virtual Quad Turn(Quad q, float by)
@@ -187,6 +195,23 @@ public static class Program
         return sum + ":" + wsum + ":" + h.Large.C;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int UpdateAndSumCoords(Holder h, int delta)
+    {
+        for (int i = 0; i < h.Coords.Length; i++)
+        {
+            h.Coords[i].X = i + delta;
+            h.Coords[i].Y = i * 2 + delta;
+            h.Coords[i].Z = i * 3 + delta;
+        }
+        int sum = 0;
+        for (int i = 0; i < h.Coords.Length; i++)
+        {
+            sum += h.Coords[i].X * 100 + h.Coords[i].Y * 10 + h.Coords[i].Z;
+        }
+        return sum;
+    }
+
     public static int Main()
     {
         var h = new Holder();
@@ -207,6 +232,7 @@ public static class Program
         Console.WriteLine(PackFlags(h, 7, true, 0x35));
         Console.WriteLine(PackFlags(null, 8, false, 0x24));
         Console.WriteLine(ReuseSlots(h, 20, 1.5f));
+        Console.WriteLine(UpdateAndSumCoords(h, 5));
         return 0;
     }
 }
