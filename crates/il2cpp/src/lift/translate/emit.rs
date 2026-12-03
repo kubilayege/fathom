@@ -269,6 +269,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 self.build_struct(v, &t)?;
                                 self.store(v)?;
                             }
+                        } else if let Some(&merge_out) = self.packed_merge_stores.get(&v) {
+                            let want = self.ty(merge_out)?;
+                            self.load(v, want.as_ref())?;
+                            self.store_direct(v)?;
                         }
                     }
                     return Ok(false);

@@ -105,6 +105,67 @@ public static class Program
         return (x + y) * b.Value;
     }
 
+    public struct Pair2F
+    {
+        public float X;
+        public float Y;
+        public Pair2F(float x, float y) { X = x; Y = y; }
+    }
+
+    public enum Mode { None = 0, Fast = 1, Turbo = 4 }
+
+    static Mode? _armed;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static Pair2F MakePair(float x, float y)
+    {
+        return new Pair2F(x, y);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void Touch(int n)
+    {
+        Box.Created += n;
+    }
+
+    // Zero-extended packed field reads (`HasValue` + `GetValueOrDefault()`
+    // from an 8-byte `Nullable<Mode>` load) and merging a scalar field read
+    // from a packed struct on one branch with a scalar value on another
+    // (including across an intervening call).
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int CheckArmed(Mode expected)
+    {
+        Mode? m = _armed;
+        if (m.HasValue && m.GetValueOrDefault() == expected)
+        {
+            return (int)m.GetValueOrDefault() + 10;
+        }
+        return -1;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static float MergePackedScalars(bool usePair, bool doTouch, float a, float b)
+    {
+        float x;
+        float y;
+        if (usePair)
+        {
+            Pair2F p = MakePair(a, b);
+            x = p.X;
+            y = p.Y;
+            if (doTouch)
+            {
+                Touch(1);
+            }
+        }
+        else
+        {
+            x = 0.5f;
+            y = 1.5f;
+        }
+        return x * 10.0f + y;
+    }
+
     public static void Main()
     {
         Console.WriteLine(PickLiteral(true) + "/" + PickLiteral(false));
@@ -125,6 +186,15 @@ public static class Program
         Console.WriteLine(ScaleWithInit(1.5f, 2.5f, true));
         Console.WriteLine(ScaleWithInit(1.5f, 2.5f, false));
         Console.WriteLine(Config.ReadSeed());
+        _armed = null;
+        Console.WriteLine(CheckArmed(Mode.Turbo));
+        _armed = Mode.Fast;
+        Console.WriteLine(CheckArmed(Mode.Turbo));
+        _armed = Mode.Turbo;
+        Console.WriteLine(CheckArmed(Mode.Turbo));
+        Console.WriteLine(MergePackedScalars(true, false, 2.0f, 3.0f));
+        Console.WriteLine(MergePackedScalars(true, true, 4.0f, 5.0f));
+        Console.WriteLine(MergePackedScalars(false, false, 9.0f, 9.0f));
         Console.WriteLine(Box.Created);
     }
 }

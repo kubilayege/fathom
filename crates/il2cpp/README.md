@@ -310,7 +310,8 @@ Status on December 2, 2026:
   **`Accessors.cs`**, **`Floats.cs`**, **`Boxing.cs`**, **`Merges.cs`**
   (string literals and constructed objects merged across branches and loops,
   metadata initialisation with live floats, dead merges across class
-  initialisation), **`NestedStructs.cs`** (nested struct receivers and
+  initialisation, zero-extended packed struct field reads and scalar-part
+  packed merges), **`NestedStructs.cs`** (nested struct receivers and
   returns, wide loads on struct `this`, interface dispatch on a stack
   enumerator's `Current`, call-clobbered dead arguments) and
   **`EventsAndMath.cs`** (instance and static C# events,
@@ -345,11 +346,11 @@ Status on December 2, 2026:
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 4,140 | 5,007 |
-  | Gift Sort | 7,659 | 8,940 |
-  | Color Grass | 12,904 | 16,143 |
-  | Cat Block Jam | 29,239 | 32,536 |
-  | Tap Arrow | 204 | 237 |
+  | Bee Colony | 4,171 | 5,007 |
+  | Gift Sort | 7,675 | 8,940 |
+  | Color Grass | 13,055 | 16,143 |
+  | Cat Block Jam | 29,375 | 32,536 |
+  | Tap Arrow | 206 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)
   that uses private fields, structs whose bytes merge or pack across

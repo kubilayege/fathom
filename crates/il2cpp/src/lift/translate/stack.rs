@@ -171,13 +171,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             {
                 return self.build_struct(v, want.expect("checked"));
             }
-            // One field of a struct's bytes.
+            // One field of a struct's bytes (whole width, or zero-extended
+            // from a smaller field at offset 0).
             Sem::Packed | Sem::Wide(_) => {
                 let size = i64::from(n.get_size());
-                let part = self
-                    .part(v, 0, size)?
-                    .ok_or("a struct's bytes used as one value")?;
-                return self.emit_part(&part, want);
+                if let Some(part) = self.part(v, 0, size)? {
+                    return self.emit_part(&part, want);
+                }
+                if let Some((part, src_size, mask_bit0)) = self.zero_extended_part(v)? {
+                    return self.emit_zero_extended_part(&part, src_size, mask_bit0, size, want);
+                }
+                fail!("a struct's bytes used as one value");
             }
             // A struct of one field used as that field.
             Sem::Value

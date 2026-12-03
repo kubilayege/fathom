@@ -595,6 +595,10 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     /// Non-stack varnodes whose only uses were consumed by `struct_writes`
     /// and are no longer read by the coalesced replacement.
     coalesced_dead: HashSet<VarnodeId>,
+    /// `Sem::Packed` scalar varnodes that feed a `Sem::Value` `Multiequal` of
+    /// the same high variable and must be stored directly into that variable
+    /// at their defining op: maps packed varnode -> merged `Multiequal` output.
+    packed_merge_stores: HashMap<VarnodeId, VarnodeId>,
     /// Pointers stepping through arrays, by high variable.
     inductions: HashMap<u32, Induction>,
     /// Varnodes that start (`counter = 0`) or step (`counter++`) one.
@@ -722,6 +726,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             zeroings: HashMap::new(),
             struct_writes: HashMap::new(),
             coalesced_dead: HashSet::new(),
+            packed_merge_stores: HashMap::new(),
             dead_args: HashSet::new(),
             block_guard: HashMap::new(),
             current: None,

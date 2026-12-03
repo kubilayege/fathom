@@ -332,6 +332,226 @@ impl Translator<'_, '_, '_, '_> {
         })
     }
 
+    /// Whether every byte in `start..start + len` of `v` is provably zero.
+    fn all_zero_bytes(&mut self, v: VarnodeId, start: i64, len: i64) -> R<bool> {
+        for off in start..start + len {
+            if !matches!(self.part(v, off, 1)?, Some(Part::Const(0, 1))) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether `ty` is an integer, bool, char, or enum scalar (not float,
+    /// reference, or struct), safe to zero-extend as raw integer bytes.
+    fn is_zero_extendable_scalar(&self, ty: &Option<Ty>) -> bool {
+        match ty {
+            None => true,
+            Some(Ty::Primitive(
+                kind::BOOLEAN
+                | kind::CHAR
+                | kind::I1
+                | kind::U1
+                | kind::I2
+                | kind::U2
+                | kind::I4
+                | kind::U4
+                | kind::I8
+                | kind::U8,
+            )) => true,
+            Some(Ty::Def { def, .. }) => {
+                self.rt.metadata.type_def(*def).is_some_and(|d| d.is_enum())
+            }
+            _ => false,
+        }
+    }
+
+    /// A smaller scalar integer/bool field at byte offset 0 of `v` whose upper
+    /// bytes are all zero (e.g. `IntAnd(packed, 0xff)` reading `Nullable.hasValue`
+    /// or `IntRight(packed, 32)` reading the high 4-byte int of an 8-byte struct).
+    /// Returns `(part, src_size, mask_bit0)`.
+    pub(super) fn zero_extended_part(&mut self, v: VarnodeId) -> R<Option<(Part, i64, bool)>> {
+        let width = i64::from(self.f.vn(v).get_size());
+        if !matches!(width, 2 | 4 | 8) {
+            return Ok(None);
+        }
+        for s in [4i64, 2, 1] {
+            if s >= width {
+                continue;
+            }
+            if !self.all_zero_bytes(v, s, width - s)? {
+                continue;
+            }
+            if let Some(p) = self.part(v, 0, s)? {
+                if matches!(p, Part::Value(u) if self.in_progress.contains(&u)) {
+                    continue;
+                }
+                let pty = self.part_ty(&p)?;
+                if self.is_zero_extendable_scalar(&pty) {
+                    return Ok(Some((p, s, false)));
+                }
+            }
+        }
+        // `packed & 1`: low bit of a 1-byte bool/integer field at offset 0.
+        if let Some(op) = self.def(v)
+            && op.code() == OpCode::IntAnd
+            && self.constant(op.get_in(1)) == Some(1)
+            && let Some(p) = self.part(op.get_in(0), 0, 1)?
+            && !matches!(p, Part::Value(u) if self.in_progress.contains(&u))
+        {
+            let pty = self.part_ty(&p)?;
+            if self.is_zero_extendable_scalar(&pty) {
+                return Ok(Some((p, 1, true)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether a `Sem::Packed` varnode resolves cleanly to a single scalar
+    /// field (full width or zero-extended), without referencing any varnode
+    /// currently in `self.in_progress`.
+    pub(super) fn is_scalar_packed(&mut self, v: VarnodeId) -> R<bool> {
+        let size = i64::from(self.f.vn(v).get_size());
+        if !matches!(size, 1 | 2 | 4 | 8) {
+            return Ok(false);
+        }
+        if let Some(p) = self.part(v, 0, size)? {
+            if matches!(p, Part::Value(u) if self.in_progress.contains(&u)) {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        Ok(self.zero_extended_part(v)?.is_some())
+    }
+
+    /// Emits a zero-extended packed scalar field returned by `zero_extended_part`.
+    pub(super) fn emit_zero_extended_part(
+        &mut self,
+        part: &Part,
+        src_size: i64,
+        mask_bit0: bool,
+        dst_size: i64,
+        want: Option<&Ty>,
+    ) -> R<()> {
+        let pty = self.part_ty(part)?;
+        if dst_size <= 4
+            && pty == Some(Ty::Primitive(kind::BOOLEAN))
+            && want == Some(&Ty::Primitive(kind::BOOLEAN))
+        {
+            return self.emit_part(part, want);
+        }
+        self.emit_part(part, None)?;
+        if mask_bit0 {
+            if pty != Some(Ty::Primitive(kind::BOOLEAN)) {
+                self.asm.ldc_i4(1);
+                self.asm.binary(0x5f); // and
+            }
+        } else {
+            if src_size == 1 && pty == Some(Ty::Primitive(kind::I1)) {
+                self.asm.unary(0xd2); // conv.u1
+            } else if src_size == 2 && pty == Some(Ty::Primitive(kind::I2)) {
+                self.asm.unary(0xd1); // conv.u2
+            }
+        }
+        if dst_size == 8 {
+            self.asm.unary(0x6e); // conv.u8
+        }
+        Ok(())
+    }
+
+    /// Plans direct stores for every `Sem::Packed` scalar varnode feeding a
+    /// `Sem::Value` `Multiequal` of the same high variable, failing closed if
+    /// any packed branch cannot be emitted cleanly into the merged local.
+    pub(super) fn plan_packed_merge_stores(
+        &mut self,
+        order: &[i32],
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+    ) -> R<()> {
+        let mut live_ops = HashSet::new();
+        let mut multiequals = Vec::new();
+        for &b in order {
+            for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+                live_ops.insert(o);
+                if self.op(o).code() == OpCode::Multiequal {
+                    multiequals.push(o);
+                }
+            }
+        }
+        for mo in multiequals {
+            let op = self.op(mo);
+            let Some(m) = op.get_out() else { continue };
+            if !self.is_needed(m)
+                || self.sem(m)? != Sem::Value
+                || self.struct_variable(m)?.is_some()
+            {
+                continue;
+            }
+            let Some(h) = self.key(m) else { continue };
+            let mut work: Vec<VarnodeId> = (0..op.num_input()).map(|i| op.get_in(i)).collect();
+            let mut seen: HashSet<VarnodeId> = HashSet::new();
+            while let Some(x) = work.pop() {
+                if !seen.insert(x)
+                    || self.key(x) != Some(h)
+                    || self.sem(x)? != Sem::Packed
+                    || self.is_zero(x)
+                    || self.whole_stack_struct(x).is_some()
+                {
+                    continue;
+                }
+                if self.space(x) == "stack" {
+                    if self.struct_slot_at(self.f.vn(x).get_offset()).is_some() {
+                        fail!("a merge of a value with Packed");
+                    }
+                    continue;
+                }
+                let Some(def_id) = self.f.vn(x).get_def() else {
+                    fail!("a merge of a value with Packed");
+                };
+                let dop = self.op(def_id);
+                match dop.code() {
+                    OpCode::Multiequal => {
+                        for i in 0..dop.num_input() {
+                            work.push(dop.get_in(i));
+                        }
+                    }
+                    OpCode::Indirect => {
+                        let in0 = dop.get_in(0);
+                        if self.key(in0) == Some(h)
+                            && self.def(in0).is_some()
+                            && matches!(self.sem(in0)?, Sem::Value | Sem::Packed)
+                        {
+                            if self.sem(in0)? == Sem::Packed {
+                                work.push(in0);
+                            }
+                        } else {
+                            if !live_ops.contains(&def_id)
+                                || self.dropped.contains(&def_id)
+                                || self.inline_skip.contains(&def_id)
+                                || self.struct_writes.contains_key(&def_id)
+                            {
+                                fail!("a merge of a value with Packed");
+                            }
+                            self.coalesced_dead.remove(&x);
+                            self.packed_merge_stores.insert(x, m);
+                        }
+                    }
+                    _ => {
+                        if !live_ops.contains(&def_id)
+                            || self.dropped.contains(&def_id)
+                            || self.inline_skip.contains(&def_id)
+                            || self.struct_writes.contains_key(&def_id)
+                        {
+                            fail!("a merge of a value with Packed");
+                        }
+                        self.coalesced_dead.remove(&x);
+                        self.packed_merge_stores.insert(x, m);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The type of a part, when it has one.
     pub(super) fn part_ty(&mut self, part: &Part) -> R<Option<Ty>> {
         Ok(match part {

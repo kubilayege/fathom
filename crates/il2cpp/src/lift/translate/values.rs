@@ -206,7 +206,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             plain.push(x)
                         }
                         Sem::Packed
-                            if (self.is_zero(x) || self.whole_stack_struct(x).is_some())
+                            if (self.is_zero(x)
+                                || self.whole_stack_struct(x).is_some()
+                                || ((self.space(x) != "stack"
+                                    || self
+                                        .struct_slot_at(self.f.vn(x).get_offset())
+                                        .is_none())
+                                    && self.is_scalar_packed(x)?))
                                 && self.space(x) != "ram"
                                 && self.def(x).is_some()
                                 && self.key(x) == h =>
@@ -1316,10 +1322,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         return Ok(Some(t));
                     }
                     let size = i64::from(n.get_size());
-                    return Ok(match self.part(v, 0, size)? {
-                        Some(p) => self.part_ty(&p)?,
-                        None => None,
-                    });
+                    if let Some(p) = self.part(v, 0, size)? {
+                        return self.part_ty(&p);
+                    }
+                    if let Some((p, src_size, _)) = self.zero_extended_part(v)? {
+                        let pty = self.part_ty(&p)?;
+                        return Ok(Some(if size == 8 {
+                            Ty::Primitive(kind::U8)
+                        } else if src_size == 1 && pty == Some(Ty::Primitive(kind::BOOLEAN)) {
+                            Ty::Primitive(kind::BOOLEAN)
+                        } else {
+                            int_ty(n.get_size())
+                        }));
+                    }
+                    return Ok(None);
                 }
                 _ => {}
             }
