@@ -241,8 +241,130 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         None
     }
 
+    /// Whether a dominating `Cbranch` above `block` proves `idx != excluded`.
+    fn dominating_excludes(&self, block: BlockId, idx: VarnodeId, excluded: u64) -> bool {
+        let same_var = |a: VarnodeId, b: VarnodeId| -> bool {
+            let (ua, ub) = (self.unwrap_index(a), self.unwrap_index(b));
+            ua == ub
+                || self.root(ua) == self.root(ub)
+                || (self.key(ua).is_some() && self.key(ua) == self.key(ub))
+        };
+        let mut cur = block;
+        for _ in 0..4 {
+            let Some(&(parent, guard)) = self.block_guard.get(&cur) else {
+                break;
+            };
+            if let Some((cbranch_id, went_true)) = guard {
+                let cbranch = self.op(cbranch_id);
+                let mut eff_true = if cbranch.is_boolean_flip() {
+                    !went_true
+                } else {
+                    went_true
+                };
+                let mut cond_vn = cbranch.get_in(1);
+                for _ in 0..3 {
+                    if let Some(dop) = self.def(cond_vn) {
+                        match dop.code() {
+                            OpCode::Copy | OpCode::Cast => cond_vn = dop.get_in(0),
+                            OpCode::BoolNegate => {
+                                eff_true = !eff_true;
+                                cond_vn = dop.get_in(0);
+                            }
+                            _ => break,
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(cond) = self.def(cond_vn) {
+                    let excludes = match cond.code() {
+                        OpCode::IntEqual if !eff_true => true,
+                        OpCode::IntNotequal if eff_true => true,
+                        _ => false,
+                    };
+                    if excludes {
+                        let (a, b) = (cond.get_in(0), cond.get_in(1));
+                        if (same_var(a, idx) && self.constant(b) == Some(excluded))
+                            || (same_var(b, idx) && self.constant(a) == Some(excluded))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    /// Finds an intrinsic unsigned upper bound `len` (`2 <= len <= 64`) on
+    /// `idx` from its own defining expression (boolean ops -> 2, `bool`
+    /// parameters -> 2, small bitmasks `x & m` -> `m + 1`, unsigned remainder
+    /// `x % k` -> `k`, unsigned right shift leaving <= 6 bits, or a
+    /// `Multiequal` of small non-negative constants).
+    fn intrinsic_upper_bound(&self, idx: VarnodeId) -> Option<u64> {
+        let v = self.unwrap_index(idx);
+        let mut offs = Vec::new();
+        if self.const_offsets(v, 0, &mut offs)
+            && !offs.is_empty()
+            && let (Some(&min), Some(&max)) = (offs.iter().min(), offs.iter().max())
+            && min >= 0
+            && max >= 1
+            && max < 64
+        {
+            return Some((max as u64) + 1);
+        }
+        if let Some(&Some(a)) = self.arg_of_input.get(&v)
+            && let Some(p) = self.sig.params.get(usize::from(a))
+            && !p.ty.by_ref
+            && p.ty.ty == Ty::Primitive(kind::BOOLEAN)
+        {
+            return Some(2);
+        }
+        let op = self.def(v)?;
+        match op.code() {
+            OpCode::IntEqual
+            | OpCode::IntNotequal
+            | OpCode::IntLess
+            | OpCode::IntLessequal
+            | OpCode::IntSless
+            | OpCode::IntSlessequal
+            | OpCode::FloatEqual
+            | OpCode::FloatNotequal
+            | OpCode::FloatLess
+            | OpCode::FloatLessequal
+            | OpCode::FloatNan
+            | OpCode::BoolNegate
+            | OpCode::BoolAnd
+            | OpCode::BoolOr
+            | OpCode::BoolXor => Some(2),
+            OpCode::IntAnd => {
+                let mask = self
+                    .constant(op.get_in(1))
+                    .or_else(|| self.constant(op.get_in(0)))?;
+                (1..64).contains(&mask).then_some(mask + 1)
+            }
+            OpCode::IntRem => {
+                let k = self.constant(op.get_in(1))?;
+                (2..=64).contains(&k).then_some(k)
+            }
+            OpCode::IntRight => {
+                let shift = self.constant(op.get_in(1))?;
+                let bits = u64::from(self.f.vn(op.get_in(0)).get_size() as u32) * 8;
+                if shift < bits && bits - shift <= 6 {
+                    let len = 1u64 << (bits - shift);
+                    (len >= 2).then_some(len)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Recognises a `Load` from an immutable `.rodata` / `PT_GNU_RELRO`
-    /// constant table bounded by a dominating range check.
+    /// constant table bounded by a dominating range check or intrinsic index
+    /// bound.
     pub(super) fn rodata_table(&self, op: &PcodeOp) -> Option<RodataTable> {
         if op.code() != OpCode::Load {
             return None;
@@ -257,7 +379,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return None;
         }
         let idx = self.unwrap_index(raw_idx);
-        let len = self.dominating_upper_bound(op.get_parent()?, idx)?;
+        let mut len = self
+            .dominating_upper_bound(op.get_parent()?, idx)
+            .or_else(|| self.intrinsic_upper_bound(idx))?;
+        while len > 2 && self.dominating_excludes(op.get_parent()?, idx, len - 1) {
+            len -= 1;
+        }
         let total = len.checked_mul(load_size as u64)?;
         if !self.rt.image.is_readonly(base, total) {
             return None;
@@ -363,6 +490,36 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         index: VarnodeId,
         literals: &[u32],
     ) -> R<()> {
+        let is_bool_idx = self.f.vn(index).get_size() == 1
+            || self.ty(index)? == Some(Ty::Primitive(kind::BOOLEAN));
+        if literals.len() == 2 && is_bool_idx {
+            let else_lbl = self.asm.label();
+            let end = self.asm.label();
+            self.load(index, Some(&Ty::Primitive(kind::BOOLEAN)))?;
+            self.asm.brfalse(else_lbl);
+            let t1 = self
+                .rt
+                .metadata
+                .string_literal(literals[1])
+                .ok_or("string literal")?
+                .to_string();
+            let tok1 = self.e.builder.user_string(&t1);
+            self.asm.ldstr(tok1);
+            self.store_direct(v)?;
+            self.asm.br(end);
+            self.asm.place(else_lbl);
+            let t0 = self
+                .rt
+                .metadata
+                .string_literal(literals[0])
+                .ok_or("string literal")?
+                .to_string();
+            let tok0 = self.e.builder.user_string(&t0);
+            self.asm.ldstr(tok0);
+            self.store_direct(v)?;
+            self.asm.place(end);
+            return Ok(());
+        }
         let labels: Vec<usize> = (0..literals.len()).map(|_| self.asm.label()).collect();
         let end = self.asm.label();
         self.load(index, Some(&Ty::Primitive(kind::I4)))?;
@@ -402,6 +559,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             .or_else(|| self.use_type(v, 0).ok().flatten())
             .unwrap_or_else(|| int_ty(size));
         let tmp = self.temp(&ty);
+        let is_bool_idx = self.f.vn(index).get_size() == 1
+            || self.ty(index)? == Some(Ty::Primitive(kind::BOOLEAN));
+        if values.len() == 2 && is_bool_idx {
+            let else_lbl = self.asm.label();
+            let end = self.asm.label();
+            self.load(index, Some(&Ty::Primitive(kind::BOOLEAN)))?;
+            self.asm.brfalse(else_lbl);
+            self.push_scalar_const(values[1], size, &ty);
+            self.asm.stloc(tmp);
+            self.asm.br(end);
+            self.asm.place(else_lbl);
+            self.push_scalar_const(values[0], size, &ty);
+            self.asm.stloc(tmp);
+            self.asm.place(end);
+            self.asm.ldloc(tmp);
+            return Ok(());
+        }
         let labels: Vec<usize> = (0..values.len()).map(|_| self.asm.label()).collect();
         let end = self.asm.label();
         self.load(index, Some(&Ty::Primitive(kind::I4)))?;

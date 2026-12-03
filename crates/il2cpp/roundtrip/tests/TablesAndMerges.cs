@@ -87,6 +87,25 @@ public static class Program
         }
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static float FloatBias(float dy)
+    {
+        float scale = dy > 0f ? 0.6f : 0.55f;
+        return dy / scale;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static float MaskWeight(int x)
+    {
+        switch (x & 3)
+        {
+            case 0: return 1.5f;
+            case 1: return 2.25f;
+            case 2: return 3.75f;
+            default: return 5.5f;
+        }
+    }
+
     public static void Main()
     {
         var box = new DualBox("L", "R", 11, 22);
@@ -97,5 +116,7 @@ public static class Program
         {
             Console.WriteLine(i + ":" + SwitchName(i) + ":" + SwitchScore(i) + ":" + SwitchWeight(i));
         }
+        Console.WriteLine(Math.Round(FloatBias(0.3f), 3) + ":" + Math.Round(FloatBias(-0.275f), 3));
+        Console.WriteLine(MaskWeight(0) + "," + MaskWeight(1) + "," + MaskWeight(2) + "," + MaskWeight(7));
     }
 }

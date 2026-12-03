@@ -350,7 +350,7 @@ Status on December 2, 2026:
   | Bee Colony | 4,208 | 5,007 |
   | Gift Sort | 8,047 | 8,940 |
   | Color Grass | 13,126 | 16,143 |
-  | Cat Block Jam | 29,960 | 32,536 |
+  | Cat Block Jam | 29,961 | 32,536 |
   | Tap Arrow | 208 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)

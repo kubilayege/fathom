@@ -1641,6 +1641,27 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             return Ok(Some(ty));
                         }
                     }
+                    OpCode::FloatAdd
+                    | OpCode::FloatSub
+                    | OpCode::FloatMult
+                    | OpCode::FloatDiv
+                    | OpCode::FloatNeg
+                    | OpCode::FloatAbs
+                    | OpCode::FloatSqrt
+                    | OpCode::FloatEqual
+                    | OpCode::FloatNotequal
+                    | OpCode::FloatLess
+                    | OpCode::FloatLessequal
+                    | OpCode::FloatNan
+                    | OpCode::FloatFloat2float
+                    | OpCode::FloatTrunc
+                    | OpCode::FloatCeil
+                    | OpCode::FloatFloor
+                    | OpCode::FloatRound => match self.f.vn(m).get_size() {
+                        4 => return Ok(Some(Ty::Primitive(kind::R4))),
+                        8 => return Ok(Some(Ty::Primitive(kind::R8))),
+                        _ => {}
+                    },
                     OpCode::Copy | OpCode::Cast | OpCode::Multiequal => {
                         if let Some(out) = op.get_out()
                             && self.key(out) != self.key(m)
