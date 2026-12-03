@@ -238,6 +238,44 @@ public static class Program
         }
     }
 
+    // 8. Multi-branch try/catch where distinct calls share the same exit block
+    //    (causing Ghidra to tail-merge synthetic EH branches via Multiequal).
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int MultiBranchCatch(int branch, int kind)
+    {
+        try
+        {
+            if (branch == 0)
+            {
+                return MaybeThrow(kind) + 1;
+            }
+            if (branch == 1)
+            {
+                return MaybeThrow(kind) + 2;
+            }
+            return MaybeThrow(kind) + 3;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("multi:" + ex.Message);
+            return -branch - 10;
+        }
+    }
+
+    // 9. foreach over an interface-typed IEnumerable with calls inside the loop
+    //    body, spilling the enumerator local across the finally landing pad.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int SumInterfaceEnumerable(IEnumerable<int> seq, int scale)
+    {
+        int total = 0;
+        foreach (int x in seq)
+        {
+            int v = MaybeThrow(x == 2 && scale < 0 ? 1 : x + 10);
+            total += v * scale;
+        }
+        return total;
+    }
+
     public static void Main()
     {
         Console.WriteLine("swallow0=" + SwallowFallback(0));
@@ -266,5 +304,13 @@ public static class Program
         Console.WriteLine("foreach-all=" + SumRange("r1", 4, -1, -1));
         Console.WriteLine("foreach-brk=" + SumRange("r2", 5, 3, -1));
         RunProtected("foreach-err", () => SumRange("r3", 5, -1, 2));
+
+        Console.WriteLine("multi0=" + MultiBranchCatch(0, 0));
+        Console.WriteLine("multi1=" + MultiBranchCatch(1, 1));
+        Console.WriteLine("multi2=" + MultiBranchCatch(2, 0));
+        Console.WriteLine("multi2e=" + MultiBranchCatch(2, 2));
+
+        Console.WriteLine("iface-ok=" + SumInterfaceEnumerable(new TrackedRange("i1", 3), 2));
+        RunProtected("iface-err", () => SumInterfaceEnumerable(new TrackedRange("i2", 4), -1));
     }
 }

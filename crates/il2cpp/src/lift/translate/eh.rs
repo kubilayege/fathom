@@ -112,43 +112,85 @@ impl EhPlan {
 }
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
-    /// Whether `v` is derived from the synthetic `ram[EH_COND_ADDR]` sentinel
-    /// condition injected by `ghidra.rs`.
-    pub(super) fn is_eh_cond(&self, mut v: VarnodeId) -> bool {
-        for _ in 0..8 {
-            if self.space(v) == "ram" && self.f.vn(v).get_offset() == EH_COND_ADDR {
-                return true;
+    /// Recognises a synthetic `ram[EH_COND_ADDR]` condition injected by
+    /// `ghidra.rs`, including when Ghidra tail-merges identical post-call EH
+    /// branches and joins their `ram[EH_COND_ADDR]` varnodes with a
+    /// `Multiequal`. Returns the blocks defining the `ram[EH_COND_ADDR]` leaves
+    /// so every throwing call site feeding a merged EH branch is seeded into
+    /// its `try` region.
+    pub(super) fn eh_cond_sources(&self, root: VarnodeId) -> Option<Vec<i32>> {
+        let mut sources = Vec::new();
+        let mut visited = HashSet::new();
+        let mut found_leaf = false;
+        let mut work = vec![(root, 0usize)];
+        while let Some((v, depth)) = work.pop() {
+            if depth > 12 {
+                return None;
             }
-            let Some(op) = self.def(v) else {
-                return false;
-            };
+            if !visited.insert(v) {
+                continue;
+            }
+            if self.space(v) == "ram" && self.f.vn(v).get_offset() == EH_COND_ADDR {
+                if let Some(d) = self.def(v) {
+                    match d.code() {
+                        OpCode::Multiequal if d.num_input() > 0 => {
+                            for i in 0..d.num_input() {
+                                work.push((d.get_in(i), depth + 1));
+                            }
+                            continue;
+                        }
+                        OpCode::Copy | OpCode::Cast => {
+                            work.push((d.get_in(0), depth + 1));
+                            continue;
+                        }
+                        _ => {
+                            if let Some(p) = d.get_parent() {
+                                sources.push(self.block_index(p));
+                            }
+                        }
+                    }
+                }
+                found_leaf = true;
+                continue;
+            }
+            let op = self.def(v)?;
             match op.code() {
-                OpCode::Copy | OpCode::Cast | OpCode::BoolNegate => v = op.get_in(0),
+                OpCode::Copy | OpCode::Cast | OpCode::BoolNegate => {
+                    work.push((op.get_in(0), depth + 1));
+                }
                 OpCode::IntAnd => {
                     if self.constant(op.get_in(1)) == Some(1) {
-                        v = op.get_in(0);
+                        work.push((op.get_in(0), depth + 1));
                     } else if self.constant(op.get_in(0)) == Some(1) {
-                        v = op.get_in(1);
+                        work.push((op.get_in(1), depth + 1));
                     } else {
-                        return false;
+                        return None;
                     }
                 }
                 OpCode::IntEqual | OpCode::IntNotequal => {
                     if self.constant(op.get_in(1)) == Some(0) {
-                        v = op.get_in(0);
+                        work.push((op.get_in(0), depth + 1));
                     } else if self.constant(op.get_in(0)) == Some(0) {
-                        v = op.get_in(1);
+                        work.push((op.get_in(1), depth + 1));
                     } else {
-                        return false;
+                        return None;
                     }
                 }
-                OpCode::Load => {
-                    return self.constant(op.get_in(1)) == Some(EH_COND_ADDR);
+                OpCode::Multiequal if op.num_input() > 0 => {
+                    for i in 0..op.num_input() {
+                        work.push((op.get_in(i), depth + 1));
+                    }
                 }
-                _ => return false,
+                OpCode::Load if self.constant(op.get_in(1)) == Some(EH_COND_ADDR) => {
+                    found_leaf = true;
+                    if let Some(p) = op.get_parent() {
+                        sources.push(self.block_index(p));
+                    }
+                }
+                _ => return None,
             }
         }
-        false
+        found_leaf.then_some(sources)
     }
 
     /// Follows at most 4 empty/branch-only trampoline blocks from `start` to
@@ -194,15 +236,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// Collects all synthetic EH `Cbranch` edges before normal block pruning:
-    /// returns `(eh_edges, eh_cbranch_ops, lp_begin_ops)` where `eh_edges`
-    /// maps `block -> (normal_succ, lp_block)`.
+    /// returns `(eh_edges, eh_seed_lps, eh_cbranch_ops, lp_begin_ops)` where
+    /// `eh_edges` maps `block -> (normal_succ, lp_block)` and `eh_seed_lps`
+    /// maps every protected block (including throwing call blocks feeding a
+    /// `Multiequal`-merged EH branch) to its `lp_block`.
+    #[allow(clippy::type_complexity)]
     pub(super) fn detect_eh_edges(
         &self,
         blocks: &[BlockId],
         by_block: &BTreeMap<i32, Vec<OpId>>,
         by_index: &HashMap<i32, BlockId>,
-    ) -> R<(HashMap<i32, (i32, i32)>, HashSet<OpId>, HashMap<i32, OpId>)> {
+    ) -> R<(
+        HashMap<i32, (i32, i32)>,
+        HashMap<i32, i32>,
+        HashSet<OpId>,
+        HashMap<i32, OpId>,
+    )> {
         let mut eh_edges = HashMap::new();
+        let mut eh_seed_lps = HashMap::new();
         let mut eh_cbranch_ops = HashSet::new();
         let mut lp_begin_ops = HashMap::new();
         let empty = Vec::new();
@@ -211,9 +262,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let ops = by_block.get(&idx).unwrap_or(&empty);
             let Some(&last) = ops.last() else { continue };
             let op = self.op(last);
-            if op.code() != OpCode::Cbranch || !self.is_eh_cond(op.get_in(1)) {
+            if op.code() != OpCode::Cbranch {
                 continue;
             }
+            let Some(sources) = self.eh_cond_sources(op.get_in(1)) else {
+                continue;
+            };
             let fb = self.f.block(b);
             if fb.size_out() != 2 {
                 eh_fail!("step2");
@@ -228,13 +282,27 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 _ => eh_fail!("step3"),
             };
             eh_edges.insert(idx, (normal, lp_block));
+            if let Some(&prev) = eh_seed_lps.get(&idx)
+                && prev != lp_block
+            {
+                eh_fail!("step3b");
+            }
+            eh_seed_lps.insert(idx, lp_block);
+            for src in sources {
+                if let Some(&prev) = eh_seed_lps.get(&src)
+                    && prev != lp_block
+                {
+                    eh_fail!("step3b");
+                }
+                eh_seed_lps.insert(src, lp_block);
+            }
             eh_cbranch_ops.insert(last);
             lp_begin_ops.insert(lp_block, begin_op);
         }
         if eh_edges.is_empty() {
             eh_fail!("step4");
         }
-        Ok((eh_edges, eh_cbranch_ops, lp_begin_ops))
+        Ok((eh_edges, eh_seed_lps, eh_cbranch_ops, lp_begin_ops))
     }
 
     /// Builds and validates the complete [`EhPlan`] for a method that has
@@ -248,7 +316,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         by_block: &mut BTreeMap<i32, Vec<OpId>>,
         by_index: &HashMap<i32, BlockId>,
         successors: &mut HashMap<i32, Vec<i32>>,
-        eh_edges: HashMap<i32, (i32, i32)>,
+        eh_seed_lps: HashMap<i32, i32>,
         eh_cbranch_ops: HashSet<OpId>,
         lp_begin_ops: HashMap<i32, OpId>,
         transferred_seeds: &HashMap<i32, i32>,
@@ -265,7 +333,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
         // 2. Collect live try-seed blocks per landing pad.
         let mut try_seeds: BTreeMap<i32, HashSet<i32>> = BTreeMap::new();
-        for (&b, &(_, lp)) in &eh_edges {
+        for (&b, &lp) in &eh_seed_lps {
             if normal_reached.contains(&b) {
                 try_seeds.entry(lp).or_default().insert(b);
             }
@@ -422,7 +490,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         live_blocks.retain(|b| !excluded_blocks.contains(b));
 
         // Add any nested-try seeds from live catch/finally blocks.
-        for (&b, &(_, lp)) in &eh_edges {
+        for (&b, &lp) in &eh_seed_lps {
             if live_blocks.contains(&b) {
                 try_seeds.entry(lp).or_default().insert(b);
             }
@@ -541,7 +609,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let mut cand = r.try_blocks.clone();
             let mut ok_absorb = true;
             for &bp in &bad_preds {
-                if eh_edges.get(&bp).is_some_and(|&(_, lp)| lp != r.lp)
+                if eh_seed_lps.get(&bp).is_some_and(|&lp| lp != r.lp)
                     || successors
                         .get(&bp)
                         .is_some_and(|ss| ss.iter().any(|s| !cand.contains(s) && *s != fin.entry))
@@ -567,7 +635,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     };
                     if ss.is_empty()
                         || ss.iter().any(|s| !cand.contains(s) && *s != fin.entry)
-                        || eh_edges.get(&b).is_some_and(|&(_, lp)| lp != r.lp)
+                        || eh_seed_lps.get(&b).is_some_and(|&lp| lp != r.lp)
                     {
                         continue;
                     }
@@ -616,7 +684,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let all_in_cand = !d_succs.is_empty()
                     && d_succs.iter().all(|s| cand.contains(s) || *s == fin.entry);
                 if all_in_cand
-                    && eh_edges.get(&d).is_none()
+                    && eh_seed_lps.get(&d).is_none()
                     && let Some(d_ops) = by_block.get(&d)
                     && d_ops
                         .last()
@@ -721,7 +789,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 let is_non_throwing = |b: i32| {
                     !all_handlers.contains(&b)
-                        && eh_edges.get(&b).is_none()
+                        && eh_seed_lps.get(&b).is_none()
                         && by_block.get(&b).is_none_or(|ops| {
                             !ops.iter().any(|&o| {
                                 matches!(

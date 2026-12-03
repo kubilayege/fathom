@@ -399,8 +399,40 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // edge value was computed inside `lp` (or differs as a constant) would
         // be stale/uninitialized on the exception path unless we can reload it
         // identically from memory at `finally_entry`.
-        let lp_defs: HashSet<VarnodeId> =
-            ops.iter().filter_map(|&o| self.op(o).get_out()).collect();
+        //
+        // Exclude pure pass-through ops inside `lp`: call-clobber `Indirect`
+        // annotations on `__cxa_begin_catch`/`__cxa_end_catch` (not folding a
+        // store) and `Multiequal` joins whose inputs are all non-constant
+        // pre-`lp` members of the same high variable.
+        let mut lp_defs: HashSet<VarnodeId> = HashSet::new();
+        let mut lp_passthroughs: HashSet<VarnodeId> = HashSet::new();
+        for &o in ops {
+            let op = self.op(o);
+            let Some(out) = op.get_out() else { continue };
+            let passthrough = match op.code() {
+                OpCode::Indirect => {
+                    !self.folded_stack_store(op)
+                        && self.key(out).is_some()
+                        && self.key(op.get_in(0)) == self.key(out)
+                        && !lp_defs.contains(&op.get_in(0))
+                }
+                OpCode::Multiequal if op.num_input() > 0 => {
+                    self.key(out).is_some()
+                        && (0..op.num_input()).all(|i| {
+                            let inv = op.get_in(i);
+                            !self.f.vn(inv).is_constant()
+                                && self.key(inv) == self.key(out)
+                                && !lp_defs.contains(&inv)
+                        })
+                }
+                _ => false,
+            };
+            if passthrough {
+                lp_passthroughs.insert(out);
+            } else {
+                lp_defs.insert(out);
+            }
+        }
         let fin_defs: HashSet<VarnodeId> = finally_blocks
             .iter()
             .flat_map(|b| by_block.get(b).unwrap_or(&empty).iter())
@@ -495,6 +527,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     let slv = strip(lv);
                     lp_defs.contains(&lv)
                         || lp_defs.contains(&slv)
+                        || (lp_passthroughs.contains(&lv) && self.key(lv) != self.key(out))
+                        || (lp_passthroughs.contains(&slv) && self.key(slv) != self.key(out))
                         || (self.f.vn(slv).is_constant()
                             && normal_vs.iter().any(|&(_, nv)| !same_vn(nv, slv)))
                 });

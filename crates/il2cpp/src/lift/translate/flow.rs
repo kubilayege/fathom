@@ -368,7 +368,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         };
         self.find_stack_types(&all_blocks, &by_block)?;
         let mut forced: HashMap<i32, i32> = self.find_dispatches(&blocks, &by_block)?;
-        if let Some((ref eh_edges, _, _)) = eh_detected {
+        if let Some((ref eh_edges, _, _, _)) = eh_detected {
             for (&b, &(normal, _)) in eh_edges {
                 forced.insert(b, normal);
             }
@@ -708,8 +708,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     if raise_block.is_some() || skip_to_keep {
                         forced.insert(index, keep);
                         if let Some(rb) = raise_block
-                            && let Some((ref eh_edges, _, _)) = eh_detected
-                            && let Some(&(_, lp)) = eh_edges.get(&rb)
+                            && let Some((_, ref eh_seed_lps, _, _)) = eh_detected
+                            && let Some(&lp) = eh_seed_lps.get(&rb)
                         {
                             // Keep the block that actually executes the
                             // null/bounds-checked CIL instruction inside the
@@ -818,14 +818,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // Blocks reached from the entry (or tree-ordered with EH regions).
         let entry = self.block_index(blocks[0]);
         let mut order: Vec<i32> =
-            if let Some((eh_edges, eh_cbranch_ops, lp_begin_ops)) = eh_detected {
+            if let Some((_, eh_seed_lps, eh_cbranch_ops, lp_begin_ops)) = eh_detected {
                 let plan = self.plan_eh(
                     entry,
                     &blocks,
                     &mut by_block,
                     &by_index,
                     &mut successors,
-                    eh_edges,
+                    eh_seed_lps,
                     eh_cbranch_ops,
                     lp_begin_ops,
                     &transferred_eh_seeds,

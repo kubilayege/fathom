@@ -133,7 +133,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 return false;
             };
             if self.eh.as_ref().is_some_and(|eh| {
-                eh.boundary_after.contains_key(&ci) || eh.boundary_before.contains_key(&ni)
+                eh.enclosing.get(&cur) != eh.enclosing.get(&next)
+                    || eh.boundary_after.contains_key(&ci)
+                    || eh.boundary_before.contains_key(&ni)
+                    || eh.finally_redirects.contains_key(&(cur, next))
             }) {
                 return false;
             }
