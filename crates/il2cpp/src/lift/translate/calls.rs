@@ -308,8 +308,22 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             specs = matched.specs;
         }
         // The hidden MethodInfo argument names the method when given.
+        // Skip inspecting it when a single non-generic method owns this address:
+        // a recycled register in the MethodInfo slot cannot change the callee,
+        // and tracing a loop-carried MethodInfo can recurse back into the return
+        // value's own type.
+        let unique_non_generic = candidates.len() == 1
+            && specs.is_empty()
+            && self.rt.metadata.method(candidates[0]).is_some_and(|mm| {
+                mm.generic_container == NONE
+                    && self
+                        .rt
+                        .metadata
+                        .type_def(mm.declaring_type)
+                        .is_some_and(|d| d.generic_container == NONE)
+            });
         let last = op.get_in(op.num_input() - 1);
-        let hint = if op.num_input() > 1 {
+        let hint = if !unique_non_generic && op.num_input() > 1 {
             self.sem(last)?
         } else {
             Sem::Value
@@ -320,11 +334,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // A MethodInfo the code there may take: one of the methods compiled
         // there, or an instance of one. The register may also still hold
         // the MethodInfo of an earlier call when the callee never reads it.
-        let merged_hint = matches!(hint, Sem::Mixed(_))
-            || (op.num_input() > 1
-                && self.def(self.root(last)).is_some_and(|d| {
-                    d.code() == OpCode::Load && matches!(self.sem(d.get_in(1)), Ok(Sem::Mixed(_)))
-                }));
+        let merged_hint = !unique_non_generic
+            && (matches!(hint, Sem::Mixed(_))
+                || (op.num_input() > 1
+                    && self.def(self.root(last)).is_some_and(|d| {
+                        d.code() == OpCode::Load
+                            && matches!(self.sem(d.get_in(1)), Ok(Sem::Mixed(_)))
+                    })));
         let unnamed = candidates.is_empty() && specs.is_empty();
         let hint = match hint {
             Sem::Usage(Usage::Method(m)) if unnamed || candidates.contains(&m) => hint,

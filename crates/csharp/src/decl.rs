@@ -2060,8 +2060,22 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     .filter(|n| *n != "this")
                     .cloned()
                     .collect();
+                let in_struct = self
+                    .universe
+                    .module(self.module)
+                    .relations
+                    .method_owner
+                    .get(&rid)
+                    .is_some_and(|&owner| {
+                        self.universe
+                            .is_value_type(TypeDefId {
+                                module: self.module,
+                                rid: owner,
+                            })
+                            .unwrap_or(false)
+                    });
                 let reserved: HashSet<String> = params.iter().cloned().collect();
-                translated.text = self.expand_lambdas(&translated.text, 0, &reserved);
+                translated.text = self.expand_lambdas(&translated.text, 0, &reserved, in_struct);
                 if translated.text.contains("_g__") {
                     translated.text = self.local_functions(rid, context, translated.text);
                 }
@@ -2076,7 +2090,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 ));
                 translated.initializer = translated
                     .initializer
-                    .map(|i| self.expand_lambdas(&i, 0, &reserved));
+                    .map(|i| self.expand_lambdas(&i, 0, &reserved, in_struct));
                 // Names for the variables, the same in the body and in the
                 // initializer that may declare some (`out var`).
                 let mut reserved_names = reserved.clone();
@@ -2091,7 +2105,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     translated.initializer = named.next();
                 }
                 for (_, value) in translated.field_initializers.iter_mut() {
-                    *value = self.expand_lambdas(value, 0, &reserved);
+                    *value = self.expand_lambdas(value, 0, &reserved, in_struct);
                 }
                 self.closure_fields.clear();
                 if translated.text.contains("global::__FathomRuntime.") {
@@ -2581,7 +2595,13 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
     /// `text` with each lambda marker replaced by the lambda, or by the
     /// method group when the lambda's body cannot be written.
     /// `reserved` holds names of enclosing scopes.
-    fn expand_lambdas(&mut self, text: &str, depth: usize, reserved: &HashSet<String>) -> String {
+    fn expand_lambdas(
+        &mut self,
+        text: &str,
+        depth: usize,
+        reserved: &HashSet<String>,
+        in_struct: bool,
+    ) -> String {
         let markers = crate::lambda::find(text);
         if markers.is_empty() {
             return text.to_string();
@@ -2603,6 +2623,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                         &marker.fallback,
                         depth,
                         &inner_reserved,
+                        in_struct,
                     )
                 })
                 .flatten()
@@ -2829,7 +2850,21 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             .cloned()
             .collect();
         let reserved: HashSet<String> = own_params.iter().cloned().collect();
-        let body = self.expand_lambdas(&translated.text, 1, &reserved);
+        let local_in_struct = self
+            .universe
+            .module(self.module)
+            .relations
+            .method_owner
+            .get(&method)
+            .is_some_and(|&owner| {
+                self.universe
+                    .is_value_type(TypeDefId {
+                        module: self.module,
+                        rid: owner,
+                    })
+                    .unwrap_or(false)
+            });
+        let body = self.expand_lambdas(&translated.text, 1, &reserved, local_in_struct);
         // Its own compiler-named variables apart from the method's.
         let renamed = format!("f{}_", 100 + method);
         let mut body = crate::lambda::rename(&body, &renamed);
@@ -2911,6 +2946,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         fallback: &str,
         depth: usize,
         reserved: &HashSet<String>,
+        in_struct: bool,
     ) -> Option<String> {
         if depth > 16 {
             return None;
@@ -2980,7 +3016,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             .collect();
         let mut reserved = reserved.clone();
         reserved.extend(param_names.iter().cloned());
-        let body = self.expand_lambdas(&translated.text, depth + 1, &reserved);
+        let body = self.expand_lambdas(&translated.text, depth + 1, &reserved, in_struct);
         let mut body = crate::lambda::rename(&body, &prefix);
         if context.arg_names.first().is_some_and(|n| n == "this") {
             // `base.M()` calls M of the receiver's base class without a
@@ -2996,6 +3032,10 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             &param_names,
             &reserved,
         ));
+        // C# forbids anonymous functions inside structs from accessing `this` (CS1673).
+        if in_struct && crate::lambda::mentions(&body, "this") {
+            return None;
+        }
         let mut lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
         // Falling off the end returns.
         if lines.last().is_some_and(|l| l.trim() == "return;") {

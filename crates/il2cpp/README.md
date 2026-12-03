@@ -343,17 +343,18 @@ Status on December 2, 2026:
   blocks on both normal and exception paths) and **`Collections.cs`**
   (inlined `List<T>.Add` and `List<T>.Clear` recovery across reference types,
   primitives, 12-byte mixed structs, and 24-byte indirect structs, including
-  escaping `Count` reads and tail-return clears):
+  escaping `Count` reads and tail-return clears, plus `foreach` over `List<T>`,
+  `Dictionary<K, V>`, and `HashSet<T>` with `Dispose()`):
   the recompiled programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 4,340 | 5,007 |
+  | Bee Colony | 4,384 | 5,007 |
   | Gift Sort | 8,089 | 8,940 |
-  | Color Grass | 13,476 | 16,143 |
-  | Cat Block Jam | 30,193 | 32,536 |
+  | Color Grass | 13,507 | 16,143 |
+  | Cat Block Jam | 30,335 | 32,536 |
   | Tap Arrow | 212 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Enumerator`,

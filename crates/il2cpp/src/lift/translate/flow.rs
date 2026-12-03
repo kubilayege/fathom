@@ -1083,6 +1083,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         self.plan_constructors(&order, &by_block)?;
         self.find_stack_types(&order, &by_block, Some(&successors))?;
+        self.drop_dead_stack_writes(&order, &by_block, &by_index, &successors)?;
+        self.propagate_spilled_stack_addrs(&by_block)?;
         self.find_zeroings(&order, &by_block);
         self.find_struct_writes(&order, &by_block)?;
         if !self.struct_writes.is_empty() {
