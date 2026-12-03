@@ -34,20 +34,42 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // A variable kept in a struct on the stack (a value the decompiler
         // merged with the struct's bytes there): the struct's local, which
         // the code also reads through the address.
+        if self.space(v) == "stack"
+            && let Some((start, ty)) = self.struct_slot_for_vn(v)
+            && start == self.f.vn(v).get_offset()
+            && self.size_of(&ty) == i64::from(self.f.vn(v).get_size())
+        {
+            let l = self.struct_slot_local(start, &ty);
+            if !self.is_contested_stack_offset(start) {
+                self.local_of.insert(h, l);
+            }
+            return Ok(Holder::Local(l));
+        }
         let slot = self.members.get(&h).and_then(|ms| {
-            ms.iter().find_map(|&m| {
+            let mut found: Option<(u64, Ty)> = None;
+            for &m in ms {
                 let n = self.f.vn(m);
-                (self.space(m) == "stack")
-                    .then(|| self.struct_slot_at(n.get_offset()))
-                    .flatten()
-                    .filter(|(start, ty)| {
-                        *start == n.get_offset() && self.size_of(ty) == i64::from(n.get_size())
-                    })
-            })
+                if self.space(m) != "stack" {
+                    continue;
+                }
+                if let Some((start, ty)) = self.struct_slot_for_vn(m)
+                    && start == n.get_offset()
+                    && self.size_of(&ty) == i64::from(n.get_size())
+                {
+                    match &found {
+                        None => found = Some((start, ty)),
+                        Some(prev) if *prev == (start, ty) => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+            found
         });
         if let Some((start, ty)) = slot {
             let l = self.struct_slot_local(start, &ty);
-            self.local_of.insert(h, l);
+            if !self.is_contested_stack_offset(start) {
+                self.local_of.insert(h, l);
+            }
             return Ok(Holder::Local(l));
         }
         let mut ty = match self.ty(v)? {
@@ -145,7 +167,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // varnode (e.g. Subpiece of a struct slot): read that field from the
         // struct's local rather than creating an uninitialized scalar local.
         if self.space(v) == "stack"
-            && let Some((start, ty)) = self.struct_slot_at(n.get_offset())
+            && let Some((start, ty)) = self.struct_slot_for_vn(v)
             && (n.get_offset() != start || i64::from(n.get_size()) != self.size_of(&ty))
         {
             let rel = n.get_offset().wrapping_sub(start) as i64;

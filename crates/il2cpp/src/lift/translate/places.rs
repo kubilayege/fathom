@@ -800,6 +800,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         &ty,
                         at.wrapping_sub(start) as i64,
                     ),
+                    None if self.is_contested_stack_offset(at) => None,
                     None => Some(Place::Stack(at)),
                 }
             }

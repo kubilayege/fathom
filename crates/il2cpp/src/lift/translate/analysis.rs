@@ -331,11 +331,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// Types stack slots by the `ref`/`out` parameters their addresses go
-    /// to.
+    /// to. When `successors` is given (the final pass on reachable blocks),
+    /// detects stack slots reused by incompatible struct types across
+    /// non-overlapping lifetimes and assigns per-op / per-varnode types.
     pub(super) fn find_stack_types(
         &mut self,
         order: &[i32],
         by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        successors: Option<&HashMap<i32, Vec<i32>>>,
     ) -> R<()> {
         let stack_at = |t: &mut Self, v: VarnodeId| match t.sem(v) {
             Ok(Sem::Addr(Addr {
@@ -348,10 +351,27 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             _ => None,
         };
-        let mut built: Vec<(VarnodeId, Ty)> = Vec::new();
-        let mut from_sources: Vec<(u64, u64, i64, Ty)> = Vec::new();
+        let mut built: Vec<(OpId, VarnodeId, Ty)> = Vec::new();
+        let mut from_sources: Vec<(OpId, u64, u64, i64, Ty)> = Vec::new();
+        // `(op, start, ty, is_write, built_vns)`: `built_vns` holds the stack
+        // varnodes directly read when the struct was assembled via `stack_pieces`.
+        let mut events: Vec<(OpId, u64, Ty, bool, Vec<VarnodeId>)> = Vec::new();
+        let mut add_event = |t: &mut Self,
+                             op: OpId,
+                             slot: u64,
+                             ty: Ty,
+                             is_write: bool,
+                             built_vns: Vec<VarnodeId>| {
+            if (slot as i64) < 0 && t.size_of(&ty) > 0 {
+                t.record_struct_slot(slot, ty.clone());
+                events.push((op, slot, ty, is_write, built_vns));
+            }
+        };
         for &b in order {
             for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+                if self.dropped.contains(&o) {
+                    continue;
+                }
                 let op = self.op(o);
                 // A struct value's bytes kept on the stack: collect candidates
                 // and validate after scalar stack_types are known so storing
@@ -368,14 +388,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     let slot = self.f.vn(out).get_offset();
                     let start = slot.wrapping_sub(at as u64);
                     let width = i64::from(self.f.vn(out).get_size());
-                    from_sources.push((start, slot, width, ty));
+                    from_sources.push((o, start, slot, width, ty));
                 }
                 if op.code() == OpCode::Return
                     && op.num_input() > 1
                     && self.is_struct(&self.sig.ret.ty)
                     && !self.returns_indirect()
                 {
-                    built.push((op.get_in(1), self.sig.ret.ty.clone()));
+                    built.push((o, op.get_in(1), self.sig.ret.ty.clone()));
                 }
                 // The value a box copies, of the boxed type.
                 if op.code() == OpCode::Call
@@ -387,7 +407,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     let ty = self.rt.registration.ty(t);
                     if self.is_struct(&ty) {
                         if self.passes(&ty) != abi::Pass::None {
-                            self.record_struct_slot(slot, ty);
+                            add_event(self, o, slot, ty, false, Vec::new());
                         }
                     } else if !is_ref(&ty) {
                         self.stack_types.entry(slot).or_insert(ty);
@@ -480,7 +500,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                     && op.num_input() > 1
                                     && let Some(slot) = stack_at(self, op.get_in(1))
                                 {
-                                    self.record_struct_slot(slot, ret);
+                                    add_event(self, o, slot, ret, true, Vec::new());
                                 }
                                 for (p, &arg) in args.iter().enumerate() {
                                     let Some(param) =
@@ -499,7 +519,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                         && (by_ref || self.passes(&ty) == abi::Pass::Indirect)
                                         && let Some(slot) = stack_at(self, arg)
                                     {
-                                        self.record_struct_slot(slot, ty);
+                                        add_event(self, o, slot, ty, false, Vec::new());
                                     } else if by_ref
                                         && !self.is_struct(&ty)
                                         && let Some(slot) = stack_at(self, arg)
@@ -524,7 +544,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     && op.num_input() > 1
                     && let Some(slot) = stack_at(self, op.get_in(1))
                 {
-                    self.record_struct_slot(slot, ret.clone());
+                    add_event(self, o, slot, ret.clone(), true, Vec::new());
                 }
                 if shared_ret
                     && op.num_input() >= 3
@@ -532,7 +552,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 {
                     if self.is_struct(&ret) {
                         if self.passes(&ret) != abi::Pass::None {
-                            self.record_struct_slot(slot, ret.clone());
+                            add_event(self, o, slot, ret.clone(), true, Vec::new());
                         }
                     } else {
                         let merged = match self.stack_types.get(&slot) {
@@ -604,7 +624,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             if let Some(slot) = stack_at(self, arg) {
                                 if self.is_struct(inner) {
                                     if self.passes(inner) != abi::Pass::None {
-                                        self.record_struct_slot(slot, (**inner).clone());
+                                        add_event(
+                                            self,
+                                            o,
+                                            slot,
+                                            (**inner).clone(),
+                                            false,
+                                            Vec::new(),
+                                        );
                                     }
                                 } else {
                                     self.stack_types.insert(slot, (**inner).clone());
@@ -614,10 +641,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         t if self.is_struct(t) => match self.passes(t) {
                             abi::Pass::Indirect => {
                                 if let Some(slot) = stack_at(self, arg) {
-                                    self.record_struct_slot(slot, t.clone());
+                                    add_event(self, o, slot, t.clone(), false, Vec::new());
                                 }
                             }
-                            _ => built.push((arg, t.clone())),
+                            _ => built.push((o, arg, t.clone())),
                         },
                         _ => {}
                     }
@@ -627,24 +654,27 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // Record struct slots from struct_source candidates: whole-struct
         // writes, or partial writes whose pieces cover multiple offsets (not
         // a single scalar field extracted into its own scalar local).
-        let mut by_start: HashMap<(u64, Ty), HashSet<u64>> = HashMap::new();
-        for &(start, slot, width, ref ty) in &from_sources {
+        let mut by_start: HashMap<(u64, Ty), (HashSet<u64>, Vec<OpId>)> = HashMap::new();
+        for &(op_id, start, slot, width, ref ty) in &from_sources {
             if slot == start && width == self.size_of(ty) {
-                self.record_struct_slot(start, ty.clone());
+                add_event(self, op_id, start, ty.clone(), true, Vec::new());
             } else {
-                by_start
-                    .entry((start, ty.clone()))
-                    .or_default()
-                    .insert(slot);
+                let entry = by_start.entry((start, ty.clone())).or_default();
+                entry.0.insert(slot);
+                entry.1.push(op_id);
             }
         }
-        for ((start, ty), slots) in by_start {
+        for ((start, ty), (slots, ops)) in by_start {
             if slots.len() > 1 {
-                self.record_struct_slot(start, ty);
+                for op_id in ops {
+                    add_event(self, op_id, start, ty.clone(), true, Vec::new());
+                }
             }
         }
-        // A struct put together from stack slots: a struct kept there.
-        for (v, ty) in built {
+        // A struct put together from stack slots: a struct kept there, provided
+        // either multiple distinct fields live on the stack or one piece covers
+        // the whole struct (a single spilled scalar field is not a stack struct).
+        for (op_id, v, ty) in built {
             let mut pieces = Vec::new();
             self.stack_pieces(v, 0, &mut pieces);
             let starts: HashSet<u64> = pieces
@@ -653,7 +683,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .collect();
             if starts.len() == 1 {
                 let start = *starts.iter().next().unwrap();
-                self.record_struct_slot(start, ty);
+                let mut vns = Vec::new();
+                self.stack_piece_vns(v, &mut vns);
+                let distinct_slots: HashSet<u64> = pieces.iter().map(|&(_, slot)| slot).collect();
+                let whole_single =
+                    vns.len() == 1 && i64::from(self.f.vn(vns[0]).get_size()) == self.size_of(&ty);
+                if distinct_slots.len() > 1 || whole_single {
+                    add_event(self, op_id, start, ty, false, vns);
+                }
             }
         }
         // Drop nested struct slots that are fields of an enclosing struct
@@ -689,21 +726,767 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         for s in nested {
             self.struct_slots.remove(&s);
         }
+        if let Some(succs) = successors {
+            self.resolve_contested_stack_slots(order, by_block, succs, &events);
+        }
         let covered: Vec<u64> = self
             .stack_types
             .keys()
             .copied()
-            .filter(|&s| self.struct_slot_at(s).is_some())
+            .filter(|&s| self.struct_slot_at(s).is_some() || self.is_contested_stack_offset(s))
             .collect();
         for s in covered {
             self.stack_types.remove(&s);
         }
         // What stack varnodes are depends on the structs found.
-        if !self.struct_slots.is_empty() {
+        if !self.struct_slots.is_empty()
+            || !self.op_struct_slots.is_empty()
+            || !self.vn_struct_slots.is_empty()
+        {
             self.sem_memo.clear();
             self.ty_memo.clear();
         }
         Ok(())
+    }
+
+    /// Whether two struct-slot sightings `(s1, t1)` and `(s2, t2)` can coexist
+    /// without conflict (identical, disjoint byte ranges, or one nested inside
+    /// a field of the other).
+    fn slots_compatible(&self, s1: u64, t1: &Ty, s2: u64, t2: &Ty) -> bool {
+        if s1 == s2 && t1 == t2 {
+            return true;
+        }
+        let a1 = s1 as i64;
+        let b1 = a1.wrapping_add(self.size_of(t1));
+        let a2 = s2 as i64;
+        let b2 = a2.wrapping_add(self.size_of(t2));
+        if b1 <= a2 || b2 <= a1 {
+            return true;
+        }
+        if a1 <= a2
+            && b2 <= b1
+            && self
+                .inside_any(
+                    Place::Slot {
+                        start: s1,
+                        ty: t1.clone(),
+                    },
+                    t1,
+                    a2 - a1,
+                )
+                .and_then(|p| self.place_of_type(p, t2))
+                .is_some()
+        {
+            return true;
+        }
+        if a2 <= a1
+            && b1 <= b2
+            && self
+                .inside_any(
+                    Place::Slot {
+                        start: s2,
+                        ty: t2.clone(),
+                    },
+                    t2,
+                    a1 - a2,
+                )
+                .and_then(|p| self.place_of_type(p, t1))
+                .is_some()
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Updates `state` so `[start, start + size_of(ty))` holds `ty`, preserving
+    /// an already-active enclosing struct when `ty` is one of its fields, and
+    /// evicting any overlapping incompatible slots.
+    fn set_active_slot(&self, state: &mut std::collections::BTreeMap<u64, Ty>, start: u64, ty: Ty) {
+        let size = self.size_of(&ty);
+        if size <= 0 || (start as i64) >= 0 {
+            return;
+        }
+        let a = start as i64;
+        let b = a.wrapping_add(size);
+        // Preserve an enclosing active struct if `(start, ty)` is a field of it.
+        if let Some((os, ot)) = self.slot_in_map(state, start) {
+            let oa = os as i64;
+            let ob = oa.wrapping_add(self.size_of(&ot));
+            if oa <= a
+                && b <= ob
+                && self
+                    .inside_any(
+                        Place::Slot {
+                            start: os,
+                            ty: ot.clone(),
+                        },
+                        &ot,
+                        a - oa,
+                    )
+                    .and_then(|p| self.place_of_type(p, &ty))
+                    .is_some()
+            {
+                return;
+            }
+        }
+        let evict: Vec<u64> = state
+            .iter()
+            .filter(|&(&os, ot)| {
+                let oa = os as i64;
+                let ob = oa.wrapping_add(self.size_of(ot));
+                oa < b && a < ob
+            })
+            .map(|(&os, _)| os)
+            .collect();
+        for os in evict {
+            state.remove(&os);
+        }
+        state.insert(start, ty);
+    }
+
+    /// Detects stack byte ranges reused by incompatible struct types across
+    /// lifetimes and runs forward/backward per-lifetime typing so each op and
+    /// stack varnode sees its active struct type.
+    fn resolve_contested_stack_slots(
+        &mut self,
+        order: &[i32],
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        successors: &HashMap<i32, Vec<i32>>,
+        events: &[(OpId, u64, Ty, bool, Vec<VarnodeId>)],
+    ) {
+        // Deduplicate `(slot, ty)` pairs to detect any conflict quickly.
+        let mut unique: Vec<(u64, Ty)> = Vec::new();
+        for (_, slot, ty, _, _) in events {
+            if !unique.iter().any(|(s, t)| s == slot && t == ty) {
+                unique.push((*slot, ty.clone()));
+            }
+        }
+        let mut contested_idx: HashSet<usize> = HashSet::new();
+        for i in 0..unique.len() {
+            for j in (i + 1)..unique.len() {
+                if !self.slots_compatible(unique[i].0, &unique[i].1, unique[j].0, &unique[j].1) {
+                    contested_idx.insert(i);
+                    contested_idx.insert(j);
+                }
+            }
+        }
+        if contested_idx.is_empty() {
+            return;
+        }
+        // Build merged contested intervals (transitively including any event
+        // overlapping a contested interval).
+        let mut ranges: Vec<(i64, i64)> = contested_idx
+            .iter()
+            .map(|&i| {
+                let s = unique[i].0 as i64;
+                (s, s.wrapping_add(self.size_of(&unique[i].1)))
+            })
+            .collect();
+        loop {
+            ranges.sort_unstable();
+            let mut merged: Vec<(i64, i64)> = Vec::new();
+            for (s, e) in ranges {
+                if let Some(last) = merged.last_mut()
+                    && s <= last.1
+                {
+                    last.1 = last.1.max(e);
+                } else {
+                    merged.push((s, e));
+                }
+            }
+            ranges = merged;
+            let mut grew = false;
+            for (slot, ty) in &unique {
+                let s = *slot as i64;
+                let e = s.wrapping_add(self.size_of(ty));
+                if ranges.iter().any(|&(rs, re)| s < re && rs < e)
+                    && !ranges.iter().any(|&(rs, re)| rs <= s && e <= re)
+                {
+                    ranges.push((s, e));
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        self.contested_ranges = ranges;
+        // Keep only uncontested slots in `self.struct_slots`.
+        let drop_uncontested: Vec<u64> = self
+            .struct_slots
+            .iter()
+            .filter(|&(&s, t)| {
+                let a = s as i64;
+                let b = a.wrapping_add(self.size_of(t));
+                self.contested_ranges
+                    .iter()
+                    .any(|&(rs, re)| a < re && rs < b)
+            })
+            .map(|(&s, _)| s)
+            .collect();
+        for s in drop_uncontested {
+            self.struct_slots.remove(&s);
+        }
+
+        // Group events by op and map each Call/Callind's Indirect group to it.
+        let mut events_by_op: HashMap<OpId, Vec<(u64, Ty, bool, Vec<VarnodeId>)>> = HashMap::new();
+        for (op, slot, ty, is_write, built_vns) in events {
+            events_by_op.entry(*op).or_default().push((
+                *slot,
+                ty.clone(),
+                *is_write,
+                built_vns.clone(),
+            ));
+        }
+        let mut indirect_owner: HashMap<OpId, OpId> = HashMap::new();
+        let mut call_indirects: HashMap<OpId, Vec<OpId>> = HashMap::new();
+        for &b in order {
+            let Some(ops) = by_block.get(&b) else {
+                continue;
+            };
+            for (idx, &o) in ops.iter().enumerate() {
+                let op = self.op(o);
+                if matches!(op.code(), OpCode::Call | OpCode::Callind) {
+                    let addr = op.get_addr();
+                    let mut group = Vec::new();
+                    let mut j = idx;
+                    while j > 0 {
+                        j -= 1;
+                        let po = ops[j];
+                        let pop = self.op(po);
+                        if pop.code() == OpCode::Indirect && pop.get_addr() == addr {
+                            indirect_owner.insert(po, o);
+                            group.push(po);
+                        } else {
+                            break;
+                        }
+                    }
+                    group.reverse();
+                    if !group.is_empty() {
+                        call_indirects.insert(o, group);
+                    }
+                }
+            }
+        }
+
+        let op_has_conflict = |op_id: OpId, slot: u64, ty: &Ty| -> bool {
+            events_by_op.get(&op_id).is_some_and(|evs| {
+                evs.iter()
+                    .any(|(ps, pt, _, _)| !self.slots_compatible(*ps, pt, slot, ty))
+            })
+        };
+        let vn_overlaps = |v: VarnodeId, s: i64, e: i64| -> bool {
+            if self.space(v) != "stack" {
+                return false;
+            }
+            let va = self.f.vn(v).get_offset() as i64;
+            let vb = va.wrapping_add(i64::from(self.f.vn(v).get_size()));
+            va < e && s < vb
+        };
+
+        // SSA backward setup seeding: for each consuming event (`!is_write`),
+        // trace the stack varnodes reaching it (through `built_vns` or the
+        // call's `Indirect`s, stepping across pass-through `Indirect`s and
+        // `Multiequal`s) back to their initializing stack writes.
+        // `None` means multiple incompatible lifetimes claimed the same op.
+        let mut backward_tags: HashMap<OpId, Option<(u64, Ty)>> = HashMap::new();
+        let mut claim_backward = |op_id: OpId, slot: u64, ty: &Ty| match backward_tags.get(&op_id) {
+            None => {
+                backward_tags.insert(op_id, Some((slot, ty.clone())));
+            }
+            Some(Some((ps, pt))) if self.slots_compatible(*ps, pt, slot, ty) => {
+                // Prefer the enclosing struct when nested.
+                if *ps != slot || pt != ty {
+                    let pa = *ps as i64;
+                    let pb = pa.wrapping_add(self.size_of(pt));
+                    let a = slot as i64;
+                    let b = a.wrapping_add(self.size_of(ty));
+                    if a <= pa && pb <= b {
+                        backward_tags.insert(op_id, Some((slot, ty.clone())));
+                    }
+                }
+            }
+            Some(_) => {
+                backward_tags.insert(op_id, None);
+            }
+        };
+
+        // Precompute which stack varnodes are directly referenced by `built_vns`
+        // of any event, so we never re-tag a varnode used by an incompatible event.
+        let mut built_vn_events: HashMap<VarnodeId, Vec<(u64, Ty)>> = HashMap::new();
+        for (_, slot, ty, _, built_vns) in events {
+            for &bv in built_vns {
+                built_vn_events
+                    .entry(bv)
+                    .or_default()
+                    .push((*slot, ty.clone()));
+            }
+        }
+
+        // Check whether stack varnode `v` flows (through pass-through Indirects
+        // or Multiequals) to any incompatible consuming SlotEvent. An
+        // `is_write: true` event on a later call overwrites/kills the slot
+        // rather than reading the old value, so stop exploring along that edge.
+        let op_has_consuming_conflict = |op_id: OpId, slot: u64, ty: &Ty| -> bool {
+            events_by_op.get(&op_id).is_some_and(|evs| {
+                evs.iter()
+                    .any(|(ps, pt, is_w, _)| !is_w && !self.slots_compatible(*ps, pt, slot, ty))
+            })
+        };
+        let op_has_writing_conflict = |op_id: OpId, slot: u64, ty: &Ty| -> bool {
+            events_by_op.get(&op_id).is_some_and(|evs| {
+                evs.iter()
+                    .any(|(ps, pt, is_w, _)| *is_w && !self.slots_compatible(*ps, pt, slot, ty))
+            })
+        };
+        let vn_feeds_conflict = |v: VarnodeId, slot: u64, ty: &Ty| -> bool {
+            let mut seen: HashSet<VarnodeId> = HashSet::new();
+            let mut work = vec![v];
+            while let Some(cur) = work.pop() {
+                if !seen.insert(cur) {
+                    continue;
+                }
+                if let Some(evs) = built_vn_events.get(&cur)
+                    && evs
+                        .iter()
+                        .any(|(ps, pt)| !self.slots_compatible(*ps, pt, slot, ty))
+                {
+                    return true;
+                }
+                for &u in self.f.vn(cur).descend() {
+                    if self.dropped.contains(&u) {
+                        continue;
+                    }
+                    if op_has_consuming_conflict(u, slot, ty) {
+                        return true;
+                    }
+                    let uop = self.op(u);
+                    if uop.code() == OpCode::Indirect {
+                        if let Some(&owner_call) = indirect_owner.get(&u) {
+                            if op_has_consuming_conflict(owner_call, slot, ty) {
+                                return true;
+                            }
+                            if op_has_writing_conflict(owner_call, slot, ty) {
+                                continue;
+                            }
+                        }
+                        if !self.folded_stack_store(uop)
+                            && let Some(out) = uop.get_out()
+                        {
+                            work.push(out);
+                        }
+                    } else if uop.code() == OpCode::Multiequal
+                        && let Some(out) = uop.get_out()
+                    {
+                        work.push(out);
+                    }
+                }
+            }
+            false
+        };
+
+        for (call_op, slot, ty, is_write, built_vns) in events {
+            if *is_write {
+                continue;
+            }
+            let s = *slot as i64;
+            let e = s.wrapping_add(self.size_of(ty));
+            let mut work: Vec<VarnodeId> = Vec::new();
+            for &bv in built_vns {
+                if vn_overlaps(bv, s, e) {
+                    work.push(bv);
+                }
+            }
+            if let Some(inds) = call_indirects.get(call_op) {
+                for &io in inds {
+                    let iop = self.op(io);
+                    let Some(out) = iop.get_out() else {
+                        continue;
+                    };
+                    if !vn_overlaps(out, s, e) {
+                        continue;
+                    }
+                    if self.folded_stack_store(iop) {
+                        if !op_has_conflict(io, *slot, ty) {
+                            claim_backward(io, *slot, ty);
+                        }
+                    } else {
+                        work.push(iop.get_in(0));
+                    }
+                }
+            }
+            let mut visited: HashSet<VarnodeId> = HashSet::new();
+            while let Some(v) = work.pop() {
+                if !vn_overlaps(v, s, e) || !visited.insert(v) {
+                    continue;
+                }
+                let Some(def_id) = self.f.vn(v).get_def() else {
+                    continue;
+                };
+                if self.dropped.contains(&def_id) || op_has_conflict(def_id, *slot, ty) {
+                    continue;
+                }
+                let dop = self.op(def_id);
+                match dop.code() {
+                    OpCode::Call | OpCode::Callind => {}
+                    OpCode::Indirect if !self.folded_stack_store(dop) => {
+                        if let Some(&owner_call) = indirect_owner.get(&def_id)
+                            && op_has_conflict(owner_call, *slot, ty)
+                        {
+                            continue;
+                        }
+                        work.push(dop.get_in(0));
+                    }
+                    OpCode::Multiequal => {
+                        if !vn_feeds_conflict(v, *slot, ty) {
+                            claim_backward(def_id, *slot, ty);
+                        }
+                        for k in 0..dop.num_input() {
+                            work.push(dop.get_in(k));
+                        }
+                    }
+                    OpCode::Copy
+                    | OpCode::Cast
+                    | OpCode::Piece
+                    | OpCode::Subpiece
+                    | OpCode::IntAnd
+                    | OpCode::IntOr
+                    | OpCode::IntZext
+                    | OpCode::Indirect => {
+                        if vn_feeds_conflict(v, *slot, ty) {
+                            continue;
+                        }
+                        claim_backward(def_id, *slot, ty);
+                        if matches!(
+                            dop.code(),
+                            OpCode::Piece | OpCode::Subpiece | OpCode::IntAnd | OpCode::IntOr
+                        ) {
+                            for k in 0..dop.num_input() {
+                                work.push(dop.get_in(k));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Compute per-op activation triggers:
+        // - For a Call/Callind with a SlotEvent, activate right before its
+        //   contiguous Indirect group so the call's Indirect stack outputs get
+        //   the new type.
+        // - Add all unambiguous SSA backward setup triggers.
+        // - For a consuming event (`!is_write`), also scan backward in the same
+        //   block over contiguous pre-call stack setup writes into `[s, e)`.
+        let mut triggers: HashMap<OpId, Vec<(u64, Ty)>> = HashMap::new();
+        for (op_id, tag) in backward_tags {
+            if let Some((slot, ty)) = tag {
+                triggers.entry(op_id).or_default().push((slot, ty));
+            }
+        }
+        for &b in order {
+            let Some(ops) = by_block.get(&b) else {
+                continue;
+            };
+            for (idx, &o) in ops.iter().enumerate() {
+                let Some(evs) = events_by_op.get(&o) else {
+                    continue;
+                };
+                let group_start = call_indirects
+                    .get(&o)
+                    .and_then(|g| g.first())
+                    .and_then(|first_ind| ops.iter().position(|&x| x == *first_ind))
+                    .unwrap_or(idx);
+                for (slot, ty, is_write, _) in evs {
+                    triggers
+                        .entry(ops[group_start])
+                        .or_default()
+                        .push((*slot, ty.clone()));
+                    if !is_write {
+                        let s = *slot as i64;
+                        let e = s.wrapping_add(self.size_of(ty));
+                        let mut earliest: Option<usize> = None;
+                        let mut j = group_start;
+                        while j > 0 {
+                            j -= 1;
+                            let po = ops[j];
+                            if self.dropped.contains(&po) {
+                                continue;
+                            }
+                            let pop = self.op(po);
+                            if matches!(pop.code(), OpCode::Call | OpCode::Callind) {
+                                break;
+                            }
+                            if pop.code() == OpCode::Multiequal
+                                || (pop.code() == OpCode::Indirect && !self.folded_stack_store(pop))
+                            {
+                                continue;
+                            }
+                            if op_has_conflict(po, *slot, ty) {
+                                break;
+                            }
+                            let writes_overlap =
+                                pop.get_out().is_some_and(|v| vn_overlaps(v, s, e));
+                            let reads_overlap =
+                                (0..pop.num_input()).any(|k| vn_overlaps(pop.get_in(k), s, e));
+                            if reads_overlap && !writes_overlap {
+                                break;
+                            }
+                            if writes_overlap {
+                                earliest = Some(j);
+                            }
+                        }
+                        if let Some(k) = earliest {
+                            triggers
+                                .entry(ops[k])
+                                .or_default()
+                                .push((*slot, ty.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Helper: unwrap `Copy`/`Cast` to a stack source varnode if any.
+        let stack_src = |t: &Self, mut v: VarnodeId| -> Option<VarnodeId> {
+            for _ in 0..4 {
+                if t.space(v) == "stack" {
+                    return Some(v);
+                }
+                match t.def(v) {
+                    Some(d) if matches!(d.code(), OpCode::Copy | OpCode::Cast) => v = d.get_in(0),
+                    _ => return None,
+                }
+            }
+            None
+        };
+
+        // Helper: step `state` over one op `ops[idx]`, also detecting whole or
+        // multi-slice stack-to-stack struct copies from `state`.
+        let step_op = |t: &Self,
+                       ops: &[OpId],
+                       idx: usize,
+                       state: &mut std::collections::BTreeMap<u64, Ty>| {
+            let o = ops[idx];
+            if t.dropped.contains(&o) {
+                return;
+            }
+            if let Some(ts) = triggers.get(&o) {
+                for (slot, ty) in ts {
+                    t.set_active_slot(state, *slot, ty.clone());
+                }
+            }
+            let op = t.op(o);
+            if (matches!(op.code(), OpCode::Copy | OpCode::Cast)
+                || (op.code() == OpCode::Indirect && t.folded_stack_store(op)))
+                && let Some(out) = op.get_out()
+                && t.space(out) == "stack"
+                && (t.f.vn(out).get_offset() as i64) < 0
+                && let Some(src) = stack_src(t, op.get_in(0))
+                && let Some((src_start, src_ty)) = t.slot_in_map(state, t.f.vn(src).get_offset())
+            {
+                let src_off = t.f.vn(src).get_offset();
+                let dst_off = t.f.vn(out).get_offset();
+                let rel = src_off.wrapping_sub(src_start);
+                let dst_start = dst_off.wrapping_sub(rel);
+                if dst_start != src_start && (dst_start as i64) < 0 {
+                    let w = i64::from(t.f.vn(out).get_size());
+                    let whole = w == t.size_of(&src_ty);
+                    let multi = if whole {
+                        true
+                    } else {
+                        let mut found = false;
+                        for &no in &ops[idx + 1..] {
+                            if t.dropped.contains(&no) {
+                                continue;
+                            }
+                            let nop = t.op(no);
+                            if matches!(nop.code(), OpCode::Call | OpCode::Callind) {
+                                break;
+                            }
+                            if (matches!(nop.code(), OpCode::Copy | OpCode::Cast)
+                                || (nop.code() == OpCode::Indirect && t.folded_stack_store(nop)))
+                                && let Some(nout) = nop.get_out()
+                                && t.space(nout) == "stack"
+                                && let Some(nsrc) = stack_src(t, nop.get_in(0))
+                            {
+                                let nsrc_off = t.f.vn(nsrc).get_offset();
+                                let nrel = nsrc_off.wrapping_sub(src_start);
+                                if nrel < t.size_of(&src_ty) as u64
+                                    && nrel != rel
+                                    && t.f.vn(nout).get_offset().wrapping_sub(nrel) == dst_start
+                                {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        found
+                    };
+                    if multi {
+                        t.set_active_slot(state, dst_start, src_ty);
+                    }
+                }
+            }
+        };
+
+        // Forward dataflow to a fixed point across `order`.
+        let mut block_in: HashMap<i32, std::collections::BTreeMap<u64, Ty>> = HashMap::new();
+        if let Some(&entry) = order.first() {
+            block_in.insert(entry, self.struct_slots.clone());
+        }
+        let reachable: HashSet<i32> = order.iter().copied().collect();
+        for _ in 0..16 {
+            let mut changed = false;
+            for &b in order {
+                let Some(mut state) = block_in.get(&b).cloned() else {
+                    continue;
+                };
+                if let Some(ops) = by_block.get(&b) {
+                    for idx in 0..ops.len() {
+                        step_op(self, ops, idx, &mut state);
+                    }
+                }
+                for &succ in successors.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+                    if !reachable.contains(&succ) {
+                        continue;
+                    }
+                    match block_in.get_mut(&succ) {
+                        None => {
+                            block_in.insert(succ, state.clone());
+                            changed = true;
+                        }
+                        Some(existing) => {
+                            let before = existing.len();
+                            existing.retain(|k, v| state.get(k) == Some(v));
+                            if existing.len() != before {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Populate `op_struct_slots` and `vn_struct_slots` for contested slots.
+        self.op_struct_slots.clear();
+        self.vn_struct_slots.clear();
+        self.contested_spills.clear();
+        let mut untyped_contested: Vec<VarnodeId> = Vec::new();
+        for &b in order {
+            let Some(mut state) = block_in.get(&b).cloned() else {
+                continue;
+            };
+            let Some(ops) = by_block.get(&b) else {
+                continue;
+            };
+            for idx in 0..ops.len() {
+                let o = ops[idx];
+                step_op(self, ops, idx, &mut state);
+                let contested_state: std::collections::BTreeMap<u64, Ty> = state
+                    .iter()
+                    .filter(|&(&s, t)| {
+                        let a = s as i64;
+                        let e = a.wrapping_add(self.size_of(t));
+                        self.contested_ranges
+                            .iter()
+                            .any(|&(rs, re)| a < re && rs < e)
+                    })
+                    .map(|(&s, t)| (s, t.clone()))
+                    .collect();
+                if !contested_state.is_empty() {
+                    self.op_struct_slots.insert(o, contested_state);
+                }
+                let op = self.op(o);
+                if let Some(out) = op.get_out()
+                    && self.space(out) == "stack"
+                {
+                    let off = self.f.vn(out).get_offset();
+                    if self.is_contested_stack_offset(off) {
+                        if let Some((start, ty)) = self.slot_in_map(&state, off) {
+                            self.vn_struct_slots.insert(out, (start, ty));
+                        } else if !matches!(op.code(), OpCode::Multiequal)
+                            && !(op.code() == OpCode::Indirect && !self.folded_stack_store(op))
+                        {
+                            untyped_contested.push(out);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Identify untyped contested stack writes that are provably pure scalar
+        // register spills (read directly via SSA and never feeding any
+        // overlapping struct-slot call or typed struct varnode).
+        for v in untyped_contested {
+            let va = self.f.vn(v).get_offset() as i64;
+            let vb = va.wrapping_add(i64::from(self.f.vn(v).get_size()));
+            let mut seen: HashSet<VarnodeId> = HashSet::new();
+            let mut work = vec![v];
+            let mut has_direct_read = false;
+            let mut unsafe_use = false;
+            while let Some(cur) = work.pop() {
+                if !seen.insert(cur) {
+                    continue;
+                }
+                if built_vn_events.contains_key(&cur) {
+                    unsafe_use = true;
+                    break;
+                }
+                for &u in self.f.vn(cur).descend() {
+                    if self.dropped.contains(&u) {
+                        continue;
+                    }
+                    let uop = self.op(u);
+                    if uop.code() == OpCode::Indirect && !self.folded_stack_store(uop) {
+                        if let Some(&owner_call) = indirect_owner.get(&u)
+                            && events_by_op.get(&owner_call).is_some_and(|evs| {
+                                evs.iter().any(|(ps, pt, _, _)| {
+                                    let pa = *ps as i64;
+                                    let pb = pa.wrapping_add(self.size_of(pt));
+                                    pa < vb && va < pb
+                                })
+                            })
+                        {
+                            unsafe_use = true;
+                            break;
+                        }
+                        if let Some(out) = uop.get_out() {
+                            if self.vn_struct_slots.contains_key(&out) {
+                                unsafe_use = true;
+                                break;
+                            }
+                            work.push(out);
+                        }
+                    } else if uop.code() == OpCode::Multiequal {
+                        if let Some(out) = uop.get_out() {
+                            if self.vn_struct_slots.contains_key(&out) {
+                                unsafe_use = true;
+                                break;
+                            }
+                            work.push(out);
+                        }
+                    } else if uop
+                        .get_out()
+                        .is_some_and(|out| self.vn_struct_slots.contains_key(&out))
+                    {
+                        unsafe_use = true;
+                        break;
+                    } else {
+                        has_direct_read = true;
+                    }
+                }
+                if unsafe_use {
+                    break;
+                }
+            }
+            if has_direct_read && !unsafe_use {
+                self.contested_spills.insert(v);
+            }
+        }
     }
 
     /// The struct value whose bytes `op` copies, with the offset in it
@@ -759,6 +1542,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.stack_pieces(low, at, out);
                 let width = i64::from(self.f.vn(low).get_size());
                 self.stack_pieces(op.get_in(0), at + width, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn stack_piece_vns(&self, v: VarnodeId, out: &mut Vec<VarnodeId>) {
+        if self.space(v) == "stack" {
+            out.push(v);
+            return;
+        }
+        let Some(op) = self.def(v) else { return };
+        match op.code() {
+            OpCode::Copy | OpCode::Cast | OpCode::Subpiece => {
+                self.stack_piece_vns(op.get_in(0), out)
+            }
+            OpCode::Piece => {
+                self.stack_piece_vns(op.get_in(1), out);
+                self.stack_piece_vns(op.get_in(0), out);
             }
             _ => {}
         }

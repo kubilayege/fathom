@@ -106,24 +106,65 @@ impl Translator<'_, '_, '_, '_> {
         Ok(ty.filter(|t| self.is_struct(t)))
     }
 
-    /// The struct kept in the stack slot that covers `offset`: (its
-    /// start, its type).
-    pub(super) fn struct_slot_at(&self, offset: u64) -> Option<(u64, Ty)> {
-        let (&start, ty) = self.struct_slots.range(..=offset).next_back()?;
+    /// Whether signed stack offset `offset` lies inside a contested stack byte
+    /// range reused by incompatible struct types across lifetimes.
+    pub(super) fn is_contested_stack_offset(&self, offset: u64) -> bool {
+        let off = offset as i64;
+        self.contested_ranges
+            .iter()
+            .any(|&(s, e)| off >= s && off < e)
+    }
+
+    /// The struct kept in `map` that covers `offset`: (its start, its type).
+    pub(super) fn slot_in_map(
+        &self,
+        map: &std::collections::BTreeMap<u64, Ty>,
+        offset: u64,
+    ) -> Option<(u64, Ty)> {
+        let (&start, ty) = map.range(..=offset).next_back()?;
         let size = self.size_of(ty) as u64;
         (offset.wrapping_sub(start) < size).then(|| (start, ty.clone()))
     }
 
-    /// The local that a struct kept on the stack at `start` lives in.
+    /// The struct kept in the stack slot that covers `offset` at the current
+    /// op: (its start, its type).
+    pub(super) fn struct_slot_at(&self, offset: u64) -> Option<(u64, Ty)> {
+        if let Some(op) = self.current
+            && let Some(map) = self.op_struct_slots.get(&op)
+            && let Some(found) = self.slot_in_map(map, offset)
+        {
+            return Some(found);
+        }
+        if self.is_contested_stack_offset(offset) {
+            return None;
+        }
+        self.slot_in_map(&self.struct_slots, offset)
+    }
+
+    /// The struct kept in the stack slot that covers stack varnode `v`: (its
+    /// start, its type), honoring per-lifetime typing for contested slots.
+    pub(super) fn struct_slot_for_vn(&self, v: VarnodeId) -> Option<(u64, Ty)> {
+        if let Some(found) = self.vn_struct_slots.get(&v) {
+            return Some(found.clone());
+        }
+        let off = self.f.vn(v).get_offset();
+        if self.is_contested_stack_offset(off) {
+            return None;
+        }
+        self.slot_in_map(&self.struct_slots, off)
+    }
+
+    /// The local that a struct of type `ty` kept on the stack at `start` lives
+    /// in. Keyed by `(start, ty)` so reused stack slots get distinct locals.
     pub(super) fn struct_slot_local(&mut self, start: u64, ty: &Ty) -> u16 {
-        let key = u32::MAX - (start as u32 & 0xffff);
-        if let Some(&l) = self.local_of.get(&key) {
+        let key = (start, ty.clone());
+        if let Some(&l) = self.struct_slot_locals.get(&key) {
             return l;
         }
         let sig = self.sig_of(ty);
         self.locals.push(sig);
         let l = (self.locals.len() - 1) as u16;
-        self.local_of.insert(key, l);
+        self.struct_slot_locals.insert(key, l);
         self.local_types.insert(l, ty.clone());
         l
     }
@@ -173,7 +214,7 @@ impl Translator<'_, '_, '_, '_> {
             ));
         }
         if self.space(v) == "stack"
-            && let Some((start, ty)) = self.struct_slot_at(n.get_offset())
+            && let Some((start, ty)) = self.struct_slot_for_vn(v)
         {
             let rel = (n.get_offset().wrapping_sub(start)) as i64 + offset;
             return Ok(self.leaf(
@@ -555,7 +596,7 @@ impl Translator<'_, '_, '_, '_> {
                     continue;
                 }
                 if self.space(x) == "stack" {
-                    if self.struct_slot_at(self.f.vn(x).get_offset()).is_some() {
+                    if self.struct_slot_for_vn(x).is_some() {
                         fail!("a merge of a value with Packed");
                     }
                     continue;
@@ -1406,7 +1447,7 @@ impl Translator<'_, '_, '_, '_> {
         for _ in 0..4 {
             if self.space(v) == "stack" {
                 let off = self.f.vn(v).get_offset();
-                if let Some((start, ty)) = self.struct_slot_at(off)
+                if let Some((start, ty)) = self.struct_slot_for_vn(v)
                     && start == off
                     && self.size_of(&ty) == size
                 {
@@ -1725,7 +1766,7 @@ impl Translator<'_, '_, '_, '_> {
     pub(super) fn store_slot_fields(&mut self, out: VarnodeId, op: &PcodeOp) -> R<()> {
         let n = self.f.vn(out);
         let (start, ty) = self
-            .struct_slot_at(n.get_offset())
+            .struct_slot_for_vn(out)
             .ok_or("a struct on the stack")?;
         let a = Addr {
             base: Base::Stack(start),
@@ -1742,7 +1783,7 @@ impl Translator<'_, '_, '_, '_> {
         {
             let value = op.get_in(0);
             if self.is_zero(value) {
-                return self.zero_slot(start);
+                return self.zero_slot(start, &ty);
             }
             return self.store_place(
                 &Place::Slot {

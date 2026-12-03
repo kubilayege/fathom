@@ -583,14 +583,26 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     wide_temps: HashMap<(VarnodeId, i64), u16>,
     /// Whole non-settable structs a wide load copied out, by load varnode.
     wide_structs: HashMap<VarnodeId, (u16, Ty)>,
-    /// Structs kept on the stack, by their start.
+    /// Structs kept on the stack, by their start (uncontested slots).
     struct_slots: std::collections::BTreeMap<u64, Ty>,
+    /// Contested stack byte intervals `[start, end)` (signed frame offsets)
+    /// where incompatible struct types share stack space across lifetimes.
+    contested_ranges: Vec<(i64, i64)>,
+    /// Per-op active struct slots for contested stack byte ranges.
+    op_struct_slots: HashMap<OpId, std::collections::BTreeMap<u64, Ty>>,
+    /// Per-varnode active struct slot for stack varnodes in contested ranges.
+    vn_struct_slots: HashMap<VarnodeId, (u64, Ty)>,
+    /// Contested-range stack varnodes proven to be pure scalar register spills
+    /// (never feeding an overlapping struct-slot call or pointer read).
+    contested_spills: HashSet<VarnodeId>,
+    /// Local index for each `(start, Ty)` struct kept on the stack.
+    struct_slot_locals: HashMap<(u64, Ty), u16>,
     /// The local of the struct returned through `x8`.
     result_local: Option<u16>,
     /// Writes that together zero a whole struct kept on the stack: the
-    /// first sets it to `default` (Some, with the struct's start), the
-    /// others do nothing.
-    zeroings: HashMap<OpId, Option<u64>>,
+    /// first sets it to `default` (Some, with the struct's start and type),
+    /// the others do nothing.
+    zeroings: HashMap<OpId, Option<(u64, Ty)>>,
     /// Coalesced multi-op writes to non-settable structs (zeroing,
     /// whole-struct copy, or leaf-constructor construction): the last op in
     /// the run emits `Some(...)`, earlier ops in the run emit nothing (`None`).
@@ -725,6 +737,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             wide_temps: HashMap::new(),
             wide_structs: HashMap::new(),
             struct_slots: Default::default(),
+            contested_ranges: Vec::new(),
+            op_struct_slots: HashMap::new(),
+            vn_struct_slots: HashMap::new(),
+            contested_spills: HashSet::new(),
+            struct_slot_locals: HashMap::new(),
             result_local: None,
             zeroings: HashMap::new(),
             struct_writes: HashMap::new(),

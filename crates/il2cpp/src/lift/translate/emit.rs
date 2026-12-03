@@ -95,25 +95,35 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 return Ok(false);
             }
             // The bytes of a struct kept on the stack: its fields.
-            if self.space(v) == "stack" && self.struct_slot_at(self.f.vn(v).get_offset()).is_some()
-            {
-                if self.is_stack_self_view(op) {
-                    return Ok(false);
-                }
-                if let Some(&zeroing) = self.current.and_then(|c| self.zeroings.get(&c)) {
-                    if let Some(start) = zeroing {
-                        self.zero_slot(start)?;
+            if self.space(v) == "stack" {
+                let off = self.f.vn(v).get_offset();
+                if self.struct_slot_for_vn(v).is_some() {
+                    if self.is_stack_self_view(op) {
+                        return Ok(false);
+                    }
+                    if let Some(zeroing) = self.current.and_then(|c| self.zeroings.get(&c)).cloned()
+                    {
+                        if let Some((start, ty)) = zeroing {
+                            self.zero_slot(start, &ty)?;
+                        }
+                        return Ok(false);
+                    }
+                    match code {
+                        OpCode::Indirect if self.folded_stack_store(op) => {
+                            self.store_slot_fields(v, op)?
+                        }
+                        OpCode::Indirect | OpCode::Multiequal => {}
+                        _ => self.store_slot_fields(v, op)?,
                     }
                     return Ok(false);
                 }
-                match code {
-                    OpCode::Indirect if self.folded_stack_store(op) => {
-                        self.store_slot_fields(v, op)?
+                if self.is_contested_stack_offset(off) && !self.contested_spills.contains(&v) {
+                    match code {
+                        OpCode::Indirect if !self.folded_stack_store(op) => return Ok(false),
+                        OpCode::Multiequal => return Ok(false),
+                        _ => fail!("a contested stack struct slot with no active type"),
                     }
-                    OpCode::Indirect | OpCode::Multiequal => {}
-                    _ => self.store_slot_fields(v, op)?,
                 }
-                return Ok(false);
             }
             match self.sem(v)? {
                 Sem::Value => {}

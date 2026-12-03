@@ -520,7 +520,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         } else {
             None
         };
-        self.find_stack_types(&all_blocks, &by_block)?;
+        self.find_stack_types(&all_blocks, &by_block, None)?;
         let mut forced: HashMap<i32, i32> = self.find_dispatches(&blocks, &by_block)?;
         if let Some((ref eh_edges, _, _, _)) = eh_detected {
             for (&b, &normal) in eh_edges {
@@ -542,7 +542,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.sem_memo.clear();
             self.ty_memo.clear();
             self.find_inductions(&merges, true)?;
-            self.find_stack_types(&all_blocks, &by_block)?;
+            self.find_stack_types(&all_blocks, &by_block, None)?;
             forced.extend(self.find_dispatches(&blocks, &by_block)?);
             if (
                 self.dropped.len(),
@@ -1063,7 +1063,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.labels.insert(b, label);
         }
         self.plan_constructors(&order, &by_block)?;
-        self.find_stack_types(&order, &by_block)?;
+        self.find_stack_types(&order, &by_block, Some(&successors))?;
         self.find_zeroings(&order, &by_block);
         self.find_struct_writes(&order, &by_block)?;
         if !self.struct_writes.is_empty() {

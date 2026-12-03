@@ -83,7 +83,7 @@ impl Translator<'_, '_, '_, '_> {
     /// Stores `default(ty)` into `p` using `initobj`.
     pub(super) fn store_default(&mut self, p: &Place, ty: &Ty) -> R<()> {
         if let Place::Slot { start, .. } = p {
-            return self.zero_slot(*start);
+            return self.zero_slot(*start, ty);
         }
         self.store_place(p, |t| {
             let l = t.temp(ty);
@@ -238,11 +238,18 @@ impl Translator<'_, '_, '_, '_> {
         order: &[i32],
         by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
     ) {
-        let slots: Vec<(u64, Ty)> = self
-            .struct_slots
-            .iter()
-            .map(|(&s, t)| (s, t.clone()))
-            .collect();
+        let mut seen: HashSet<(u64, Ty)> = HashSet::new();
+        let mut slots: Vec<(u64, Ty)> = Vec::new();
+        for (&s, t) in &self.struct_slots {
+            if seen.insert((s, t.clone())) {
+                slots.push((s, t.clone()));
+            }
+        }
+        for (s, t) in self.vn_struct_slots.values() {
+            if seen.insert((*s, t.clone())) {
+                slots.push((*s, t.clone()));
+            }
+        }
         for (start, ty) in slots {
             let probe = Place::Local {
                 local: u16::MAX,
@@ -269,7 +276,13 @@ impl Translator<'_, '_, '_, '_> {
                 let mut covered = vec![false; size as usize];
                 for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
                     let op = self.op(o);
-                    let writes_here = op.get_out().filter(|&v| inside(self, v));
+                    let writes_here = op.get_out().filter(|&v| {
+                        inside(self, v)
+                            && self
+                                .struct_slot_for_vn(v)
+                                .as_ref()
+                                .is_some_and(|(s, t)| *s == start && *t == ty)
+                    });
                     let zero = match (writes_here, op.code()) {
                         (Some(_), OpCode::Copy) => self.is_zero(op.get_in(0)),
                         (Some(_), OpCode::Piece) => {
@@ -291,7 +304,8 @@ impl Translator<'_, '_, '_, '_> {
                         });
                         if whole {
                             for (i, &r) in run.iter().enumerate() {
-                                self.zeroings.insert(r, (i == 0).then_some(start));
+                                self.zeroings
+                                    .insert(r, (i == 0).then(|| (start, ty.clone())));
                             }
                             run.clear();
                             covered.iter_mut().for_each(|c| *c = false);
@@ -300,7 +314,8 @@ impl Translator<'_, '_, '_, '_> {
                     }
                     // Anything that may read the struct ends a run.
                     let reads = (0..op.num_input()).any(|i| inside(self, op.get_in(i)));
-                    let touches = writes_here.is_some()
+                    let writes_overlap = op.get_out().is_some_and(|v| inside(self, v));
+                    let touches = writes_overlap
                         || reads
                         || matches!(
                             op.code(),
@@ -351,16 +366,11 @@ impl Translator<'_, '_, '_, '_> {
         }
     }
 
-    /// Sets the struct kept on the stack at `start` to `default`.
-    pub(super) fn zero_slot(&mut self, start: u64) -> R<()> {
-        let ty = self
-            .struct_slots
-            .get(&start)
-            .cloned()
-            .ok_or("a struct on the stack")?;
-        let l = self.struct_slot_local(start, &ty);
+    /// Sets the struct of type `ty` kept on the stack at `start` to `default`.
+    pub(super) fn zero_slot(&mut self, start: u64, ty: &Ty) -> R<()> {
+        let l = self.struct_slot_local(start, ty);
         self.asm.ldloca(l);
-        let token = self.e.type_def_or_ref(&ty);
+        let token = self.e.type_def_or_ref(ty);
         self.asm.initobj(token);
         Ok(())
     }
@@ -892,6 +902,7 @@ impl Translator<'_, '_, '_, '_> {
             let mut mem_writes: Vec<(usize, Option<(Addr, i64)>)> = Vec::new();
 
             for (pos, &o) in ops.iter().enumerate() {
+                self.current = Some(o);
                 let op = self.op(o);
                 let code = op.code();
                 if self.dropped.contains(&o)
@@ -1238,6 +1249,7 @@ impl Translator<'_, '_, '_, '_> {
                 }
             }
         }
+        self.current = None;
         Ok(())
     }
 

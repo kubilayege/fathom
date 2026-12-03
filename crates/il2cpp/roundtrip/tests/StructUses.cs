@@ -52,6 +52,13 @@ public struct StateBag
     public int Id;
 }
 
+public struct BigTheme
+{
+    public Quad A;
+    public Quad B;
+    public Quad C;
+}
+
 public class Holder
 {
     public Quad Rotation { get; set; }
@@ -146,6 +153,40 @@ public static class Program
         return ConsumeBag(ref bag);
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static BigTheme MakeTheme(float baseVal)
+    {
+        return new BigTheme
+        {
+            A = new Quad { X = baseVal, Y = baseVal + 1, Z = baseVal + 2, W = baseVal + 3 },
+            B = new Quad { X = baseVal + 4, Y = baseVal + 5, Z = baseVal + 6, W = baseVal + 7 },
+            C = new Quad { X = baseVal + 8, Y = baseVal + 9, Z = baseVal + 10, W = baseVal + 11 },
+        };
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static float UseTheme(BigTheme t)
+    {
+        return t.A.X + t.B.Y + t.C.W;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static long UseWide(Wide w)
+    {
+        return w.A + w.B + w.C + w.D;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string ReuseSlots(Holder h, long x, float f)
+    {
+        BigTheme theme = MakeTheme(f);
+        float sum = UseTheme(theme);
+        Wide w = Load(x);
+        h.Large = w;
+        long wsum = UseWide(w);
+        return sum + ":" + wsum + ":" + h.Large.C;
+    }
+
     public static int Main()
     {
         var h = new Holder();
@@ -165,6 +206,7 @@ public static class Program
         Console.WriteLine(Total(h));
         Console.WriteLine(PackFlags(h, 7, true, 0x35));
         Console.WriteLine(PackFlags(null, 8, false, 0x24));
+        Console.WriteLine(ReuseSlots(h, 20, 1.5f));
         return 0;
     }
 }

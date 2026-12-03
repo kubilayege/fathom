@@ -66,7 +66,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 StackParam::Whole(_) => Sem::Value,
             });
         }
-        if self.space(v) == "stack" && self.struct_slot_at(n.get_offset()).is_some() {
+        if self.space(v) == "stack" && self.struct_slot_for_vn(v).is_some() {
             return Ok(Sem::Packed);
         }
         if self.is_reg_input(v) {
@@ -209,9 +209,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             if (self.is_zero(x)
                                 || self.whole_stack_struct(x).is_some()
                                 || ((self.space(x) != "stack"
-                                    || self
-                                        .struct_slot_at(self.f.vn(x).get_offset())
-                                        .is_none())
+                                    || self.struct_slot_for_vn(x).is_none())
                                     && self.is_scalar_packed(x)?))
                                 && self.space(x) != "ram"
                                 && self.def(x).is_some()
