@@ -1003,6 +1003,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // pre-narrowing entries never shadow later lookups.
         self.sem_memo.clear();
         self.ty_memo.clear();
+        self.recover_list_adds(
+            &blocks,
+            &by_block,
+            &by_index,
+            &mut forced,
+            eh_detected.as_ref().map(|(_, seeds, _, _)| seeds),
+            &mut transferred_eh_seeds,
+        )?;
+        self.sem_memo.clear();
+        self.ty_memo.clear();
         for &b in &blocks {
             let index = self.block_index(b);
             let fb = f.block(b);

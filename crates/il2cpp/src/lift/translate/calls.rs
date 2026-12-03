@@ -142,7 +142,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             } else {
                 match self.callee(op) {
                     Ok(Some(c)) => {
-                        !self.rt.fully_shared_ret(self.target(op), c.method)
+                        let abi_method = self
+                            .callee_overrides
+                            .get(&op_key(op))
+                            .map_or(c.method, |(_, orig)| *orig);
+                        !self.rt.fully_shared_ret(self.target(op), abi_method)
                             && self.passes(&c.ret) == abi::Pass::Indirect
                     }
                     _ => false,
@@ -287,6 +291,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// The managed method a direct call calls.
     pub(super) fn callee(&mut self, op: &PcodeOp) -> R<Option<Callee>> {
+        if let Some((overridden, _)) = self.callee_overrides.get(&op_key(op)) {
+            return Ok(Some(overridden.clone()));
+        }
         let target = self.target(op);
         if self.rt.helper(target).is_some() {
             return Ok(None);
@@ -1050,10 +1057,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             fail!("a call to unknown code at {target:#x}")
         };
         let m = self.rt.metadata.method(callee.method).ok_or("method")?;
+        let abi_method = self
+            .callee_overrides
+            .get(&op_key(op))
+            .map_or(callee.method, |(_, orig)| *orig);
         // Under full generic sharing, a return of a type parameter (or generic
         // struct containing one) travels via an extra `void*` output parameter
         // right before `MethodInfo*`, instead of in registers or `x8`.
-        let shared_ret = self.rt.fully_shared_ret(target, callee.method);
+        let shared_ret = self.rt.fully_shared_ret(target, abi_method);
         // A struct result too big for registers goes to memory the first
         // argument points to (`x8`).
         let hidden = !shared_ret && self.passes(&callee.ret) == abi::Pass::Indirect;
@@ -1090,7 +1101,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .parameter(m.parameter_start + p)
                 .ok_or("parameter")?;
             by_ref.push(self.rt.registration.type_use(param.type_index).by_ref);
-            shared_param.push(self.rt.fully_shared_param(target, callee.method, p));
+            shared_param.push(self.rt.fully_shared_param(target, abi_method, p));
             let (class, generic) = callee.spec.as_ref().map_or((Vec::new(), Vec::new()), |s| {
                 (s.class_args.clone(), s.method_args.clone())
             });

@@ -49,6 +49,7 @@ mod arith;
 mod builtins;
 mod calls;
 mod coalesce;
+mod collections;
 mod dispatch;
 mod eh;
 mod eh_emit;
@@ -706,8 +707,16 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     addr_snap_ops: HashMap<OpId, Vec<(VarnodeId, u16)>>,
     /// Varnodes captured in `addr_snaps` (pinned against inlining / copy aliasing).
     addr_snap_vns: HashSet<VarnodeId>,
+    /// Direct call overrides `(addr, seq_time) -> (replacement_callee, abi_method)`
+    /// for recovered inlined calls (e.g. `List<T>.AddWithResize` -> `List<T>.Add`).
+    callee_overrides: HashMap<(u64, u32), (Callee, u32)>,
     /// Optional substituted prototype request for an indirect call re-analysis.
     call_proto_req: &'e mut Option<CallProtoRequest>,
+}
+
+/// Unique key for a `PcodeOp` within a `Funcdata`.
+fn op_key(op: &PcodeOp) -> (u64, u32) {
+    (op.get_addr().get_offset(), op.get_seq_num().get_time())
 }
 
 fn int_ty(size: i32) -> Ty {
@@ -833,6 +842,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             addr_snaps: HashMap::new(),
             addr_snap_ops: HashMap::new(),
             addr_snap_vns: HashSet::new(),
+            callee_overrides: HashMap::new(),
             fill_stack: Vec::new(),
             call_proto_req,
         }
@@ -1103,6 +1113,7 @@ struct Pending {
     taken: bool,
 }
 
+#[derive(Clone)]
 struct Callee {
     method: u32,
     spec: Option<crate::registration::MethodSpec>,
