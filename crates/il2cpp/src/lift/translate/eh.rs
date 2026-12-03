@@ -646,6 +646,119 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
 
+        // Close multi-entry `try` regions upward to their lowest common
+        // dominator when every block on paths from `lca` to the current `try`
+        // entries is non-throwing (no calls, no div/rem, no conflicting EH
+        // edges, not in any handler). This recovers the single `try` entry when
+        // Clang starts `.gcc_except_table` call-site ranges past a non-throwing
+        // dispatch header (such as `async` `MoveNext` state switches or
+        // `try { if (c) A(); else B(); } catch { ... }`).
+        {
+            let mut all_handlers: HashSet<i32> = excluded_blocks.clone();
+            for r in &regions {
+                all_handlers.extend(region_handler_blocks(r));
+            }
+            let (rpo, rpo_idx, idom) = compute_dominators(entry, &live_blocks, successors);
+            let mut preds: HashMap<i32, Vec<i32>> = HashMap::new();
+            for &b in &rpo {
+                if all_handlers.contains(&b) {
+                    continue;
+                }
+                for &s in successors.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+                    if rpo_idx.contains_key(&s) && !all_handlers.contains(&s) {
+                        preds.entry(s).or_default().push(b);
+                    }
+                }
+            }
+            for r in &mut regions {
+                let entries = region_entries(entry, &live_blocks, successors, &r.try_blocks);
+                if entries.len() <= 1 {
+                    continue;
+                }
+                let mut lca_opt: Option<i32> = None;
+                let mut all_reachable = true;
+                for &e in &entries {
+                    if !rpo_idx.contains_key(&e) {
+                        all_reachable = false;
+                        break;
+                    }
+                    lca_opt = Some(match lca_opt {
+                        None => e,
+                        Some(cur) => intersect_dom(&idom, &rpo_idx, cur, e),
+                    });
+                }
+                let (true, Some(lca)) = (all_reachable, lca_opt) else {
+                    continue;
+                };
+                // Collect every block on paths from `lca` to `entries` not yet
+                // in `r.try_blocks`.
+                let mut bridge: HashSet<i32> = HashSet::new();
+                let mut q: VecDeque<i32> = entries.iter().copied().collect();
+                let mut ok = true;
+                while let Some(cur) = q.pop_front() {
+                    if cur == lca {
+                        continue;
+                    }
+                    for &p in preds.get(&cur).map(Vec::as_slice).unwrap_or(&[]) {
+                        if r.try_blocks.contains(&p) || bridge.contains(&p) {
+                            continue;
+                        }
+                        if !dominates(&idom, lca, p) {
+                            ok = false;
+                            break;
+                        }
+                        bridge.insert(p);
+                        if p != lca {
+                            q.push_back(p);
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                if !ok || bridge.is_empty() {
+                    continue;
+                }
+                let is_non_throwing = |b: i32| {
+                    !all_handlers.contains(&b)
+                        && eh_edges.get(&b).is_none()
+                        && by_block.get(&b).is_none_or(|ops| {
+                            !ops.iter().any(|&o| {
+                                matches!(
+                                    self.op(o).code(),
+                                    OpCode::Call
+                                        | OpCode::Callind
+                                        | OpCode::IntDiv
+                                        | OpCode::IntSdiv
+                                        | OpCode::IntRem
+                                        | OpCode::IntSrem
+                                )
+                            })
+                        })
+                };
+                if !bridge.iter().all(|&b| is_non_throwing(b)) {
+                    continue;
+                }
+                let mut cand = r.try_blocks.clone();
+                cand.extend(bridge.iter().copied());
+                // For `Finally`, never pull in a block that can exit outside
+                // `cand ∪ {fin.entry}` (that path did not execute `finally`).
+                if let HandlerKind::Finally(ref fin) = r.handler {
+                    let stays_in = bridge.iter().all(|&b| {
+                        successors.get(&b).is_some_and(|ss| {
+                            !ss.is_empty() && ss.iter().all(|s| cand.contains(s) || *s == fin.entry)
+                        })
+                    });
+                    if !stays_in {
+                        continue;
+                    }
+                }
+                if region_entries(entry, &live_blocks, successors, &cand).len() == 1 {
+                    r.try_blocks = cand;
+                }
+            }
+        }
+
         // Expand an outer `try` region to also encompass inner handler blocks
         // when the inner `try` is strictly inside the outer `try` and the inner
         // handler is disjoint from the outer handler (e.g. `try { try { ... }
@@ -970,9 +1083,167 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 }
 
+fn region_entries(
+    entry: i32,
+    live_blocks: &HashSet<i32>,
+    successors: &HashMap<i32, Vec<i32>>,
+    try_blocks: &HashSet<i32>,
+) -> HashSet<i32> {
+    let mut entries = HashSet::new();
+    if try_blocks.contains(&entry) {
+        entries.insert(entry);
+    }
+    for &b in live_blocks {
+        if try_blocks.contains(&b) {
+            continue;
+        }
+        for &s in successors.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+            if try_blocks.contains(&s) {
+                entries.insert(s);
+            }
+        }
+    }
+    entries
+}
+
+fn compute_dominators(
+    entry: i32,
+    live_blocks: &HashSet<i32>,
+    successors: &HashMap<i32, Vec<i32>>,
+) -> (Vec<i32>, HashMap<i32, usize>, HashMap<i32, i32>) {
+    // Iterative DFS postorder from `entry`.
+    let mut visited = HashSet::new();
+    let mut postorder = Vec::new();
+    let mut stack: Vec<(i32, usize)> = Vec::new();
+    if live_blocks.contains(&entry) {
+        visited.insert(entry);
+        stack.push((entry, 0));
+    }
+    while let Some((b, next_i)) = stack.pop() {
+        let succs = successors.get(&b).map(Vec::as_slice).unwrap_or(&[]);
+        if next_i < succs.len() {
+            stack.push((b, next_i + 1));
+            let s = succs[next_i];
+            if live_blocks.contains(&s) && visited.insert(s) {
+                stack.push((s, 0));
+            }
+        } else {
+            postorder.push(b);
+        }
+    }
+    postorder.reverse();
+    let rpo = postorder;
+    let rpo_idx: HashMap<i32, usize> = rpo.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+    let mut preds: HashMap<i32, Vec<i32>> = HashMap::new();
+    for &b in &rpo {
+        for &s in successors.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+            if rpo_idx.contains_key(&s) {
+                preds.entry(s).or_default().push(b);
+            }
+        }
+    }
+    let mut idom: HashMap<i32, i32> = HashMap::new();
+    if let Some(&root) = rpo.first() {
+        idom.insert(root, root);
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo.iter().skip(1) {
+            let mut new_idom: Option<i32> = None;
+            for &p in preds.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+                if !idom.contains_key(&p) {
+                    continue;
+                }
+                new_idom = Some(match new_idom {
+                    None => p,
+                    Some(cur) => intersect_dom(&idom, &rpo_idx, p, cur),
+                });
+            }
+            if let Some(d) = new_idom
+                && idom.get(&b).copied() != Some(d)
+            {
+                idom.insert(b, d);
+                changed = true;
+            }
+        }
+    }
+    (rpo, rpo_idx, idom)
+}
+
+fn intersect_dom(
+    idom: &HashMap<i32, i32>,
+    rpo_idx: &HashMap<i32, usize>,
+    mut a: i32,
+    mut b: i32,
+) -> i32 {
+    while a != b {
+        while rpo_idx[&a] > rpo_idx[&b] {
+            a = idom[&a];
+        }
+        while rpo_idx[&b] > rpo_idx[&a] {
+            b = idom[&b];
+        }
+    }
+    a
+}
+
+fn dominates(idom: &HashMap<i32, i32>, dom: i32, mut node: i32) -> bool {
+    loop {
+        if node == dom {
+            return true;
+        }
+        let Some(&parent) = idom.get(&node) else {
+            return false;
+        };
+        if parent == node {
+            return false;
+        }
+        node = parent;
+    }
+}
+
 fn region_handler_blocks(r: &TryRegion) -> HashSet<i32> {
     match &r.handler {
         HandlerKind::Catches(arms) => arms.iter().flat_map(|a| a.blocks.iter().copied()).collect(),
         HandlerKind::Finally(fin) => fin.blocks.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dominator_lca_and_region_entries_on_switch_dispatch() {
+        // b0 -> [b2, b1], b1 -> [b2], b2 -> [b3, b4], b3 -> [b5], b4 -> [b6], b5/b6 -> [b7]
+        let live: HashSet<i32> = (0..=7).collect();
+        let succs: HashMap<i32, Vec<i32>> = [
+            (0, vec![2, 1]),
+            (1, vec![2]),
+            (2, vec![3, 4]),
+            (3, vec![5]),
+            (4, vec![6]),
+            (5, vec![7]),
+            (6, vec![7]),
+            (7, vec![]),
+        ]
+        .into_iter()
+        .collect();
+        let (_, rpo_idx, idom) = compute_dominators(0, &live, &succs);
+        assert_eq!(intersect_dom(&idom, &rpo_idx, 5, 6), 2);
+        assert!(dominates(&idom, 2, 3));
+        assert!(dominates(&idom, 2, 4));
+        assert!(!dominates(&idom, 2, 1));
+        let try_before: HashSet<i32> = [5, 6].into_iter().collect();
+        assert_eq!(
+            region_entries(0, &live, &succs, &try_before),
+            [5, 6].into_iter().collect()
+        );
+        let try_after: HashSet<i32> = [2, 3, 4, 5, 6].into_iter().collect();
+        assert_eq!(
+            region_entries(0, &live, &succs, &try_after),
+            [2].into_iter().collect()
+        );
     }
 }
