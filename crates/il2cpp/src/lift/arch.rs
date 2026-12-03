@@ -74,13 +74,15 @@ pub trait Arch: Sync {
     fn is_null_check(&self, image: &Image, address: u64, is_raiser: &dyn Fn(u64) -> bool) -> bool;
 
     /// What a leaf struct constructor stores into `*x0`: `(offset, size, source)`
-    /// sorted by offset, when every store comes from an argument register or a
-    /// compile-time constant.
+    /// sorted by offset, when every store comes from an argument register (or
+    /// bytes loaded from a `by_ref`/`in` parameter pointer) or a compile-time
+    /// constant. Allows GC write-barrier calls/tail-branches recognised by
+    /// `is_write_barrier`.
     fn struct_ctor_stores(
         &self,
         image: &Image,
         address: u64,
-        write_barrier: Option<u64>,
+        is_write_barrier: &dyn Fn(u64) -> bool,
     ) -> Option<Vec<(i64, i32, CtorSource)>>;
 
     /// The `Runtime::GetGenericVirtualMethod` target that
@@ -179,6 +181,8 @@ pub trait Arch: Sync {
 pub enum CtorSource {
     /// Parameter register (`float`, register index `0..8`).
     Param(bool, u32),
+    /// Bytes loaded from `[xR + offset]` of a `by_ref` (`in`) parameter pointer.
+    ParamDeref(u32, i64),
     /// Compile-time constant bit pattern.
     Const(u64),
 }
@@ -836,15 +840,23 @@ impl Arch for Arm64 {
         &self,
         image: &Image,
         address: u64,
-        write_barrier: Option<u64>,
+        is_write_barrier: &dyn Fn(u64) -> bool,
     ) -> Option<Vec<(i64, i32, CtorSource)>> {
         #[derive(Clone, Copy)]
         enum Val {
             This(i64),
+            ParamPtr(u32, i64),
             Src(CtorSource),
+        }
+        #[derive(Clone, Copy)]
+        enum RegKind {
+            Int,
+            Float,
+            Quad,
         }
         let mut iregs: HashMap<u32, Val> = HashMap::new();
         let mut fregs: HashMap<u32, CtorSource> = HashMap::new();
+        let mut qregs: HashMap<u32, CtorSource> = HashMap::new();
         iregs.insert(0, Val::This(0));
         for r in 1..8u32 {
             iregs.insert(r, Val::Src(CtorSource::Param(false, r)));
@@ -866,35 +878,62 @@ impl Arch for Arm64 {
                 }
                 Some(stores)
             };
-        for i in 0..20u64 {
+        let param_base = |v: Option<&Val>| -> Option<(u32, i64)> {
+            match v? {
+                Val::Src(CtorSource::Param(false, r)) => Some((*r, 0)),
+                Val::ParamPtr(r, off) => Some((*r, *off)),
+                _ => None,
+            }
+        };
+        for i in 0..28u64 {
             let at = address + 4 * i;
             let word = code_word(image, at)?;
             if word == 0xd65f_03c0 {
                 return finish(stores);
             }
-            // Tail branch or call to write_barrier: stores x1 (8 bytes) at *x0.
+            // Tail branch or call to a GC write barrier.
             if word & 0x7c00_0000 == 0x1400_0000 {
                 let target = branch_target(word, at);
-                if write_barrier.is_some_and(|wb| target == wb) {
-                    let Val::This(off) = *iregs.get(&0)? else {
-                        return None;
-                    };
-                    let Val::Src(src) = *iregs.get(&1)? else {
-                        return None;
-                    };
-                    stores.push((off, 8, src));
-                    // Tail branch `b write_barrier` finishes the constructor.
-                    if word & 0x8000_0000 == 0 {
-                        return finish(stores);
-                    }
-                    // Caller-saved registers are clobbered by `bl`.
-                    for r in 0..19u32 {
-                        iregs.remove(&r);
-                        fregs.remove(&r);
-                    }
-                    continue;
+                if !is_write_barrier(target) {
+                    return None;
                 }
-                return None;
+                let matched = match (iregs.get(&0), iregs.get(&1), iregs.get(&2)) {
+                    (Some(&Val::This(off)), _, _)
+                        if stores
+                            .iter()
+                            .any(|&(o, sz, _)| o <= off && off + 8 <= o + i64::from(sz)) =>
+                    {
+                        true
+                    }
+                    (Some(&Val::This(off)), Some(&Val::Src(src)), _) => {
+                        stores.push((off, 8, src));
+                        true
+                    }
+                    (Some(&Val::This(0)), Some(&Val::This(off)), Some(&Val::Src(src))) => {
+                        if !stores
+                            .iter()
+                            .any(|&(o, sz, _)| o <= off && off + 8 <= o + i64::from(sz))
+                        {
+                            stores.push((off, 8, src));
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+                if !matched {
+                    return None;
+                }
+                // Tail branch `b write_barrier` finishes the constructor.
+                if word & 0x8000_0000 == 0 {
+                    return finish(stores);
+                }
+                // Caller-saved registers are clobbered by `bl`.
+                for r in 0..19u32 {
+                    iregs.remove(&r);
+                    fregs.remove(&r);
+                    qregs.remove(&r);
+                }
+                continue;
             }
             let rd = word & 0x1f;
             let rn = (word >> 5) & 0x1f;
@@ -930,14 +969,23 @@ impl Arch for Arm64 {
                 iregs.insert(rd, Val::Src(CtorSource::Const(imm)));
                 continue;
             }
-            // `add xd, xn, #imm12` (pointer offset from `this`).
+            // `add xd, xn, #imm12` (pointer offset from `this` or a `by_ref` param).
             if word & 0x7f80_0000 == 0x1100_0000 {
-                if let Some(&Val::This(base)) = iregs.get(&rn) {
-                    let shift = (word >> 22) & 1;
-                    let imm = i64::from((word >> 10) & 0xfff) << (shift * 12);
-                    iregs.insert(rd, Val::This(base + imm));
-                } else {
-                    iregs.remove(&rd);
+                let shift = (word >> 22) & 1;
+                let imm = i64::from((word >> 10) & 0xfff) << (shift * 12);
+                match iregs.get(&rn).copied() {
+                    Some(Val::This(base)) => {
+                        iregs.insert(rd, Val::This(base + imm));
+                    }
+                    Some(Val::Src(CtorSource::Param(false, r))) => {
+                        iregs.insert(rd, Val::ParamPtr(r, imm));
+                    }
+                    Some(Val::ParamPtr(r, base)) => {
+                        iregs.insert(rd, Val::ParamPtr(r, base + imm));
+                    }
+                    _ => {
+                        iregs.remove(&rd);
+                    }
                 }
                 continue;
             }
@@ -964,65 +1012,174 @@ impl Arch for Arm64 {
                 }
                 continue;
             }
+            // Loads from a `by_ref` (`in`) parameter pointer.
+            if let Some((pr, pbase)) = param_base(iregs.get(&rn)) {
+                let single_ld = match word & 0xffc0_0000 {
+                    0xf940_0000 => Some((RegKind::Int, 8)),
+                    0xb940_0000 => Some((RegKind::Int, 4)),
+                    0x7940_0000 => Some((RegKind::Int, 2)),
+                    0x3940_0000 => Some((RegKind::Int, 1)),
+                    0xfd40_0000 => Some((RegKind::Float, 8)),
+                    0xbd40_0000 => Some((RegKind::Float, 4)),
+                    0x3dc0_0000 => Some((RegKind::Quad, 16)),
+                    _ => None,
+                };
+                if let Some((rk, size)) = single_ld {
+                    let off = pbase + i64::from((word >> 10) & 0xfff) * i64::from(size);
+                    let src = CtorSource::ParamDeref(pr, off);
+                    match rk {
+                        RegKind::Int => {
+                            iregs.insert(rd, Val::Src(src));
+                        }
+                        RegKind::Float => {
+                            fregs.insert(rd, src);
+                        }
+                        RegKind::Quad => {
+                            qregs.insert(rd, src);
+                        }
+                    }
+                    continue;
+                }
+                if word & 0x0020_0000 == 0 {
+                    let kind = (word >> 10) & 3;
+                    if matches!(kind, 0 | 1 | 3) {
+                        let ld = match word & 0xffc0_0000 {
+                            0xf840_0000 => Some((RegKind::Int, 8)),
+                            0xb840_0000 => Some((RegKind::Int, 4)),
+                            0x7840_0000 => Some((RegKind::Int, 2)),
+                            0x3840_0000 => Some((RegKind::Int, 1)),
+                            0xfc40_0000 => Some((RegKind::Float, 8)),
+                            0xbc40_0000 => Some((RegKind::Float, 4)),
+                            0x3cc0_0000 => Some((RegKind::Quad, 16)),
+                            _ => None,
+                        };
+                        if let Some((rk, _)) = ld {
+                            let simm9 = i64::from((((word >> 12) & 0x1ff) as i32) << 23 >> 23);
+                            let off = if kind == 1 { pbase } else { pbase + simm9 };
+                            if kind == 1 || kind == 3 {
+                                iregs.insert(rn, Val::ParamPtr(pr, pbase + simm9));
+                            }
+                            let src = CtorSource::ParamDeref(pr, off);
+                            match rk {
+                                RegKind::Int => {
+                                    iregs.insert(rd, Val::Src(src));
+                                }
+                                RegKind::Float => {
+                                    fregs.insert(rd, src);
+                                }
+                                RegKind::Quad => {
+                                    qregs.insert(rd, src);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let ldp = match word & 0xffc0_0000 {
+                    0xa940_0000 => Some((RegKind::Int, 8)),
+                    0x2940_0000 => Some((RegKind::Int, 4)),
+                    0x6d40_0000 => Some((RegKind::Float, 8)),
+                    0x2d40_0000 => Some((RegKind::Float, 4)),
+                    0xad40_0000 => Some((RegKind::Quad, 16)),
+                    _ => None,
+                };
+                if let Some((rk, size)) = ldp {
+                    let off = pbase
+                        + i64::from((((word >> 15) & 0x7f) as i32) << 25 >> 25) * i64::from(size);
+                    let rt2 = (word >> 10) & 0x1f;
+                    let s1 = CtorSource::ParamDeref(pr, off);
+                    let s2 = CtorSource::ParamDeref(pr, off + i64::from(size));
+                    match rk {
+                        RegKind::Int => {
+                            iregs.insert(rd, Val::Src(s1));
+                            iregs.insert(rt2, Val::Src(s2));
+                        }
+                        RegKind::Float => {
+                            fregs.insert(rd, s1);
+                            fregs.insert(rt2, s2);
+                        }
+                        RegKind::Quad => {
+                            qregs.insert(rd, s1);
+                            qregs.insert(rt2, s2);
+                        }
+                    }
+                    continue;
+                }
+            }
             // Stores to `[this, #offset]`.
             let Some(&Val::This(base)) = iregs.get(&rn) else {
                 return None;
             };
-            let src_of = |float: bool, r: u32| -> Option<CtorSource> {
-                if float {
-                    fregs.get(&r).copied()
-                } else if r == 31 {
-                    Some(CtorSource::Const(0))
-                } else {
-                    match iregs.get(&r)? {
-                        Val::Src(s) => Some(*s),
-                        Val::This(_) => None,
+            let src_of = |rk: RegKind, r: u32| -> Option<CtorSource> {
+                match rk {
+                    RegKind::Float => fregs.get(&r).copied(),
+                    RegKind::Quad => qregs.get(&r).copied(),
+                    RegKind::Int => {
+                        if r == 31 {
+                            Some(CtorSource::Const(0))
+                        } else {
+                            match iregs.get(&r)? {
+                                Val::Src(s) => Some(*s),
+                                Val::This(_) | Val::ParamPtr(..) => None,
+                            }
+                        }
                     }
                 }
             };
             let single = match word & 0xffc0_0000 {
-                0xf900_0000 => Some((false, 8)),
-                0xb900_0000 => Some((false, 4)),
-                0x7900_0000 => Some((false, 2)),
-                0x3900_0000 => Some((false, 1)),
-                0xfd00_0000 => Some((true, 8)),
-                0xbd00_0000 => Some((true, 4)),
+                0xf900_0000 => Some((RegKind::Int, 8)),
+                0xb900_0000 => Some((RegKind::Int, 4)),
+                0x7900_0000 => Some((RegKind::Int, 2)),
+                0x3900_0000 => Some((RegKind::Int, 1)),
+                0xfd00_0000 => Some((RegKind::Float, 8)),
+                0xbd00_0000 => Some((RegKind::Float, 4)),
+                0x3d80_0000 => Some((RegKind::Quad, 16)),
                 _ => None,
             };
-            if let Some((float, size)) = single {
+            if let Some((rk, size)) = single {
                 let imm = i64::from((word >> 10) & 0xfff) * i64::from(size);
-                stores.push((base + imm, size, src_of(float, rd)?));
+                stores.push((base + imm, size, src_of(rk, rd)?));
                 continue;
             }
-            // STUR (unscaled signed 9-bit offset).
-            let stur = if word & 0x0020_0c00 == 0 {
-                match word & 0xffc0_0000 {
-                    0xf800_0000 => Some((false, 8)),
-                    0xb800_0000 => Some((false, 4)),
-                    0x7800_0000 => Some((false, 2)),
-                    0x3800_0000 => Some((false, 1)),
-                    _ => None,
+            // STUR / STR (pre-index / post-index), signed 9-bit offset.
+            if word & 0x0020_0000 == 0 {
+                let kind = (word >> 10) & 3;
+                if matches!(kind, 0 | 1 | 3) {
+                    let st = match word & 0xffc0_0000 {
+                        0xf800_0000 => Some((RegKind::Int, 8)),
+                        0xb800_0000 => Some((RegKind::Int, 4)),
+                        0x7800_0000 => Some((RegKind::Int, 2)),
+                        0x3800_0000 => Some((RegKind::Int, 1)),
+                        0xfc00_0000 => Some((RegKind::Float, 8)),
+                        0xbc00_0000 => Some((RegKind::Float, 4)),
+                        0x3c80_0000 => Some((RegKind::Quad, 16)),
+                        _ => None,
+                    };
+                    if let Some((rk, size)) = st {
+                        let simm9 = i64::from((((word >> 12) & 0x1ff) as i32) << 23 >> 23);
+                        let store_off = if kind == 1 { base } else { base + simm9 };
+                        let src = src_of(rk, rd)?;
+                        if kind == 1 || kind == 3 {
+                            iregs.insert(rn, Val::This(base + simm9));
+                        }
+                        stores.push((store_off, size, src));
+                        continue;
+                    }
                 }
-            } else {
-                None
-            };
-            if let Some((float, size)) = stur {
-                let imm = (((word >> 12) & 0x1ff) as i32) << 23 >> 23;
-                stores.push((base + i64::from(imm), size, src_of(float, rd)?));
-                continue;
             }
-            // STP (signed offset): x, w, d, s pairs.
-            let (float, size) = match word & 0xffc0_0000 {
-                0xa900_0000 => (false, 8),
-                0x2900_0000 => (false, 4),
-                0x6d00_0000 => (true, 8),
-                0x2d00_0000 => (true, 4),
+            // STP (signed offset): x, w, d, s, q pairs.
+            let (rk, size) = match word & 0xffc0_0000 {
+                0xa900_0000 => (RegKind::Int, 8),
+                0x2900_0000 => (RegKind::Int, 4),
+                0x6d00_0000 => (RegKind::Float, 8),
+                0x2d00_0000 => (RegKind::Float, 4),
+                0xad00_0000 => (RegKind::Quad, 16),
                 _ => return None,
             };
             let offset = i64::from((((word >> 15) & 0x7f) as i32) << 25 >> 25) * i64::from(size);
             let rt2 = (word >> 10) & 0x1f;
-            stores.push((base + offset, size, src_of(float, rd)?));
-            stores.push((base + offset + i64::from(size), size, src_of(float, rt2)?));
+            stores.push((base + offset, size, src_of(rk, rd)?));
+            stores.push((base + offset + i64::from(size), size, src_of(rk, rt2)?));
         }
         None
     }

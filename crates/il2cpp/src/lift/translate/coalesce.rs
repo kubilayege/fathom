@@ -769,7 +769,21 @@ impl Translator<'_, '_, '_, '_> {
         let mut src_places: Vec<(Place, Option<usize>)> = Vec::with_capacity(parts.len());
         for part in parts {
             match part {
-                Part::Place(p) => src_places.push((p.clone(), None)),
+                Part::Place(p) => {
+                    if let Place::Inner { outer, .. } = p
+                        && let Place::Value { v, ty: vty } = outer.as_ref()
+                        && let Some(def) = self.f.vn(*v).get_def()
+                        && self.op(def).code() == OpCode::Load
+                        && let Some(&pos) = op_pos.get(&def)
+                        && let Some(lp) = self.place_of(self.op(def).get_in(1))?
+                        && self.enclosing(&lp, vty).is_some()
+                        && self.place_ty(&lp) == self.place_ty(p)
+                    {
+                        src_places.push((lp, Some(pos)));
+                    } else {
+                        src_places.push((p.clone(), None));
+                    }
+                }
                 Part::Wide { load, place, .. } => {
                     let Some(def) = self.f.vn(*load).get_def() else {
                         return Ok(None);

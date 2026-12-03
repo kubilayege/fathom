@@ -546,6 +546,9 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     ty_memo: HashMap<VarnodeId, Option<Ty>>,
     in_progress: HashSet<VarnodeId>,
     ty_progress: HashSet<VarnodeId>,
+    /// Struct types currently being constructed by [`Self::fill`], preventing
+    /// copy-constructor or mutual-constructor recursion.
+    fill_stack: Vec<Ty>,
     /// Written varnodes per high variable.
     members: HashMap<u32, Vec<VarnodeId>>,
     /// The variable each varnode belongs to: varnodes a merge or an
@@ -760,6 +763,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             deferred_vn: HashMap::new(),
             deferred_emitted: HashSet::new(),
             inline_targets: Vec::new(),
+            fill_stack: Vec::new(),
             call_proto_req,
         }
     }

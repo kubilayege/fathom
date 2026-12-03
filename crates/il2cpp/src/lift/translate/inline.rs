@@ -1565,7 +1565,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         let local = self.stack_local(slot, want.as_ref())?;
                         self.asm.ldloc(local);
                     }
-                    Some(p) => self.load_place(&p)?,
+                    Some(p) => {
+                        let whole = self.ty(v)?.filter(|w| self.is_struct(w)).and_then(|w| {
+                            if self.size_of(&w) != i64::from(self.f.vn(v).get_size()) {
+                                return None;
+                            }
+                            let outer = self.enclosing(&p, &w)?;
+                            (self.inside(outer.clone(), &w, 0).as_ref() == Some(&p))
+                                .then_some((outer, w))
+                        });
+                        match whole {
+                            Some((outer, ty)) => self.load_struct(&outer, &ty)?,
+                            None => self.load_place(&p)?,
+                        }
+                    }
                     None => fail!("deferred load without place"),
                 }
                 self.store(v)

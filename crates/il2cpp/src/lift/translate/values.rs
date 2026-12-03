@@ -1454,7 +1454,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 Sem::StringAddr => Some(Ty::Primitive(kind::STRING)),
                 _ => match self.place_of(op.get_in(1))? {
                     Some(Place::Length(_)) => Some(Ty::Primitive(kind::I4)),
-                    Some(p) => self.place_ty(&p),
+                    Some(p) => {
+                        if let Some((_, sty)) =
+                            self.nonsettable_enclosing_struct(&p, i64::from(size))
+                            && matches!(
+                                &p,
+                                Place::Inner {
+                                    owner,
+                                    field,
+                                    owner_ty,
+                                    ..
+                                } if !self.field_visible(*owner, *field)
+                                    && self.trivial_getter(*owner, *field, owner_ty).is_none()
+                            )
+                        {
+                            return Ok(Some(sty));
+                        }
+                        self.place_ty(&p)
+                    }
                     None => self
                         .conditional_places(op.get_in(1))?
                         .map(|(_, _, ty)| ty)

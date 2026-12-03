@@ -83,7 +83,9 @@ impl Translator<'_, '_, '_, '_> {
             }
         } else {
             match self.def(v) {
-                Some(d) if matches!(d.code(), OpCode::Call | OpCode::Callind) => self.ty(v)?,
+                Some(d) if matches!(d.code(), OpCode::Call | OpCode::Callind | OpCode::Load) => {
+                    self.ty(v)?
+                }
                 // A copy of one.
                 Some(d)
                     if matches!(d.code(), OpCode::Copy | OpCode::Cast)
@@ -794,6 +796,28 @@ impl Translator<'_, '_, '_, '_> {
             ty: ty.clone(),
         };
         let probe_leaves = self.leaves(probe, ty).ok_or("the fields of a struct")?;
+        // Every part from the same existing struct of type `ty`: copy it whole
+        // without reading private fields or calling a constructor.
+        if let Some(whole) = match parts.first() {
+            Some(Part::Place(p)) => self.enclosing(p, ty),
+            _ => None,
+        } && probe_leaves
+            .iter()
+            .zip(parts)
+            .all(|((offset, _, t), part)| {
+                matches!(
+                    part,
+                    Part::Place(at)
+                        if self.inside(whole.clone(), ty, *offset).as_ref() == Some(at)
+                            && self.place_ty(at).as_ref() == Some(t)
+                )
+            })
+        {
+            let local = self.temp(ty);
+            self.load_struct(&whole, ty)?;
+            self.asm.stloc(local);
+            return Ok(local);
+        }
         if !self.fields_settable(ty) {
             if let Some(local) = self.struct_ctor_call(ty, &probe_leaves, parts)? {
                 return Ok(local);
@@ -849,6 +873,9 @@ impl Translator<'_, '_, '_, '_> {
         leaves: &[(i64, Place, Ty)],
         parts: &[Part],
     ) -> R<Option<u16>> {
+        if self.fill_stack.contains(ty) {
+            return Ok(None);
+        }
         let (owner, class_args) = match ty {
             Ty::Def {
                 def,
@@ -864,7 +891,7 @@ impl Translator<'_, '_, '_, '_> {
         let Some(d) = self.rt.metadata.type_def(owner) else {
             return Ok(None);
         };
-        let mut ctors: Vec<(u32, Vec<Ty>)> = Vec::new();
+        let mut ctors: Vec<(u32, Vec<(Ty, Ty, bool)>)> = Vec::new();
         for mi in d.method_start..d.method_start + u32::from(d.method_count) {
             let Some(m) = self.rt.metadata.method(mi) else {
                 continue;
@@ -888,11 +915,21 @@ impl Translator<'_, '_, '_, '_> {
                     break;
                 }
                 let raw = self.rt.registration.type_use(param.type_index);
-                if raw.by_ref {
+                // Reject pure `out` parameters; allow `in`/`ref` because
+                // `struct_ctor_stores` proves the constructor never writes
+                // through a parameter pointer.
+                if raw.by_ref && raw.attrs & 0x02 != 0 && raw.attrs & 0x01 == 0 {
                     ok = false;
                     break;
                 }
-                param_tys.push(subst(&raw.ty, &class_args, &[]));
+                let pty = subst(&raw.ty, &class_args, &[]);
+                // Never recurse through a copy constructor `S(S)` / `S(in S)`
+                // or a mutual constructor cycle.
+                if &pty == ty || self.fill_stack.contains(&pty) {
+                    ok = false;
+                    break;
+                }
+                param_tys.push((pty, raw.ty.clone(), raw.by_ref));
             }
             if ok {
                 ctors.push((mi, param_tys));
@@ -902,21 +939,67 @@ impl Translator<'_, '_, '_, '_> {
         // First: match against any constructor whose ARM64 body is a leaf
         // store sequence into `*x0`.
         for (mi, param_tys) in &ctors {
-            let Some(address) = self.code_of(*mi, &class_args) else {
+            let address = if let Some(addr) = self.code_of(*mi, &class_args) {
+                addr
+            } else if !class_args.is_empty()
+                && let Some((rep_args, rep_addr)) = self.rt.generic_class_method_rep.get(mi)
+                && !self.rt.fully_shared.contains(rep_addr)
+            {
+                let rep_ty = Ty::GenericInst {
+                    def: owner,
+                    value_type: true,
+                    args: rep_args.clone(),
+                };
+                let rep_probe = Place::Local {
+                    local: u16::MAX,
+                    ty: rep_ty.clone(),
+                };
+                let Some(rep_leaves) = self.leaves(rep_probe, &rep_ty) else {
+                    continue;
+                };
+                let layout_same = rep_leaves.len() == leaves.len()
+                    && rep_leaves
+                        .iter()
+                        .zip(leaves)
+                        .all(|((ro, _, rt), (lo, _, lt))| {
+                            ro == lo && self.size_of(rt) == self.size_of(lt)
+                        })
+                    && param_tys.iter().all(|(pty, raw_ty, by_ref)| {
+                        let rty = subst(raw_ty, rep_args, &[]);
+                        self.size_of(&rty) == self.size_of(pty)
+                            && (*by_ref || self.passes(&rty) == self.passes(pty))
+                    });
+                if !layout_same {
+                    continue;
+                }
+                *rep_addr
+            } else {
                 continue;
             };
-            let Some(stores) =
-                self.rt
-                    .arch
-                    .struct_ctor_stores(self.rt.image, address, self.rt.write_barrier)
+            let Some(stores) = self
+                .rt
+                .arch
+                .struct_ctor_stores(self.rt.image, address, &|t| {
+                    self.rt.helper(t) == Some(Helper::WriteBarrier)
+                })
             else {
                 continue;
             };
             let mut reg_map: HashMap<(bool, u32), (usize, i64, i32)> = HashMap::new();
+            let mut byref_reg_map: HashMap<u32, (usize, i32)> = HashMap::new();
             let (mut ireg, mut freg) = (1u32, 0u32);
             let mut abi_ok = true;
-            for (p, pty) in param_tys.iter().enumerate() {
+            for (p, (pty, _, by_ref)) in param_tys.iter().enumerate() {
                 let psize = self.size_of(pty);
+                if *by_ref {
+                    if ireg >= 8 {
+                        abi_ok = false;
+                        break;
+                    }
+                    byref_reg_map.insert(ireg, (p, psize as i32));
+                    ireg += 1;
+                    continue;
+                }
                 match self.passes(pty) {
                     abi::Pass::Int => {
                         if ireg >= 8 {
@@ -1013,12 +1096,36 @@ impl Translator<'_, '_, '_, '_> {
                         };
                         let rel = *leaf_off - st_off;
                         if rel + i64::from(leaf_size) > i64::from(p_size)
-                            || (st_size != leaf_size && !self.is_struct(&param_tys[p]))
+                            || (st_size != leaf_size && !self.is_struct(&param_tys[p].0))
                         {
                             all_leaves_ok = false;
                             break;
                         }
                         let key = (p, p_off + rel);
+                        if let Some(prev) = assigned.get(&key) {
+                            if prev != part {
+                                all_leaves_ok = false;
+                                break;
+                            }
+                        } else {
+                            assigned.insert(key, part.clone());
+                        }
+                    }
+                    CtorSource::ParamDeref(r, deref_off) => {
+                        let Some(&(p, p_size)) = byref_reg_map.get(&r) else {
+                            all_leaves_ok = false;
+                            break;
+                        };
+                        let rel = *leaf_off - st_off;
+                        let p_at = deref_off + rel;
+                        if p_at < 0
+                            || p_at + i64::from(leaf_size) > i64::from(p_size)
+                            || (st_size != leaf_size && !self.is_struct(&param_tys[p].0))
+                        {
+                            all_leaves_ok = false;
+                            break;
+                        }
+                        let key = (p, p_at);
                         if let Some(prev) = assigned.get(&key) {
                             if prev != part {
                                 all_leaves_ok = false;
@@ -1034,17 +1141,16 @@ impl Translator<'_, '_, '_, '_> {
                 continue;
             }
             // Reject if any parameter-sourced store didn't correspond to a leaf.
-            if stores
-                .iter()
-                .enumerate()
-                .any(|(i, s)| !matched_stores[i] && matches!(s.2, CtorSource::Param(..)))
-            {
+            if stores.iter().enumerate().any(|(i, s)| {
+                !matched_stores[i]
+                    && matches!(s.2, CtorSource::Param(..) | CtorSource::ParamDeref(..))
+            }) {
                 continue;
             }
             // Verify every parameter has all of its leaves assigned.
-            let mut param_args: Vec<(Ty, Vec<Part>)> = Vec::with_capacity(param_tys.len());
+            let mut param_args: Vec<(Ty, bool, Vec<Part>)> = Vec::with_capacity(param_tys.len());
             let mut params_ok = true;
-            for (p, pty) in param_tys.iter().enumerate() {
+            for (p, (pty, _, by_ref)) in param_tys.iter().enumerate() {
                 if self.is_struct(pty) {
                     let probe = Place::Local {
                         local: u16::MAX,
@@ -1065,13 +1171,13 @@ impl Translator<'_, '_, '_, '_> {
                     if !params_ok {
                         break;
                     }
-                    param_args.push((pty.clone(), pparts));
+                    param_args.push((pty.clone(), *by_ref, pparts));
                 } else {
                     let Some(pp) = assigned.get(&(p, 0)) else {
                         params_ok = false;
                         break;
                     };
-                    param_args.push((pty.clone(), vec![pp.clone()]));
+                    param_args.push((pty.clone(), *by_ref, vec![pp.clone()]));
                 }
             }
             if !params_ok {
@@ -1085,7 +1191,7 @@ impl Translator<'_, '_, '_, '_> {
         // Fallback for `System.Nullable<T>(T value)` when its constructor was
         // fully inlined or only compiled as fully-shared code.
         if d.namespace == "System" && d.name == "Nullable`1" && class_args.len() == 1 {
-            if let Some((mi, param_tys)) = ctors.iter().find(|(_, ps)| ps.len() == 1) {
+            if let Some((mi, param_tys)) = ctors.iter().find(|(_, ps)| ps.len() == 1 && !ps[0].2) {
                 let mut has_value_true = false;
                 let mut val_parts = Vec::new();
                 let mut other = false;
@@ -1135,12 +1241,12 @@ impl Translator<'_, '_, '_, '_> {
                     }
                 }
                 if has_value_true && !other && !val_parts.is_empty() {
-                    let expected = if self.is_struct(&param_tys[0]) {
+                    let expected = if self.is_struct(&param_tys[0].0) {
                         let probe = Place::Local {
                             local: u16::MAX,
-                            ty: param_tys[0].clone(),
+                            ty: param_tys[0].0.clone(),
                         };
-                        self.leaves(probe, &param_tys[0]).map_or(0, |l| l.len())
+                        self.leaves(probe, &param_tys[0].0).map_or(0, |l| l.len())
                     } else {
                         1
                     };
@@ -1150,7 +1256,7 @@ impl Translator<'_, '_, '_, '_> {
                                 *mi,
                                 ty,
                                 &class_args,
-                                &[(param_tys[0].clone(), val_parts)],
+                                &[(param_tys[0].0.clone(), false, val_parts)],
                             )
                             .map(Some);
                     }
@@ -1165,26 +1271,41 @@ impl Translator<'_, '_, '_, '_> {
         mi: u32,
         ty: &Ty,
         class_args: &[Ty],
-        param_args: &[(Ty, Vec<Part>)],
+        param_args: &[(Ty, bool, Vec<Part>)],
     ) -> R<u16> {
-        for (pty, pparts) in param_args {
-            if self.is_struct(pty) {
-                let pl = self.fill(pty, pparts)?;
-                self.asm.ldloc(pl);
-            } else {
-                self.emit_part(&pparts[0], Some(pty))?;
+        self.fill_stack.push(ty.clone());
+        let res = (|| -> R<u16> {
+            for (pty, by_ref, pparts) in param_args {
+                if *by_ref {
+                    let pl = if self.is_struct(pty) {
+                        self.fill(pty, pparts)?
+                    } else {
+                        let pl = self.temp(pty);
+                        self.emit_part(&pparts[0], Some(pty))?;
+                        self.asm.stloc(pl);
+                        pl
+                    };
+                    self.asm.ldloca(pl);
+                } else if self.is_struct(pty) {
+                    let pl = self.fill(pty, pparts)?;
+                    self.asm.ldloc(pl);
+                } else {
+                    self.emit_part(&pparts[0], Some(pty))?;
+                }
             }
-        }
-        let spec = (!class_args.is_empty()).then(|| crate::registration::MethodSpec {
-            method: mi,
-            class_args: class_args.to_vec(),
-            method_args: Vec::new(),
-        });
-        let token = self.method_token(mi, spec.as_ref());
-        self.asm.newobj(token, param_args.len() as i32);
-        let local = self.temp(ty);
-        self.asm.stloc(local);
-        Ok(local)
+            let spec = (!class_args.is_empty()).then(|| crate::registration::MethodSpec {
+                method: mi,
+                class_args: class_args.to_vec(),
+                method_args: Vec::new(),
+            });
+            let token = self.method_token(mi, spec.as_ref());
+            self.asm.newobj(token, param_args.len() as i32);
+            let local = self.temp(ty);
+            self.asm.stloc(local);
+            Ok(local)
+        })();
+        self.fill_stack.pop();
+        res
     }
 
     /// The struct type when `v` is a copy/cast of a whole struct kept in a

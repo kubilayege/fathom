@@ -14,8 +14,20 @@ public readonly struct PairVal
     }
 }
 
+public readonly struct PairWrapper
+{
+    readonly PairVal _inner;
+    public PairWrapper(in PairVal inner)
+    {
+        _inner = inner;
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public long Total() => _inner.A + _inner.B;
+}
+
 public class Holder
 {
+    public static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
     public DateTime Stamp;
     public TimeSpan Delay;
     public CancellationToken Token;
@@ -24,6 +36,12 @@ public class Holder
     public KeyValuePair<string, int> Entry;
     public Guid? OptGuid;
     public PairVal Pair;
+    public DateTime ReadOnlyStamp { get; }
+
+    public Holder()
+    {
+        ReadOnlyStamp = new DateTime(2025, 6, 15, 12, 0, 0, DateTimeKind.Utc);
+    }
 }
 
 public static class Program
@@ -103,6 +121,32 @@ public static class Program
         return kv.Key + "=" + kv.Value + "|" + (empty.Key == null) + ":" + empty.Value;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static DateTime ReadStamp(Holder h) => h.ReadOnlyStamp;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static double SecondsSinceEpoch(Holder h) => (h.Stamp - Holder.Epoch).TotalSeconds;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static bool IsAfterMin(Holder h) => h.Stamp > DateTime.MinValue;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static CancellationToken ReadToken(Holder h) => h.Token;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static bool ForwardToken(Holder h) => CheckCancelled(h.Token);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static bool CheckCancelled(CancellationToken ct) => ct.IsCancellationRequested;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static long WrapPair(Holder h)
+    {
+        PairVal p = h.Pair;
+        var w = new PairWrapper(in p);
+        return w.Total();
+    }
+
     public static void Main()
     {
         Console.WriteLine(ChooseSpanTicks(true, 5));
@@ -114,6 +158,14 @@ public static class Program
         Guid? g = MakeOptGuid(true, 7);
         FillHolder(h, 1234567L, 9, "tag", g);
         Console.WriteLine(h.Stamp.Ticks + " " + h.Delay.Ticks + " " + FormatNullable(h.Maybe) + " " + h.BigMaybe.GetValueOrDefault() + " " + h.Entry.Key + "=" + h.Entry.Value + " " + ConsumeOptGuid(h.OptGuid) + " " + h.Pair.A + "," + h.Pair.B);
+        Console.WriteLine(ReadStamp(h).Ticks + " " + IsAfterMin(h) + " " + WrapPair(h));
+        h.Stamp = new DateTime(1970, 1, 1, 0, 1, 40, DateTimeKind.Utc);
+        Console.WriteLine((long)SecondsSinceEpoch(h) + " " + ReadToken(h).IsCancellationRequested + " " + ForwardToken(h));
+        var cts = new CancellationTokenSource();
+        cts.Cancel();
+        h.Token = cts.Token;
+        Console.WriteLine(ReadToken(h).IsCancellationRequested + " " + ForwardToken(h));
+        cts.Dispose();
         ResetHolder(h);
         Console.WriteLine(h.Stamp.Ticks + " " + h.Delay.Ticks + " " + FormatNullable(h.Maybe) + " " + h.BigMaybe.HasValue + " " + (h.Entry.Key == null) + ":" + h.Entry.Value + " " + ConsumeOptGuid(h.OptGuid) + " " + h.Pair.A + "," + h.Pair.B);
         Console.WriteLine(ForwardOptGuid(true, 99));

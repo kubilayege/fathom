@@ -388,11 +388,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             Holder::Arg(_) => None,
                         };
                         let whole = wanted.filter(|w| self.is_struct(w)).and_then(|w| {
-                            let (outer, ty, at) = self.outermost_struct(&p)?;
-                            (ty == w
-                                && at == 0
-                                && self.size_of(&w) == i64::from(self.f.vn(v).get_size()))
-                            .then_some((outer, ty))
+                            if self.size_of(&w) != i64::from(self.f.vn(v).get_size()) {
+                                return None;
+                            }
+                            let outer = self.enclosing(&p, &w)?;
+                            (self.inside(outer.clone(), &w, 0).as_ref() == Some(&p))
+                                .then_some((outer, w))
                         });
                         match whole {
                             Some((outer, ty)) => {
