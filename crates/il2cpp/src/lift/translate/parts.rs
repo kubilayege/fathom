@@ -25,6 +25,12 @@ pub(super) enum Part {
     },
     /// Constant bytes, of this size.
     Const(u64, i64),
+    /// Masked integer/bool bytes (`inner & mask`), of this byte width.
+    Masked {
+        inner: Box<Part>,
+        mask: u64,
+        size: i64,
+    },
 }
 
 /// Where a struct value comes from.
@@ -320,10 +326,50 @@ impl Translator<'_, '_, '_, '_> {
                     } else {
                         (1u64 << (8 * size)) - 1
                     };
-                    if bytes & want == want {
+                    let eff = bytes & want;
+                    if eff == want {
                         self.part(a, offset, size)?
-                    } else if bytes & want == 0 {
+                    } else if eff == 0 {
                         Some(Part::Const(0, size))
+                    } else if let Some(inner) = self.part(a, offset, size)? {
+                        match inner {
+                            Part::Const(c, s) => Some(Part::Const(c & eff, s)),
+                            Part::Masked {
+                                inner: inner2,
+                                mask: m2,
+                                size: s2,
+                            } => {
+                                let combined = m2 & eff;
+                                if combined == 0 {
+                                    Some(Part::Const(0, s2))
+                                } else {
+                                    Some(Part::Masked {
+                                        inner: inner2,
+                                        mask: combined,
+                                        size: s2,
+                                    })
+                                }
+                            }
+                            other => {
+                                let pty = self.part_ty(&other)?;
+                                if self.is_zero_extendable_scalar(&pty) {
+                                    if eff == 1
+                                        && size == 1
+                                        && pty == Some(Ty::Primitive(kind::BOOLEAN))
+                                    {
+                                        Some(other)
+                                    } else {
+                                        Some(Part::Masked {
+                                            inner: Box::new(other),
+                                            mask: eff,
+                                            size,
+                                        })
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                        }
                     } else {
                         None
                     }
@@ -368,6 +414,14 @@ impl Translator<'_, '_, '_, '_> {
         }
     }
 
+    fn part_uses_in_progress(&self, p: &Part) -> bool {
+        match p {
+            Part::Value(u) => self.in_progress.contains(u),
+            Part::Masked { inner, .. } => self.part_uses_in_progress(inner),
+            _ => false,
+        }
+    }
+
     /// A smaller scalar integer/bool field at byte offset 0 of `v` whose upper
     /// bytes are all zero (e.g. `IntAnd(packed, 0xff)` reading `Nullable.hasValue`
     /// or `IntRight(packed, 32)` reading the high 4-byte int of an 8-byte struct).
@@ -385,7 +439,7 @@ impl Translator<'_, '_, '_, '_> {
                 continue;
             }
             if let Some(p) = self.part(v, 0, s)? {
-                if matches!(p, Part::Value(u) if self.in_progress.contains(&u)) {
+                if self.part_uses_in_progress(&p) {
                     continue;
                 }
                 let pty = self.part_ty(&p)?;
@@ -399,7 +453,7 @@ impl Translator<'_, '_, '_, '_> {
             && op.code() == OpCode::IntAnd
             && self.constant(op.get_in(1)) == Some(1)
             && let Some(p) = self.part(op.get_in(0), 0, 1)?
-            && !matches!(p, Part::Value(u) if self.in_progress.contains(&u))
+            && !self.part_uses_in_progress(&p)
         {
             let pty = self.part_ty(&p)?;
             if self.is_zero_extendable_scalar(&pty) {
@@ -418,7 +472,7 @@ impl Translator<'_, '_, '_, '_> {
             return Ok(false);
         }
         if let Some(p) = self.part(v, 0, size)? {
-            if matches!(p, Part::Value(u) if self.in_progress.contains(&u)) {
+            if self.part_uses_in_progress(&p) {
                 return Ok(false);
             }
             return Ok(true);
@@ -559,6 +613,7 @@ impl Translator<'_, '_, '_, '_> {
         Ok(match part {
             Part::Value(v) => self.ty(*v)?,
             Part::Place(p) | Part::Wide { place: p, .. } => self.place_ty(p),
+            Part::Masked { inner, .. } => self.part_ty(inner)?,
             Part::Const(..) => None,
         })
     }
@@ -572,6 +627,10 @@ impl Translator<'_, '_, '_, '_> {
             Part::Value(v) => Some(match self.ty(*v)? {
                 Some(t) => t,
                 None => int_ty(self.f.vn(*v).get_size()),
+            }),
+            Part::Masked { size, .. } => Some(match self.part_ty(part)? {
+                Some(t) => t,
+                None => int_ty(*size as i32),
             }),
             _ => self.part_ty(part)?,
         };
@@ -594,6 +653,38 @@ impl Translator<'_, '_, '_, '_> {
                 None => self.load_place(place)?,
             },
             Part::Place(p) => self.load_place(p)?,
+            Part::Masked { inner, mask, size } => {
+                let pty = self.part_ty(inner)?;
+                if !self.is_zero_extendable_scalar(&pty) {
+                    fail!("a masked non-integer field");
+                }
+                if let Some(w) = want {
+                    if !self.is_zero_extendable_scalar(&Some(w.clone())) {
+                        fail!("a masked value stored as non-integer");
+                    }
+                    if *w == Ty::Primitive(kind::BOOLEAN) && *mask != 1 {
+                        fail!("a non-boolean mask stored as bool");
+                    }
+                }
+                if *mask == 1 && *size == 1 && pty == Some(Ty::Primitive(kind::BOOLEAN)) {
+                    self.emit_part(inner, want)?;
+                } else {
+                    let is_i64 = match &pty {
+                        Some(t) => self.size_of(t) == 8,
+                        None => *size == 8,
+                    };
+                    if is_i64 && *size != 8 || !is_i64 && *size > 4 {
+                        fail!("a masked field of mismatched width");
+                    }
+                    self.emit_part(inner, None)?;
+                    if is_i64 {
+                        self.asm.ldc_i8(*mask as i64);
+                    } else {
+                        self.asm.ldc_i4(*mask as i32);
+                    }
+                    self.asm.binary(0x5f); // and
+                }
+            }
             Part::Const(bits, size) => {
                 let bits = *bits;
                 match want {

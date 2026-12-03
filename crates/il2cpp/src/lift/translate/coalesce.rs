@@ -809,7 +809,7 @@ impl Translator<'_, '_, '_, '_> {
                     };
                     src_places.push((p, Some(pos)));
                 }
-                Part::Const(..) => return Ok(None),
+                Part::Const(..) | Part::Masked { .. } => return Ok(None),
             }
         }
         let Some((first_p, _)) = src_places.first() else {
@@ -1257,21 +1257,25 @@ impl Translator<'_, '_, '_, '_> {
                 _ => {}
             }
         }
+        fn push_part(part: &Part, work: &mut Vec<VarnodeId>) {
+            match part {
+                Part::Value(v) => work.push(*v),
+                Part::Place(p) => push_place(p, work),
+                Part::Wide { load, place, .. } => {
+                    work.push(*load);
+                    push_place(place, work);
+                }
+                Part::Masked { inner, .. } => push_part(inner, work),
+                Part::Const(..) => {}
+            }
+        }
         push_place(&w.place, work);
         match &w.kind {
             CoalescedKind::Default => {}
             CoalescedKind::Copy(src) => push_place(src, work),
             CoalescedKind::Fields(parts) => {
                 for part in parts {
-                    match part {
-                        Part::Value(v) => work.push(*v),
-                        Part::Place(p) => push_place(p, work),
-                        Part::Wide { load, place, .. } => {
-                            work.push(*load);
-                            push_place(place, work);
-                        }
-                        Part::Const(..) => {}
-                    }
+                    push_part(part, work);
                 }
             }
         }

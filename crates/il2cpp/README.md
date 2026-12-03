@@ -347,11 +347,11 @@ Status on December 2, 2026:
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 4,193 | 5,007 |
-  | Gift Sort | 8,043 | 8,940 |
-  | Color Grass | 13,100 | 16,143 |
+  | Bee Colony | 4,206 | 5,007 |
+  | Gift Sort | 8,047 | 8,940 |
+  | Color Grass | 13,114 | 16,143 |
   | Cat Block Jam | 29,945 | 32,536 |
-  | Tap Arrow | 207 | 237 |
+  | Tap Arrow | 208 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)
   that uses private fields, structs whose bytes merge or pack across

@@ -42,6 +42,16 @@ public struct Wide
     public long D;
 }
 
+public struct StateBag
+{
+    public int State;
+    public object Owner;
+    public bool Fast;
+    public byte Nibble;
+    public bool Odd;
+    public int Id;
+}
+
 public class Holder
 {
     public Quad Rotation { get; set; }
@@ -117,6 +127,25 @@ public static class Program
         h.Rotation = r;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string ConsumeBag(ref StateBag bag)
+    {
+        return bag.State + ":" + bag.Id + ":" + bag.Fast + ":" + bag.Nibble + ":" + bag.Odd + ":" + (bag.Owner != null);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string PackFlags(object owner, int id, bool fast, int n)
+    {
+        StateBag bag = default;
+        bag.Owner = owner;
+        bag.Id = id;
+        bag.Fast = fast;
+        bag.Nibble = (byte)(n & 0x0f);
+        bag.Odd = (n & 1) != 0;
+        bag.State = -1;
+        return ConsumeBag(ref bag);
+    }
+
     public static int Main()
     {
         var h = new Holder();
@@ -134,6 +163,8 @@ public static class Program
         Console.WriteLine(h.Large.D);
         Fill(h, 3);
         Console.WriteLine(Total(h));
+        Console.WriteLine(PackFlags(h, 7, true, 0x35));
+        Console.WriteLine(PackFlags(null, 8, false, 0x24));
         return 0;
     }
 }
