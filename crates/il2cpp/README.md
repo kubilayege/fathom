@@ -347,7 +347,7 @@ Status on December 2, 2026:
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
   | Bee Colony | 4,174 | 5,007 |
-  | Gift Sort | 7,831 | 8,940 |
+  | Gift Sort | 8,021 | 8,940 |
   | Color Grass | 13,065 | 16,143 |
   | Cat Block Jam | 29,420 | 32,536 |
   | Tap Arrow | 207 | 237 |

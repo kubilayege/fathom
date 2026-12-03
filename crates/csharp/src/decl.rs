@@ -2909,6 +2909,21 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         if translated.initializer.is_some() || translated.text.contains("yield return ") {
             return None;
         }
+        // A lambda method on a nested display class may name a private nested
+        // type of that display class (such as an un-folded async state machine),
+        // which the enclosing class cannot access.
+        if receiver != "this" {
+            let relations = &self.universe.module(self.module).relations;
+            let uses_private_nested = relations.enclosing_type.iter().any(|(&nested, &enc)| {
+                enc == owner
+                    && TypeDefRow::read(self.tables(), nested).is_ok_and(|r| {
+                        r.flags & 7 == 3 && translated.text.contains(&ident(&self.string(r.name)))
+                    })
+            });
+            if uses_private_nested {
+                return None;
+            }
+        }
         let modifier = if is_async { "async " } else { "" };
         crate::closures::merge(&mut self.closure_fields, translated.closure_fields);
         let prefix = format!("f{}_", depth + 1);

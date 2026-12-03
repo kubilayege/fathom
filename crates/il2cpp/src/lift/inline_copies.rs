@@ -14,7 +14,6 @@
 use std::collections::{HashMap, HashSet};
 
 use super::runtime::{Runtime, Usage};
-use crate::image::Image;
 
 /// Maximum instructions scanned for an outlined inline copy.
 const MAX_INSNS: usize = 256;
@@ -69,10 +68,7 @@ impl InlineCopyIndex {
             if !seen_addr.insert(addr) {
                 continue;
             }
-            let max_end = next_start_after(&rt.starts, addr)
-                .map(|n| n.min(addr + (MAX_INSNS as u64) * 4))
-                .unwrap_or(addr + (MAX_INSNS as u64) * 4);
-            if let Some(fp) = fingerprint(rt, addr, max_end) {
+            if let Some(fp) = fingerprint(rt, addr) {
                 by_fp.entry(fp).or_default().push(addr);
             }
         }
@@ -84,17 +80,7 @@ impl InlineCopyIndex {
         if !rt.image.is_code(target) {
             return None;
         }
-        let max_end = rt
-            .image
-            .eh_info(target)
-            .filter(|e| e.pc_begin == target && e.pc_end > target)
-            .map(|e| e.pc_end.min(target + (MAX_INSNS as u64) * 4))
-            .unwrap_or_else(|| {
-                next_start_after(&rt.starts, target)
-                    .map(|n| n.min(target + (MAX_INSNS as u64) * 4))
-                    .unwrap_or(target + (MAX_INSNS as u64) * 4)
-            });
-        let fp = fingerprint(rt, target, max_end)?;
+        let fp = fingerprint(rt, target)?;
         let canons = self.by_fp.get(&fp)?;
         let mut out_methods = Vec::new();
         let mut out_specs = Vec::new();
@@ -135,10 +121,37 @@ fn sign_extend(val: u64, bits: u32) -> i64 {
     ((val << shift) as i64) >> shift
 }
 
-/// Finds the end address of the AArch64 function starting at `start` (capped
-/// at `max_end`) by tracking internal branch targets until an unconditional
-/// exit (`ret`, `br`, or `b` past `max_target`).
-fn func_end(image: &Image, start: u64, max_end: u64) -> Option<u64> {
+/// Finds the end address of the AArch64 function starting at `start`.
+/// Prefers the exact `.eh_frame` FDE range when present (stripping trailing
+/// `nop` alignment padding), because functions with stack canaries or cold
+/// exception tails end with a noreturn `bl` (`__stack_chk_fail` / raiser) past
+/// `ret`. Falls back to tracking internal branch targets until an
+/// unconditional exit (`ret`, `br`, tail `b`, or noreturn `bl` past
+/// `max_target`).
+fn exact_func_end(rt: &Runtime, start: u64) -> Option<u64> {
+    let image = rt.image;
+    let max_cap = start + (MAX_INSNS as u64) * 4;
+    if let Some(e) = image.eh_info(start)
+        && e.pc_begin == start
+        && e.pc_end > start
+    {
+        if e.pc_end > max_cap {
+            return None;
+        }
+        let mut end = e.pc_end;
+        while end > start + 4 && image.u32_at(end - 4) == Some(0xd503_201f) {
+            end -= 4;
+        }
+        return Some(end);
+    }
+    let max_end = next_start_after(&rt.starts, start)
+        .map(|n| n.min(max_cap))
+        .unwrap_or(max_cap);
+    func_end(rt, start, max_end)
+}
+
+fn func_end(rt: &Runtime, start: u64, max_end: u64) -> Option<u64> {
+    let image = rt.image;
     let mut pc = start;
     let mut max_target = start;
     while pc < max_end {
@@ -178,6 +191,15 @@ fn func_end(image: &Image, start: u64, max_end: u64) -> Option<u64> {
                 return Some(next);
             }
         }
+        // Noreturn BL past all internal branch targets (e.g. `__stack_chk_fail`
+        // or a cold exception raiser).
+        else if (w & 0xfc00_0000) == 0x9400_0000 && pc >= max_target {
+            let rel = sign_extend(u64::from(w & 0x03ff_ffff), 26) * 4;
+            let dst = pc.wrapping_add(rel as u64);
+            if rt.is_noreturn(dst) {
+                return Some(next);
+            }
+        }
         // RET (0xd65f03c0..=0xd65f03ff) or BR Xn (0xd61f0000..=0xd61f03ff)
         else if ((w & 0xffff_fc1f) == 0xd65f_0000 || (w & 0xffff_fc1f) == 0xd61f_0000)
             && pc >= max_target
@@ -192,9 +214,9 @@ fn func_end(image: &Image, start: u64, max_end: u64) -> Option<u64> {
 /// Computes a normalized fingerprint for the AArch64 function at `start`.
 /// Returns `None` if the function is too short, exceeds `MAX_INSNS`, or has no
 /// semantic anchor (metadata usage or direct call).
-fn fingerprint(rt: &Runtime, start: u64, max_end: u64) -> Option<Vec<Tok>> {
+fn fingerprint(rt: &Runtime, start: u64) -> Option<Vec<Tok>> {
     let image = rt.image;
-    let end = func_end(image, start, max_end)?;
+    let end = exact_func_end(rt, start)?;
     let count = ((end - start) / 4) as usize;
     if !(MIN_INSNS..=MAX_INSNS).contains(&count) {
         return None;
