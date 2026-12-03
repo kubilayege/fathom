@@ -1327,6 +1327,109 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         (v, 1)
     }
 
+    /// Whether `ty` is an enum type.
+    pub(super) fn is_enum(&self, ty: &Ty) -> bool {
+        matches!(
+            ty,
+            Ty::Def {
+                def,
+                value_type: true,
+            } if self.rt.metadata.type_def(*def).is_some_and(|d| d.is_enum())
+        )
+    }
+
+    /// Whether `ty` is an integer or enum type distinct from `bool`.
+    pub(super) fn is_non_bool_int_or_enum(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Primitive(k) => matches!(
+                *k,
+                kind::CHAR
+                    | kind::I1
+                    | kind::U1
+                    | kind::I2
+                    | kind::U2
+                    | kind::I4
+                    | kind::U4
+                    | kind::I8
+                    | kind::U8
+                    | kind::I
+                    | kind::U
+            ),
+            _ => self.is_enum(ty),
+        }
+    }
+
+    /// Whether `x` is a constant outside `{0, 1}` (directly or through
+    /// copies/casts/extensions), which cannot be represented losslessly in a
+    /// C# `bool` local.
+    pub(super) fn is_non_bool_const(&self, mut x: VarnodeId) -> bool {
+        for _ in 0..16 {
+            if let Some(c) = self.constant(x) {
+                return c > 1;
+            }
+            match self.def(x) {
+                Some(op)
+                    if matches!(
+                        op.code(),
+                        OpCode::Copy
+                            | OpCode::Cast
+                            | OpCode::Indirect
+                            | OpCode::IntZext
+                            | OpCode::IntSext
+                    ) =>
+                {
+                    x = op.get_in(0);
+                }
+                _ => break,
+            }
+        }
+        false
+    }
+
+    /// If high variable `h` cannot safely be typed `bool` — because some member
+    /// (or input to a member `Multiequal`) holds a non-0/1 constant or a
+    /// non-bool integer/enum value — returns the widened integer or enum type
+    /// to use instead.
+    pub(super) fn widened_bool_high_ty(&mut self, h: u32, size: i32) -> R<Option<Ty>> {
+        let Some(members) = self.members.get(&h).cloned() else {
+            return Ok(None);
+        };
+        let mut forbids_bool = false;
+        let mut preferred: Option<Ty> = None;
+        for m in members {
+            if self.is_non_bool_const(m) {
+                forbids_bool = true;
+            }
+            if let Some(op) = self.def(m)
+                && op.code() == OpCode::Multiequal
+            {
+                for i in 0..op.num_input() {
+                    let inp = op.get_in(i);
+                    if self.is_non_bool_const(inp) {
+                        forbids_bool = true;
+                    }
+                    if let Some(it) = self.ty(inp)?
+                        && self.is_non_bool_int_or_enum(&it)
+                    {
+                        forbids_bool = true;
+                        if preferred.as_ref().is_none_or(|prev| !self.is_enum(prev)) {
+                            preferred = Some(it);
+                        }
+                    }
+                }
+            }
+            if let Some(mt) = self.ty(m)?
+                && self.is_non_bool_int_or_enum(&mt)
+            {
+                forbids_bool = true;
+                if preferred.as_ref().is_none_or(|prev| !self.is_enum(prev)) {
+                    preferred = Some(mt);
+                }
+            }
+        }
+        Ok(forbids_bool.then(|| preferred.unwrap_or_else(|| int_ty(size))))
+    }
+
     pub(super) fn ty(&mut self, v: VarnodeId) -> R<Option<Ty>> {
         if let Some(t) = self.ty_memo.get(&v) {
             return Ok(t.clone());
@@ -1337,22 +1440,43 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let result = self.compute_ty(v);
         self.ty_progress.remove(&v);
         let mut t = result?;
-        // A merged variable takes the type its other members have.
+        // A merged variable takes the type its other members have, but never
+        // narrows to `bool` if any member carries a non-0/1 constant or a
+        // non-bool integer/enum value.
         if t.is_none()
             && let Some(h) = self.key(v)
             && let Some(members) = self.members.get(&h).cloned()
         {
+            let mut non_bool_const = self.is_non_bool_const(v);
+            let mut non_bool_ty: Option<Ty> = None;
+            let mut candidate: Option<Ty> = None;
             for m in members {
+                if self.is_non_bool_const(m) {
+                    non_bool_const = true;
+                }
                 if m != v && !self.ty_progress.contains(&m) {
                     self.ty_progress.insert(v);
                     let other = self.compute_ty(m);
                     self.ty_progress.remove(&v);
                     if let Ok(Some(found)) = other {
-                        t = Some(found);
-                        break;
+                        if self.is_non_bool_int_or_enum(&found)
+                            && non_bool_ty.as_ref().is_none_or(|prev| !self.is_enum(prev))
+                        {
+                            non_bool_ty = Some(found.clone());
+                        }
+                        if candidate.is_none() {
+                            candidate = Some(found);
+                        }
                     }
                 }
             }
+            t = if candidate == Some(Ty::Primitive(kind::BOOLEAN))
+                && (non_bool_const || non_bool_ty.is_some())
+            {
+                non_bool_ty.or_else(|| Some(int_ty(self.f.vn(v).get_size())))
+            } else {
+                candidate
+            };
         }
         self.ty_memo.insert(v, t.clone());
         Ok(t)
@@ -1474,10 +1598,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             OpCode::Copy | OpCode::Cast | OpCode::Indirect => self.ty(op.get_in(0))?,
             OpCode::Multiequal => {
                 let mut found: Option<Ty> = None;
+                let mut non_bool_const = false;
+                let mut non_bool_ty: Option<Ty> = None;
                 for i in 0..op.num_input() {
-                    let Some(t) = self.ty(op.get_in(i))? else {
+                    let inp = op.get_in(i);
+                    if self.is_non_bool_const(inp) {
+                        non_bool_const = true;
+                    }
+                    let Some(t) = self.ty(inp)? else {
                         continue;
                     };
+                    if self.is_non_bool_int_or_enum(&t)
+                        && non_bool_ty.as_ref().is_none_or(|prev| !self.is_enum(prev))
+                    {
+                        non_bool_ty = Some(t.clone());
+                    }
                     match &found {
                         None => found = Some(t),
                         Some(f) if is_ref(f) && is_ref(&t) && *f != t => {
@@ -1486,7 +1621,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         Some(_) => {}
                     }
                 }
-                found
+                if found == Some(Ty::Primitive(kind::BOOLEAN))
+                    && (non_bool_const || non_bool_ty.is_some())
+                {
+                    non_bool_ty.or_else(|| Some(int_ty(size)))
+                } else {
+                    found
+                }
             }
             OpCode::IntEqual
             | OpCode::IntNotequal

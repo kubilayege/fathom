@@ -463,6 +463,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         }
                     }
                 }
+                // If a `bool` parameter shares its high variable with a non-0/1
+                // constant or a non-bool integer/enum value, keep the high
+                // variable in a widened local initialised from the argument at
+                // method entry instead of overwriting the `bool` parameter.
+                if !needs_widened_local
+                    && (a != 0 || self.sig.is_static)
+                    && !param.by_ref
+                    && param.ty == Ty::Primitive(kind::BOOLEAN)
+                    && self
+                        .widened_bool_high_ty(h, self.f.vn(v).get_size())?
+                        .is_some()
+                {
+                    needs_widened_local = true;
+                }
                 if needs_widened_local {
                     if !init_from_arg
                         .iter()

@@ -114,6 +114,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
+        // Never declare a local as `bool` when any member of its high variable
+        // (or any input to a member `Multiequal`) holds a non-0/1 constant or a
+        // non-bool integer/enum value.
+        if ty == Ty::Primitive(kind::BOOLEAN)
+            && let Some(widened) = self.widened_bool_high_ty(h, self.f.vn(v).get_size())?
+        {
+            ty = widened;
+        }
         let sig = self.sig_of(&ty);
         self.locals.push(sig);
         let l = (self.locals.len() - 1) as u16;

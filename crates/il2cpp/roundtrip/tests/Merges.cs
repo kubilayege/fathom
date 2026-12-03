@@ -166,6 +166,42 @@ public static class Program
         return x * 10.0f + y;
     }
 
+    private enum SlotState
+    {
+        Locked = 0,
+        Claimable = 1,
+        Claimed = 2,
+        Expired = 3,
+    }
+
+    private sealed class SlotSink
+    {
+        public SlotState Last;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public void SetState(SlotState state)
+        {
+            Last = state;
+        }
+    }
+
+    private static SlotState ResolveSlot(bool reached, bool claimed, bool unlocked)
+    {
+        if (claimed)
+        {
+            return SlotState.Claimed;
+        }
+        return (reached && unlocked) ? SlotState.Claimable : SlotState.Locked;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int UpdateSlots(SlotSink freeSlot, SlotSink otherSlot, bool reached, bool freeClaimed, bool useFallback, SlotState fallback)
+    {
+        freeSlot.SetState(ResolveSlot(reached, freeClaimed, true));
+        otherSlot.SetState(useFallback ? fallback : (reached ? SlotState.Claimable : SlotState.Locked));
+        return (int)freeSlot.Last * 10 + (int)otherSlot.Last;
+    }
+
     public static void Main()
     {
         Console.WriteLine(PickLiteral(true) + "/" + PickLiteral(false));
@@ -195,6 +231,12 @@ public static class Program
         Console.WriteLine(MergePackedScalars(true, false, 2.0f, 3.0f));
         Console.WriteLine(MergePackedScalars(true, true, 4.0f, 5.0f));
         Console.WriteLine(MergePackedScalars(false, false, 9.0f, 9.0f));
+        var freeSlot = new SlotSink();
+        var otherSlot = new SlotSink();
+        Console.WriteLine(UpdateSlots(freeSlot, otherSlot, false, false, false, SlotState.Expired));
+        Console.WriteLine(UpdateSlots(freeSlot, otherSlot, true, false, false, SlotState.Expired));
+        Console.WriteLine(UpdateSlots(freeSlot, otherSlot, false, true, true, SlotState.Expired));
+        Console.WriteLine(UpdateSlots(freeSlot, otherSlot, true, true, true, SlotState.Claimed));
         Console.WriteLine(Box.Created);
     }
 }
