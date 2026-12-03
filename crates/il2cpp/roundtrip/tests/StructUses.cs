@@ -64,6 +64,12 @@ public struct Coord3
     public int X;
     public int Y;
     public int Z;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public int Mix(int seed)
+    {
+        return X * 31 + Y * 7 + Z + seed;
+    }
 }
 
 public class Holder
@@ -224,6 +230,18 @@ public static class Program
         return result;
     }
 
+    static readonly Coord3[] UnitSteps = new Coord3[]
+    {
+        new Coord3 { X = 1, Y = 0, Z = 0 },
+        new Coord3 { X = 0, Y = 1, Z = 0 },
+    };
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int HashCoord(Coord3 cell, int seed)
+    {
+        return cell.Mix(seed) + UnitSteps.Length;
+    }
+
     public static int Main()
     {
         var h = new Holder();
@@ -247,6 +265,7 @@ public static class Program
         Console.WriteLine(UpdateAndSumCoords(h, 5));
         var lens = BuildCoordLengths(h);
         Console.WriteLine((int)lens[0] + " " + (int)lens[1] + " " + (int)lens[2] + " " + (int)lens[3]);
+        Console.WriteLine(HashCoord(h.Coords[2], 13));
         return 0;
     }
 }

@@ -141,6 +141,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 return false;
             }
             if self.edge_place_loads.contains_key(&(cur, next))
+                || self.edge_stack_stores.contains_key(&(cur, next))
                 || self.block_end_counter_steps.contains_key(&cur)
             {
                 return false;
@@ -248,6 +249,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     if let Some(h) = self.key(u) {
                         pinned_highs.insert(h);
                     }
+                }
+            }
+        }
+        for stores in self.edge_stack_stores.values() {
+            for &(out, val) in stores {
+                if let Some(h) = self.key(out) {
+                    pinned_highs.insert(h);
+                }
+                if let Some(h) = self.key(val) {
+                    pinned_highs.insert(h);
                 }
             }
         }

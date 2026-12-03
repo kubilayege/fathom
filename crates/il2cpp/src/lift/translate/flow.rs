@@ -1286,6 +1286,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.eh = Some(eh);
         }
         // Pre-emission SSA copy propagation and single-use expression inlining.
+        self.plan_edge_stack_stores(&order, &by_block, &by_index, &successors)?;
         self.activate_int_inductions(&order, &by_block, &successors)?;
         self.plan_addr_snapshots(&order, &by_block, &successors)?;
         self.plan_inlines(&order, &by_block, &successors, &forced)?;

@@ -305,6 +305,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Emits a branch (or `leave`) from `src` to `dst`, applying edge place
     /// loads, `finally` redirects, and region-exit rules.
     pub(super) fn emit_jump(&mut self, src: i32, dst: i32) -> R<()> {
+        self.emit_edge_stack_stores(src, dst)?;
         self.emit_edge_place_loads(src, dst)?;
         let actual = self
             .eh
@@ -344,7 +345,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             .eh
             .as_ref()
             .is_some_and(|eh| eh.exits_region(src, actual));
-        let has_loads = self.edge_place_loads.contains_key(&(src, dst));
+        let has_loads = self.edge_place_loads.contains_key(&(src, dst))
+            || self.edge_stack_stores.contains_key(&(src, dst));
         if leave || has_loads {
             if let Some(existing) = trampolines
                 .iter()
@@ -370,6 +372,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     pub(super) fn emit_trampolines(&mut self, trampolines: &[EdgeTrampoline]) -> R<()> {
         for &t in trampolines {
             self.asm.place(t.label);
+            self.emit_edge_stack_stores(t.src, t.dst)?;
             self.emit_edge_place_loads(t.src, t.dst)?;
             if t.leave {
                 self.asm.leave(t.target);

@@ -882,4 +882,450 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.spill_some(&stale);
         self.pending.retain(|p| !p.taken);
     }
+
+    pub(super) fn has_edge_stack_stores(&self, src: i32) -> bool {
+        self.edge_stack_stores.keys().any(|&(s, _)| s == src)
+    }
+
+    /// If `v` traces solely through `Copy`, `Cast`, `Indirect`, and `Multiequal`
+    /// to stack varnodes all at one offset with the same byte size, returns that
+    /// stack offset.
+    fn same_stack_origin(&self, v: VarnodeId) -> Option<u64> {
+        let size = self.f.vn(v).get_size();
+        let mut work = vec![v];
+        let mut seen = HashSet::new();
+        let mut origin: Option<u64> = None;
+        while let Some(cur) = work.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            if self.space(cur) == "stack" && self.f.vn(cur).get_size() == size {
+                let off = self.f.vn(cur).get_offset();
+                match origin {
+                    None => origin = Some(off),
+                    Some(prev) if prev == off => {}
+                    Some(_) => return None,
+                }
+                continue;
+            }
+            let d = self.def(cur)?;
+            match d.code() {
+                OpCode::Copy | OpCode::Cast => work.push(d.get_in(0)),
+                OpCode::Indirect => work.push(d.get_in(0)),
+                OpCode::Multiequal => {
+                    for i in 0..d.num_input() {
+                        work.push(d.get_in(i));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        origin
+    }
+
+    /// Detects folded stack stores carried on `Multiequal` inputs: when Ghidra
+    /// propagates a register/constant write to `stack[off]` directly into a
+    /// downstream `Multiequal` arm instead of keeping a `Copy` in the
+    /// predecessor block (e.g. a struct parameter spilled before a skipped
+    /// metadata-init branch).
+    pub(super) fn plan_edge_stack_stores(
+        &mut self,
+        order: &[i32],
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        by_index: &HashMap<i32, BlockId>,
+        successors: &HashMap<i32, Vec<i32>>,
+    ) -> R<()> {
+        let empty_ops: Vec<OpId> = Vec::new();
+        let emitted: HashSet<i32> = order.iter().copied().collect();
+        let mut active_blocks: HashSet<BlockId> = HashSet::new();
+        for &b in order {
+            if let Some(&bid) = by_index.get(&b) {
+                active_blocks.insert(bid);
+            }
+        }
+
+        let is_piece_stack_class = |this: &Self, v: VarnodeId| -> bool {
+            this.key(v).is_some_and(|h| {
+                this.members.get(&h).is_some_and(|ms| {
+                    ms.iter().any(|&m| {
+                        this.space(m) == "stack"
+                            && this.def(m).is_some_and(|d| d.code() == OpCode::Piece)
+                    })
+                })
+            })
+        };
+
+        let has_live_scalar_read = |this: &Self, out: VarnodeId| -> bool {
+            let mut work = vec![out];
+            let mut seen = HashSet::new();
+            while let Some(v) = work.pop() {
+                if !seen.insert(v) {
+                    continue;
+                }
+                for &u in this.f.vn(v).descend() {
+                    if this.dropped.contains(&u) {
+                        continue;
+                    }
+                    let uop = this.op(u);
+                    if uop.get_parent().is_none_or(|p| !active_blocks.contains(&p)) {
+                        continue;
+                    }
+                    match uop.code() {
+                        OpCode::Indirect if !this.folded_stack_store(uop) => {
+                            if let Some(o) = uop.get_out() {
+                                work.push(o);
+                            }
+                        }
+                        OpCode::Multiequal => {
+                            if let Some(o) = uop.get_out() {
+                                work.push(o);
+                            }
+                        }
+                        _ => return true,
+                    }
+                }
+            }
+            false
+        };
+
+        for &dst in order {
+            let Some(&dst_bid) = by_index.get(&dst) else {
+                continue;
+            };
+            let fb = self.f.block(dst_bid);
+            let ops = by_block.get(&dst).unwrap_or(&empty_ops).clone();
+            for o in ops {
+                if self.dropped.contains(&o) {
+                    continue;
+                }
+                let op = self.op(o);
+                if op.code() != OpCode::Multiequal {
+                    continue;
+                }
+                let Some(out) = op.get_out() else { continue };
+                if self.space(out) != "stack" || self.coalesced_dead.contains(&out) {
+                    continue;
+                }
+                if self.eh.as_ref().is_some_and(|eh| {
+                    self.key(out)
+                        .is_some_and(|h| eh.active_ex_highs.contains(&h))
+                }) {
+                    continue;
+                }
+                let out_slot = self.f.vn(out).get_offset();
+                let is_struct = self.struct_slot_for_vn(out).is_some();
+                if !is_struct {
+                    if self.is_contested_stack_offset(out_slot)
+                        && !self.contested_spills.contains(&out)
+                    {
+                        continue;
+                    }
+                    if is_piece_stack_class(self, out)
+                        && self
+                            .stack_types
+                            .get(&out_slot)
+                            .is_some_and(|t| self.size_of(t) < i64::from(self.f.vn(out).get_size()))
+                    {
+                        continue;
+                    }
+                    if !self.stack_types.contains_key(&out_slot) && !has_live_scalar_read(self, out)
+                    {
+                        continue;
+                    }
+                }
+                let n_in = op.num_input().min(fb.size_in());
+                for k in 0..n_in {
+                    let src = self.block_index(fb.get_in(k));
+                    if !emitted.contains(&src)
+                        || !successors.get(&src).is_some_and(|s| s.contains(&dst))
+                    {
+                        continue;
+                    }
+                    let val = op.get_in(k);
+                    if (self.space(val) == "stack" && self.f.vn(val).get_offset() == out_slot)
+                        || self.same_stack_origin(val) == Some(out_slot)
+                    {
+                        continue;
+                    }
+                    if self.f.vn(val).is_input()
+                        && self.space(val) != "stack"
+                        && self.input_arg(val).ok().flatten().is_none()
+                    {
+                        continue;
+                    }
+                    if !self.f.vn(val).is_constant() {
+                        let sem_ok = match self.sem(val) {
+                            Ok(
+                                Sem::Value
+                                | Sem::Packed
+                                | Sem::Usage(Usage::String(_))
+                                | Sem::Uninit(_),
+                            ) => true,
+                            Ok(Sem::Wide(_)) if is_struct => true,
+                            _ => false,
+                        };
+                        if !sem_ok {
+                            continue;
+                        }
+                        if self.sem(val).ok() == Some(Sem::Value)
+                            && self.ty(val).ok().flatten() == Some(Ty::Primitive(kind::VOID))
+                        {
+                            continue;
+                        }
+                    }
+                    let list = self.edge_stack_stores.entry((src, dst)).or_default();
+                    if !list.contains(&(out, val)) {
+                        list.push((out, val));
+                    }
+                }
+            }
+        }
+        for stores in self.edge_stack_stores.values_mut() {
+            stores.sort_by_key(|&(out, val)| (self.f.vn(out).get_offset(), out.0, val.0));
+        }
+        Ok(())
+    }
+
+    /// Emits any folded `Multiequal` stack stores scheduled on `(src, dst)`.
+    pub(super) fn emit_edge_stack_stores(&mut self, src: i32, dst: i32) -> R<()> {
+        let Some(entries) = self.edge_stack_stores.get(&(src, dst)).cloned() else {
+            return Ok(());
+        };
+        let mut emitted_slots: HashSet<u64> = HashSet::new();
+        for &(out, val) in &entries {
+            if let Some((start, ty)) = self.struct_slot_for_vn(out) {
+                if !emitted_slots.insert(start) {
+                    continue;
+                }
+                let group: Vec<(VarnodeId, VarnodeId)> = entries
+                    .iter()
+                    .copied()
+                    .filter(|&(o, _)| self.struct_slot_for_vn(o).is_some_and(|(s, _)| s == start))
+                    .collect();
+                let struct_size = self.size_of(&ty);
+                // If `src` already wrote a single whole-struct `Copy`/`Cast`
+                // directly into this slot's local (same SSA class and width),
+                // do not emit a duplicate store on the edge.
+                if group.len() == 1 {
+                    let (go, gv) = group[0];
+                    if self.key(gv) == self.key(go)
+                        && self.f.vn(gv).get_size() == self.f.vn(go).get_size()
+                        && self.f.vn(go).get_offset() == start
+                        && i64::from(self.f.vn(go).get_size()) == struct_size
+                        && self.def(gv).is_some_and(|d| {
+                            matches!(d.code(), OpCode::Copy | OpCode::Cast)
+                                && self.sem(gv).ok() == Some(Sem::Value)
+                        })
+                        && self.holder_of(gv).ok()
+                            == Some(Holder::Local(self.struct_slot_local(start, &ty)))
+                    {
+                        continue;
+                    }
+                }
+                // Check whether all slices on this edge come from the same
+                // whole struct value (e.g. an AAPCS64 register-pair struct
+                // parameter spilled across a metadata-init branch) or from one
+                // source stack struct slot (`Bounds` copied across a branch).
+                let mut whole_src: Option<VarnodeId> = None;
+                let mut all_from_whole = !group.is_empty();
+                let mut slot_src: Option<(u64, Ty)> = None;
+                let mut all_from_slot = !group.is_empty();
+                let mut covered: Vec<(i64, i64)> = Vec::new();
+                for &(go, gv) in &group {
+                    let gn = self.f.vn(go);
+                    let rel = gn.get_offset().wrapping_sub(start) as i64;
+                    let sz = i64::from(gn.get_size());
+                    covered.push((rel, rel + sz));
+                    if all_from_slot {
+                        if let Some(orig) = self.same_stack_origin(gv)
+                            && let Some((ss, sty)) = self.slot_in_map(&self.struct_slots, orig)
+                            && orig.wrapping_sub(ss) as i64 == rel
+                            && sty == ty
+                        {
+                            match &slot_src {
+                                None => slot_src = Some((ss, sty)),
+                                Some((prev_ss, _)) if *prev_ss == ss => {}
+                                Some(_) => all_from_slot = false,
+                            }
+                        } else {
+                            all_from_slot = false;
+                        }
+                    }
+                    let mut cur = gv;
+                    for _ in 0..8 {
+                        if let Some(d) = self.def(cur)
+                            && matches!(d.code(), OpCode::Copy | OpCode::Cast)
+                        {
+                            cur = d.get_in(0);
+                        } else {
+                            break;
+                        }
+                    }
+                    let src_vn = if let Some(d) = self.def(cur)
+                        && d.code() == OpCode::Subpiece
+                        && self.constant(d.get_in(1)) == Some(rel as u64)
+                    {
+                        Some(d.get_in(0))
+                    } else if rel == 0 && sz == struct_size {
+                        Some(cur)
+                    } else {
+                        None
+                    };
+                    if let Some(w) = src_vn
+                        && i64::from(self.f.vn(w).get_size()) == struct_size
+                    {
+                        match whole_src {
+                            None => whole_src = Some(w),
+                            Some(prev) if prev == w => {}
+                            Some(_) => {
+                                all_from_whole = false;
+                            }
+                        }
+                    } else {
+                        all_from_whole = false;
+                    }
+                }
+                covered.sort_unstable();
+                let mut merged: Vec<(i64, i64)> = Vec::new();
+                for (s, e) in covered {
+                    if let Some(last) = merged.last_mut()
+                        && s <= last.1
+                    {
+                        last.1 = last.1.max(e);
+                    } else {
+                        merged.push((s, e));
+                    }
+                }
+                let covers_all_fields = self.struct_fields(&ty).is_some_and(|(_, fields)| {
+                    !fields.is_empty()
+                        && fields.iter().all(|&(_, foff, ref fty)| {
+                            let fend = foff + self.size_of(fty);
+                            merged.iter().any(|&(s, e)| s <= foff && fend <= e)
+                        })
+                });
+                if all_from_slot
+                    && covers_all_fields
+                    && let Some((src_start, src_ty)) = slot_src
+                {
+                    if src_start != start {
+                        self.store_place(
+                            &Place::Slot {
+                                start,
+                                ty: ty.clone(),
+                            },
+                            |t| {
+                                t.load_struct(
+                                    &Place::Slot {
+                                        start: src_start,
+                                        ty: src_ty.clone(),
+                                    },
+                                    &ty,
+                                )
+                            },
+                        )?;
+                    }
+                    continue;
+                }
+                if all_from_whole
+                    && covers_all_fields
+                    && let Some(whole) = whole_src
+                {
+                    self.store_place(
+                        &Place::Slot {
+                            start,
+                            ty: ty.clone(),
+                        },
+                        |t| t.build_struct(whole, &ty),
+                    )?;
+                    continue;
+                }
+                if group.iter().all(|&(_, gv)| self.is_zero(gv))
+                    && (covers_all_fields || !self.fields_settable(&ty))
+                {
+                    self.zero_slot(start, &ty)?;
+                    continue;
+                }
+                for (go, gv) in group {
+                    let gn = self.f.vn(go);
+                    let rel = gn.get_offset().wrapping_sub(start) as i64;
+                    if rel == 0
+                        && i64::from(gn.get_size()) == struct_size
+                        && !self.fields_settable(&ty)
+                    {
+                        if self.is_zero(gv) {
+                            self.zero_slot(start, &ty)?;
+                        } else {
+                            self.store_place(
+                                &Place::Slot {
+                                    start,
+                                    ty: ty.clone(),
+                                },
+                                |t| t.build_struct(gv, &ty),
+                            )?;
+                        }
+                    } else {
+                        let a = Addr {
+                            base: Base::Stack(start),
+                            offset: rel,
+                            index: None,
+                        };
+                        self.store_fields(&a, gv)?;
+                    }
+                }
+                continue;
+            }
+            // Scalar stack slot.
+            let slot = self.f.vn(out).get_offset();
+            match self.sem(val)? {
+                Sem::Usage(Usage::String(index)) => {
+                    let text = self
+                        .rt
+                        .metadata
+                        .string_literal(index)
+                        .ok_or("string literal")?
+                        .to_string();
+                    let token = self.e.builder.user_string(&text);
+                    let local = self.stack_local(slot, Some(&Ty::Primitive(kind::STRING)))?;
+                    self.asm.ldstr(token);
+                    self.asm.stloc(local);
+                }
+                Sem::Uninit(_) => {
+                    let holder = self.uninit_holder(val)?;
+                    if self.constructed.contains(&holder) && !self.written_uninits.contains(&val) {
+                        let want = self.stack_types.get(&slot).cloned().or(self.ty(holder)?);
+                        let local = self.stack_local(slot, want.as_ref())?;
+                        let load_want = self.local_types.get(&local).cloned().or(want);
+                        if self.holder_of(holder).ok() != Some(Holder::Local(local)) {
+                            self.load(holder, load_want.as_ref())?;
+                            self.asm.stloc(local);
+                        }
+                    }
+                }
+                Sem::Value | Sem::Packed => {
+                    let want = self.stack_types.get(&slot).cloned().or(self.ty(val)?);
+                    let local = self.stack_local(slot, want.as_ref())?;
+                    let load_want = self.local_types.get(&local).cloned().or(want);
+                    if let Some(ref st) = load_want
+                        && self.is_struct(st)
+                    {
+                        if self.is_zero(val) {
+                            self.asm.ldloca(local);
+                            let token = self.e.type_def_or_ref(st);
+                            self.asm.initobj(token);
+                        } else if self.holder_of(val).ok() != Some(Holder::Local(local)) {
+                            self.build_struct(val, st)?;
+                            self.asm.stloc(local);
+                        }
+                    } else if self.f.vn(val).is_constant()
+                        || self.holder_of(val).ok() != Some(Holder::Local(local))
+                    {
+                        self.load(val, load_want.as_ref())?;
+                        self.asm.stloc(local);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }

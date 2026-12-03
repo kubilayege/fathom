@@ -539,6 +539,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             OpCode::Callind => return self.call_indirect(op).map(|_| false),
             OpCode::Branch => {
                 if self.has_edge_place_loads(block)
+                    || self.has_edge_stack_stores(block)
                     || self.block_end_counter_steps.contains_key(&block)
                 {
                     self.spill();
@@ -561,6 +562,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     return Ok(true);
                 }
                 if self.has_edge_place_loads(block)
+                    || self.has_edge_stack_stores(block)
                     || self.block_end_counter_steps.contains_key(&block)
                 {
                     self.spill();

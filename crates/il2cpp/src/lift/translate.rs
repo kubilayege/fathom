@@ -688,6 +688,8 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     deferred_ops: HashSet<OpId>,
     /// Merged place-address loads scheduled on CFG edges `(src_block, dst_block)`.
     edge_place_loads: HashMap<(i32, i32), Vec<merged_places::EdgePlaceLoad>>,
+    /// Folded stack stores carried on `Multiequal` inputs along `(src_block, dst_block)`.
+    edge_stack_stores: HashMap<(i32, i32), Vec<(VarnodeId, VarnodeId)>>,
     /// Canonical `PlaceAddr` `Multiequal` owner for chain-shared locals.
     place_addr_share: HashMap<VarnodeId, VarnodeId>,
     /// Allocated IL local for each canonical `PlaceAddr` `Multiequal`.
@@ -822,6 +824,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             inline_skip: HashSet::new(),
             deferred_ops: HashSet::new(),
             edge_place_loads: HashMap::new(),
+            edge_stack_stores: HashMap::new(),
             place_addr_share: HashMap::new(),
             place_addr_locals: HashMap::new(),
             deferred_vn: HashMap::new(),
