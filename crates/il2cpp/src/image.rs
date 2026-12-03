@@ -14,9 +14,12 @@ const PT_GNU_RELRO: u32 = 0x6474_e552;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const DT_NULL: u64 = 0;
+const DT_NEEDED: u64 = 1;
+const DT_STRTAB: u64 = 5;
 const DT_RELA: u64 = 7;
 const DT_RELASZ: u64 = 8;
 const DT_RELAENT: u64 = 9;
+const DT_STRSZ: u64 = 10;
 const DT_REL: u64 = 17;
 const DT_ANDROID_REL: u64 = 0x6000_000f;
 const DT_ANDROID_RELA: u64 = 0x6000_0011;
@@ -58,6 +61,7 @@ pub struct Image<'a> {
     relro: Option<(u64, u64)>,
     /// A slot the loader rewrites: `Some` is a local pointer, `None` depends on a symbol.
     relocated: HashMap<u64, Option<u64>>,
+    has_pairip: bool,
 }
 
 impl<'a> Image<'a> {
@@ -115,8 +119,10 @@ impl<'a> Image<'a> {
             eh_frame_hdr,
             relro,
             relocated: HashMap::new(),
+            has_pairip: false,
         };
         let mut tags: HashMap<u64, u64> = HashMap::new();
+        let mut needed = Vec::new();
         if let Some((address, size)) = dynamic {
             let rows = image
                 .bytes(address, size)
@@ -127,8 +133,22 @@ impl<'a> Image<'a> {
                     break;
                 }
                 let value = u64::from_le_bytes(row[8..].try_into().expect("value"));
-                tags.entry(tag).or_insert(value);
+                if tag == DT_NEEDED {
+                    needed.push(value);
+                } else {
+                    tags.entry(tag).or_insert(value);
+                }
             }
+        }
+        if let (Some(&address), Some(&size)) = (tags.get(&DT_STRTAB), tags.get(&DT_STRSZ))
+            && let Some(strings) = image.bytes(address, size)
+        {
+            image.has_pairip = needed.into_iter().any(|offset| {
+                usize::try_from(offset)
+                    .ok()
+                    .and_then(|offset| strings.get(offset..))
+                    .is_some_and(|name| name.starts_with(b"libpairipcore.so\0"))
+            });
         }
         if [DT_REL, DT_ANDROID_REL, DT_ANDROID_RELA]
             .iter()
@@ -176,6 +196,19 @@ impl<'a> Image<'a> {
     /// Whether `address` has a dynamic relocation entry.
     pub fn is_relocated(&self, address: u64) -> bool {
         self.relocated.contains_key(&address)
+    }
+
+    /// Whether a metadata usage read matches the on-disk shape of a PairIP-encrypted slot.
+    pub(crate) fn is_pairip_encrypted_usage(&self, address: u64) -> bool {
+        self.has_pairip
+            && address.is_multiple_of(8)
+            && !self.is_relocated(address)
+            && self
+                .segments
+                .iter()
+                .any(|s| s.writable && address >= s.address && address - s.address < s.file_size)
+            && !self.is_readonly(address, 8)
+            && self.u64_at(address).is_some_and(|raw| raw >> 32 != 0)
     }
 
     /// Whether `[address, address + size)` is backed by the file and immutable
@@ -767,7 +800,61 @@ mod tests {
             eh_frame_hdr,
             relro: None,
             relocated: HashMap::new(),
+            has_pairip: false,
         }
+    }
+
+    #[test]
+    fn pairip_usage_requires_a_dependency_and_an_unrelocated_writable_word() {
+        let mut data = [0u8; 0x200];
+        let put = |buf: &mut [u8], offset: usize, words: &[u64]| {
+            for (chunk, word) in buf[offset..].chunks_exact_mut(8).zip(words) {
+                chunk.copy_from_slice(&word.to_le_bytes());
+            }
+        };
+        let encrypted = 0x62ce_f4fd_b783_120c;
+        let usage = 0x2000_0001;
+        data[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        put(
+            &mut data,
+            0x10,
+            &[u64::from(ET_DYN) | u64::from(EM_AARCH64) << 16],
+        );
+        put(&mut data, 0x20, &[0x40]);
+        data[0x36..0x3a].copy_from_slice(&[56, 0, 2, 0]);
+        put(
+            &mut data,
+            0x40,
+            &[u64::from(PF_W) << 32 | u64::from(PT_LOAD), 0, 0, 0, 0x200],
+        );
+        put(
+            &mut data,
+            0x78,
+            &[u64::from(PT_DYNAMIC), 0xc0, 0xc0, 0, 0x50],
+        );
+        put(
+            &mut data,
+            0xc0,
+            &[DT_NEEDED, 0, DT_NEEDED, 8, DT_STRTAB, 0x110, DT_STRSZ, 0x20],
+        );
+        let strings = b"libc.so\0libpairipcore.so\0";
+        data[0x110..0x110 + strings.len()].copy_from_slice(strings);
+        put(&mut data, 0x140, &[encrypted, usage, encrypted]);
+
+        let mut image = Image::parse(&data).unwrap();
+        image.relocated.insert(0x150, Some(0x140));
+        assert!(image.is_pairip_encrypted_usage(0x140));
+        assert!(!image.is_pairip_encrypted_usage(0x141));
+        assert!(!image.is_pairip_encrypted_usage(0x148));
+        assert!(!image.is_pairip_encrypted_usage(0x150));
+        assert!(!image.is_pairip_encrypted_usage(0x200));
+        image.segments[0].writable = false;
+        assert!(!image.is_pairip_encrypted_usage(0x140));
+
+        // The name still occurs in the file, but neither dependency names it.
+        put(&mut data, 0xd8, &[0]);
+        let image = Image::parse(&data).unwrap();
+        assert!(!image.is_pairip_encrypted_usage(0x140));
     }
 
     #[test]

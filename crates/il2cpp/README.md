@@ -368,11 +368,11 @@ Status on December 2, 2026:
   - 25 are version 39 (Unity 6000.1 and later).
   - 1 is version 29.
   - The rest have encrypted metadata or keep it elsewhere.
-- In some builds (of both versions; about 6,400 slots each time, and no
-  type usages at all) class usage variables hold values that do not decode
-  as they are in the file: something rewrites them before use, and no
-  relocation or initialiser found does. Code that allocates or tests such
-  classes does not lift.
+- In some builds of both versions, Google Play PairIP adds a dependency on
+  `libpairipcore.so`. It encrypts `0xc7b0` bytes of metadata usage variables
+  on disk. A `DT_INIT` stub calls PairIP to decrypt them at load time.
+  The files do not contain the keys. Methods that need the encrypted usages
+  fail closed.
 - Method bodies are lifted only on request (`FATHOM_LIFT`), and only
   where the lifter models everything the method does.
 - Attributes on generic parameters and return values are not written yet.

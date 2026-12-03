@@ -460,6 +460,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         {
                             let local = self.fill(&ety, &[])?;
                             self.asm.ldloc(local);
+                        } else if self.f.vn(v).get_size() == 8
+                            && self.is_pairip_usage_address(op.get_in(1))
+                        {
+                            fail!("metadata usage encrypted by PairIP");
                         } else {
                             fail!("a load from an address not understood");
                         }

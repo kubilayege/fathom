@@ -484,6 +484,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 match self.rt.helper(target) {
                     Some(Helper::ObjectNew) => match self.class_ty_of(input(1))? {
                         Some(ty) => Sem::Uninit(ty),
+                        None if self.is_pairip_usage_value(input(1)) => {
+                            fail!("metadata usage encrypted by PairIP")
+                        }
                         None => fail!("object_new of an unknown class"),
                     },
                     Some(Helper::MetadataInit | Helper::MetadataInitInline)
@@ -874,6 +877,30 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             Sem::ClassTy(ty) => Some(ty),
             _ => None,
         })
+    }
+
+    /// An address used to read a usage word, directly or through a relocated GOT entry.
+    pub(super) fn is_pairip_usage_address(&mut self, ptr: VarnodeId) -> bool {
+        let image = self.rt.image;
+        let address = self.constant(ptr).or_else(|| match self.sem(ptr) {
+            Ok(Sem::Global(g)) if self.f.vn(ptr).get_size() == 8 && image.is_relocated(g) => {
+                image.pointer(g)
+            }
+            _ => None,
+        });
+        address.is_some_and(|address| image.is_pairip_encrypted_usage(address))
+    }
+
+    fn is_pairip_usage_value(&mut self, v: VarnodeId) -> bool {
+        if self.f.vn(v).get_size() != 8 {
+            return false;
+        }
+        if let Ok(Sem::Global(g)) = self.sem(v) {
+            return self.rt.image.is_pairip_encrypted_usage(g);
+        }
+        self.def(self.root(v))
+            .filter(|op| op.code() == OpCode::Load)
+            .is_some_and(|op| self.is_pairip_usage_address(op.get_in(1)))
     }
 
     pub(super) fn base_of(&mut self, v: VarnodeId) -> R<Option<Base>> {
