@@ -337,10 +337,10 @@ Status on December 2, 2026:
   **`AbstractVirtuals.cs`** (abstract classes, multi-level abstract
   hierarchies, generic abstract classes, `is`-narrowed abstract calls, and
   `System.Type.Name` resolved via tag-0 and tag-6 vtable slots) and
-  **`Exceptions.cs`** (swallowing and typed `try`/`catch`, bare `throw;`,
-  `try`/`finally` with ref-parameter updates, `using` disposal, `foreach`
-  enumerator disposal, and static class/metadata init inside `try` blocks on
-  both normal and exception paths):
+  **`Exceptions.cs`** (swallowing, typed, and nested `try`/`catch`, bare
+  `throw;`, `try`/`finally` with ref-parameter updates, `using` disposal,
+  `foreach` enumerator disposal, and static class/metadata init inside `try`
+  blocks on both normal and exception paths):
   the recompiled programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
@@ -348,9 +348,9 @@ Status on December 2, 2026:
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
   | Bee Colony | 4,193 | 5,007 |
-  | Gift Sort | 8,040 | 8,940 |
+  | Gift Sort | 8,043 | 8,940 |
   | Color Grass | 13,100 | 16,143 |
-  | Cat Block Jam | 29,779 | 32,536 |
+  | Cat Block Jam | 29,945 | 32,536 |
   | Tap Arrow | 207 | 237 |
 
   Most of the rest have inlined base library code (`List<T>.Add`, say)

@@ -193,8 +193,73 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         found_leaf.then_some(sources)
     }
 
-    /// Follows at most 4 empty/branch-only trampoline blocks from `start` to
-    /// find a landing pad block calling `__cxa_begin_catch`.
+    /// Whether `start` (through at most 4 pure jump trampolines) is a C++
+    /// `noexcept` terminate-only landing pad (`__clang_call_terminate`,
+    /// `std::terminate`, or `abort`) with no normal exit.
+    fn is_terminate_pad(
+        &self,
+        mut b: i32,
+        by_block: &BTreeMap<i32, Vec<OpId>>,
+        by_index: &HashMap<i32, BlockId>,
+    ) -> bool {
+        let empty = Vec::new();
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            if seen.contains(&b) {
+                return false;
+            }
+            seen.push(b);
+            let Some(&bid) = by_index.get(&b) else {
+                return false;
+            };
+            let fb = self.f.block(bid);
+            let ops = by_block.get(&b).unwrap_or(&empty);
+            let mut has_term = false;
+            let mut has_other_effect = false;
+            for &o in ops {
+                let op = self.op(o);
+                match op.code() {
+                    OpCode::Call => {
+                        if matches!(
+                            self.rt.helper(self.target(op)),
+                            Some(Helper::Terminate | Helper::Abort)
+                        ) {
+                            has_term = true;
+                        } else {
+                            has_other_effect = true;
+                        }
+                    }
+                    OpCode::Callind | OpCode::Store => {
+                        has_other_effect = true;
+                    }
+                    _ => {}
+                }
+            }
+            if has_term && !has_other_effect && fb.size_out() == 0 {
+                return true;
+            }
+            let pure_jump = !has_other_effect
+                && ops.iter().all(|&o| {
+                    matches!(
+                        self.op(o).code(),
+                        OpCode::Branch
+                            | OpCode::Copy
+                            | OpCode::Cast
+                            | OpCode::Multiequal
+                            | OpCode::Indirect
+                    )
+                });
+            if !pure_jump || fb.size_out() != 1 {
+                return false;
+            }
+            b = self.block_index(fb.get_out(0));
+        }
+        false
+    }
+
+    /// Follows at most 8 pure jump or `__cxa_end_catch` cleanup trampoline
+    /// blocks from `start` to find a landing pad block calling
+    /// `__cxa_begin_catch`.
     fn find_cxa_begin_catch_block(
         &self,
         mut b: i32,
@@ -202,7 +267,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         by_index: &HashMap<i32, BlockId>,
     ) -> Option<(i32, OpId)> {
         let empty = Vec::new();
-        for _ in 0..5 {
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            if seen.contains(&b) {
+                return None;
+            }
+            seen.push(b);
             let ops = by_block.get(&b).unwrap_or(&empty);
             for &o in ops {
                 let op = self.op(o);
@@ -212,33 +282,74 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     return Some((b, o));
                 }
             }
-            // Only hop through pure jump/trampoline blocks with no calls/stores.
-            let pure_jump = ops.iter().all(|&o| {
-                matches!(
-                    self.op(o).code(),
-                    OpCode::Branch
-                        | OpCode::Copy
-                        | OpCode::Cast
-                        | OpCode::Multiequal
-                        | OpCode::Indirect
-                )
-            });
-            if !pure_jump {
-                return None;
-            }
             let fb = self.f.block(*by_index.get(&b)?);
-            if fb.size_out() != 1 {
+            let next_b = if fb.size_out() == 1 {
+                let pure_or_end_catch = ops.iter().all(|&o| {
+                    let op = self.op(o);
+                    matches!(
+                        op.code(),
+                        OpCode::Branch
+                            | OpCode::Copy
+                            | OpCode::Cast
+                            | OpCode::Multiequal
+                            | OpCode::Indirect
+                    ) || (op.code() == OpCode::Call
+                        && self.rt.helper(self.target(op)) == Some(Helper::CxaEndCatch))
+                });
+                if !pure_or_end_catch {
+                    return None;
+                }
+                self.block_index(fb.get_out(0))
+            } else if fb.size_out() == 2
+                && let Some(&last) = ops.last()
+                && self.op(last).code() == OpCode::Cbranch
+                && self.eh_cond_sources(self.op(last).get_in(1)).is_some()
+            {
+                let o0 = self.block_index(fb.get_out(0));
+                let o1 = self.block_index(fb.get_out(1));
+                let t0 = self.is_terminate_pad(o0, by_block, by_index);
+                let t1 = self.is_terminate_pad(o1, by_block, by_index);
+                let next = match (t0, t1) {
+                    (true, false) => o1,
+                    (false, true) => o0,
+                    _ => return None,
+                };
+                let ok_ops = ops.iter().all(|&o| {
+                    let op = self.op(o);
+                    matches!(
+                        op.code(),
+                        OpCode::Branch
+                            | OpCode::Cbranch
+                            | OpCode::Copy
+                            | OpCode::Cast
+                            | OpCode::Multiequal
+                            | OpCode::Indirect
+                            | OpCode::BoolNegate
+                            | OpCode::IntEqual
+                            | OpCode::IntNotequal
+                            | OpCode::IntAnd
+                    ) || (op.code() == OpCode::Load
+                        && self.constant(op.get_in(1)) == Some(EH_COND_ADDR))
+                        || (op.code() == OpCode::Call
+                            && self.rt.helper(self.target(op)) == Some(Helper::CxaEndCatch))
+                });
+                if !ok_ops {
+                    return None;
+                }
+                next
+            } else {
                 return None;
-            }
-            b = self.block_index(fb.get_out(0));
+            };
+            b = next_b;
         }
         None
     }
 
     /// Collects all synthetic EH `Cbranch` edges before normal block pruning:
     /// returns `(eh_edges, eh_seed_lps, eh_cbranch_ops, lp_begin_ops)` where
-    /// `eh_edges` maps `block -> (normal_succ, lp_block)` and `eh_seed_lps`
-    /// maps every protected block (including throwing call blocks feeding a
+    /// `eh_edges` maps `block -> normal_succ` (including synthetic EH edges
+    /// targeting C++ `noexcept` terminate pads) and `eh_seed_lps` maps every
+    /// protected block (including throwing call blocks feeding a
     /// `Multiequal`-merged EH branch) to its `lp_block`.
     #[allow(clippy::type_complexity)]
     pub(super) fn detect_eh_edges(
@@ -247,7 +358,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         by_block: &BTreeMap<i32, Vec<OpId>>,
         by_index: &HashMap<i32, BlockId>,
     ) -> R<(
-        HashMap<i32, (i32, i32)>,
+        HashMap<i32, i32>,
         HashMap<i32, i32>,
         HashSet<OpId>,
         HashMap<i32, OpId>,
@@ -274,6 +385,22 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             let out0 = self.block_index(fb.get_out(0));
             let out1 = self.block_index(fb.get_out(1));
+            let t0 = self.is_terminate_pad(out0, by_block, by_index);
+            let t1 = self.is_terminate_pad(out1, by_block, by_index);
+            match (t0, t1) {
+                (true, false) => {
+                    eh_edges.insert(idx, out1);
+                    eh_cbranch_ops.insert(last);
+                    continue;
+                }
+                (false, true) => {
+                    eh_edges.insert(idx, out0);
+                    eh_cbranch_ops.insert(last);
+                    continue;
+                }
+                (true, true) => eh_fail!("step3"),
+                (false, false) => {}
+            }
             let lp0 = self.find_cxa_begin_catch_block(out0, by_block, by_index);
             let lp1 = self.find_cxa_begin_catch_block(out1, by_block, by_index);
             let (normal, lp_block, begin_op) = match (lp0, lp1) {
@@ -281,7 +408,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 (None, Some((lp, begin))) => (out0, lp, begin),
                 _ => eh_fail!("step3"),
             };
-            eh_edges.insert(idx, (normal, lp_block));
+            eh_edges.insert(idx, normal);
             if let Some(&prev) = eh_seed_lps.get(&idx)
                 && prev != lp_block
             {
@@ -299,7 +426,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             eh_cbranch_ops.insert(last);
             lp_begin_ops.insert(lp_block, begin_op);
         }
-        if eh_edges.is_empty() {
+        if lp_begin_ops.is_empty() {
             eh_fail!("step4");
         }
         Ok((eh_edges, eh_seed_lps, eh_cbranch_ops, lp_begin_ops))
@@ -349,6 +476,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
         // 3. Parse every landing pad into Catches, Finally, or duplicated Finally.
         let mut parsed_regions: Vec<(i32, HashSet<i32>, HandlerKind)> = Vec::new();
+        let mut lp_dispatch_blocks: HashMap<i32, HashSet<i32>> = HashMap::new();
         let mut excluded_blocks: HashSet<i32> = HashSet::new();
         let mut endfinally_ops: HashSet<OpId> = HashSet::new();
         let mut active_ex_highs: HashSet<u32> = HashSet::new();
@@ -364,6 +492,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if let Some((arms, excl)) =
                 self.parse_catch_chain(lp, &wrapper_vns, by_block, successors)?
             {
+                lp_dispatch_blocks.insert(lp, excl.clone());
                 excluded_blocks.extend(excl);
                 let ridx = parsed_regions.len();
                 let mut catch_arms = Vec::with_capacity(arms.len());
@@ -381,6 +510,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             } else if let Some((fin, excl, ef_ops, reloads)) =
                 self.parse_finally_lp(lp, &wrapper_vns, by_block, by_index, successors)?
             {
+                lp_dispatch_blocks.insert(lp, excl.clone());
                 excluded_blocks.extend(excl);
                 endfinally_ops.extend(ef_ops);
                 active_ex_highs.extend(fin.active_ex_highs.iter().copied());
@@ -401,6 +531,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     &normal_reached,
                 )?
             {
+                lp_dispatch_blocks.insert(lp, HashSet::from([lp]));
                 pre_dropped_ops.extend(drop_ops);
                 pre_rethrow_calls.extend(rethrows);
                 for (src, dst) in forced_edges {
@@ -501,13 +632,40 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
 
-        // Drop regions whose landing pad has zero live protected blocks (e.g.,
-        // only unreachable dead code threw to it) — wait: if ANY site existed,
-        // verify every landing pad has live seeds (never silently drop a live LP).
-        for (lp, try_blocks, handler) in &mut parsed_regions {
-            let Some(seeds) = try_seeds.get(lp) else {
-                eh_fail!("step17");
-            };
+        // Identify lexical nesting from `.gcc_except_table` edges: when an
+        // inner region's dispatch/rethrow prologue or handler blocks carry a
+        // synthetic EH edge to an outer region's landing pad, the entire inner
+        // `try` and its handler live inside the outer `try`.
+        let mut nested_edges: Vec<(i32, i32)> = Vec::new();
+        for &(inner_lp, _, ref handler) in &parsed_regions {
+            let mut probe: Vec<i32> = lp_dispatch_blocks
+                .get(&inner_lp)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+            match handler {
+                HandlerKind::Catches(arms) => {
+                    for a in arms {
+                        probe.extend(a.blocks.iter().copied());
+                    }
+                }
+                HandlerKind::Finally(fin) => {
+                    probe.extend(fin.blocks.iter().copied());
+                }
+            }
+            for b in probe {
+                if let Some(&outer_lp) = eh_seed_lps.get(&b)
+                    && outer_lp != inner_lp
+                    && lp_begin_ops.contains_key(&outer_lp)
+                    && !nested_edges.contains(&(outer_lp, inner_lp))
+                {
+                    nested_edges.push((outer_lp, inner_lp));
+                }
+            }
+        }
+
+        let compute_try_blocks = |seeds: &HashSet<i32>, handler: &HandlerKind| -> R<HashSet<i32>> {
             if seeds.is_empty() {
                 eh_fail!("step18");
             }
@@ -572,7 +730,61 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
             region_try.extend(bwd);
-            *try_blocks = region_try;
+            Ok(region_try)
+        };
+
+        // Initial `try_blocks` computation from each region's own seeds.
+        for (lp, try_blocks, handler) in &mut parsed_regions {
+            let Some(seeds) = try_seeds.get(lp) else {
+                eh_fail!("step17");
+            };
+            *try_blocks = compute_try_blocks(seeds, handler)?;
+        }
+
+        // Propagate inner regions' `try_blocks ∪ handler_blocks` into enclosing
+        // outer regions' `try_seeds` and recompute so early returns / awaits
+        // inside an inner `try` stay properly nested inside the outer `try`.
+        for _ in 0..parsed_regions.len() {
+            let mut changed = false;
+            for &(outer_lp, inner_lp) in &nested_edges {
+                let Some(inner_idx) = parsed_regions.iter().position(|r| r.0 == inner_lp) else {
+                    continue;
+                };
+                let Some(outer_idx) = parsed_regions.iter().position(|r| r.0 == outer_lp) else {
+                    continue;
+                };
+                let mut inner_all = parsed_regions[inner_idx].1.clone();
+                match &parsed_regions[inner_idx].2 {
+                    HandlerKind::Catches(arms) => {
+                        for a in arms {
+                            inner_all.extend(a.blocks.iter().copied());
+                        }
+                    }
+                    HandlerKind::Finally(fin) => {
+                        inner_all.extend(fin.blocks.iter().copied());
+                    }
+                }
+                let outer_h: HashSet<i32> = match &parsed_regions[outer_idx].2 {
+                    HandlerKind::Catches(arms) => {
+                        arms.iter().flat_map(|a| a.blocks.iter().copied()).collect()
+                    }
+                    HandlerKind::Finally(fin) => fin.blocks.clone(),
+                };
+                if !inner_all.is_disjoint(&outer_h) {
+                    continue;
+                }
+                let seeds = try_seeds.entry(outer_lp).or_default();
+                let before = seeds.len();
+                seeds.extend(inner_all);
+                if seeds.len() > before {
+                    let updated = compute_try_blocks(seeds, &parsed_regions[outer_idx].2)?;
+                    parsed_regions[outer_idx].1 = updated;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
         }
 
         // Convert to `Vec<TryRegion>`.

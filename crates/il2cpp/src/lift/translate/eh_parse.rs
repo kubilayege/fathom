@@ -178,18 +178,72 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if !seen.insert(cur) {
                 eh_fail!("step6");
             }
-            let ops = by_block.get(&cur).unwrap_or(&empty);
-            let assignable_op = ops.iter().copied().find(|&o| {
-                let op = self.op(o);
-                op.code() == OpCode::Call
-                    && self.rt.helper(self.target(op)) == Some(Helper::IsAssignableFrom)
-            });
-            let Some(assign_op) = assignable_op else {
+            // In nested `try/catch` (e.g. `try/catch` inside `async MoveNext`),
+            // synthetic EH edges on `metadata_init` or `IsAssignableFrom` can
+            // split a catch-dispatch arm across linear forced-successor blocks.
+            let mut arm_blocks: Vec<i32> = Vec::new();
+            let mut scan = cur;
+            let mut found_assign: Option<(i32, OpId)> = None;
+            for _ in 0..6 {
+                let sops = by_block.get(&scan).unwrap_or(&empty);
+                if let Some(ao) = sops.iter().copied().find(|&o| {
+                    let op = self.op(o);
+                    op.code() == OpCode::Call
+                        && self.rt.helper(self.target(op)) == Some(Helper::IsAssignableFrom)
+                }) {
+                    arm_blocks.push(scan);
+                    found_assign = Some((scan, ao));
+                    break;
+                }
+                let ok_prologue = sops.iter().all(|&o| {
+                    let op = self.op(o);
+                    match op.code() {
+                        OpCode::Call => matches!(
+                            self.rt.helper(self.target(op)),
+                            Some(
+                                Helper::CxaBeginCatch
+                                    | Helper::MetadataInit
+                                    | Helper::MetadataInitInline
+                                    | Helper::ClassInit
+                                    | Helper::ClassInitReturn
+                                    | Helper::MethodRgctxInit
+                            )
+                        ),
+                        OpCode::Callind | OpCode::Store => false,
+                        _ => true,
+                    }
+                });
+                let souts = successors.get(&scan).map(Vec::as_slice).unwrap_or(&[]);
+                if ok_prologue && souts.len() == 1 && !seen.contains(&souts[0]) {
+                    arm_blocks.push(scan);
+                    seen.insert(souts[0]);
+                    scan = souts[0];
+                } else {
+                    break;
+                }
+            }
+            let Some((assign_blk, assign_op)) = found_assign else {
                 if arms.is_empty() {
                     return Ok(None);
                 }
+                let ops = by_block.get(&cur).unwrap_or(&empty);
                 if self.is_cpp_rethrow_block(ops) {
                     excluded.insert(cur);
+                    return Ok(Some((arms, excluded)));
+                }
+                // Handle `__cxa_allocate_exception` split from `__cxa_throw`
+                // by a synthetic EH edge inside an outer `try`.
+                let outs = successors.get(&cur).map(Vec::as_slice).unwrap_or(&[]);
+                if outs.len() == 1
+                    && ops.iter().any(|&o| {
+                        let op = self.op(o);
+                        op.code() == OpCode::Call
+                            && self.rt.helper(self.target(op)) == Some(Helper::CxaAllocateException)
+                    })
+                    && self.is_cpp_rethrow_block(by_block.get(&outs[0]).unwrap_or(&empty))
+                {
+                    excluded.insert(cur);
+                    excluded.insert(outs[0]);
                     return Ok(Some((arms, excluded)));
                 }
                 eh_fail!("step7");
@@ -203,8 +257,33 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let Some(aout) = aop.get_out() else {
                 eh_fail!("step9");
             };
-            // Verify the last op is a Cbranch on `IsAssignableFrom`'s result.
-            let Some(&last) = ops.last() else {
+            // The `Cbranch` testing `IsAssignableFrom`'s result lives either at
+            // the end of `assign_blk` or in its single forced successor when
+            // `IsAssignableFrom` itself carries a synthetic EH edge.
+            let assign_outs = successors
+                .get(&assign_blk)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let branch_blk = if assign_outs.len() == 1 {
+                let next = assign_outs[0];
+                let nops = by_block.get(&next).unwrap_or(&empty);
+                let pure_branch = nops.iter().all(|&o| {
+                    !matches!(
+                        self.op(o).code(),
+                        OpCode::Call | OpCode::Callind | OpCode::Store
+                    )
+                });
+                if !pure_branch {
+                    eh_fail!("step11");
+                }
+                arm_blocks.push(next);
+                seen.insert(next);
+                next
+            } else {
+                assign_blk
+            };
+            let bops = by_block.get(&branch_blk).unwrap_or(&empty);
+            let Some(&last) = bops.last() else {
                 eh_fail!("step10");
             };
             if self.op(last).code() != OpCode::Cbranch {
@@ -213,7 +292,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let Some(taken_on_false) = self.is_assignable_branch_taken_on_false(last, aout) else {
                 eh_fail!("step12");
             };
-            let outs = successors.get(&cur).map(Vec::as_slice).unwrap_or(&[]);
+            let outs = successors
+                .get(&branch_blk)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             if outs.len() != 2 {
                 eh_fail!("step13");
             }
@@ -224,7 +306,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             };
             // Verify wrapper was loaded or is usable.
             let _ = wrapper_vns;
-            excluded.insert(cur);
+            excluded.extend(arm_blocks);
             arms.push((catch_ty, match_block));
             cur = miss_block;
         }

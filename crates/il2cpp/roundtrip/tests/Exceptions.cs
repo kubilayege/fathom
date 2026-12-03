@@ -310,6 +310,32 @@ public static class Program
         }
     }
 
+    // 11. Nested try/catch (inner typed catch inside outer catch-all, with
+    //     handled inner exceptions, unmatched inner exceptions rethrown to
+    //     the outer catch, and throwing calls inside the inner catch).
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static string NestedTryCatch(int innerKind, int catchKind)
+    {
+        try
+        {
+            try
+            {
+                int v = MaybeThrow(innerKind);
+                return "inner-ok:" + v;
+            }
+            catch (InvalidOperationException ex)
+            {
+                Console.WriteLine("inner-caught:" + ex.Message);
+                int r = MaybeThrow(catchKind);
+                return "inner-recovered:" + r;
+            }
+        }
+        catch (Exception ex)
+        {
+            return "outer-caught:" + ex.GetType().Name + ":" + ex.Message;
+        }
+    }
+
     public static void Main()
     {
         Console.WriteLine("swallow0=" + SwallowFallback(0));
@@ -351,5 +377,10 @@ public static class Program
         Console.WriteLine("init1=" + InitInsideTry(5, 0));
         Console.WriteLine("init2=" + InitInsideTry(0, 1));
         Console.WriteLine("init-calls=" + InitHolder.Calls);
+
+        Console.WriteLine("nest0=" + NestedTryCatch(0, 0));
+        Console.WriteLine("nest1=" + NestedTryCatch(1, 0));
+        Console.WriteLine("nest2=" + NestedTryCatch(1, 2));
+        Console.WriteLine("nest3=" + NestedTryCatch(2, 0));
     }
 }

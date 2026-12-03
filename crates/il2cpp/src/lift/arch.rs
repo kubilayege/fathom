@@ -73,6 +73,16 @@ pub trait Arch: Sync {
     /// `is_raiser` when `x0 == 0`.
     fn is_null_check(&self, image: &Image, address: u64, is_raiser: &dyn Fn(u64) -> bool) -> bool;
 
+    /// Whether the code at `address` is Clang's `__clang_call_terminate`
+    /// stub (a short sequence calling `__cxa_begin_catch` then `std::terminate`).
+    fn is_clang_terminate(
+        &self,
+        image: &Image,
+        address: u64,
+        is_begin_catch: &dyn Fn(u64) -> bool,
+        is_terminate: &dyn Fn(u64) -> bool,
+    ) -> bool;
+
     /// What a leaf struct constructor stores into `*x0`: `(offset, size, source)`
     /// sorted by offset, when every store comes from an argument register (or
     /// bytes loaded from a `by_ref`/`in` parameter pointer) or a compile-time
@@ -791,6 +801,38 @@ impl Arch for Arm64 {
                 && code_word(image, address + (imm as u64) * 4) == Some(0xd65f_03c0)
             {
                 return raises_at(address + 4);
+            }
+        }
+        false
+    }
+
+    fn is_clang_terminate(
+        &self,
+        image: &Image,
+        address: u64,
+        is_begin_catch: &dyn Fn(u64) -> bool,
+        is_terminate: &dyn Fn(u64) -> bool,
+    ) -> bool {
+        let mut saw_begin = false;
+        for i in 0..8u64 {
+            let pc = address + i * 4;
+            let Some(w) = code_word(image, pc) else {
+                return false;
+            };
+            if w == 0xd65f_03c0 {
+                return false;
+            }
+            if w & 0xfc00_0000 == 0x9400_0000 {
+                let target = branch_target(w, pc);
+                if !saw_begin && is_begin_catch(target) {
+                    saw_begin = true;
+                } else if saw_begin && is_terminate(target) {
+                    return true;
+                } else {
+                    return false;
+                }
+            } else if w & 0xfc00_0000 == 0x1400_0000 {
+                return saw_begin && is_terminate(branch_target(w, pc));
             }
         }
         false

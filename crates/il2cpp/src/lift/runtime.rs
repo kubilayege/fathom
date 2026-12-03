@@ -769,6 +769,25 @@ impl<'a> Runtime<'a> {
                     Some(Helper::ClassInit)
                 } else if self.is_cxa_raise(inner) {
                     Some(Helper::Raise)
+                } else if self.arch.is_clang_terminate(
+                    self.image,
+                    inner,
+                    &|callee| {
+                        let unwrapped = self.arch.unwrap(self.image, callee);
+                        self.internals
+                            .get(&unwrapped)
+                            .or_else(|| self.internals.get(&callee))
+                            == Some(&Helper::CxaBeginCatch)
+                    },
+                    &|callee| {
+                        let unwrapped = self.arch.unwrap(self.image, callee);
+                        self.internals
+                            .get(&unwrapped)
+                            .or_else(|| self.internals.get(&callee))
+                            == Some(&Helper::Terminate)
+                    },
+                ) {
+                    Some(Helper::Terminate)
                 } else {
                     None
                 }

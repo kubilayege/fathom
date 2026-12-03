@@ -523,7 +523,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.find_stack_types(&all_blocks, &by_block)?;
         let mut forced: HashMap<i32, i32> = self.find_dispatches(&blocks, &by_block)?;
         if let Some((ref eh_edges, _, _, _)) = eh_detected {
-            for (&b, &(normal, _)) in eh_edges {
+            for (&b, &normal) in eh_edges {
                 forced.insert(b, normal);
             }
         }
