@@ -28,12 +28,27 @@ use translate::{ClassLayout, Param, Signature, Translator};
 /// `FATHOM_LIFT_MAX_CODE` says otherwise.
 pub const MAX_CODE: u64 = 24 * 1024;
 
+/// One method whose body did not lift, with its metadata and full reason.
+#[derive(Clone, Debug)]
+pub struct Failure {
+    pub assembly: String,
+    pub type_name: String,
+    pub method: String,
+    pub signature: String,
+    pub token: u32,
+    pub address: Option<u64>,
+    pub code_size: u64,
+    pub reason: String,
+}
+
 #[derive(Debug, Default)]
 pub struct Stats {
     pub lifted: usize,
     pub failed: usize,
     /// Why methods failed, with how many failed so.
     pub reasons: BTreeMap<String, usize>,
+    /// Every method that failed to lift, with its full reason.
+    pub failures: Vec<Failure>,
     /// Ghidra analyses run, by why: a method's body, an analysis again
     /// with a prototype it asked for, a constructor read as a template.
     pub analyses: BTreeMap<&'static str, (usize, std::time::Duration)>,
@@ -782,18 +797,21 @@ impl<'a> Lifter<'a> {
         template
     }
 
-    /// The size of `method`'s code in bytes (0 when it has none): how long
-    /// analysing it takes, roughly.
-    pub fn code_size(&self, image: u32, method: u32) -> u64 {
+    /// The native address of `method`'s body, if any.
+    fn method_address(&self, image: u32, method: u32) -> Option<u64> {
         let metadata = self.runtime.metadata;
-        let (Some(m), Some(info)) = (metadata.method(method), metadata.image(image)) else {
-            return 0;
-        };
+        let (m, info) = (metadata.method(method)?, metadata.image(image)?);
         self.runtime
             .registration
             .method_pointer(info.name, m.token)
             .or_else(|| self.runtime.shared_bodies.get(&method).copied())
             .or_else(|| self.runtime.class_method_code.get(&method).copied())
+    }
+
+    /// The size of `method`'s code in bytes (0 when it has none): how long
+    /// analysing it takes, roughly.
+    pub fn code_size(&self, image: u32, method: u32) -> u64 {
+        self.method_address(image, method)
             .map_or(0, |a| self.runtime.extent(a))
     }
 
@@ -807,6 +825,41 @@ impl<'a> Lifter<'a> {
     /// [`Self::screen`]), so [`Self::body`] does not analyse it again.
     pub fn known_failure(&mut self, method: u32, reason: String) {
         self.known_failures.insert(method, reason);
+    }
+
+    fn record_failure(&mut self, e: &Emitter, method: u32, reason: String) {
+        let metadata = self.runtime.metadata;
+        let assembly = metadata
+            .image(e.image)
+            .map_or("", |im| im.name.trim_end_matches(".dll"))
+            .to_string();
+        let owner = e
+            .layout
+            .method_owner
+            .get(method as usize)
+            .copied()
+            .unwrap_or(crate::metadata::NONE);
+        let type_name = full_type_name(e, owner);
+        let (method_name, token, signature) = match metadata.method(method) {
+            Some(m) => (
+                m.name.to_string(),
+                m.token,
+                format_method_signature(e, owner, m),
+            ),
+            None => ("?".to_string(), 0, String::new()),
+        };
+        let address = self.method_address(e.image, method);
+        let code_size = address.map_or(0, |a| self.runtime.extent(a));
+        self.stats.failures.push(Failure {
+            assembly,
+            type_name,
+            method: method_name,
+            signature,
+            token,
+            address,
+            code_size,
+            reason,
+        });
     }
 
     /// The lifted body of `method`, or None (and the reason counted).
@@ -828,8 +881,136 @@ impl<'a> Lifter<'a> {
                 self.stats.failed += 1;
                 let key: String = reason.chars().take(60).collect();
                 *self.stats.reasons.entry(key).or_default() += 1;
+                self.record_failure(e, method, reason);
                 None
             }
         }
     }
+}
+
+fn full_type_name(e: &Emitter, t: u32) -> String {
+    let mut chain = Vec::new();
+    let mut current = t;
+    while current != crate::metadata::NONE && chain.len() < 32 {
+        chain.push(current);
+        current = e
+            .layout
+            .enclosing
+            .get(current as usize)
+            .copied()
+            .unwrap_or(crate::metadata::NONE);
+    }
+    chain.reverse();
+    let mut out = String::new();
+    for (i, &ty) in chain.iter().enumerate() {
+        let Some(def) = e.metadata.type_def(ty) else {
+            continue;
+        };
+        if i == 0 {
+            if !def.namespace.is_empty() {
+                out.push_str(def.namespace);
+                out.push('.');
+            }
+            out.push_str(def.name);
+        } else {
+            out.push('+');
+            out.push_str(def.name);
+        }
+    }
+    if out.is_empty() { "?".to_string() } else { out }
+}
+
+fn format_type_use(e: &Emitter, tu: &TypeUse, type_generics: u32, method_generics: u32) -> String {
+    let base = format_ty(e, &tu.ty, type_generics, method_generics);
+    if tu.by_ref {
+        format!("ref {base}")
+    } else {
+        base
+    }
+}
+
+fn format_ty(e: &Emitter, ty: &Ty, type_generics: u32, method_generics: u32) -> String {
+    match ty {
+        Ty::Primitive(k) => match *k {
+            kind::VOID => "void",
+            kind::BOOLEAN => "bool",
+            kind::CHAR => "char",
+            kind::I1 => "sbyte",
+            kind::U1 => "byte",
+            kind::I2 => "short",
+            kind::U2 => "ushort",
+            kind::I4 => "int",
+            kind::U4 => "uint",
+            kind::I8 => "long",
+            kind::U8 => "ulong",
+            kind::R4 => "float",
+            kind::R8 => "double",
+            kind::STRING => "string",
+            kind::TYPEDBYREF => "TypedReference",
+            kind::I => "nint",
+            kind::U => "nuint",
+            kind::OBJECT => "object",
+            _ => "?",
+        }
+        .to_string(),
+        Ty::Def { def, .. } => full_type_name(e, *def),
+        Ty::GenericInst { def, args, .. } => {
+            let name = full_type_name(e, *def);
+            let args = args
+                .iter()
+                .map(|a| format_ty(e, a, type_generics, method_generics))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{name}<{args}>")
+        }
+        Ty::Var(n) => generic_param_name(e, type_generics, *n).unwrap_or_else(|| format!("!{n}")),
+        Ty::MVar(n) => {
+            generic_param_name(e, method_generics, *n).unwrap_or_else(|| format!("!!{n}"))
+        }
+        Ty::Ptr(inner) => format!("{}*", format_ty(e, inner, type_generics, method_generics)),
+        Ty::SzArray(inner) => format!("{}[]", format_ty(e, inner, type_generics, method_generics)),
+        Ty::Array(inner, rank) => {
+            let commas = ",".repeat(usize::from(rank.saturating_sub(1)));
+            format!(
+                "{}[{commas}]",
+                format_ty(e, inner, type_generics, method_generics)
+            )
+        }
+        Ty::FnPtr => "fn*".to_string(),
+        Ty::Unknown => "?".to_string(),
+    }
+}
+
+fn generic_param_name(e: &Emitter, container: u32, index: u16) -> Option<String> {
+    if container == crate::metadata::NONE {
+        return None;
+    }
+    let c = e.metadata.generic_container(container)?;
+    let p = e
+        .metadata
+        .generic_parameter(c.parameter_start + u32::from(index))?;
+    Some(p.name.to_string())
+}
+
+fn format_method_signature(e: &Emitter, owner: u32, m: crate::metadata::MethodDef) -> String {
+    let type_generics = e
+        .metadata
+        .type_def(owner)
+        .map_or(crate::metadata::NONE, |d| d.generic_container);
+    let method_generics = m.generic_container;
+    let ret = format_type_use(
+        e,
+        &e.registration.type_use(m.return_type),
+        type_generics,
+        method_generics,
+    );
+    let mut params = Vec::with_capacity(usize::from(m.parameter_count));
+    for p in 0..u32::from(m.parameter_count) {
+        if let Some(param) = e.metadata.parameter(m.parameter_start + p) {
+            let tu = e.registration.type_use(param.type_index);
+            params.push(format_type_use(e, &tu, type_generics, method_generics));
+        }
+    }
+    let prefix = if m.flags & 0x10 != 0 { "static " } else { "" };
+    format!("{prefix}{ret}({})", params.join(", "))
 }
