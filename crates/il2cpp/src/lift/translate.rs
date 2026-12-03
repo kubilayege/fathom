@@ -56,6 +56,7 @@ mod eh_parse;
 mod emit;
 mod flow;
 mod inline;
+mod merged_places;
 mod parts;
 mod places;
 mod stack;
@@ -188,6 +189,10 @@ enum Sem {
     /// whose variable holds the selected string directly so the following
     /// `Load` reads it.
     StringAddr,
+    /// A merge of compatible place addresses (`cond ? &a : &b`) read only by
+    /// `Load`, whose dedicated local holds the loaded value (loaded on each
+    /// incoming edge of the merge) so the following `Load` reads it.
+    PlaceAddr(Ty),
     /// `obj->klass`.
     Klass(VarnodeId),
     /// `obj->klass->vtable[slot].methodPtr` (or `.method`); for an
@@ -658,6 +663,12 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     inline_skip: HashSet<OpId>,
     /// Single-use ops deferred for on-demand emission inside their user.
     deferred_ops: HashSet<OpId>,
+    /// Merged place-address loads scheduled on CFG edges `(src_block, dst_block)`.
+    edge_place_loads: HashMap<(i32, i32), Vec<merged_places::EdgePlaceLoad>>,
+    /// Canonical `PlaceAddr` `Multiequal` owner for chain-shared locals.
+    place_addr_share: HashMap<VarnodeId, VarnodeId>,
+    /// Allocated IL local for each canonical `PlaceAddr` `Multiequal`.
+    place_addr_locals: HashMap<VarnodeId, u16>,
     /// Output varnode -> deferred op producing it.
     deferred_vn: HashMap<VarnodeId, OpId>,
     /// Deferred ops already emitted (guards against duplicate emission).
@@ -777,6 +788,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             copy_alias: HashMap::new(),
             inline_skip: HashSet::new(),
             deferred_ops: HashSet::new(),
+            edge_place_loads: HashMap::new(),
+            place_addr_share: HashMap::new(),
+            place_addr_locals: HashMap::new(),
             deferred_vn: HashMap::new(),
             deferred_emitted: HashSet::new(),
             inline_targets: Vec::new(),

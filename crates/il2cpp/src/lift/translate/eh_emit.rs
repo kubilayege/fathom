@@ -290,10 +290,22 @@ pub(super) fn compute_eh_order(
     })
 }
 
+/// A deferred branch trampoline carrying edge place loads and/or a `leave`
+/// exit out of an enclosing EH region.
+#[derive(Clone, Copy)]
+pub(super) struct EdgeTrampoline {
+    pub label: usize,
+    pub src: i32,
+    pub dst: i32,
+    pub target: usize,
+    pub leave: bool,
+}
+
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
-    /// Emits a branch (or `leave`) from `src` to `dst`, applying `finally`
-    /// redirects and region-exit rules.
-    pub(super) fn emit_jump(&mut self, src: i32, dst: i32) {
+    /// Emits a branch (or `leave`) from `src` to `dst`, applying edge place
+    /// loads, `finally` redirects, and region-exit rules.
+    pub(super) fn emit_jump(&mut self, src: i32, dst: i32) -> R<()> {
+        self.emit_edge_place_loads(src, dst)?;
         let actual = self
             .eh
             .as_ref()
@@ -309,17 +321,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         } else {
             self.asm.br(label);
         }
+        Ok(())
     }
 
     /// Returns a label reachable via a conditional branch or `switch` inside
-    /// `src` that transfers control to `dst`. When the edge exits an enclosing
-    /// `try`/`catch` region, allocates a `leave` trampoline label to be placed
-    /// immediately after the branch (still inside `src`'s region).
+    /// `src` that transfers control to `dst`. When the edge carries place loads
+    /// or exits an enclosing `try`/`catch` region, allocates a trampoline label
+    /// to be placed immediately after the branch (still inside `src`'s region).
     pub(super) fn branch_label(
         &mut self,
         src: i32,
         dst: i32,
-        trampolines: &mut Vec<(usize, usize)>,
+        trampolines: &mut Vec<EdgeTrampoline>,
     ) -> usize {
         let actual = self
             .eh
@@ -327,28 +340,44 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             .and_then(|eh| eh.finally_redirects.get(&(src, dst)).copied())
             .unwrap_or(dst);
         let target = self.labels[&actual];
-        if self
+        let leave = self
             .eh
             .as_ref()
-            .is_some_and(|eh| eh.exits_region(src, actual))
-        {
-            if let Some(&(tramp, _)) = trampolines.iter().find(|&&(_, t)| t == target) {
-                return tramp;
+            .is_some_and(|eh| eh.exits_region(src, actual));
+        let has_loads = self.edge_place_loads.contains_key(&(src, dst));
+        if leave || has_loads {
+            if let Some(existing) = trampolines
+                .iter()
+                .find(|t| t.src == src && t.dst == dst && t.target == target && t.leave == leave)
+            {
+                return existing.label;
             }
-            let tramp = self.asm.label();
-            trampolines.push((tramp, target));
-            tramp
+            let label = self.asm.label();
+            trampolines.push(EdgeTrampoline {
+                label,
+                src,
+                dst,
+                target,
+                leave,
+            });
+            label
         } else {
             target
         }
     }
 
-    /// Emits any deferred `leave` trampolines allocated by [`Self::branch_label`].
-    pub(super) fn emit_trampolines(&mut self, trampolines: &[(usize, usize)]) {
-        for &(tramp, target) in trampolines {
-            self.asm.place(tramp);
-            self.asm.leave(target);
+    /// Emits any deferred edge trampolines allocated by [`Self::branch_label`].
+    pub(super) fn emit_trampolines(&mut self, trampolines: &[EdgeTrampoline]) -> R<()> {
+        for &t in trampolines {
+            self.asm.place(t.label);
+            self.emit_edge_place_loads(t.src, t.dst)?;
+            if t.leave {
+                self.asm.leave(t.target);
+            } else {
+                self.asm.br(t.target);
+            }
         }
+        Ok(())
     }
 
     /// Resolves `EhPlan` region boundary labels into `Asm::add_clause` entries.

@@ -292,7 +292,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 match self.sem(ptr)? {
                     Sem::UsageAddr(at) => Sem::Usage(self.rt.usage(at).ok_or("usage")?),
-                    Sem::StringAddr => Sem::Value,
+                    Sem::StringAddr | Sem::PlaceAddr(_) => Sem::Value,
                     Sem::Rgctx => self.rgctx_entry(0)?,
                     Sem::SpecRgctx(s) => self.spec_rgctx_entry(s, 0)?,
                     Sem::ClassRgctx => self.class_rgctx_entry(0)?,
@@ -1308,6 +1308,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 Sem::Usage(Usage::String(_)) | Sem::StringAddr => {
                     return Ok(Some(Ty::Primitive(kind::STRING)));
                 }
+                Sem::PlaceAddr(ty) => return Ok(Some(ty)),
                 Sem::UsageAddr(at) if matches!(self.rt.usage(at), Some(Usage::String(_))) => {
                     return Ok(Some(Ty::Primitive(kind::STRING)));
                 }
@@ -1450,6 +1451,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             | OpCode::FloatFloat2float => float(size),
             OpCode::Load => match self.sem(op.get_in(1))? {
                 Sem::StringAddr => Some(Ty::Primitive(kind::STRING)),
+                Sem::PlaceAddr(ty) => Some(ty),
                 _ => match self.place_of(op.get_in(1))? {
                     Some(Place::Length(_)) => Some(Ty::Primitive(kind::I4)),
                     Some(p) => {

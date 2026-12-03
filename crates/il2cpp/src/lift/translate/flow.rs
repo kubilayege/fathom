@@ -1104,6 +1104,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         self.find_dead_args(&order, &by_block)?;
+        self.plan_merged_place_addrs(&order, &by_block, &by_index, &successors)?;
         // Variables kept on the stack, which code may read through their
         // address: every value given them is kept (except EH `active_ex` /
         // `__activeExceptionsCount` bookkeeping slots).
@@ -1256,6 +1257,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     work.extend((0..op.num_input()).map(|i| op.get_in(i)));
                 }
+                for loads in self.edge_place_loads.values() {
+                    for item in loads {
+                        if item.target == m {
+                            work.extend(item.source.varnodes());
+                        }
+                    }
+                }
             }
         }
         // Allocate locals for live caught exceptions in `catch` handlers.
@@ -1370,7 +1378,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 // Falls through to its single successor.
                 match successors.get(&b).map(Vec::as_slice) {
                     Some([next]) => {
-                        self.emit_jump(b, *next);
+                        self.emit_jump(b, *next)?;
                     }
                     _ => fail!("block {b} ends without a branch"),
                 }

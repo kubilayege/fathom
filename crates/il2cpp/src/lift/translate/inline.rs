@@ -140,6 +140,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }) {
                 return false;
             }
+            if self.edge_place_loads.contains_key(&(cur, next)) {
+                return false;
+            }
             !by_block.get(&next).is_some_and(|os| {
                 os.iter().any(|&o| {
                     let op = self.op(o);
@@ -229,6 +232,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         pinned_highs.insert(h);
                     }
                     if let Some(h) = self.key(ptr) {
+                        pinned_highs.insert(h);
+                    }
+                }
+            }
+        }
+        for loads in self.edge_place_loads.values() {
+            for item in loads {
+                if let Some(h) = self.key(item.target) {
+                    pinned_highs.insert(h);
+                }
+                for u in item.source.varnodes() {
+                    if let Some(h) = self.key(u) {
                         pinned_highs.insert(h);
                     }
                 }
@@ -927,6 +942,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if self.sem(addr)? == Sem::StringAddr {
                     return Ok(Some(Effect::Pure));
                 }
+                if let Sem::PlaceAddr(ty) = self.sem(addr)? {
+                    if i64::from(self.f.vn(v).get_size()) == self.size_of(&ty) {
+                        return Ok(Some(Effect::Pure));
+                    }
+                    return Ok(None);
+                }
                 let Some(place) = self.place_of(addr)? else {
                     // Reject conditional_places / rodata_table (they emit branches).
                     return Ok(None);
@@ -1557,6 +1578,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         Holder::Arg(a) => self.asm.ldarg(a),
                         Holder::Local(l) => self.asm.ldloc(l),
                     }
+                    return self.store(v);
+                }
+                if matches!(self.sem(op.get_in(1))?, Sem::PlaceAddr(_)) {
+                    let l = self.place_addr_local(op.get_in(1))?;
+                    self.asm.ldloc(l);
                     return self.store(v);
                 }
                 match self.place_of(op.get_in(1))? {

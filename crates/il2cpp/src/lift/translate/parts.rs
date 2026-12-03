@@ -272,6 +272,14 @@ impl Translator<'_, '_, '_, '_> {
                 if offset == 0 && size == width {
                     return Ok(Some(Part::Value(v)));
                 }
+                if offset == 0
+                    && let Some(op) = self.def(v)
+                    && op.code() == OpCode::Load
+                    && let Sem::PlaceAddr(t) = self.sem(op.get_in(1))?
+                    && size == self.size_of(&t)
+                {
+                    return Ok(Some(Part::Value(v)));
+                }
             }
             Sem::Packed => {}
             // A string literal, an address: whole, as it loads.

@@ -787,9 +787,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         forced: bool,
     ) -> R<()> {
         let outs = successors.get(&block).cloned().unwrap_or_default();
+        if self.has_edge_place_loads(block) {
+            self.spill();
+        }
         if forced || outs.len() == 1 {
             let next = *outs.first().ok_or("indirect branch")?;
-            self.emit_jump(block, next);
+            self.emit_jump(block, next)?;
             return Ok(());
         }
         let op = self.op(o);
@@ -939,7 +942,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let Some(def) = default_block else {
                 fail!("an empty jump table");
             };
-            self.emit_jump(block, def);
+            self.emit_jump(block, def)?;
             return Ok(());
         }
         let default_target = default_block.unwrap_or_else(|| *cases.values().next().unwrap());
@@ -960,7 +963,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             self.load(switch_var, Some(&want))?;
             self.asm.switch(&table);
-            self.emit_jump(block, default_target);
+            self.emit_jump(block, default_target)?;
         } else if size <= 4 && span <= max_dense {
             let len = (span as usize) + 1;
             let mut table = vec![default_label; len];
@@ -974,7 +977,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.asm.binary(0x59); // sub
             }
             self.asm.switch(&table);
-            self.emit_jump(block, default_target);
+            self.emit_jump(block, default_target)?;
         } else {
             let tmp = self.temp(&want);
             self.load(switch_var, Some(&want))?;
@@ -993,9 +996,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.asm.compare(1); // ceq
                 self.asm.brtrue(lbl);
             }
-            self.emit_jump(block, default_target);
+            self.emit_jump(block, default_target)?;
         }
-        self.emit_trampolines(&trampolines);
+        self.emit_trampolines(&trampolines)?;
         Ok(())
     }
 }

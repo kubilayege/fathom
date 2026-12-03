@@ -190,6 +190,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     return Ok(false);
                 }
+                Sem::PlaceAddr(_) => return Ok(false),
                 Sem::Uninit(_) => {
                     let holder = self.uninit_holder(v)?;
                     if self.constructed.contains(&holder) {
@@ -383,6 +384,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     self.store(v)?;
                     return Ok(false);
                 }
+                if matches!(self.sem(op.get_in(1))?, Sem::PlaceAddr(_)) {
+                    let l = self.place_addr_local(op.get_in(1))?;
+                    self.asm.ldloc(l);
+                    self.store(v)?;
+                    return Ok(false);
+                }
                 match self.place_of(op.get_in(1))? {
                     Some(Place::Stack(slot)) => {
                         let want = self.ty(v)?;
@@ -518,11 +525,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             OpCode::Callind => return self.call_indirect(op).map(|_| false),
             OpCode::Branch => {
+                if self.has_edge_place_loads(block) {
+                    self.spill();
+                }
                 let next = *successors
                     .get(&block)
                     .and_then(|s| s.first())
                     .ok_or("branch")?;
-                self.emit_jump(block, next);
+                self.emit_jump(block, next)?;
                 return Ok(true);
             }
             OpCode::Cbranch => {
@@ -534,9 +544,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     self.asm.endfinally();
                     return Ok(true);
                 }
+                if self.has_edge_place_loads(block) {
+                    self.spill();
+                }
                 let outs = successors.get(&block).cloned().unwrap_or_default();
                 if forced || outs.len() == 1 {
-                    self.emit_jump(block, outs[0]);
+                    self.emit_jump(block, outs[0])?;
                     return Ok(true);
                 }
                 let (false_out, true_out) = (outs[0], outs[1]);
@@ -548,8 +561,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 } else {
                     self.asm.brtrue(t);
                 }
-                self.emit_jump(block, false_out);
-                self.emit_trampolines(&trampolines);
+                self.emit_jump(block, false_out)?;
+                self.emit_trampolines(&trampolines)?;
                 return Ok(true);
             }
             OpCode::Branchind => {
