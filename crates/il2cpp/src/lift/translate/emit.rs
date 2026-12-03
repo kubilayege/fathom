@@ -28,6 +28,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.asm.stloc(l);
             }
         }
+        if let Some((callee, receiver)) = self.synthetic_calls.get(&o).cloned() {
+            self.widen_method(callee.method)?;
+            self.load(receiver, None)?;
+            let token = self.method_token(callee.method, callee.spec.as_ref());
+            self.asm.call(token, true, 1, false);
+            return Ok(false);
+        }
         if let Some(cw) = self.struct_writes.get(&o).cloned() {
             if let Some(w) = cw {
                 self.emit_coalesced_struct_write(w)?;

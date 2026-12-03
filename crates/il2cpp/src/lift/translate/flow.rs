@@ -1011,6 +1011,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             eh_detected.as_ref().map(|(_, seeds, _, _)| seeds),
             &mut transferred_eh_seeds,
         )?;
+        self.recover_list_clears(
+            &blocks,
+            &by_block,
+            &by_index,
+            &mut forced,
+            eh_detected.as_ref().map(|(_, seeds, _, _)| seeds),
+            &mut transferred_eh_seeds,
+        )?;
         self.sem_memo.clear();
         self.ty_memo.clear();
         for &b in &blocks {
@@ -1137,6 +1145,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
                 let op = f.op(o);
                 if self.dropped.contains(&o) {
+                    continue;
+                }
+                if let Some((_, receiver)) = self.synthetic_calls.get(&o) {
+                    work.push(*receiver);
                     continue;
                 }
                 if let Some(cw) = self.struct_writes.get(&o) {

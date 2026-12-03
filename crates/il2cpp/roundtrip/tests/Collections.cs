@@ -60,6 +60,44 @@ public class ListBench
         r.C = c;
         Records.Add(r);
     }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public int AddNameAndReturnIndex(string s)
+    {
+        int idx = Names.Count;
+        Names.Add(s);
+        return idx;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void ClearAll()
+    {
+        Names.Clear();
+        Numbers.Clear();
+        Pointers.Clear();
+        Records.Clear();
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public int SumAndClearNames()
+    {
+        int total = 0;
+        for (int i = 0; i < Names.Count; i++)
+        {
+            total += Names[i].Length;
+        }
+        Names.Clear();
+        return total;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void ClearNamesTail()
+    {
+        for (int i = 0; i < Names.Count; i++)
+        {
+            if (Names[i].Length == 0)
+                return;
+        }
+        Names.Clear();
+    }
 }
 
 public static class Program
@@ -71,9 +109,9 @@ public static class Program
         b.AddName("beta");
         b.AddName("gamma");
         b.AddName("delta");
-        b.AddName("epsilon");
+        int lastIdx = b.AddNameAndReturnIndex("epsilon");
         var names = b.Names.ToArray();
-        Console.WriteLine(names.Length + ":" + names[0] + "," + names[4]);
+        Console.WriteLine(names.Length + ":" + names[0] + "," + names[4] + "@" + lastIdx);
 
         b.AddManyInts(10);
         var nums = b.Numbers.ToArray();
@@ -91,5 +129,19 @@ public static class Program
             b.AddRecord(i * 10L, i * 100L, i * 1000L);
         var recs = b.Records.ToArray();
         Console.WriteLine(recs.Length + ":" + recs[4].A + "," + recs[4].B + "," + recs[4].C);
+
+        int lenSum = b.SumAndClearNames();
+        Console.WriteLine("lenSum:" + lenSum + ",rem:" + b.Names.Count);
+        b.AddName("one");
+        b.AddName("two");
+        b.ClearNamesTail();
+        Console.WriteLine("tailCleared:" + b.Names.Count);
+
+        b.ClearAll();
+        Console.WriteLine("cleared:" + b.Names.Count + "," + b.Numbers.Count + "," + b.Pointers.Count + "," + b.Records.Count);
+        b.ClearAll();
+        b.AddName("after");
+        b.AddManyInts(3);
+        Console.WriteLine("reused:" + b.Names.Count + "," + b.Names.ToArray()[0] + "," + b.Numbers.Count);
     }
 }

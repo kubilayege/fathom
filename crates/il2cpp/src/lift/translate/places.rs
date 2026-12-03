@@ -1726,7 +1726,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             for o_use in ops {
                 let op = self.op(o_use);
                 let mut addr_inputs: Vec<VarnodeId> = Vec::new();
-                if let Some(cw_opt) = self.struct_writes.get(&o_use) {
+                if let Some((_, receiver)) = self.synthetic_calls.get(&o_use) {
+                    addr_inputs.push(*receiver);
+                } else if let Some(cw_opt) = self.struct_writes.get(&o_use) {
                     if cw_opt.is_some() && op.code() == OpCode::Store && op.num_input() >= 2 {
                         addr_inputs.push(op.get_in(1));
                     }

@@ -28,21 +28,22 @@
 use super::*;
 
 #[derive(Clone, Debug)]
-struct ListInfo {
-    def: u32,
-    elem_ty: Ty,
-    items_field: u32,
-    size_field: u32,
-    version_field: u32,
-    add_method: u32,
-    add_with_resize_method: u32,
+pub(super) struct ListInfo {
+    pub(super) def: u32,
+    pub(super) elem_ty: Ty,
+    pub(super) items_field: u32,
+    pub(super) size_field: u32,
+    pub(super) version_field: u32,
+    pub(super) add_method: u32,
+    pub(super) add_with_resize_method: u32,
+    pub(super) clear_method: u32,
 }
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Identifies `System.Collections.Generic.List<T>` and resolves its
     /// private backing fields (`_items`, `_size`, `_version`) and `Add` /
-    /// `AddWithResize` methods from metadata.
-    fn list_info(&self, ty: &Ty) -> Option<ListInfo> {
+    /// `AddWithResize` / `Clear` methods from metadata.
+    pub(super) fn list_info(&self, ty: &Ty) -> Option<ListInfo> {
         let Ty::GenericInst {
             def,
             value_type: false,
@@ -72,14 +73,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         let mut add_method = None;
         let mut add_with_resize_method = None;
+        let mut clear_method = None;
         for m in d.method_start..d.method_start + u32::from(d.method_count) {
             let method = self.rt.metadata.method(m)?;
-            if method.flags & 0x10 != 0 || method.parameter_count != 1 {
+            if method.flags & 0x10 != 0 {
                 continue;
             }
-            match method.name {
-                "Add" => add_method = Some(m),
-                "AddWithResize" => add_with_resize_method = Some(m),
+            match (method.name, method.parameter_count) {
+                ("Add", 1) => add_method = Some(m),
+                ("AddWithResize", 1) => add_with_resize_method = Some(m),
+                ("Clear", 0) => clear_method = Some(m),
                 _ => {}
             }
         }
@@ -91,12 +94,69 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             version_field: version_field?,
             add_method: add_method?,
             add_with_resize_method: add_with_resize_method?,
+            clear_method: clear_method?,
         })
+    }
+
+    /// Whether values of `ty` are or may contain managed object references
+    /// (conservatively true for unknown layouts and generic type parameters).
+    pub(super) fn type_contains_references(&self, ty: &Ty, depth: usize) -> bool {
+        if depth > 8 {
+            return true;
+        }
+        match ty {
+            Ty::Primitive(k) => matches!(*k, kind::STRING | kind::OBJECT),
+            Ty::SzArray(_) | Ty::Array(..) | Ty::Var(_) | Ty::MVar(_) | Ty::Unknown => true,
+            Ty::Ptr(_) | Ty::FnPtr => false,
+            Ty::Def {
+                value_type: false, ..
+            }
+            | Ty::GenericInst {
+                value_type: false, ..
+            } => true,
+            Ty::Def {
+                def,
+                value_type: true,
+            } => {
+                let Some(d) = self.rt.metadata.type_def(*def) else {
+                    return true;
+                };
+                if d.is_enum() {
+                    return false;
+                }
+                let Some(layout) = self.rt.layouts.of(ty) else {
+                    return true;
+                };
+                layout
+                    .fields
+                    .iter()
+                    .any(|(_, _, fty)| self.type_contains_references(fty, depth + 1))
+            }
+            Ty::GenericInst {
+                def,
+                value_type: true,
+                args,
+            } => {
+                let Some(d) = self.rt.metadata.type_def(*def) else {
+                    return true;
+                };
+                if d.is_enum() {
+                    return false;
+                }
+                let Some(layout) = self.rt.layouts.of(ty) else {
+                    return true;
+                };
+                layout.fields.iter().any(|(_, _, fty)| {
+                    let sub = subst(fty, args, &[]);
+                    self.type_contains_references(&sub, depth + 1)
+                })
+            }
+        }
     }
 
     /// Peels trivial integer/copy casts (`Copy`, `Cast`, `IntSext`, `IntZext`,
     /// low `Subpiece(_, 0)`) to reach the underlying value varnode.
-    fn peel_int(&self, mut v: VarnodeId) -> VarnodeId {
+    pub(super) fn peel_int(&self, mut v: VarnodeId) -> VarnodeId {
         for _ in 0..8 {
             let Some(op) = self.def(v) else { break };
             match op.code() {
@@ -113,7 +173,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// Peels `Copy` / `Cast` chains.
-    fn peel_copy_cast(&self, mut v: VarnodeId) -> VarnodeId {
+    pub(super) fn peel_copy_cast(&self, mut v: VarnodeId) -> VarnodeId {
         for _ in 0..8 {
             let Some(op) = self.def(v) else { break };
             match op.code() {
@@ -171,7 +231,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// Whether `op` is a `Call` to a runtime metadata/class-init helper that
     /// does not mutate managed `List<T>` state.
-    fn is_pure_runtime_init_call(&mut self, op: &PcodeOp) -> bool {
+    pub(super) fn is_pure_runtime_init_call(&mut self, op: &PcodeOp) -> bool {
         if op.code() != OpCode::Call {
             return false;
         }
@@ -923,52 +983,65 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 drop_set.insert(ver_add_op);
                 drop_set.insert(ver_store_op);
                 drop_set.insert(items_load_op);
-                drop_set.insert(size_load_op);
                 drop_set.insert(len_load_op);
                 drop_set.extend(cond_ops.iter().copied());
-                // Expand `drop_set` to include pure address/cast/ext ops in `pre_ops`
-                // (e.g. `IntAdd(items, 0x18)` feeding `len_load_op`, or `IntSext(size)`
-                // feeding only `fast_arm`) whose users are all inside the dropped diamond.
-                loop {
-                    let mut grew = false;
-                    for &o in &pre_ops {
-                        if drop_set.contains(&o) {
-                            continue;
+                let expand_drop_set = |t: &Self, drop_set: &mut HashSet<OpId>| {
+                    loop {
+                        let mut grew = false;
+                        for &o in &pre_ops {
+                            if drop_set.contains(&o) {
+                                continue;
+                            }
+                            let op = t.op(o);
+                            if !matches!(
+                                op.code(),
+                                OpCode::Copy
+                                    | OpCode::Cast
+                                    | OpCode::IntSext
+                                    | OpCode::IntZext
+                                    | OpCode::Subpiece
+                                    | OpCode::IntAdd
+                                    | OpCode::Ptradd
+                                    | OpCode::IntMult
+                            ) {
+                                continue;
+                            }
+                            let Some(out) = op.get_out() else { continue };
+                            if t.space(out) == "ram" {
+                                continue;
+                            }
+                            let uses = t.f.vn(out).descend();
+                            if !uses.is_empty()
+                                && uses.iter().all(|u| {
+                                    drop_set.contains(u)
+                                        || fast_op_set.contains(u)
+                                        || forced_null_ops.contains(u)
+                                        || *u == cb_op
+                                })
+                                && drop_set.insert(o)
+                            {
+                                grew = true;
+                            }
                         }
-                        let op = self.op(o);
-                        if !matches!(
-                            op.code(),
-                            OpCode::Copy
-                                | OpCode::Cast
-                                | OpCode::IntSext
-                                | OpCode::IntZext
-                                | OpCode::Subpiece
-                                | OpCode::IntAdd
-                                | OpCode::Ptradd
-                                | OpCode::IntMult
-                        ) {
-                            continue;
-                        }
-                        let Some(out) = op.get_out() else { continue };
-                        if self.space(out) == "ram" {
-                            continue;
-                        }
-                        let uses = self.f.vn(out).descend();
-                        if !uses.is_empty()
-                            && uses.iter().all(|u| {
-                                drop_set.contains(u)
-                                    || fast_op_set.contains(u)
-                                    || forced_null_ops.contains(u)
-                                    || *u == cb_op
-                            })
-                            && drop_set.insert(o)
-                        {
-                            grew = true;
+                        if !grew {
+                            break;
                         }
                     }
-                    if !grew {
-                        break;
-                    }
+                };
+                expand_drop_set(self, &mut drop_set);
+                // `list._size` is publicly readable as `list.Count`; drop `size_load_op`
+                // only when no code outside the diamond reads it (otherwise leave it
+                // alive so `int n = list.Count; list.Add(x);` lifts cleanly).
+                if let Some(size_out) = self.op(size_load_op).get_out()
+                    && self.f.vn(size_out).descend().iter().all(|u| {
+                        drop_set.contains(u)
+                            || fast_op_set.contains(u)
+                            || forced_null_ops.contains(u)
+                            || *u == cb_op
+                    })
+                {
+                    drop_set.insert(size_load_op);
+                    expand_drop_set(self, &mut drop_set);
                 }
                 // Check that no dropped op's output escapes outside the diamond.
                 let dropped_escapes = drop_set.iter().any(|&o| {

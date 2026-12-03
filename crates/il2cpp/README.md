@@ -341,24 +341,24 @@ Status on December 2, 2026:
   `throw;`, `try`/`finally` with ref-parameter updates, `using` disposal,
   `foreach` enumerator disposal, and static class/metadata init inside `try`
   blocks on both normal and exception paths) and **`Collections.cs`**
-  (inlined `List<T>.Add` recovery across reference types, primitives, 12-byte
-  mixed structs, and 24-byte indirect structs):
+  (inlined `List<T>.Add` and `List<T>.Clear` recovery across reference types,
+  primitives, 12-byte mixed structs, and 24-byte indirect structs, including
+  escaping `Count` reads and tail-return clears):
   the recompiled programs print the same as the originals.
 - **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
   with Roslyn against Unity 6000.0's reference assemblies with no errors.
 
   | Game | Methods lifted | Of |
   | --- | ---: | ---: |
-  | Bee Colony | 4,317 | 5,007 |
+  | Bee Colony | 4,340 | 5,007 |
   | Gift Sort | 8,089 | 8,940 |
-  | Color Grass | 13,384 | 16,143 |
-  | Cat Block Jam | 30,096 | 32,536 |
-  | Tap Arrow | 211 | 237 |
+  | Color Grass | 13,476 | 16,143 |
+  | Cat Block Jam | 30,193 | 32,536 |
+  | Tap Arrow | 212 | 237 |
 
-  Most of the rest have inlined base library code (`List<T>.Clear`,
-  `List<T>.Enumerator`, `Async*MethodBuilder`, say) that uses private fields,
-  structs whose bytes merge or pack across operations, or exception-handling
-  / `try` blocks.
+  Most of the rest have inlined base library code (`List<T>.Enumerator`,
+  `Async*MethodBuilder`, say) that uses private fields, structs whose bytes
+  merge or pack across operations, or exception-handling / `try` blocks.
 
 ## Limits
 

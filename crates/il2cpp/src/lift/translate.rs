@@ -58,6 +58,7 @@ mod emit;
 mod flow;
 mod inductions;
 mod inline;
+mod list_clear;
 mod merged_places;
 mod parts;
 mod places;
@@ -710,6 +711,9 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     /// Direct call overrides `(addr, seq_time) -> (replacement_callee, abi_method)`
     /// for recovered inlined calls (e.g. `List<T>.AddWithResize` -> `List<T>.Add`).
     callee_overrides: HashMap<(u64, u32), (Callee, u32)>,
+    /// Synthetic zero-argument void instance calls replacing a rewritten op
+    /// (e.g. `List<T>.Clear()` replacing the final `_size = 0` / `_version++` store).
+    synthetic_calls: HashMap<OpId, (Callee, VarnodeId)>,
     /// Optional substituted prototype request for an indirect call re-analysis.
     call_proto_req: &'e mut Option<CallProtoRequest>,
 }
@@ -843,6 +847,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             addr_snap_ops: HashMap::new(),
             addr_snap_vns: HashSet::new(),
             callee_overrides: HashMap::new(),
+            synthetic_calls: HashMap::new(),
             fill_stack: Vec::new(),
             call_proto_req,
         }
