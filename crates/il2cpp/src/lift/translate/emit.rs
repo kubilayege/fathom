@@ -20,6 +20,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if self.dropped.contains(&o) || self.inline_skip.contains(&o) {
             return Ok(false);
         }
+        if let Some(snaps) = self.addr_snap_ops.get(&o).cloned() {
+            self.spill();
+            for (u, l) in snaps {
+                let ty = self.local_types.get(&l).cloned();
+                self.load(u, ty.as_ref())?;
+                self.asm.stloc(l);
+            }
+        }
         if let Some(cw) = self.struct_writes.get(&o).cloned() {
             if let Some(w) = cw {
                 self.emit_coalesced_struct_write(w)?;
@@ -643,9 +651,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
             Some(Index::Value(i)) => {
-                self.load(i, Some(&Ty::Primitive(kind::I4)))?;
-                if self.f.vn(i).get_size() == 8 {
-                    self.asm.unary(0x69);
+                if let Some(&l) = self.current.and_then(|o| self.addr_snaps.get(&(o, i))) {
+                    self.asm.ldloc(l);
+                    if self
+                        .local_types
+                        .get(&l)
+                        .is_some_and(|t| self.size_of(t) == 8)
+                    {
+                        self.asm.unary(0x69);
+                    }
+                } else {
+                    self.load(i, Some(&Ty::Primitive(kind::I4)))?;
+                    if self.f.vn(i).get_size() == 8 {
+                        self.asm.unary(0x69);
+                    }
                 }
                 if constant != 0 {
                     self.asm.ldc_i4(constant as i32);

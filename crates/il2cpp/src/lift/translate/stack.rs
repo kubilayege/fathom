@@ -340,7 +340,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         object,
                         ..
                     }) => {
-                        self.load(object, Some(&owner_ty))?;
+                        self.load_addr_vn(object, Some(&owner_ty))?;
                         let token = self.field_token(owner, field, &owner_ty)?;
                         self.asm.ldflda(token);
                         Ok(())
@@ -361,7 +361,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         constant,
                         element,
                     }) => {
-                        self.load(array, None)?;
+                        self.load_addr_vn(array, None)?;
                         self.element_index(index, constant)?;
                         let token = self.e.type_def_or_ref(&element);
                         self.asm.ldelema(token);
@@ -727,6 +727,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 OpCode::Multiequal | OpCode::Indirect
             )
             || self.snaps.contains_key(&v)
+            || self.addr_snap_vns.contains(&v)
         {
             return Ok(None);
         }

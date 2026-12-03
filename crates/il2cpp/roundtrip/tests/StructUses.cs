@@ -212,6 +212,18 @@ public static class Program
         return sum;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static float[] BuildCoordLengths(Holder h)
+    {
+        var result = new float[h.Coords.Length];
+        for (int i = 0; i < h.Coords.Length; i++)
+        {
+            var c = h.Coords[i];
+            result[i] = (float)Math.Sqrt(c.X * c.X + c.Y * c.Y + c.Z * c.Z);
+        }
+        return result;
+    }
+
     public static int Main()
     {
         var h = new Holder();
@@ -233,6 +245,8 @@ public static class Program
         Console.WriteLine(PackFlags(null, 8, false, 0x24));
         Console.WriteLine(ReuseSlots(h, 20, 1.5f));
         Console.WriteLine(UpdateAndSumCoords(h, 5));
+        var lens = BuildCoordLengths(h);
+        Console.WriteLine((int)lens[0] + " " + (int)lens[1] + " " + (int)lens[2] + " " + (int)lens[3]);
         return 0;
     }
 }

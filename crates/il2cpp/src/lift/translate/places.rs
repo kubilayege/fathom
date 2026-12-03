@@ -199,7 +199,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return self.place_address(p);
         }
         match p {
-            Place::Field { object, .. } => self.load(*object, Some(&owner_ty))?,
+            Place::Field { object, .. } => self.load_addr_vn(*object, Some(&owner_ty))?,
             Place::Inner { outer, .. } => self.read_address(outer)?,
             _ => unreachable!(),
         }
@@ -220,7 +220,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 object,
                 ..
             } => {
-                self.load(object, Some(&owner_ty))?;
+                self.load_addr_vn(object, Some(&owner_ty))?;
                 let token = self.field_token(owner, field, &owner_ty)?;
                 self.asm.ldflda(token);
             }
@@ -239,7 +239,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 constant,
                 element,
             } => {
-                self.load(array, None)?;
+                self.load_addr_vn(array, None)?;
                 self.element_index(index, constant)?;
                 let token = self.e.type_def_or_ref(&element);
                 self.asm.ldelema(token);
@@ -395,7 +395,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 object,
                 ..
             } => {
-                self.load(object, Some(&owner_ty))?;
+                self.load_addr_vn(object, Some(&owner_ty))?;
                 if !self.getter_call(owner, field, &owner_ty) {
                     let token = self.field_token(owner, field, &owner_ty)?;
                     self.asm.ldfld(token);
@@ -416,7 +416,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
             Place::Length(array) => {
-                self.load(array, None)?;
+                self.load_addr_vn(array, None)?;
                 self.asm.ldlen();
                 self.asm.unary(0x69); // conv.i4
             }
@@ -430,7 +430,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 constant,
                 element,
             } => {
-                self.load(array, None)?;
+                self.load_addr_vn(array, None)?;
                 self.element_index(index, constant)?;
                 let token = self.e.type_def_or_ref(&element);
                 self.asm.ldelem(token);
@@ -515,7 +515,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 object,
                 ..
             } => {
-                self.load(object, Some(&owner_ty))?;
+                self.load_addr_vn(object, Some(&owner_ty))?;
                 value(self)?;
                 if !self.setter_call(owner, field, &owner_ty) {
                     let token = self.field_token(owner, field, &owner_ty)?;
@@ -538,7 +538,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 constant,
                 element,
             } => {
-                self.load(array, None)?;
+                self.load_addr_vn(array, None)?;
                 self.element_index(index, constant)?;
                 value(self)?;
                 let token = self.e.type_def_or_ref(&element);
@@ -1509,5 +1509,333 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             _ => None,
         };
         Ok(self.e.field_ref(owner, index, parent))
+    }
+
+    /// Loads an address base or index varnode, using a pre-clobber snapshot
+    /// planned for the current op when its high variable was overwritten
+    /// between the address-building op and this consumer.
+    pub(super) fn load_addr_vn(&mut self, v: VarnodeId, want: Option<&Ty>) -> R<()> {
+        if let Some(&l) = self.current.and_then(|o| self.addr_snaps.get(&(o, v))) {
+            self.asm.ldloc(l);
+            if let Some(lt) = self.local_types.get(&l).cloned() {
+                return self.downcast_from(&lt, want);
+            }
+            return self.downcast(v, want);
+        }
+        self.load(v, want)
+    }
+
+    /// Walks back from an address expression `addr_vn` through pure address /
+    /// linear-index ops to find the active ops that directly read `target`.
+    fn find_addr_src_ops(
+        &self,
+        addr_vn: VarnodeId,
+        target: VarnodeId,
+        op_loc: &HashMap<OpId, (i32, usize)>,
+    ) -> Vec<OpId> {
+        let mut out = Vec::new();
+        let mut stack = vec![addr_vn];
+        let mut seen = HashSet::new();
+        while let Some(v) = stack.pop() {
+            if v == target || !seen.insert(v) {
+                continue;
+            }
+            let Some(def_id) = self.f.vn(v).get_def() else {
+                continue;
+            };
+            let op = self.op(def_id);
+            if !matches!(
+                op.code(),
+                OpCode::Ptrsub
+                    | OpCode::Ptradd
+                    | OpCode::IntAdd
+                    | OpCode::IntOr
+                    | OpCode::Copy
+                    | OpCode::Cast
+                    | OpCode::IntMult
+                    | OpCode::IntLeft
+                    | OpCode::IntSext
+                    | OpCode::IntZext
+            ) {
+                continue;
+            }
+            for i in 0..op.num_input() {
+                let inp = op.get_in(i);
+                if inp == target {
+                    if op_loc.contains_key(&def_id) && !out.contains(&def_id) {
+                        out.push(def_id);
+                    }
+                } else if !self.f.vn(inp).is_constant() {
+                    stack.push(inp);
+                }
+            }
+        }
+        out
+    }
+
+    /// Detects `Sem::Addr` inputs (`Base::Object(u)` or `Index::Value(u)`)
+    /// whose high variable is overwritten between the address/scale op that
+    /// read `u` and the load/store/call that consumes the address (e.g. Clang
+    /// scheduling `i++` between `off = i * 4` and `arr[off] = v`), and plans
+    /// pre-clobber snapshots into temp locals.
+    pub(super) fn plan_addr_snapshots(
+        &mut self,
+        order: &[i32],
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        successors: &HashMap<i32, Vec<i32>>,
+    ) -> R<()> {
+        let empty_ops: Vec<OpId> = Vec::new();
+        let empty_blocks: Vec<i32> = Vec::new();
+        let emitted: HashSet<i32> = order.iter().copied().collect();
+        let mut block_ops: HashMap<i32, Vec<OpId>> = HashMap::new();
+        let mut op_loc: HashMap<OpId, (i32, usize)> = HashMap::new();
+        let mut preds: HashMap<i32, Vec<i32>> = HashMap::new();
+        for &b in order {
+            let mut active = Vec::new();
+            for &o in by_block.get(&b).unwrap_or(&empty_ops) {
+                if !self.dropped.contains(&o) {
+                    op_loc.insert(o, (b, active.len()));
+                    active.push(o);
+                }
+            }
+            block_ops.insert(b, active);
+            for &s in successors.get(&b).unwrap_or(&empty_blocks) {
+                if emitted.contains(&s) {
+                    preds.entry(s).or_default().push(b);
+                }
+            }
+        }
+
+        let is_clobber_op = |this: &Self, co: OpId, h: u32, u: VarnodeId| -> bool {
+            let cop = this.op(co);
+            let Some(w) = cop.get_out() else {
+                return false;
+            };
+            if w == u {
+                return false;
+            }
+            let same_var = this.key(w) == Some(h)
+                || (this.space(u) == "stack"
+                    && this.space(w) == "stack"
+                    && this.f.vn(w).get_offset() == this.f.vn(u).get_offset());
+            if !same_var {
+                return false;
+            }
+            match cop.code() {
+                OpCode::Indirect if !this.folded_stack_store(cop) => false,
+                OpCode::Copy | OpCode::Cast if cop.get_in(0) == u => false,
+                OpCode::Multiequal => true,
+                OpCode::Call | OpCode::Callind => true,
+                _ => {
+                    this.space(w) == "stack"
+                        || (!this.coalesced_dead.contains(&w) && this.is_needed(w))
+                }
+            }
+        };
+
+        let clobbered_between =
+            |this: &Self, o_src: OpId, o_use: OpId, h: u32, u: VarnodeId| -> bool {
+                let Some(&(b_src, pos_src)) = op_loc.get(&o_src) else {
+                    return false;
+                };
+                let Some(&(b_use, pos_use)) = op_loc.get(&o_use) else {
+                    return false;
+                };
+                let def_op = this.f.vn(u).get_def();
+                let def_block = def_op.and_then(|d| op_loc.get(&d).map(|&(b, _)| b));
+                if b_src == b_use && pos_src < pos_use {
+                    let ops = &block_ops[&b_src];
+                    for &co in &ops[pos_src + 1..pos_use] {
+                        if Some(co) == def_op {
+                            return false;
+                        }
+                        if is_clobber_op(this, co, h, u) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                // Cross-block: find blocks that can reach `b_use` without crossing
+                // past `def_block`.
+                let mut can_reach = HashSet::new();
+                let mut bw = vec![b_use];
+                can_reach.insert(b_use);
+                while let Some(cur) = bw.pop() {
+                    if Some(cur) == def_block && cur != b_use {
+                        continue;
+                    }
+                    for &p in preds.get(&cur).unwrap_or(&empty_blocks) {
+                        if can_reach.insert(p) {
+                            bw.push(p);
+                        }
+                    }
+                }
+                // Check tail of `b_src` after `pos_src`.
+                for &co in &block_ops[&b_src][pos_src + 1..] {
+                    if Some(co) == def_op {
+                        return false;
+                    }
+                    if is_clobber_op(this, co, h, u) {
+                        return true;
+                    }
+                }
+                let mut seen = HashSet::new();
+                let mut fw = Vec::new();
+                for &s in successors.get(&b_src).unwrap_or(&empty_blocks) {
+                    if can_reach.contains(&s) && seen.insert(s) {
+                        fw.push(s);
+                    }
+                }
+                while let Some(cur) = fw.pop() {
+                    let ops = &block_ops[&cur];
+                    if cur == b_use {
+                        for &co in &ops[..pos_use] {
+                            if Some(co) == def_op {
+                                break;
+                            }
+                            if is_clobber_op(this, co, h, u) {
+                                return true;
+                            }
+                        }
+                        continue;
+                    }
+                    let mut hit_def = false;
+                    for &co in ops {
+                        if Some(co) == def_op {
+                            hit_def = true;
+                            break;
+                        }
+                        if is_clobber_op(this, co, h, u) {
+                            return true;
+                        }
+                    }
+                    if !hit_def {
+                        for &s in successors.get(&cur).unwrap_or(&empty_blocks) {
+                            if can_reach.contains(&s) && seen.insert(s) {
+                                fw.push(s);
+                            }
+                        }
+                    }
+                }
+                false
+            };
+
+        let mut snap_local_for_vn: HashMap<VarnodeId, u16> = HashMap::new();
+        for &b in order {
+            let ops = block_ops.get(&b).cloned().unwrap_or_default();
+            for o_use in ops {
+                let op = self.op(o_use);
+                let mut addr_inputs: Vec<VarnodeId> = Vec::new();
+                if let Some(cw_opt) = self.struct_writes.get(&o_use) {
+                    if cw_opt.is_some() && op.code() == OpCode::Store && op.num_input() >= 2 {
+                        addr_inputs.push(op.get_in(1));
+                    }
+                } else if let Some((_, args)) =
+                    self.plans.get(&o_use).or(self.base_plans.get(&o_use))
+                {
+                    addr_inputs.extend(args.iter().copied());
+                } else {
+                    match op.code() {
+                        OpCode::Load if op.num_input() >= 2 => {
+                            if op.get_out().is_some_and(|v| self.is_needed(v)) {
+                                addr_inputs.push(op.get_in(1));
+                            }
+                        }
+                        OpCode::Store if op.num_input() >= 2 => {
+                            addr_inputs.push(op.get_in(1));
+                        }
+                        OpCode::Call => {
+                            let helper = self.rt.helper(self.target(op));
+                            if helper != Some(Helper::WriteBarrier)
+                                && !self.is_metadata_init(op)?
+                                && self.upkeep(op)?.is_none()
+                            {
+                                for i in 1..op.num_input() {
+                                    if !self.dead_args.contains(&(o_use, i)) {
+                                        addr_inputs.push(op.get_in(i));
+                                    }
+                                }
+                            }
+                        }
+                        OpCode::Callind => {
+                            for i in 1..op.num_input() {
+                                if !self.dead_args.contains(&(o_use, i)) {
+                                    addr_inputs.push(op.get_in(i));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                for addr_vn in addr_inputs {
+                    let Ok(Sem::Addr(ref a)) = self.sem(addr_vn) else {
+                        continue;
+                    };
+                    let mut candidates: Vec<VarnodeId> = Vec::new();
+                    if let Base::Object(u) = a.base {
+                        candidates.push(u);
+                    }
+                    if let Some((Index::Value(u), _)) = a.index {
+                        candidates.push(u);
+                    }
+                    for u in candidates {
+                        if self.f.vn(u).is_constant()
+                            || !self.reassigned(u)
+                            || self.sem(u).ok() != Some(Sem::Value)
+                        {
+                            continue;
+                        }
+                        let Some(h) = self.key(u) else {
+                            continue;
+                        };
+                        let src_ops = self.find_addr_src_ops(addr_vn, u, &op_loc);
+                        if src_ops.is_empty() {
+                            continue;
+                        }
+                        if !src_ops
+                            .iter()
+                            .any(|&o_src| clobbered_between(self, o_src, o_use, h, u))
+                        {
+                            continue;
+                        }
+                        let snap_l = if let Some(&l) = snap_local_for_vn.get(&u) {
+                            l
+                        } else {
+                            let snap_ty = match self.holder_of(u)? {
+                                Holder::Arg(a) => {
+                                    let p = &self.sig.params[usize::from(a)];
+                                    if !p.ty.by_ref {
+                                        p.ty.ty.clone()
+                                    } else {
+                                        int_ty(self.f.vn(u).get_size())
+                                    }
+                                }
+                                Holder::Local(l) => self
+                                    .local_types
+                                    .get(&l)
+                                    .cloned()
+                                    .unwrap_or_else(|| int_ty(self.f.vn(u).get_size())),
+                            };
+                            if self.is_struct(&snap_ty) {
+                                continue;
+                            }
+                            let l = self.temp(&snap_ty);
+                            snap_local_for_vn.insert(u, l);
+                            l
+                        };
+                        self.addr_snaps.insert((o_use, u), snap_l);
+                        self.addr_snap_vns.insert(u);
+                        for o_src in src_ops {
+                            let list = self.addr_snap_ops.entry(o_src).or_default();
+                            if !list.contains(&(u, snap_l)) {
+                                list.push((u, snap_l));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

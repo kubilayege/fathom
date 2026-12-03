@@ -1287,6 +1287,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         // Pre-emission SSA copy propagation and single-use expression inlining.
         self.activate_int_inductions(&order, &by_block, &successors)?;
+        self.plan_addr_snapshots(&order, &by_block, &successors)?;
         self.plan_inlines(&order, &by_block, &successors, &forced)?;
         self.plan_packed_merge_stores(&order, &by_block)?;
         // Pre-allocate region boundary labels when EH is active.

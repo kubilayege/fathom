@@ -217,7 +217,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 pinned_highs.insert(h);
             }
         }
-        for &v in self.snaps.keys() {
+        for &v in self.snaps.keys().chain(self.addr_snap_vns.iter()) {
             if let Some(h) = self.key(v) {
                 pinned_highs.insert(h);
             }
@@ -329,6 +329,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     || self.struct_writes.contains_key(&o)
                     || self.plans.contains_key(&o)
                     || self.base_plans.contains_key(&o)
+                    || self.addr_snap_ops.contains_key(&o)
                 {
                     continue;
                 }
@@ -370,7 +371,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if self.sem(v).ok() != Some(Sem::Value) || self.sem(src).ok() != Some(Sem::Value) {
                     continue;
                 }
-                if self.snaps.contains_key(&v) || self.snaps.contains_key(&src) {
+                if self.snaps.contains_key(&v)
+                    || self.snaps.contains_key(&src)
+                    || self.addr_snap_vns.contains(&v)
+                    || self.addr_snap_vns.contains(&src)
+                {
                     continue;
                 }
                 // Keep exact same managed type, non-narrow, non-struct so
@@ -611,6 +616,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     || self.struct_writes.contains_key(&def)
                     || self.plans.contains_key(&def)
                     || self.base_plans.contains_key(&def)
+                    || self.addr_snap_ops.contains_key(&def)
                 {
                     continue;
                 }
@@ -765,6 +771,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     fn is_noop_op(&mut self, o: OpId) -> bool {
+        if self.addr_snap_ops.contains_key(&o) {
+            return false;
+        }
         let op = self.op(o);
         if matches!(
             op.code(),
@@ -808,6 +817,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     fn intrinsic_effect(&mut self, o: OpId) -> R<Effect> {
+        if self.addr_snap_ops.contains_key(&o) {
+            return Ok(Effect::SideEffect);
+        }
         if matches!(self.struct_writes.get(&o), Some(None))
             || matches!(self.zeroings.get(&o), Some(None))
         {

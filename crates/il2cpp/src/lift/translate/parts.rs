@@ -1599,7 +1599,7 @@ impl Translator<'_, '_, '_, '_> {
     }
 
     /// Whether the variable of `x` holds other values too.
-    fn reassigned(&self, x: VarnodeId) -> bool {
+    pub(super) fn reassigned(&self, x: VarnodeId) -> bool {
         self.key(x).is_some_and(|h| {
             self.members
                 .get(&h)

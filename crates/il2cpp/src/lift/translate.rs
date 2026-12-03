@@ -698,6 +698,12 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     deferred_emitted: HashSet<OpId>,
     /// Stack of varnodes currently being emitted inline (leave value on stack).
     inline_targets: Vec<VarnodeId>,
+    /// Pre-clobber snapshots for address/index varnodes (`(consumer_op, vn) -> temp local`).
+    addr_snaps: HashMap<(OpId, VarnodeId), u16>,
+    /// Snapshot copies `(vn, temp_local)` emitted at address-building ops before clobbers.
+    addr_snap_ops: HashMap<OpId, Vec<(VarnodeId, u16)>>,
+    /// Varnodes captured in `addr_snaps` (pinned against inlining / copy aliasing).
+    addr_snap_vns: HashSet<VarnodeId>,
     /// Optional substituted prototype request for an indirect call re-analysis.
     call_proto_req: &'e mut Option<CallProtoRequest>,
 }
@@ -821,6 +827,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             deferred_vn: HashMap::new(),
             deferred_emitted: HashSet::new(),
             inline_targets: Vec::new(),
+            addr_snaps: HashMap::new(),
+            addr_snap_ops: HashMap::new(),
+            addr_snap_vns: HashSet::new(),
             fill_stack: Vec::new(),
             call_proto_req,
         }
