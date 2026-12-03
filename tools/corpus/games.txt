@@ -1,0 +1,13 @@
+# Corpus games: <group> <package>
+# Default root: $FATHOM_CORPUS (default: ~/.cache/fathom/corpus)
+# Each game lives at <root>/<group>/<package>/in/{lib/arm64-v8a/libil2cpp.so,assets/bin/Data/Managed/Metadata/global-metadata.dat}
+corpus31 com.joygame.beecolony
+corpus31 com.nar.giftsort
+corpus31 com.wind.colorgrass
+corpus31 com.grandgames.catblockjam
+corpus31 com.tripledot.taparrow
+corpus39 pl.idreams.CanKnockdown3
+corpus39 com.pile.pop
+corpus39 com.rotatelab.cubeblast
+corpus39 com.tripledot.blockorder
+corpus39 com.tidyup.game

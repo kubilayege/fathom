@@ -1,0 +1,845 @@
+{
+  "date": "2026-12-04",
+  "game": "com.joygame.beecolony",
+  "source_repo": "cube-colony",
+  "source_commit": "1cfb17f0",
+  "seed": 20261204,
+  "population_differs": 2524,
+  "sample_size": 100,
+  "verdicts": {
+    "equivalent": 97,
+    "wrong": 3,
+    "unclear": 0
+  },
+  "wrong_root_causes": {
+    "unset-receiver-null-deref": [
+      {
+        "method": "LiveEvents.BattlePass.BattlePassPanel::Refresh()",
+        "wrong_line": "global::LiveEvents.BattlePass.BattlePassHandler v0 = default; ... v2 = v0.GetUnlockedLevelCount(v3, this._track); v0 = this._handler;",
+        "reason": "Calls v0.GetUnlockedLevelCount(v3, this._track) while v0 is still default (null); v0 = this._handler is placed on the next line, causing NullReferenceException."
+      }
+    ],
+    "float-nan-branch-inversion": [
+      {
+        "method": "Game.Colony.View.BeeView::PlayLaunchScale(float, float)",
+        "wrong_line": "if (0.0f < duration) ... if (!((!(v4 <= v1))))",
+        "reason": "Negated ordered float comparisons rewritten to swapped ordered comparisons (0.0f < duration, eps <= |1-x|, Mathf.Max), flipping NaN inputs from entering tween to returning early."
+      }
+    ],
+    "bool-merge-truncates-enum": [
+      {
+        "method": "LiveEvents.BattlePass.BattlePassLevelRow::UpdateState(bool, bool, bool, bool, float)",
+        "wrong_line": "bool v2 = 2 != 0; if (!(freeClaimed)) { v2 = v1; } v0.SetState(((global::LiveEvents.BattlePass.BattlePassSlotState)((v2 ? 1 : 0))));",
+        "reason": "Inlined ResolveState(reached, freeClaimed, true) merged bool reached with enum Claimed (2) into a bool local (bool v2 = 2 != 0), truncating Claimed (2) to Claimable (1)."
+      }
+    ]
+  },
+  "sample": [
+    {
+      "index": 1,
+      "method": "UI.Components.SlideIn::Awake()",
+      "verdict": "equivalent",
+      "reason": "Vector2 struct copied field-by-field (x, y) into _targetPosition.",
+      "lifted_sha256": "c92a31ba0afa508e",
+      "orig_sha256": "3f81babc02cb4cec"
+    },
+    {
+      "index": 2,
+      "method": "Amplitude::logRevenue(string, int, double, string, string)",
+      "verdict": "equivalent",
+      "reason": "Inverted platform == 11 check to early return and expanded params object[6] array construction with no-op null checks.",
+      "lifted_sha256": "574cf89e1c6c8827",
+      "orig_sha256": "5e2cf0710cc7a322"
+    },
+    {
+      "index": 3,
+      "method": "LiveEvents.Games.CocktailBar.CocktailBarView::ShowNextBookReward(global::UnityEngine.Sprite, int, string)",
+      "verdict": "equivalent",
+      "reason": "Reordered pure field loads, inverted null check to early return, and bit-masked bool computation for enabled flag.",
+      "lifted_sha256": "88be0e6942500fba",
+      "orig_sha256": "a35d97275c801a34"
+    },
+    {
+      "index": 4,
+      "method": "Game.Colony.Settings.ColonyPalette::OnValidate()",
+      "verdict": "equivalent",
+      "reason": "Inverted null check on Changed__field delegate to early return before Invoke().",
+      "lifted_sha256": "65b75e9d6695c77e",
+      "orig_sha256": "85a61c499d4c99bb"
+    },
+    {
+      "index": 5,
+      "method": "Game.Services.LiveEventTriggerDispatcher::<Start>b__3_3(global::Game.Events.LevelFailedEvent)",
+      "verdict": "equivalent",
+      "reason": "Cached this._eventBus in local before Publish() call.",
+      "lifted_sha256": "a381ff807274d99c",
+      "orig_sha256": "7a35bee6a58b38d9"
+    },
+    {
+      "index": 6,
+      "method": "Game.Colony.View.HiveView::Recolor(int, global::UnityEngine.Color)",
+      "verdict": "equivalent",
+      "reason": "Color copied field-by-field (r,g,b,a) and inverted _hidden check to early return.",
+      "lifted_sha256": "520493efa1250647",
+      "orig_sha256": "b521a748bbe30430"
+    },
+    {
+      "index": 7,
+      "method": "Game.Colony.Simulation.ColonySimulation::MakeSlotSpace(int)",
+      "verdict": "equivalent",
+      "reason": "Loop lowered to guarded do-while and while(true) with equivalent index/slot compaction and return values.",
+      "lifted_sha256": "2ed8963b66e0e0d7",
+      "orig_sha256": "cf52e446c6c59c7f"
+    },
+    {
+      "index": 8,
+      "method": "UI.Views.Colony.ColonySpeedUpPopupView::Close()",
+      "verdict": "equivalent",
+      "reason": "Calls HideAnimated() then empty no-op UniTaskVoid.Forget() on default empty struct.",
+      "lifted_sha256": "44951284b5354ec1",
+      "orig_sha256": "039eb744df9231d9"
+    },
+    {
+      "index": 9,
+      "method": "UI.Views.LifeRefillView::OnRefillClicked()",
+      "verdict": "equivalent",
+      "reason": "Cached _playerResources and _eventBus fields in locals before identical calls.",
+      "lifted_sha256": "8c89ef895cc32cac",
+      "orig_sha256": "5e1c9118b544cbd8"
+    },
+    {
+      "index": 10,
+      "method": "Game.Services.LiveEventTriggerDispatcher::<Start>b__3_1(global::Game.Events.MainMenuPresentationReadyEvent)",
+      "verdict": "equivalent",
+      "reason": "Cached this._eventBus in local before Publish() call.",
+      "lifted_sha256": "d80354147d92eaaa",
+      "orig_sha256": "ec759662e373a217"
+    },
+    {
+      "index": 11,
+      "method": "LiveEvents.Games.EggCrack.EggCrackRewardConfig::get_TotalChicks()",
+      "verdict": "equivalent",
+      "reason": "Commuted int multiplication (ChicksPerGate * Gates.Count -> Gates.Count * ChicksPerGate).",
+      "lifted_sha256": "27aea84c7b3af790",
+      "orig_sha256": "e2e9db460372515d"
+    },
+    {
+      "index": 12,
+      "method": "Game.Colony.View.VoxelInstanceRenderer::DrawerFor(int)",
+      "verdict": "equivalent",
+      "reason": "Inlined CubeView.Mesh getter (_meshFilter.sharedMesh) and inverted TryGetValue check.",
+      "lifted_sha256": "47aa8dc26b164fe8",
+      "orig_sha256": "c814a9c2842a338e"
+    },
+    {
+      "index": 13,
+      "method": "UI.Views.LevelChainNodeView::get_RectTransform()",
+      "verdict": "equivalent",
+      "reason": "Inverted null check on _rectTransform with identical GetComponent/cache/return behavior.",
+      "lifted_sha256": "eb203d4e8d9c0689",
+      "orig_sha256": "18465c15f16e4094"
+    },
+    {
+      "index": 14,
+      "method": "LiveEvents.Games.CocktailBar.CocktailBarRackSlot::PlayCorrectAsync(global::UnityEngine.Color, float)",
+      "verdict": "equivalent",
+      "reason": "Inlined AsyncUniTaskMethodBuilder.Create() (default) and Start() (constrained MoveNext() call) on state machine.",
+      "lifted_sha256": "8b1346f726312595",
+      "orig_sha256": "c07c7ce055a6dcad"
+    },
+    {
+      "index": 15,
+      "method": "Amplitude::removeUserProperty(string, string[])",
+      "verdict": "equivalent",
+      "reason": "Inverted platform == 11 check to early return and expanded params object[3] array with no-op null checks.",
+      "lifted_sha256": "df46df09905aea80",
+      "orig_sha256": "a5cfb02f2796e627"
+    },
+    {
+      "index": 16,
+      "method": "LiveEvents.Games.EggCrack.EggCrackRewardConfig::GatesClaimedAt(int)",
+      "verdict": "equivalent",
+      "reason": "Inlined Mathf.Min(Gates.Count, progress / ChicksPerGate) with equivalent ChicksPerGate < 1 guard.",
+      "lifted_sha256": "33e14565a0280ef7",
+      "orig_sha256": "a8d398bcd801b041"
+    },
+    {
+      "index": 17,
+      "method": "Game.Colony.Input.ColonyPointerInput::SampleMouse()",
+      "verdict": "equivalent",
+      "reason": "Constructed ColonyPointer field-by-field (Id=-1, Position.x/y) per branch; dead local v4/v5/v6 unused and unchecked.",
+      "lifted_sha256": "f24c0823e8835f20",
+      "orig_sha256": "762f14d9caf7ddff"
+    },
+    {
+      "index": 18,
+      "method": "UI.Views.SettingsDrawerView::.ctor()",
+      "verdict": "equivalent",
+      "reason": "Extra parentheses around new List<IDisposable>() field initializer.",
+      "lifted_sha256": "62af6bdfdf10dc64",
+      "orig_sha256": "54a27e5f6314dd55"
+    },
+    {
+      "index": 19,
+      "method": "Game.Events.TutorialStepEvent::get_TargetId()",
+      "verdict": "equivalent",
+      "reason": "Copied Nullable<int> backing field to local before returning.",
+      "lifted_sha256": "361442b4358d9ee3",
+      "orig_sha256": "b6adea5ef66b3b9d"
+    },
+    {
+      "index": 20,
+      "method": "LiveEvents.Games.EggCrack.EggCrackView::.ctor()",
+      "verdict": "equivalent",
+      "reason": "Extra parentheses around new List<...>() field initializers.",
+      "lifted_sha256": "5e9618da1ffe4081",
+      "orig_sha256": "5a2fc9f3fa73c0e9"
+    },
+    {
+      "index": 21,
+      "method": "UI.Views.NoConnectionView::WaitUntilOnlineAsync()",
+      "verdict": "equivalent",
+      "reason": "Inlined AsyncUniTaskMethodBuilder.Create() (default) and Start() (constrained MoveNext() call) on state machine.",
+      "lifted_sha256": "bda773579bbe1eb2",
+      "orig_sha256": "011e0cfc5c671d86"
+    },
+    {
+      "index": 22,
+      "method": "Amplitude::logRevenue(string, int, double, string, string, string, global::System.Collections.Generic.IDictionary<string, object>)",
+      "verdict": "equivalent",
+      "reason": "Unified Json.Serialize after null-coalescing eventProperties and expanded params object[] arrays.",
+      "lifted_sha256": "a48938244bb9ed4e",
+      "orig_sha256": "6ff6507ed1076019"
+    },
+    {
+      "index": 23,
+      "method": "Services.RemoteConfig.FirebaseRemoteConfigService::LoadDefaultValues()",
+      "verdict": "equivalent",
+      "reason": "Nested null checks and lowered foreach over DefaultValues array to indexed do-while loop.",
+      "lifted_sha256": "ab8918d0b066624f",
+      "orig_sha256": "a5f6fb12a058d4d2"
+    },
+    {
+      "index": 24,
+      "method": "UI.Managers.ParticleImageController::Start()",
+      "verdict": "equivalent",
+      "reason": "Cached _subscriptions, _eventBus, and _queryBus in locals before identical calls.",
+      "lifted_sha256": "94c9fd965911433e",
+      "orig_sha256": "23eeb4110fdeff0d"
+    },
+    {
+      "index": 25,
+      "method": "UI.Views.LevelChainView::Initialize(global::Core.Communication.EventBus.IEventBus, global::Game.Services.ILevelProgressService)",
+      "verdict": "equivalent",
+      "reason": "Explicit null check around (LevelChainNodeView[])_nodes.Clone() cast; identical result.",
+      "lifted_sha256": "fdd1d2744d3a4635",
+      "orig_sha256": "5826d0e1da1db7b6"
+    },
+    {
+      "index": 26,
+      "method": "LiveEvents.Games.SkyFall.SkyFallView::SetSituation(int, bool, bool)",
+      "verdict": "equivalent",
+      "reason": "Restructured nested ternary (reachedTop / rock > 0) with identical truth table.",
+      "lifted_sha256": "14b0d7f6be71f199",
+      "orig_sha256": "9fab7a9f4aa14c7e"
+    },
+    {
+      "index": 27,
+      "method": "Game.Services.BoosterService::TryConsume(global::Game.Colony.Data.ColonyBooster)",
+      "verdict": "equivalent",
+      "reason": "Reordered v0 - 1 pure calculation and unified return 0 < v0 after guarded consume/save.",
+      "lifted_sha256": "f4e66d7c146a741b",
+      "orig_sha256": "1a595ace274d70d1"
+    },
+    {
+      "index": 28,
+      "method": "Amplitude::appendUserProperty(string, double)",
+      "verdict": "equivalent",
+      "reason": "Inverted platform == 11 check to early return and expanded params object[3] array with no-op null checks.",
+      "lifted_sha256": "2d867fbf214afd96",
+      "orig_sha256": "403b3e2f84a49da9"
+    },
+    {
+      "index": 29,
+      "method": "UI.Views.MainMenuHeaderView::Initialize(global::Core.Communication.EventBus.IEventBus, global::Game.Services.IPlayerResourceService)",
+      "verdict": "equivalent",
+      "reason": "Cached .onClick, _subscriptions, and _eventBus in locals before identical calls in same order.",
+      "lifted_sha256": "0a0d3254713088ca",
+      "orig_sha256": "8d80926e7ebe3cba"
+    },
+    {
+      "index": 30,
+      "method": "LiveEvents.Games.AdvantureDiggy.AdvantureDiggyPanel::get_Handler()",
+      "verdict": "equivalent",
+      "reason": "Expanded `as AdvantureDiggyHandler` into explicit null/isinst check returning null on mismatch.",
+      "lifted_sha256": "57a7e587955f93d0",
+      "orig_sha256": "47f30d81b2a7b30a"
+    },
+    {
+      "index": 31,
+      "method": "LiveEvents.Core.Sound.LiveEventSoundGate::IsSoundEnabled()",
+      "verdict": "equivalent",
+      "reason": "Inverted _resolver null check and lowered foreach over PrefsKeys array to indexed do-while with !(x == 0).",
+      "lifted_sha256": "e890dc964d5d49c7",
+      "orig_sha256": "27c223a6a9dab976"
+    },
+    {
+      "index": 32,
+      "method": "Game.Colony.View.HiveStageView::JumpToSlot(int, global::Game.Colony.View.HiveView, global::Game.Colony.View.HiveView)",
+      "verdict": "equivalent",
+      "reason": "Cached _folding, destination, departing, and delegate instances in locals before identical calls.",
+      "lifted_sha256": "a0ccf51f5298e168",
+      "orig_sha256": "0075bab28eec3353"
+    },
+    {
+      "index": 33,
+      "method": "UI.Managers.ParticleImageController::HandleAsync(global::UI.Events.PlayParticleImageQuery)",
+      "verdict": "equivalent",
+      "reason": "Inlined AsyncUniTaskMethodBuilder<bool>.Create() (default) and Start() (constrained MoveNext() call).",
+      "lifted_sha256": "251e01fd3588bff4",
+      "orig_sha256": "1c8fe4c58ab3dedd"
+    },
+    {
+      "index": 34,
+      "method": "Core.Communication.EventBus.EventSubscription::.ctor(global::System.Action)",
+      "verdict": "equivalent",
+      "reason": "Inverted null check on unsubscribeAction to throw ArgumentNullException before storing field.",
+      "lifted_sha256": "12e6591fde3de2a6",
+      "orig_sha256": "c928d5f3cda655d3"
+    },
+    {
+      "index": 35,
+      "method": "UI.Views.MainMenuView::AwaitRewardFlight(int)",
+      "verdict": "equivalent",
+      "reason": "Inlined AsyncUniTaskMethodBuilder.Create() (default) and Start() (constrained MoveNext() call).",
+      "lifted_sha256": "23f4efb58b96ed0e",
+      "orig_sha256": "49eaefc5d9b07350"
+    },
+    {
+      "index": 36,
+      "method": "Game.Services.LevelDataService::.ctor(global::Game.Settings.LevelSettings, global::Services.RemoteConfig.IRemoteConfigService, global::Game.Services.ILevelCacheService)",
+      "verdict": "equivalent",
+      "reason": "Extra parentheses around new Dictionary<int, string>() field initializer.",
+      "lifted_sha256": "087436bdba1a9342",
+      "orig_sha256": "18d8896182be081a"
+    },
+    {
+      "index": 37,
+      "method": "Game.Colony.Settings.ColonyFlightConfig::Dispose()",
+      "verdict": "equivalent",
+      "reason": "Read auto-property backing fields ___Simulation_k__BackingField and ___Layout_k__BackingField directly.",
+      "lifted_sha256": "bbc64a05a7009e2a",
+      "orig_sha256": "33ff41aa0e83e8af"
+    },
+    {
+      "index": 38,
+      "method": "Amplitude::prependUserProperty(string, long[])",
+      "verdict": "equivalent",
+      "reason": "Inverted platform == 11 check to early return and expanded params object[3] array with no-op null checks.",
+      "lifted_sha256": "78d5dc74bf6a2985",
+      "orig_sha256": "b9b2e3e4b15ed3b8"
+    },
+    {
+      "index": 39,
+      "method": "LiveEvents.Core.Services.LiveEventSignalDispatcher::<Start>b__6_2(global::LiveEvents.Core.Events.LiveEventLevelWonSignal)",
+      "verdict": "equivalent",
+      "reason": "Cached _liveEventService in local before ProcessLevelWin() call.",
+      "lifted_sha256": "229ace696f198c4a",
+      "orig_sha256": "219a11b35dbd2510"
+    },
+    {
+      "index": 40,
+      "method": "UI.Views.MainMenuView::OnLoadingHidden(global::Game.Events.LoadingTransitionHiddenEvent)",
+      "verdict": "equivalent",
+      "reason": "Removed redundant trailing return statements inside void method.",
+      "lifted_sha256": "b4bf42837de622d9",
+      "orig_sha256": "2a4f5e01c2d57a6c"
+    },
+    {
+      "index": 41,
+      "method": "Game.Managers.GameController::OnSkipToNextLevelRequested(global::Game.Events.SkipToNextLevelRequestedEvent)",
+      "verdict": "equivalent",
+      "reason": "Computed _currentLevelNumber + 1 in local, called StartLevel(v1), and called empty no-op UniTaskVoid.Forget().",
+      "lifted_sha256": "e4a3f855029d4e70",
+      "orig_sha256": "52e45f2acc921de3"
+    },
+    {
+      "index": 42,
+      "method": "LiveEvents.Games.EggCrack.EggCrackWidget::OnDestroy()",
+      "verdict": "equivalent",
+      "reason": "Inverted null check on _advancedSub to early return before Dispose().",
+      "lifted_sha256": "4d56e1876eb65e7a",
+      "orig_sha256": "663d5685f3771074"
+    },
+    {
+      "index": 43,
+      "method": "Game.Services.LevelDataService::WaitForDownloadAsync(int)",
+      "verdict": "equivalent",
+      "reason": "Inlined AsyncUniTaskMethodBuilder.Create() (default) and Start() (constrained MoveNext() call).",
+      "lifted_sha256": "5979ed5f7bc90eb3",
+      "orig_sha256": "5b2eae9ed9601801"
+    },
+    {
+      "index": 44,
+      "method": "UI.Views.TitlePopView::HideSkipPrompt()",
+      "verdict": "equivalent",
+      "reason": "Extracted Sequence, UpdateType, CanvasGroup, duration, and Easing temporaries in same evaluation order.",
+      "lifted_sha256": "9d27f7d54e1b5cf4",
+      "orig_sha256": "3e6325534d57d44b"
+    },
+    {
+      "index": 45,
+      "method": "UI.Views.ContinueView::RefreshPlayOnButton()",
+      "verdict": "equivalent",
+      "reason": "Cached _playOnCostText and stored 900 in local before ToString(); identical behavior.",
+      "lifted_sha256": "a3879fc78e6b2b0a",
+      "orig_sha256": "77b2d67aee9495d5"
+    },
+    {
+      "index": 46,
+      "method": "LayerLab.SuperCasual.PanelControlSuperCasual::SetArrowActive()",
+      "verdict": "equivalent",
+      "reason": "Cached gameObject locals, rewrote page > 0 as 0 < page and Count - 1 as Count + (-1).",
+      "lifted_sha256": "dee29206c4d360a8",
+      "orig_sha256": "bad338893546404b"
+    },
+    {
+      "index": 47,
+      "method": "Game.Colony.Tutorial.RotationTutorial::ShouldRun(int, global::Core.Save.SaveData)",
+      "verdict": "equivalent",
+      "reason": "Stored false in local before returning.",
+      "lifted_sha256": "a1256002c4391e1c",
+      "orig_sha256": "80ef7226b848c224"
+    },
+    {
+      "index": 48,
+      "method": "Amplitude::prependUserProperty(string, double)",
+      "verdict": "equivalent",
+      "reason": "Inverted platform == 11 check to early return and expanded params object[3] array with no-op null checks.",
+      "lifted_sha256": "c541989532cd2e19",
+      "orig_sha256": "c1734913af52cf8c"
+    },
+    {
+      "index": 49,
+      "method": "Game.Colony.Input.ColonyCameraRig::.ctor()",
+      "verdict": "equivalent",
+      "reason": "Reordered 34 independent field initializers and expanded Rect/Vector2/Vector3/Quaternion constants to field initializers.",
+      "lifted_sha256": "db9e2c03c89ba8e2",
+      "orig_sha256": "fbe6de6bd7c69dce"
+    },
+    {
+      "index": 50,
+      "method": "Game.Colony.Controller.ColonyLevelController::AnalyticsNameOf(global::Game.Colony.Data.ColonyBooster)",
+      "verdict": "equivalent",
+      "reason": "Guarded switch with (uint)booster < 4u check and routed cases through local v0; identical mapping for all values.",
+      "lifted_sha256": "82137919d76934ac",
+      "orig_sha256": "83824ffefc9d3497"
+    },
+    {
+      "index": 51,
+      "method": "Services.Feedback.MusicCoroutineRunner::Update()",
+      "verdict": "equivalent",
+      "reason": "Inverted null check on OnTick delegate to early return before Invoke().",
+      "lifted_sha256": "2898e367e294907e",
+      "orig_sha256": "379dce9130f3cb32"
+    },
+    {
+      "index": 52,
+      "method": "LiveEvents.Core.Config.LiveEventSettingsService::Flatten(global::Newtonsoft.Json.Linq.JObject)",
+      "verdict": "equivalent",
+      "reason": "Explicit GetEnumerator/MoveNext/try-finally Dispose lowering of foreach over JObject.Properties().",
+      "lifted_sha256": "944cd7f342467135",
+      "orig_sha256": "d3f6e766a01269b3"
+    },
+    {
+      "index": 53,
+      "method": "LiveEvents.BattlePass.BattlePassPanel::Refresh()",
+      "verdict": "wrong",
+      "reason": "Calls v0.GetUnlockedLevelCount(v3, this._track) while v0 is still default (null); v0 = this._handler is placed on the next line, causing NullReferenceException.",
+      "lifted_sha256": "6b6f6f5925609f36",
+      "orig_sha256": "de8f4224414aab4a",
+      "root_cause": "unset-receiver-null-deref",
+      "wrong_line": "global::LiveEvents.BattlePass.BattlePassHandler v0 = default; ... v2 = v0.GetUnlockedLevelCount(v3, this._track); v0 = this._handler;"
+    },
+    {
+      "index": 54,
+      "method": "UI.Components.LevelEndBeePlayer::ShowFrame(int)",
+      "verdict": "equivalent",
+      "reason": "Inlined Rect.yMax (y + height) and auto-property CurrentFrame backing field; identical arithmetic and Texture2D property reads.",
+      "lifted_sha256": "11e580ad5bdaca3b",
+      "orig_sha256": "09db689232ddb91b"
+    },
+    {
+      "index": 55,
+      "method": "LiveEvents.Core.UI.LiveEventRewardPresenter::ScatterOffset(int, int)",
+      "verdict": "equivalent",
+      "reason": "Rewrote count <= 1, index % 2 as (index & 1), and subtraction as addition of negated constant; identical float/int results.",
+      "lifted_sha256": "c0bb7ab4b4c3c561",
+      "orig_sha256": "80dd9d87cbc4091e"
+    },
+    {
+      "index": 56,
+      "method": "UI.Views.TutorialOverlayView::OnDestroy()",
+      "verdict": "equivalent",
+      "reason": "Lowered foreach over List<IDisposable> to explicit struct Enumerator with try/catch-rethrow Dispose cleanup.",
+      "lifted_sha256": "95e9b093392ce9d4",
+      "orig_sha256": "fd3529ec087d6efd"
+    },
+    {
+      "index": 57,
+      "method": "UI.Components.LoadingDots::OnEnable()",
+      "verdict": "equivalent",
+      "reason": "Explicit static delegate cache check (____9__13_0 == null) matching Roslyn's cached lambda lowering.",
+      "lifted_sha256": "67d50d8cb69e22ba",
+      "orig_sha256": "5e72b61795028d75"
+    },
+    {
+      "index": 58,
+      "method": "Game.Colony.View.CubeView::.ctor()",
+      "verdict": "equivalent",
+      "reason": "Reordered 9 independent field initializers and expanded Color.white to {r=1,g=1,b=1,a=1}.",
+      "lifted_sha256": "6ab2dc158aebb38e",
+      "orig_sha256": "b2e5d8c9955a7629"
+    },
+    {
+      "index": 59,
+      "method": "Amplitude::addUserProperty(string, global::System.Collections.Generic.IDictionary<string, object>)",
+      "verdict": "equivalent",
+      "reason": "Expanded params object[3] array with no-op null checks inside platform == 11 branch.",
+      "lifted_sha256": "4167fc1732ef6d58",
+      "orig_sha256": "e7c99524d272dd4d"
+    },
+    {
+      "index": 60,
+      "method": "LiveEvents.BattlePass.BattlePassState::get_PremiumUnlocked()",
+      "verdict": "equivalent",
+      "reason": "Rewrote PremiumPurchaseCount > 0 as 0 < PremiumPurchaseCount.",
+      "lifted_sha256": "f0fa86fc038f707e",
+      "orig_sha256": "dc843cb2ada134f9"
+    },
+    {
+      "index": 61,
+      "method": "LiveEvents.Games.CocktailBar.CocktailBarView::UpdateProgressLabel(int, int)",
+      "verdict": "equivalent",
+      "reason": "Cached _progressLabel and boxed current/total via locals before identical string.Format call.",
+      "lifted_sha256": "9148e7e94b3c9ad0",
+      "orig_sha256": "2d7fc789cfafa0ac"
+    },
+    {
+      "index": 62,
+      "method": "Game.Colony.View.VoxelModelView::get_IsBuilding()",
+      "verdict": "equivalent",
+      "reason": "Rewrote _buildRemaining > 0.0f as 0.0f < _buildRemaining (identical including NaN -> false).",
+      "lifted_sha256": "ff012b2983adc59e",
+      "orig_sha256": "8c6abfa9713e03c3"
+    },
+    {
+      "index": 63,
+      "method": "UI.Views.Colony.ColonyBoosterBarView::OnSettingsDrawerChanged(global::UI.Events.SettingsDrawerChangedEvent)",
+      "verdict": "equivalent",
+      "reason": "Copied Vector3.one field-by-field and tracked _drawerOpen via v1 (false else evt.IsOpen on read-only auto-property).",
+      "lifted_sha256": "9a8abe1959db782b",
+      "orig_sha256": "9f8dfa447b807d01"
+    },
+    {
+      "index": 64,
+      "method": "LiveEvents.Games.CocktailBar.CocktailBarIngredientButton::remove_Clicked(global::System.Action<global::LiveEvents.Games.CocktailBar.CocktailBarIngredientButton>)",
+      "verdict": "equivalent",
+      "reason": "Expanded Interlocked.CompareExchange event-remove loop with explicit null check on Delegate.Remove cast.",
+      "lifted_sha256": "06c033c6d9238465",
+      "orig_sha256": "241e62a60386f563"
+    },
+    {
+      "index": 65,
+      "method": "Game.Managers.GameController::OnDestroy()",
+      "verdict": "equivalent",
+      "reason": "Lowered foreach over List<IDisposable> to explicit struct Enumerator with try/catch-rethrow Dispose cleanup.",
+      "lifted_sha256": "f3b4eccd551dcc6a",
+      "orig_sha256": "a90c90f4b700956f"
+    },
+    {
+      "index": 66,
+      "method": "LiveEvents.Core.Config.LiveEventConfigProvider::GetSchedule(string)",
+      "verdict": "equivalent",
+      "reason": "Simplified null-coalescing branches for Type, Duration, Cooldown, StartTime, and EndTime; identical behavior.",
+      "lifted_sha256": "a5b659a072e9f874",
+      "orig_sha256": "62c3320eed4b1c2e"
+    },
+    {
+      "index": 67,
+      "method": "Game.Colony.Tutorial.CherryDuoTutorial::Delivered(int, int)",
+      "verdict": "equivalent",
+      "reason": "Inlined auto-properties Step/GreenId and hoisted pure base.Revision read before _highlightBeeId = 0.",
+      "lifted_sha256": "3191afc99199b158",
+      "orig_sha256": "32d68b66b3555626"
+    },
+    {
+      "index": 68,
+      "method": "AnimatedHapticButton::OnClick()",
+      "verdict": "equivalent",
+      "reason": "Inverted _soundService null check to early return and cast 14L to GameSoundCue.",
+      "lifted_sha256": "11027184821b31fd",
+      "orig_sha256": "cd860f06c14fb42d"
+    },
+    {
+      "index": 69,
+      "method": "UI.Views.PagedScrollView::add_OnPageChanged(global::System.Action<int>)",
+      "verdict": "equivalent",
+      "reason": "Expanded Interlocked.CompareExchange event-add loop with explicit null check on Delegate.Combine cast.",
+      "lifted_sha256": "756e6781addf9aaf",
+      "orig_sha256": "283b586d318616d8"
+    },
+    {
+      "index": 70,
+      "method": "Game.Colony.Simulation.ColonySimulation::FrameMarker()",
+      "verdict": "equivalent",
+      "reason": "Copied Vector3.zero/forward/up field-by-field and inlined Vector3 subtraction before Quaternion.LookRotation.",
+      "lifted_sha256": "11ae8239a05032e3",
+      "orig_sha256": "39b8aae1850d68b6"
+    },
+    {
+      "index": 71,
+      "method": "LiveEvents.Games.EggCrack.EggCrackChickenRoamer::Awake()",
+      "verdict": "equivalent",
+      "reason": "Copied Vector3 localScale field-by-field (x, y, z) into _baseScale.",
+      "lifted_sha256": "548355ab766e89d3",
+      "orig_sha256": "d786d6121da15a20"
+    },
+    {
+      "index": 72,
+      "method": "Game.Colony.View.BeeView::PlayLaunchScale(float, float)",
+      "verdict": "wrong",
+      "reason": "Negated ordered float comparisons rewritten to swapped ordered comparisons (0.0f < duration, eps <= |1-x|, Mathf.Max), flipping NaN inputs from entering tween to returning early.",
+      "lifted_sha256": "5c2b2822321b78ef",
+      "orig_sha256": "5a845c4af38cdcd8",
+      "root_cause": "float-nan-branch-inversion",
+      "wrong_line": "if (0.0f < duration) ... if (!((!(v4 <= v1))))"
+    },
+    {
+      "index": 73,
+      "method": "Game.Colony.Controller.ColonyLevelController::.ctor()",
+      "verdict": "equivalent",
+      "reason": "Reordered 19 independent field initializers, expanded Vector2(0.5f, 0.3f), and added array length cast.",
+      "lifted_sha256": "19dc4339066593c1",
+      "orig_sha256": "1f718861cf33a53d"
+    },
+    {
+      "index": 74,
+      "method": "SlicedFilledImage::get_pixelsPerUnit()",
+      "verdict": "equivalent",
+      "reason": "Inverted activeSprite/canvas truthy checks into if/else and commuted float multiplication.",
+      "lifted_sha256": "dd80f5f267815cdf",
+      "orig_sha256": "f2382ad420b9e54f"
+    },
+    {
+      "index": 75,
+      "method": "LiveEvents.Games.AdvantureDiggy.AdvantureDiggyView::TweenCoverProperty(global::UnityEngine.UI.Image, int, float, float, global::System.Threading.CancellationToken)",
+      "verdict": "equivalent",
+      "reason": "Extracted GetFloat, Action, Easing, Tween, and default CancellationToken into temporaries in same order.",
+      "lifted_sha256": "161ca452e7dd18a7",
+      "orig_sha256": "dffded0571f9ed75"
+    },
+    {
+      "index": 76,
+      "method": "UI.Views.Map.MapLevelNodeView::Bind(int, global::UI.Views.Map.MapLevelState, bool)",
+      "verdict": "equivalent",
+      "reason": "Copied Vector3.one field-by-field, bit-packed state == 0 && !hideCheck, and simplified _group.alpha branch.",
+      "lifted_sha256": "3cc6e60ecc10c5c6",
+      "orig_sha256": "b1e717e685decef8"
+    },
+    {
+      "index": 77,
+      "method": "UI.Views.LevelWinView::OnWinAnimComplete(global::Game.Events.TitlePopCompleteEvent)",
+      "verdict": "equivalent",
+      "reason": "Extra parentheses around this.Show(...) argument to UniTaskExtensions.Forget.",
+      "lifted_sha256": "2632e3002bcff36f",
+      "orig_sha256": "04eaf79a450b4da4"
+    },
+    {
+      "index": 78,
+      "method": "UI.Views.Map.MapView::.ctor()",
+      "verdict": "equivalent",
+      "reason": "Reordered 11 independent field initializers and added parens around new expressions.",
+      "lifted_sha256": "8a51fa9d173e8588",
+      "orig_sha256": "e36174155d72c4a6"
+    },
+    {
+      "index": 79,
+      "method": "UI.Views.Colony.ColonyBoosterBarView::SetGrey(global::UI.Views.Colony.ColonyBoosterBarView.BoosterButton, float)",
+      "verdict": "equivalent",
+      "reason": "Lowered for loop over button.Grey array to guarded do-while loop.",
+      "lifted_sha256": "758c8fedc50876cd",
+      "orig_sha256": "97de90edbf232868"
+    },
+    {
+      "index": 80,
+      "method": "LiveEvents.Core.Conditions.DefaultPlayerContext::get_InstallDate()",
+      "verdict": "equivalent",
+      "reason": "Copied DateTime.UtcNow through local variables before returning.",
+      "lifted_sha256": "0d4e87c190728b70",
+      "orig_sha256": "9dc0846eecf5b4ff"
+    },
+    {
+      "index": 81,
+      "method": "Amplitude::setOnceUserProperty(string, double[])",
+      "verdict": "equivalent",
+      "reason": "Inverted platform == 11 check to early return and expanded params object[3] array with no-op null checks.",
+      "lifted_sha256": "ac64794fa473a433",
+      "orig_sha256": "716bb19a3e4dd45d"
+    },
+    {
+      "index": 82,
+      "method": "LiveEvents.Core.UI.LiveEventRewardPopup::Show(global::UnityEngine.Sprite, string, string, float)",
+      "verdict": "equivalent",
+      "reason": "Inlined Vector3.one * iconScale component-wise into local Vector3 before assigning localScale.",
+      "lifted_sha256": "f9f4c9a4a7e9e599",
+      "orig_sha256": "1dd4e1b19f248cf8"
+    },
+    {
+      "index": 83,
+      "method": "LiveEvents.BattlePass.BattlePassLevelRow::UpdateState(bool, bool, bool, bool, float)",
+      "verdict": "wrong",
+      "reason": "Inlined ResolveState(reached, freeClaimed, true) merged bool reached with enum Claimed (2) into a bool local (bool v2 = 2 != 0), truncating Claimed (2) to Claimable (1).",
+      "lifted_sha256": "8132037c4e2352fa",
+      "orig_sha256": "d392cd47d7287673",
+      "root_cause": "bool-merge-truncates-enum",
+      "wrong_line": "bool v2 = 2 != 0; if (!(freeClaimed)) { v2 = v1; } v0.SetState(((global::LiveEvents.BattlePass.BattlePassSlotState)((v2 ? 1 : 0))));"
+    },
+    {
+      "index": 84,
+      "method": "Game.Services.PlayerResourceService::TrySpendCurrency(int)",
+      "verdict": "equivalent",
+      "reason": "Split amount <= 0 and Currency < amount guards into early returns with identical save and event publish.",
+      "lifted_sha256": "ec7faa539e818c44",
+      "orig_sha256": "28294202ad226fec"
+    },
+    {
+      "index": 85,
+      "method": "LiveEvents.Games.SnailRace.SnailRaceView::ShowResult(bool, bool)",
+      "verdict": "equivalent",
+      "reason": "Flattened won ? ... : ... and fallback string branches; inlined Vector3.one * 0.2f component-wise.",
+      "lifted_sha256": "bf7fade8b0fdcd52",
+      "orig_sha256": "8f20b8eb6f6ceccf"
+    },
+    {
+      "index": 86,
+      "method": "LiveEvents.Core.Sound.LiveEventSoundService::Dispose()",
+      "verdict": "equivalent",
+      "reason": "Lowered foreach over _subscriptions to explicit struct Enumerator try/catch-rethrow and used Instance backing field.",
+      "lifted_sha256": "5242dbfdb075b4af",
+      "orig_sha256": "4c253f0bb0ba093b"
+    },
+    {
+      "index": 87,
+      "method": "UI.Views.LevelWinView::Show(int, int, bool)",
+      "verdict": "equivalent",
+      "reason": "Inlined AsyncUniTaskMethodBuilder.Create() (default) and Start() (constrained MoveNext() call).",
+      "lifted_sha256": "2b75dfe78b13c774",
+      "orig_sha256": "b9996307b8734a34"
+    },
+    {
+      "index": 88,
+      "method": "UI.Views.MainMenuView::OnDisable()",
+      "verdict": "equivalent",
+      "reason": "Inverted _backgroundArtwork null check to early return and copied Vector3.one field-by-field.",
+      "lifted_sha256": "ba1114db1bf9e898",
+      "orig_sha256": "6e41a6a4c787f887"
+    },
+    {
+      "index": 89,
+      "method": "LiveEvents.Core.Config.LiveEventSettingsService::TryGetValue(string, string, out string)",
+      "verdict": "equivalent",
+      "reason": "Explicit out-var declaration and local return variable for TryGetValue calls.",
+      "lifted_sha256": "557bf1177ef4d0ff",
+      "orig_sha256": "0bc2f0ea884622a3"
+    },
+    {
+      "index": 90,
+      "method": "LiveEvents.Games.SnailRace.SnailRaceState::PositiveMod(int, int)",
+      "verdict": "equivalent",
+      "reason": "Inlined modulo as value - (value / modulus) * modulus and branchless negative adjustment (modulus & (v2 >> 31)) + v2.",
+      "lifted_sha256": "44bc7c737ecc9da3",
+      "orig_sha256": "29ca995a0b14d10e"
+    },
+    {
+      "index": 91,
+      "method": "LiveEvents.Core.UI.LiveEventRewardPresenter::ResolveClaimBasePosition(global::UnityEngine.RectTransform, global::LiveEvents.Core.UI.ClaimPopEntry)",
+      "verdict": "equivalent",
+      "reason": "Merged WorldOrigin / _claimPopAnchor branches before InverseTransformPoint and copied Vector2 result field-by-field.",
+      "lifted_sha256": "eba35fc77cf05bdf",
+      "orig_sha256": "cc9580b906b2b74f"
+    },
+    {
+      "index": 92,
+      "method": "LiveEvents.Core.LevelData.LiveEventLevelCache::LoadLevels(string)",
+      "verdict": "equivalent",
+      "reason": "Inverted File.Exists check to early return null.",
+      "lifted_sha256": "cf2b00436cc0cda4",
+      "orig_sha256": "e796e7292ee102de"
+    },
+    {
+      "index": 93,
+      "method": "Game.Colony.View.HiveView/<>c__DisplayClass147_0::<PlaySlotJump>b__1()",
+      "verdict": "equivalent",
+      "reason": "Inverted null checks on onLand and onComplete delegates with identical Invoke calls.",
+      "lifted_sha256": "0d9a45086ec9053a",
+      "orig_sha256": "8326a7b6e9b68f57"
+    },
+    {
+      "index": 94,
+      "method": "Core.Diagnostics.PerformanceOverlay::FormatCount(long)",
+      "verdict": "equivalent",
+      "reason": "Shared string.Format call across 1000L/1000000L branches via locals; identical formatting.",
+      "lifted_sha256": "ba8165c9725aeff1",
+      "orig_sha256": "70fa44e9a6e1aa22"
+    },
+    {
+      "index": 95,
+      "method": "SDK.Core.SDKInitializationManager::IsSDKInitialized(string)",
+      "verdict": "equivalent",
+      "reason": "Cached _initializers and predicate delegate and inverted FirstOrDefault null check.",
+      "lifted_sha256": "c567ff9ec1eb9426",
+      "orig_sha256": "ac50c8857af2cf8a"
+    },
+    {
+      "index": 96,
+      "method": "Game.Colony.Simulation.VoxelModel::get_Max()",
+      "verdict": "equivalent",
+      "reason": "Copied Vector3Int backing field to local before returning.",
+      "lifted_sha256": "a6cdf9bae08d3b0e",
+      "orig_sha256": "ae0f024c9b35ca83"
+    },
+    {
+      "index": 97,
+      "method": "UI.Views.Colony.ColonyBoosterCopy::Armed(global::Game.Colony.Data.ColonyBooster)",
+      "verdict": "equivalent",
+      "reason": "Guarded switch with (uint)booster < 4u check and routed cases through local v0; identical mapping.",
+      "lifted_sha256": "86a86d77effcba88",
+      "orig_sha256": "a54e54a31592ef5c"
+    },
+    {
+      "index": 98,
+      "method": "LiveEvents.Games.EggCrack.EggCrackView::add_GateClaimRequested(global::System.Action<int>)",
+      "verdict": "equivalent",
+      "reason": "Expanded Interlocked.CompareExchange event-add loop with explicit null check on Delegate.Combine cast.",
+      "lifted_sha256": "681834be563d319f",
+      "orig_sha256": "567e891e1d4e3586"
+    },
+    {
+      "index": 99,
+      "method": "LiveEvents.Games.CocktailBar.CocktailBarSpineHooks::.ctor()",
+      "verdict": "equivalent",
+      "reason": "Extra parentheses around string[] initializer and expanded Vector2(0.95f, 1.03f) field-by-field.",
+      "lifted_sha256": "b4b255117c87fe8d",
+      "orig_sha256": "2eda95623e94a63b"
+    },
+    {
+      "index": 100,
+      "method": "LiveEvents.Games.AdvantureDiggy.AdvantureDiggyView::get_DiggerRect()",
+      "verdict": "equivalent",
+      "reason": "Restructured _archaeologistRawImage / _diggerIdle null/parent checks with identical RectTransform return.",
+      "lifted_sha256": "543dcc6435a469d0",
+      "orig_sha256": "cb51ed0b7580d58c"
+    }
+  ]
+}
