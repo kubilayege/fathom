@@ -1144,3 +1144,539 @@ pub(crate) fn top_level_comma(args: &str) -> Option<usize> {
     }
     None
 }
+
+fn split_top_level(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return parts;
+    }
+    while let Some(at) = top_level_comma(rest) {
+        parts.push(rest[..at].trim());
+        rest = rest[at + 1..].trim();
+    }
+    if !rest.is_empty() {
+        parts.push(rest);
+    }
+    parts
+}
+
+/// Matching closing delimiter for the opening delimiter at byte 0 (`(`, `[`,
+/// `{`, or `<`), skipping string/char literals.
+fn matching_close(text: &str, open: u8, close: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&open) {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b if b == open => depth += 1,
+            b if b == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_side_effect_free_ctor_type(ty: &str) -> bool {
+    let ty = ty.trim();
+    let ty = ty.strip_prefix("global::").unwrap_or(ty);
+    let base = ty.split('<').next().unwrap_or(ty).trim();
+    matches!(
+        base,
+        "object"
+            | "System.Object"
+            | "System.Collections.Generic.List"
+            | "System.Collections.Generic.Dictionary"
+            | "System.Collections.Generic.HashSet"
+            | "System.Collections.Generic.Queue"
+            | "System.Collections.Generic.Stack"
+            | "System.Collections.Generic.LinkedList"
+            | "System.Collections.Generic.SortedList"
+            | "System.Collections.Generic.SortedSet"
+            | "System.Collections.Generic.SortedDictionary"
+            | "System.Collections.Generic.KeyValuePair"
+            | "System.Text.StringBuilder"
+            | "System.TimeSpan"
+            | "System.DateTime"
+            | "System.DateTimeOffset"
+            | "System.Guid"
+            | "System.Nullable"
+            | "UnityEngine.Vector2"
+            | "UnityEngine.Vector3"
+            | "UnityEngine.Vector4"
+            | "UnityEngine.Vector2Int"
+            | "UnityEngine.Vector3Int"
+            | "UnityEngine.Color"
+            | "UnityEngine.Color32"
+            | "UnityEngine.Quaternion"
+            | "UnityEngine.Rect"
+            | "UnityEngine.RectInt"
+            | "UnityEngine.Bounds"
+            | "UnityEngine.BoundsInt"
+            | "UnityEngine.Matrix4x4"
+            | "UnityEngine.Ray"
+            | "UnityEngine.Plane"
+            | "UnityEngine.AnimationCurve"
+            | "UnityEngine.Keyframe"
+            | "UnityEngine.Gradient"
+            | "UnityEngine.MaterialPropertyBlock"
+            | "UnityEngine.WaitForSeconds"
+            | "UnityEngine.WaitForEndOfFrame"
+            | "UnityEngine.WaitForFixedUpdate"
+            | "UnityEngine.Events.UnityEvent"
+    )
+}
+
+fn check_brace_inits(body: &str, depth: usize) -> bool {
+    for item in split_top_level(body) {
+        if item.starts_with('{') && item.ends_with('}') {
+            if !check_brace_inits(&item[1..item.len() - 1], depth + 1) {
+                return false;
+            }
+            continue;
+        }
+        if let Some((lhs, rhs)) = split_top_level_assign(item) {
+            let lhs = lhs.trim();
+            if let Some(key) = lhs.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                if !is_order_independent_inner(key, depth + 1) {
+                    return false;
+                }
+            } else if !is_ident(lhs) {
+                return false;
+            }
+            if !is_order_independent_inner(rhs, depth + 1) {
+                return false;
+            }
+        } else if !is_order_independent_inner(item, depth + 1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn split_top_level_assign(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0 => {
+                let prev = if i > 0 { bytes[i - 1] } else { b' ' };
+                let next = bytes.get(i + 1).copied().unwrap_or(b' ');
+                if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' && next != b'>' {
+                    return Some((&text[..i], &text[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_order_independent_inner(expr: &str, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let mut expr = expr.trim();
+    loop {
+        let unwrapped = without_wrapper(expr).trim();
+        if unwrapped.len() < expr.len() {
+            expr = unwrapped;
+            continue;
+        }
+        // Strip leading cast `(T)x`.
+        if expr.starts_with('(')
+            && let Some(close) = matching_close(expr, b'(', b')')
+            && close + 1 < expr.len()
+        {
+            let rest = expr[close + 1..].trim();
+            if !rest.is_empty()
+                && !matches!(
+                    rest.as_bytes()[0],
+                    b'+' | b'-'
+                        | b'*'
+                        | b'/'
+                        | b'%'
+                        | b'&'
+                        | b'|'
+                        | b'^'
+                        | b'='
+                        | b'!'
+                        | b'<'
+                        | b'>'
+                        | b'?'
+                        | b':'
+                )
+            {
+                expr = rest;
+                continue;
+            }
+        }
+        break;
+    }
+    if is_pure(expr) {
+        return true;
+    }
+    if let Some(rest) = expr
+        .strip_prefix("global::System.Array.Empty<")
+        .or_else(|| expr.strip_prefix("System.Array.Empty<"))
+        && rest.ends_with(">()")
+    {
+        return true;
+    }
+    let Some(rest) = expr.strip_prefix("new ") else {
+        return false;
+    };
+    let rest = rest.trim();
+    // Parse type name (including `global::`, `.`, nested `<...>`).
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => {
+                let Some(close) = matching_close(&rest[i..], b'<', b'>') else {
+                    return false;
+                };
+                i += close + 1;
+            }
+            b'(' | b'[' | b'{' | b' ' => break,
+            _ => i += 1,
+        }
+    }
+    let ty_name = rest[..i].trim();
+    let tail = rest[i..].trim();
+    // Array creation: `new T[n]`, `new T[] { ... }`, `new T[n] { ... }`.
+    if tail.starts_with('[') {
+        let Some(close) = matching_close(tail, b'[', b']') else {
+            return false;
+        };
+        let dims = tail[1..close].trim();
+        if !dims.is_empty()
+            && !split_top_level(dims)
+                .into_iter()
+                .all(|d| is_order_independent_inner(d, depth + 1))
+        {
+            return false;
+        }
+        let mut after = tail[close + 1..].trim();
+        // Jagged array brackets like `new int[3][]`.
+        while after.starts_with("[]") {
+            after = after[2..].trim();
+        }
+        if after.is_empty() {
+            return true;
+        }
+        if after.starts_with('{') && after.ends_with('}') {
+            return check_brace_inits(&after[1..after.len() - 1], depth + 1);
+        }
+        return false;
+    }
+    if !is_side_effect_free_ctor_type(ty_name) {
+        return false;
+    }
+    let after_args = if tail.starts_with('(') {
+        let Some(close) = matching_close(tail, b'(', b')') else {
+            return false;
+        };
+        let args = &tail[1..close];
+        if !split_top_level(args)
+            .into_iter()
+            .all(|a| is_order_independent_inner(a, depth + 1))
+        {
+            return false;
+        }
+        tail[close + 1..].trim()
+    } else {
+        tail
+    };
+    if after_args.is_empty() {
+        return true;
+    }
+    if after_args.starts_with('{') && after_args.ends_with('}') {
+        return check_brace_inits(&after_args[1..after_args.len() - 1], depth + 1);
+    }
+    false
+}
+
+/// Whether a field initializer expression has no observable side effects, so
+/// reordering it relative to other side-effect-free field initializers cannot
+/// change program behavior.
+pub(crate) fn is_order_independent_init(expr: &str) -> bool {
+    is_order_independent_inner(expr, 0)
+}
+
+/// Conservative check for whether a pure initializer may read mutable static
+/// state (used only when reordering across an effectful initializer).
+fn may_read_mutable_static(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            // Type contexts (`default(T)`, `typeof(T)`, `sizeof(T)`) do not read fields.
+            b'd' if expr[i..].starts_with("default(") => {
+                if let Some(c) = matching_close(&expr[i + 7..], b'(', b')') {
+                    i += 7 + c + 1;
+                    continue;
+                }
+                i += 1;
+            }
+            b't' if expr[i..].starts_with("typeof(") => {
+                if let Some(c) = matching_close(&expr[i + 6..], b'(', b')') {
+                    i += 6 + c + 1;
+                    continue;
+                }
+                i += 1;
+            }
+            b's' if expr[i..].starts_with("sizeof(") => {
+                if let Some(c) = matching_close(&expr[i + 6..], b'(', b')') {
+                    i += 6 + c + 1;
+                    continue;
+                }
+                i += 1;
+            }
+            // Cast `(Type)` or `new Type`: skip the type name itself.
+            b'n' if expr[i..].starts_with("new ") => {
+                i += 4;
+                while i < bytes.len() && !matches!(bytes[i], b'(' | b'[' | b'{' | b' ') {
+                    if bytes[i] == b'<'
+                        && let Some(c) = matching_close(&expr[i..], b'<', b'>')
+                    {
+                        i += c + 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'.' => {
+                // Decimal float literal (`0.5f`) or known immutable static constant.
+                let after = bytes.get(i + 1).copied().unwrap_or(0);
+                if after.is_ascii_digit() {
+                    i += 1;
+                    continue;
+                }
+                // Check if inside a cast `(global::Foo.Bar)` by looking for a following `)` with no operator.
+                let mut end = i + 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                let member = &expr[i + 1..end];
+                let before_paren = bytes.get(end) == Some(&b')')
+                    || bytes.get(end) == Some(&b'.')
+                    || bytes.get(end) == Some(&b'<')
+                    || bytes.get(end) == Some(&b'[');
+                if before_paren {
+                    i = end;
+                    continue;
+                }
+                if matches!(
+                    member,
+                    "Empty"
+                        | "Zero"
+                        | "zero"
+                        | "one"
+                        | "identity"
+                        | "white"
+                        | "black"
+                        | "clear"
+                        | "red"
+                        | "green"
+                        | "blue"
+                        | "up"
+                        | "down"
+                        | "left"
+                        | "right"
+                        | "forward"
+                        | "back"
+                        | "MinValue"
+                        | "MaxValue"
+                        | "NaN"
+                        | "PositiveInfinity"
+                        | "NegativeInfinity"
+                        | "Epsilon"
+                        | "PI"
+                ) {
+                    i = end;
+                    continue;
+                }
+                return true;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Normalizes a constructor's pre-`base(...)` field initializer list into
+/// canonical `field_order` order when reordering and dead-duplicate elimination
+/// are sound. Returns `None` if reordering could change observable side effects
+/// or a field name is unknown.
+pub(crate) fn normalize_field_inits(
+    list: &[(String, String)],
+    field_order: &[String],
+) -> Option<Vec<(String, String)>> {
+    // 1. Eliminate dead earlier writes to the same field when pure/independent.
+    let mut dedup: Vec<(String, String)> = Vec::with_capacity(list.len());
+    for (name, rhs) in list {
+        if let Some(prev_idx) = dedup.iter().position(|(n, _)| n == name) {
+            if !is_order_independent_init(&dedup[prev_idx].1) {
+                return None;
+            }
+            dedup.remove(prev_idx);
+        }
+        dedup.push((name.clone(), rhs.clone()));
+    }
+    // 2. Map every field to its declaration index.
+    let mut indexed: Vec<(usize, String, String)> = Vec::with_capacity(dedup.len());
+    for (name, rhs) in dedup {
+        let pos = field_order.iter().position(|f| f == &name)?;
+        indexed.push((pos, name, rhs));
+    }
+    // 3. Preserve relative order of all effectful initializers and never move
+    // a potentially mutable static read across an effectful initializer.
+    let mut last_effect_pos: Option<usize> = None;
+    let effect_indices: Vec<(usize, usize)> = indexed
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, rhs))| !is_order_independent_init(rhs))
+        .map(|(orig_i, (pos, _, _))| (orig_i, *pos))
+        .collect();
+    for &(_, pos) in &effect_indices {
+        if last_effect_pos.is_some_and(|prev| pos < prev) {
+            return None;
+        }
+        last_effect_pos = Some(pos);
+    }
+    if !effect_indices.is_empty() {
+        for (orig_i, (pos, _, rhs)) in indexed.iter().enumerate() {
+            if is_order_independent_init(rhs) && may_read_mutable_static(rhs) {
+                let crosses = effect_indices.iter().any(|&(ei, epos)| {
+                    (orig_i < ei && *pos > epos) || (orig_i > ei && *pos < epos)
+                });
+                if crosses {
+                    return None;
+                }
+            }
+        }
+    }
+    indexed.sort_by_key(|(pos, _, _)| *pos);
+    Some(indexed.into_iter().map(|(_, n, r)| (n, r)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_reordered_pure_and_collection_inits() {
+        let order = vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()];
+        let inits = vec![
+            (
+                "d".into(),
+                "new global::System.Collections.Generic.List<int>()".into(),
+            ),
+            ("b".into(), "1.5f".into()),
+            ("e".into(), "new int[] { 1, 2, 3 }".into()),
+            ("a".into(), "global::UnityEngine.Color.white".into()),
+            (
+                "c".into(),
+                "new global::UnityEngine.Vector3(1.0f, 2.0f, 3.0f)".into(),
+            ),
+        ];
+        let norm = normalize_field_inits(&inits, &order).expect("pure inits normalize");
+        let names: Vec<&str> = norm.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["a", "b", "c", "d", "e"]);
+    }
+
+    #[test]
+    fn rejects_reversed_effectful_inits() {
+        let order = vec!["a".into(), "b".into()];
+        let inits = vec![
+            ("b".into(), "MakeB()".into()),
+            ("a".into(), "MakeA()".into()),
+        ];
+        assert!(normalize_field_inits(&inits, &order).is_none());
+    }
+
+    #[test]
+    fn preserves_relative_order_of_effectful_inits_around_pure_ones() {
+        let order = vec!["a".into(), "b".into(), "c".into()];
+        let inits = vec![
+            ("c".into(), "42".into()),
+            ("a".into(), "MakeA()".into()),
+            ("b".into(), "MakeB()".into()),
+        ];
+        let norm = normalize_field_inits(&inits, &order).expect("effect order preserved");
+        let names: Vec<&str> = norm.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn rejects_mutable_static_read_reordered_across_effectful_init() {
+        let order = vec!["a".into(), "b".into()];
+        let inits = vec![
+            ("b".into(), "MyState.Counter".into()),
+            ("a".into(), "BumpCounter()".into()),
+        ];
+        assert!(normalize_field_inits(&inits, &order).is_none());
+    }
+
+    #[test]
+    fn deduplicates_dead_pure_field_write() {
+        let order = vec!["a".into(), "b".into()];
+        let inits = vec![
+            ("a".into(), "0".into()),
+            ("b".into(), "true".into()),
+            ("a".into(), "5".into()),
+        ];
+        let norm = normalize_field_inits(&inits, &order).expect("dedup pure");
+        assert_eq!(
+            norm,
+            vec![("a".into(), "5".into()), ("b".into(), "true".into())]
+        );
+    }
+}

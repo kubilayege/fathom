@@ -1572,25 +1572,69 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             .filter(|(_, r)| calls_base(r))
             .map(|(_, r)| &r.2)
             .collect();
-        let in_order = |list: &Vec<(String, String)>| {
-            let positions: Option<Vec<usize>> = list
-                .iter()
-                .map(|(name, _)| field_order.iter().position(|f| f == name))
-                .collect();
-            positions.is_some_and(|p| p.windows(2).all(|w| w[0] < w[1]))
+        let normalized: Option<Vec<Vec<(String, String)>>> = lists
+            .iter()
+            .map(|l| crate::ctor::normalize_field_inits(l, &field_order))
+            .collect();
+        let agreed_fields: Option<Vec<(String, String)>> = match &normalized {
+            Some(norm) => match norm.first() {
+                None => Some(Vec::new()),
+                Some(first) if norm.iter().all(|l| l == first) => Some(first.clone()),
+                Some(_) => None,
+            },
+            None => None,
         };
-        let agreed = lists
-            .first()
-            .is_none_or(|first| lists.iter().all(|l| l == first) && in_order(first));
-        if agreed && let Some(first) = lists.first() {
-            self.field_initializers = first.iter().cloned().collect();
+        let agreed = agreed_fields.is_some();
+        if let Some(fields) = agreed_fields {
+            self.field_initializers = fields.into_iter().collect();
         }
+        // Known root base constructors (`System.Object`, `MonoBehaviour`,
+        // `ScriptableObject`) cannot observe derived fields or call virtual
+        // overrides, so pre-`base()` field assignments can move cleanly to the
+        // start of the constructor body when constructors disagree or cannot be
+        // placed in declaration order.
+        let noop_base = TypeDefRow::read(self.tables(), rid)
+            .ok()
+            .and_then(|row| {
+                if row.extends.is_null() {
+                    return Some(false);
+                }
+                let sig = self.token_type_sig(row.extends).ok()?;
+                match &sig {
+                    TypeSig::Primitive(Primitive::Object) => Some(true),
+                    _ => {
+                        let name = self.namer.ty(&sig, generics).ok()?;
+                        Some(matches!(
+                            name.as_str(),
+                            "global::System.Object"
+                                | "object"
+                                | "global::UnityEngine.MonoBehaviour"
+                                | "global::UnityEngine.ScriptableObject"
+                        ))
+                    }
+                }
+            })
+            .unwrap_or(false);
         for (method, (text, initializer, fields, _)) in results {
             let body = if !agreed && !fields.is_empty() {
-                self.unsupported_body(
-                    method,
-                    "constructors that set fields differently before the base constructor call",
-                )
+                if noop_base && initializer.as_deref().is_none_or(|i| i == "base()") {
+                    let prefix = fields
+                        .iter()
+                        .map(|(name, value)| format!("    this.{name} = {value};"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let merged = if text.is_empty() {
+                        prefix
+                    } else {
+                        format!("{prefix}\n{text}")
+                    };
+                    (merged, initializer)
+                } else {
+                    self.unsupported_body(
+                        method,
+                        "constructors that set fields differently before the base constructor call",
+                    )
+                }
             } else {
                 (text, initializer)
             };
