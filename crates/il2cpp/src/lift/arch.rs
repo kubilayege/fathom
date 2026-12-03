@@ -106,8 +106,14 @@ pub trait Arch: Sync {
 
     /// What a setter whose whole code stores its value arguments into the
     /// object or struct the first argument points to stores: (float
-    /// register, register number, offset, size) for each, sorted.
-    fn setter_stores(&self, image: &Image, address: u64) -> Option<Vec<(bool, u32, i64, i32)>>;
+    /// register, register number, offset, size) for each, sorted. Allows GC
+    /// write-barrier calls/tail-branches recognised by `is_write_barrier`.
+    fn setter_stores(
+        &self,
+        image: &Image,
+        address: u64,
+        is_write_barrier: &dyn Fn(u64) -> bool,
+    ) -> Option<Vec<(bool, u32, i64, i32)>>;
 
     /// A static getter: code that may first initialise its metadata and
     /// its class, then reads its result from a class's static fields
@@ -1112,17 +1118,138 @@ impl Arch for Arm64 {
         None
     }
 
-    fn setter_stores(&self, image: &Image, address: u64) -> Option<Vec<(bool, u32, i64, i32)>> {
-        let mut out = Vec::new();
-        for i in 0..6u64 {
-            let word = code_word(image, address + 4 * i)?;
-            if word == 0xd65f_03c0 {
-                out.sort_unstable();
-                return (!out.is_empty()).then_some(out);
-            }
-            if (word >> 5) & 0x1f != 0 {
+    fn setter_stores(
+        &self,
+        image: &Image,
+        address: u64,
+        is_write_barrier: &dyn Fn(u64) -> bool,
+    ) -> Option<Vec<(bool, u32, i64, i32)>> {
+        #[derive(Clone, Copy)]
+        enum Val {
+            This(i64),
+            Param(u32),
+        }
+        let mut iregs: HashMap<u32, Val> = HashMap::new();
+        let mut fregs: HashMap<u32, u32> = HashMap::new();
+        iregs.insert(0, Val::This(0));
+        for r in 1..8u32 {
+            iregs.insert(r, Val::Param(r));
+        }
+        for r in 0..8u32 {
+            fregs.insert(r, r);
+        }
+        let mut out: Vec<(bool, u32, i64, i32)> = Vec::new();
+        let finish = |mut out: Vec<(bool, u32, i64, i32)>| -> Option<Vec<(bool, u32, i64, i32)>> {
+            if out.is_empty() {
                 return None;
             }
+            out.sort_unstable();
+            Some(out)
+        };
+        let push_store =
+            |out: &mut Vec<(bool, u32, i64, i32)>, s: (bool, u32, i64, i32), dedup: bool| -> bool {
+                if dedup && out.contains(&s) {
+                    return true;
+                }
+                if out.iter().any(|o| (o.0, o.1) == (s.0, s.1)) {
+                    return false;
+                }
+                out.push(s);
+                true
+            };
+        for i in 0..16u64 {
+            let at = address + 4 * i;
+            let word = code_word(image, at)?;
+            if word == 0xd65f_03c0 {
+                return finish(out);
+            }
+            // Tail branch or call to a GC write barrier.
+            if word & 0x7c00_0000 == 0x1400_0000 {
+                let target = branch_target(word, at);
+                if !is_write_barrier(target) {
+                    return None;
+                }
+                let matched = match (iregs.get(&0), iregs.get(&1), iregs.get(&2)) {
+                    (Some(&Val::This(off)), Some(&Val::Param(r)), _) => {
+                        push_store(&mut out, (false, r, off, 8), true)
+                    }
+                    (Some(&Val::This(0)), Some(&Val::This(off)), Some(&Val::Param(r))) => {
+                        push_store(&mut out, (false, r, off, 8), true)
+                    }
+                    (Some(&Val::This(off)), _, _) => {
+                        out.iter().any(|&(f, _, o, sz)| !f && o == off && sz == 8)
+                    }
+                    _ => false,
+                };
+                if !matched {
+                    return None;
+                }
+                if word & 0x8000_0000 == 0 {
+                    return finish(out);
+                }
+                for r in 0..19u32 {
+                    iregs.remove(&r);
+                    fregs.remove(&r);
+                }
+                continue;
+            }
+            let rd = word & 0x1f;
+            let rn = (word >> 5) & 0x1f;
+            // Stack frame adjustment: `sub/add sp, sp, #imm`.
+            if (word & 0xbf80_03ff) == 0x9100_03ff {
+                continue;
+            }
+            // Callee-saved stack spills/reloads (`rn == 31`).
+            if rn == 31
+                && matches!(
+                    word & 0x3b00_0000,
+                    0x2900_0000 | 0x3900_0000 | 0x3800_0000 | 0x2800_0000
+                )
+            {
+                continue;
+            }
+            // `mov xd, xm` / `mov wd, wm`.
+            if word & 0x7fe0_ffe0 == 0x2a00_03e0 {
+                let rm = (word >> 16) & 0x1f;
+                if let Some(&v) = iregs.get(&rm) {
+                    iregs.insert(rd, v);
+                } else {
+                    iregs.remove(&rd);
+                }
+                continue;
+            }
+            // `add xd, xn, #imm12` (pointer offset from `this`).
+            if word & 0x7f80_0000 == 0x1100_0000 {
+                if let Some(&Val::This(base)) = iregs.get(&rn) {
+                    let shift = (word >> 22) & 1;
+                    let imm = i64::from((word >> 10) & 0xfff) << (shift * 12);
+                    iregs.insert(rd, Val::This(base + imm));
+                } else {
+                    iregs.remove(&rd);
+                }
+                continue;
+            }
+            // `fmov sd, sn` / `fmov dd, dn`.
+            if word & 0xffbf_fc00 == 0x1e20_4000 {
+                if let Some(&v) = fregs.get(&rn) {
+                    fregs.insert(rd, v);
+                } else {
+                    fregs.remove(&rd);
+                }
+                continue;
+            }
+            // `and wd, wn, #1` (normalizing a bool argument).
+            if word & 0xffff_fc00 == 0x1200_0000 {
+                if let Some(&v) = iregs.get(&rn) {
+                    iregs.insert(rd, v);
+                } else {
+                    iregs.remove(&rd);
+                }
+                continue;
+            }
+            let Some(&Val::This(base)) = iregs.get(&rn) else {
+                return None;
+            };
             let rt = word & 0x1f;
             let imm = i64::from((word >> 10) & 0xfff);
             // STR (immediate, unsigned offset), integer and SIMD&FP.
@@ -1135,37 +1262,64 @@ impl Arch for Arm64 {
                 0xbd00_0000 => Some((true, 4)),
                 _ => None,
             };
-            let stored: Vec<(bool, u32, i64, i32)> = match single {
-                Some((float, size)) => vec![(float, rt, imm * i64::from(size), size)],
-                None => {
-                    // STP (signed offset): x, w, d and s pairs.
-                    let (float, size) = match word & 0xffc0_0000 {
-                        0xa900_0000 => (false, 8),
-                        0x2900_0000 => (false, 4),
-                        0x6d00_0000 => (true, 8),
-                        0x2d00_0000 => (true, 4),
-                        _ => return None,
+            // STUR / STR (immediate, pre-index / post-index), signed 9-bit offset.
+            let unscaled_or_indexed = if single.is_none() && (word & 0x0020_0000 == 0) {
+                let kind = (word >> 10) & 3; // 0 = STUR, 1 = post-index, 3 = pre-index
+                if matches!(kind, 0 | 1 | 3) {
+                    let ty = match word & 0xffc0_0000 {
+                        0xf800_0000 => Some((false, 8)),
+                        0xb800_0000 => Some((false, 4)),
+                        0x7800_0000 => Some((false, 2)),
+                        0x3800_0000 => Some((false, 1)),
+                        0xfc00_0000 => Some((true, 8)),
+                        0xbc00_0000 => Some((true, 4)),
+                        _ => None,
                     };
-                    let offset = (((word >> 15) & 0x7f) as i32) << 25 >> 25;
-                    let offset = i64::from(offset) * i64::from(size);
-                    let rt2 = (word >> 10) & 0x1f;
-                    vec![
-                        (float, rt, offset, size),
-                        (float, rt2, offset + i64::from(size), size),
-                    ]
+                    ty.map(|(f, sz)| (f, sz, kind))
+                } else {
+                    None
                 }
+            } else {
+                None
             };
-            for s in stored {
-                // The object's own address is no value to store; an
-                // argument register stored twice is no plain setter.
-                if (!s.0 && s.1 == 0)
-                    || out
-                        .iter()
-                        .any(|o: &(bool, u32, i64, i32)| (o.0, o.1) == (s.0, s.1))
-                {
+            let stored: Vec<(bool, u32, i64, i32)> = if let Some((float, size)) = single {
+                vec![(float, rt, base + imm * i64::from(size), size)]
+            } else if let Some((float, size, kind)) = unscaled_or_indexed {
+                let simm9 = i64::from((((word >> 12) & 0x1ff) as i32) << 23 >> 23);
+                let store_off = if kind == 1 { base } else { base + simm9 };
+                if kind == 1 || kind == 3 {
+                    iregs.insert(rn, Val::This(base + simm9));
+                }
+                vec![(float, rt, store_off, size)]
+            } else {
+                // STP (signed offset): x, w, d and s pairs.
+                let (float, size) = match word & 0xffc0_0000 {
+                    0xa900_0000 => (false, 8),
+                    0x2900_0000 => (false, 4),
+                    0x6d00_0000 => (true, 8),
+                    0x2d00_0000 => (true, 4),
+                    _ => return None,
+                };
+                let offset = (((word >> 15) & 0x7f) as i32) << 25 >> 25;
+                let offset = base + i64::from(offset) * i64::from(size);
+                let rt2 = (word >> 10) & 0x1f;
+                vec![
+                    (float, rt, offset, size),
+                    (float, rt2, offset + i64::from(size), size),
+                ]
+            };
+            for (float, reg, offset, size) in stored {
+                let param = if float {
+                    *fregs.get(&reg)?
+                } else {
+                    match iregs.get(&reg) {
+                        Some(&Val::Param(r)) => r,
+                        _ => return None,
+                    }
+                };
+                if !push_store(&mut out, (float, param, offset, size), false) {
                     return None;
                 }
-                out.push(s);
             }
         }
         None

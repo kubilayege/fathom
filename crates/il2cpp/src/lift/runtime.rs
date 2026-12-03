@@ -300,6 +300,11 @@ pub struct Runtime<'a> {
     /// The code of each generic class instance's methods, by method
     /// definition and the class's type arguments.
     pub instance_code: HashMap<(u32, Vec<Ty>), u64>,
+    /// One compiled `(class_args, address)` representative per generic class
+    /// method (preferring non-fully-shared bodies, falling back to fully shared
+    /// bodies), used to verify trivial accessors whose concrete instantiation
+    /// was inlined away.
+    pub generic_class_method_rep: HashMap<u32, (Vec<Ty>, u64)>,
     /// Code shared by every instance of a generic method, value types
     /// included (full generic sharing): it takes values of its type
     /// parameters by address, not the way the instance's signature says.
@@ -408,6 +413,8 @@ impl<'a> Runtime<'a> {
         let mut fully_shared_specs = HashMap::new();
         let mut class_method_code = HashMap::new();
         let mut instance_code = HashMap::new();
+        let mut generic_class_method_rep: HashMap<u32, (Vec<Ty>, u64)> = HashMap::new();
+        let mut rep_non_shared: HashSet<u32> = HashSet::new();
         for (spec, address) in registration.generic_method_bodies() {
             specs.entry(address).or_default().push(spec);
             if let Some(s) = registration.method_spec(spec)
@@ -434,10 +441,18 @@ impl<'a> Runtime<'a> {
                 && s.method_args.is_empty()
                 && !s.class_args.is_empty()
             {
-                if s.class_args.iter().all(reference)
-                    && !s.class_args.iter().any(|t| mentions(t, &placeholders))
-                {
+                let has_placeholder = s.class_args.iter().any(|t| mentions(t, &placeholders));
+                if !has_placeholder && s.class_args.iter().all(reference) {
                     class_method_code.entry(s.method).or_insert(address);
+                }
+                if !has_placeholder {
+                    if rep_non_shared.insert(s.method) {
+                        generic_class_method_rep.insert(s.method, (s.class_args.clone(), address));
+                    }
+                } else {
+                    generic_class_method_rep
+                        .entry(s.method)
+                        .or_insert_with(|| (s.class_args.clone(), address));
                 }
                 instance_code
                     .entry((s.method, s.class_args))
@@ -496,6 +511,7 @@ impl<'a> Runtime<'a> {
             specs,
             class_method_code,
             instance_code,
+            generic_class_method_rep,
             fully_shared,
             placeholders,
             fully_shared_specs,

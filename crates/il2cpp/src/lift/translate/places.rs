@@ -1027,22 +1027,29 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     pub(super) fn derives_from(&self, owner: u32) -> bool {
-        let mut current = self.owner;
-        for _ in 0..64 {
-            let Some(d) = self.rt.metadata.type_def(current) else {
-                return false;
-            };
-            if d.parent == NONE {
-                return false;
-            }
-            match self.rt.registration.ty(d.parent) {
-                Ty::Def { def, .. } | Ty::GenericInst { def, .. } => {
-                    if def == owner {
-                        return true;
-                    }
-                    current = def;
+        let mut enclosing = self.owner;
+        for _ in 0..16 {
+            let mut current = enclosing;
+            for _ in 0..64 {
+                let Some(d) = self.rt.metadata.type_def(current) else {
+                    break;
+                };
+                if d.parent == NONE {
+                    break;
                 }
-                _ => return false,
+                match self.rt.registration.ty(d.parent) {
+                    Ty::Def { def, .. } | Ty::GenericInst { def, .. } => {
+                        if def == owner {
+                            return true;
+                        }
+                        current = def;
+                    }
+                    _ => break,
+                }
+            }
+            match self.e.layout.enclosing.get(enclosing as usize) {
+                Some(&outer) if outer != NONE => enclosing = outer,
+                _ => break,
             }
         }
         false
@@ -1205,6 +1212,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .ty(self.rt.metadata.field(d.field_start + field)?.type_index);
         // The value's registers: returned, or passed after the object.
         let expected = self.value_registers(&field_ty, offset, u32::from(setter))?;
+        let is_wb = |target: u64| self.rt.helper(target) == Some(Helper::WriteBarrier);
         let void = Ty::Primitive(kind::VOID);
         for mi in d.method_start..d.method_start + u32::from(d.method_count) {
             let m = self.rt.metadata.method(mi)?;
@@ -1226,16 +1234,60 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             {
                 continue;
             }
-            let Some(address) = self.code_of(mi, &class) else {
+            if let Some(address) = self.code_of(mi, &class) {
+                let found = if setter {
+                    self.rt.arch.setter_stores(self.rt.image, address, &is_wb)
+                } else {
+                    self.rt.getter_loads(address)
+                };
+                if found.as_ref() == Some(&expected) {
+                    return Some(mi);
+                }
                 continue;
-            };
-            let found = if setter {
-                self.rt.arch.setter_stores(self.rt.image, address)
-            } else {
-                self.rt.getter_loads(address)
-            };
-            if found.as_ref() == Some(&expected) {
-                return Some(mi);
+            }
+            // When this concrete instantiation of a generic class method was
+            // inlined away (or only a fully-shared body exists, e.g.
+            // `List<__Il2CppFullySharedGenericAny>.get_Count`), verify the
+            // accessor against another compiled instantiation's layout.
+            if !class.is_empty()
+                && let Some((rep_args, rep_addr)) = self.rt.generic_class_method_rep.get(&mi)
+            {
+                let rep_declared = crate::lift::layout::subst(&declared, rep_args, &[]);
+                if self.rt.fully_shared.contains(rep_addr)
+                    && self.rt.is_fully_shared_type(&rep_declared)
+                {
+                    continue;
+                }
+                let rep_inst = Ty::GenericInst {
+                    def: owner,
+                    value_type: d.is_value_type(),
+                    args: rep_args.clone(),
+                };
+                let Some((mut rep_offset, rep_field_ty)) = self
+                    .rt
+                    .layouts
+                    .of(&rep_inst)
+                    .and_then(|l| l.fields.iter().find(|f| f.0 == field).cloned())
+                    .map(|(_, o, t)| (i64::from(o), t))
+                else {
+                    continue;
+                };
+                if d.is_value_type() {
+                    rep_offset -= 0x10;
+                }
+                let Some(rep_expected) =
+                    self.value_registers(&rep_field_ty, rep_offset, u32::from(setter))
+                else {
+                    continue;
+                };
+                let found = if setter {
+                    self.rt.arch.setter_stores(self.rt.image, *rep_addr, &is_wb)
+                } else {
+                    self.rt.getter_loads(*rep_addr)
+                };
+                if found.as_ref() == Some(&rep_expected) {
+                    return Some(mi);
+                }
             }
         }
         // System.Nullable<T> getters are frequently fully inlined or only

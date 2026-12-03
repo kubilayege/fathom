@@ -9,6 +9,12 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
+public struct SmallPair
+{
+    public int A;
+    public int B;
+}
+
 public class Bag : Collection<int>
 {
     // `Items` is a protected property over a private field of the base
@@ -17,6 +23,30 @@ public class Bag : Collection<int>
     public int Inner()
     {
         return Items.Count * 10;
+    }
+
+    // A nested helper / closure inside a derived class accessing a protected
+    // base-library property on the enclosing class instance.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public int InnerFromNested()
+    {
+        return new NestedReader(this).Read();
+    }
+
+    private sealed class NestedReader
+    {
+        private readonly Bag owner;
+
+        public NestedReader(Bag owner)
+        {
+            this.owner = owner;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public int Read()
+        {
+            return owner.Items.Count * 100;
+        }
     }
 }
 
@@ -47,6 +77,19 @@ public static class Program
         return copy.CanBeCanceled;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int PairListCount(List<SmallPair> list)
+    {
+        return list.Count;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string UpdateNode(LinkedListNode<string> node, string next)
+    {
+        node.Value = next;
+        return node.Value;
+    }
+
     public static void Main()
     {
         Console.WriteLine(Done().IsCompleted);
@@ -57,5 +100,15 @@ public static class Program
         bag.Add(1);
         bag.Add(2);
         Console.WriteLine(bag.Inner());
+        Console.WriteLine(bag.InnerFromNested());
+        List<SmallPair> pairs = new List<SmallPair>(new SmallPair[]
+        {
+            new SmallPair { A = 1, B = 2 },
+            new SmallPair { A = 3, B = 4 },
+            new SmallPair { A = 5, B = 6 },
+        });
+        Console.WriteLine(PairListCount(pairs));
+        LinkedListNode<string> node = new LinkedListNode<string>("init");
+        Console.WriteLine(UpdateNode(node, "updated"));
     }
 }
