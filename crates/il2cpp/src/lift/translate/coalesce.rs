@@ -365,11 +365,11 @@ impl Translator<'_, '_, '_, '_> {
         Ok(())
     }
 
-    fn same_vn(&self, a: VarnodeId, b: VarnodeId) -> bool {
+    pub(super) fn same_vn(&self, a: VarnodeId, b: VarnodeId) -> bool {
         self.root(a) == self.root(b) || (self.key(a).is_some() && self.key(a) == self.key(b))
     }
 
-    fn same_place(&self, a: &Place, b: &Place) -> bool {
+    pub(super) fn same_place(&self, a: &Place, b: &Place) -> bool {
         match (a, b) {
             (Place::Stack(x), Place::Stack(y)) => x == y,
             (Place::Slot { start: s1, ty: t1 }, Place::Slot { start: s2, ty: t2 }) => {

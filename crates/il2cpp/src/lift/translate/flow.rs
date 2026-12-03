@@ -8,14 +8,144 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.f.block(b).get_index()
     }
 
+    /// Whether `op` inside a candidate dropped init block is merely a
+    /// post-call reload (or copy/cast of one) whose value flows only into
+    /// `Multiequal`s in `keep` where the fast-path edge `fast_pred -> keep`
+    /// already carries the same value or loads from the exact same `Place`.
+    fn redundant_init_reload(
+        &mut self,
+        o: OpId,
+        block_ops: &[OpId],
+        cond_ops: &HashSet<OpId>,
+        keep: i32,
+        fast_pred: i32,
+        slow_pred: i32,
+        by_index: &HashMap<i32, BlockId>,
+    ) -> R<bool> {
+        let op = self.op(o);
+        if !matches!(op.code(), OpCode::Load | OpCode::Copy | OpCode::Cast) {
+            return Ok(false);
+        }
+        let Some(out) = op.get_out() else {
+            return Ok(false);
+        };
+        let keep_block = self.f.block(by_index[&keep]);
+        let pred_pos = |pred: i32| -> Option<i32> {
+            (0..keep_block.size_in())
+                .find(|&i| self.block_index(keep_block.get_in(i)) == pred)
+                .map(|i| i as i32)
+        };
+        let (Some(fast_i), Some(slow_i)) = (pred_pos(fast_pred), pred_pos(slow_pred)) else {
+            return Ok(false);
+        };
+        // Follow single-use Copy/Cast chains inside the dropped block to the
+        // varnode(s) consumed by `keep`'s `Multiequal`s.
+        let mut leaf = out;
+        for _ in 0..4 {
+            let users = self.f.vn(leaf).descend();
+            if users.len() == 1
+                && block_ops.contains(&users[0])
+                && matches!(self.op(users[0]).code(), OpCode::Copy | OpCode::Cast)
+                && let Some(next) = self.op(users[0]).get_out()
+            {
+                leaf = next;
+            } else {
+                break;
+            }
+        }
+        let users = self.f.vn(leaf).descend();
+        if users.is_empty() {
+            return Ok(false);
+        }
+        // Check that every non-cond user is a `Multiequal` in `keep`
+        // consuming `leaf` on the slow-path edge before querying types/places.
+        let mut has_phi_user = false;
+        for &u in users {
+            if cond_ops.contains(&u) {
+                continue;
+            }
+            let uop = self.op(u);
+            if uop.code() != OpCode::Multiequal
+                || uop.get_parent().map(|b| self.block_index(b)) != Some(keep)
+                || uop.get_in(slow_i) != leaf
+            {
+                return Ok(false);
+            }
+            has_phi_user = true;
+        }
+        if !has_phi_user {
+            return Ok(false);
+        }
+        // Unwrap Copy/Cast back to the defining Load (or root value).
+        let mut src_vn = out;
+        for _ in 0..4 {
+            match self.def(src_vn) {
+                Some(d) if matches!(d.code(), OpCode::Copy | OpCode::Cast) => {
+                    src_vn = d.get_in(0);
+                }
+                _ => break,
+            }
+        }
+        let mut slow_load_place: Option<Option<Place>> = None;
+        for &u in users {
+            if cond_ops.contains(&u) {
+                continue;
+            }
+            let uop = self.op(u);
+            let fast_in = self.root(uop.get_in(fast_i));
+            let same_val = self.same_vn(src_vn, fast_in);
+            let same_load = if !same_val {
+                let sp = match &slow_load_place {
+                    Some(p) => p,
+                    None => {
+                        let p = match self.def(src_vn) {
+                            Some(d) if d.code() == OpCode::Load => self.place_of(d.get_in(1))?,
+                            _ => None,
+                        };
+                        slow_load_place.insert(p)
+                    }
+                };
+                if let Some(sp) = sp
+                    && let Some(fd) = self.def(fast_in)
+                    && fd.code() == OpCode::Load
+                    && let Some(fp) = self.place_of(fd.get_in(1))?
+                {
+                    self.same_place(&fp, sp)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !same_val && !same_load {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Whether a block does nothing C# shows: metadata initialisation,
     /// class initialisation, flag updates (including a block whose trailing
     /// branch was already forced to skip an inner skippable init block).
-    pub(super) fn skippable(&mut self, ops: &[OpId], is_forced: bool) -> R<bool> {
+    pub(super) fn skippable(&mut self, ops: &[OpId], forced_next: Option<i32>) -> R<bool> {
+        Ok(self.skippable_state(ops, forced_next, None)? == Some(true))
+    }
+
+    /// Classifies a block for init-guard collapsing:
+    /// - `None`: has observable C# effects (cannot be skipped).
+    /// - `Some(true)`: skippable and performs at least one runtime init op.
+    /// - `Some(false)`: skippable pure metadata/reload step with no init op
+    ///   of its own (valid inside a multi-block init chain that has one).
+    fn skippable_state(
+        &mut self,
+        ops: &[OpId],
+        forced_next: Option<i32>,
+        reload_ctx: Option<(i32, i32, i32, &HashMap<i32, BlockId>)>,
+    ) -> R<Option<bool>> {
         // When the block's trailing Cbranch is already forced, comparisons
         // feeding only that Cbranch are part of the dropped init check.
         let mut cond_ops: HashSet<OpId> = HashSet::new();
-        if is_forced
+        if forced_next.is_some()
             && let Some(&last) = ops.last()
             && self.op(last).code() == OpCode::Cbranch
         {
@@ -82,7 +212,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     {
                         init = true;
                     } else {
-                        return Ok(false);
+                        return Ok(None);
                     }
                 }
                 _ => {
@@ -99,11 +229,35 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     {
                         continue;
                     }
-                    return Ok(false);
+                    // A pure Copy/Cast that feeds only `Multiequal`s in the
+                    // already-dropped target of a forced branch (e.g. Ghidra's
+                    // edge copies into a synthetic EH landing pad) is dead.
+                    if let Some(next_blk) = forced_next
+                        && matches!(op.code(), OpCode::Copy | OpCode::Cast)
+                        && let Some(out) = op.get_out()
+                        && !self.f.vn(out).descend().is_empty()
+                        && self.f.vn(out).descend().iter().all(|&u| {
+                            let uop = self.op(u);
+                            uop.code() == OpCode::Multiequal
+                                && uop
+                                    .get_parent()
+                                    .is_some_and(|b| self.block_index(b) != next_blk)
+                        })
+                    {
+                        continue;
+                    }
+                    if let Some((keep, fast_pred, slow_pred, by_index)) = reload_ctx
+                        && self.redundant_init_reload(
+                            o, ops, &cond_ops, keep, fast_pred, slow_pred, by_index,
+                        )?
+                    {
+                        continue;
+                    }
+                    return Ok(None);
                 }
             }
         }
-        Ok(init)
+        Ok(Some(init))
     }
 
     /// Whether a block only raises one of the runtime's exceptions.
@@ -677,8 +831,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let empty = Vec::new();
                 for (keep, drop) in [(outs[0], outs[1]), (outs[1], outs[0])] {
                     let dropped = by_block.get(&drop).unwrap_or(&empty).clone();
-                    let drop_forced = forced.contains_key(&drop);
-                    let drop_next = forced.get(&drop).copied().or_else(|| {
+                    let drop_forced = forced.get(&drop).copied();
+                    let drop_next = drop_forced.or_else(|| {
                         let fb = f.block(by_index[&drop]);
                         (fb.size_out() == 1).then(|| self.block_index(fb.get_out(0)))
                     });
@@ -758,9 +912,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
-        // Collapse nested skippable init blocks (e.g. metadata init followed
-        // by an RGCTX init guard inside the same outer guard).
-        for _ in 0..4 {
+        // Collapse nested and multi-block skippable init chains (e.g. metadata
+        // or class init split across synthetic EH blocks inside a `try`, or
+        // followed by a redundant post-call field reload into `keep`).
+        for _ in 0..8 {
             let mut changed = false;
             let empty = Vec::new();
             for &b in &blocks {
@@ -782,18 +937,59 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     self.block_index(fb.get_out(1)),
                 ];
                 for (keep, drop) in [(outs[0], outs[1]), (outs[1], outs[0])] {
-                    let drop_forced = forced.contains_key(&drop);
-                    let drop_next = forced.get(&drop).copied().or_else(|| {
-                        let dfb = f.block(by_index[&drop]);
-                        (dfb.size_out() == 1).then(|| self.block_index(dfb.get_out(0)))
-                    });
-                    if drop_next == Some(keep) {
-                        let dropped = by_block.get(&drop).unwrap_or(&empty).clone();
-                        if self.skippable(&dropped, drop_forced)? {
-                            forced.insert(index, keep);
-                            changed = true;
+                    let mut chain: Vec<i32> = Vec::new();
+                    let mut cur = drop;
+                    let mut reaches_keep = false;
+                    for _ in 0..16 {
+                        if cur == keep {
+                            reaches_keep = !chain.is_empty();
                             break;
                         }
+                        if cur == index || chain.contains(&cur) {
+                            break;
+                        }
+                        chain.push(cur);
+                        let next = forced.get(&cur).copied().or_else(|| {
+                            let dfb = f.block(by_index[&cur]);
+                            (dfb.size_out() == 1).then(|| self.block_index(dfb.get_out(0)))
+                        });
+                        match next {
+                            Some(n) => cur = n,
+                            None => break,
+                        }
+                    }
+                    if !reaches_keep {
+                        continue;
+                    }
+                    let slow_pred = *chain.last().unwrap();
+                    let mut has_init = false;
+                    let mut all_skippable = true;
+                    for &cb in &chain {
+                        let cb_forced = forced.get(&cb).copied();
+                        let dropped = by_block.get(&cb).unwrap_or(&empty).clone();
+                        match self.skippable_state(
+                            &dropped,
+                            cb_forced,
+                            Some((keep, index, slow_pred, &by_index)),
+                        )? {
+                            Some(is_init) => has_init |= is_init,
+                            None => {
+                                all_skippable = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_skippable && has_init {
+                        forced.insert(index, keep);
+                        if let Some((_, ref eh_seed_lps, _, _)) = eh_detected {
+                            for &cb in &chain {
+                                if let Some(&lp) = eh_seed_lps.get(&cb) {
+                                    transferred_eh_seeds.entry(keep).or_insert(lp);
+                                }
+                            }
+                        }
+                        changed = true;
+                        break;
                     }
                 }
             }
@@ -801,6 +997,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 break;
             }
         }
+        // `skippable_state` / `redundant_init_reload` query `sem`/`ty` before
+        // `forced` edges and `self.tests` are finalized; clear both memos so
+        // pre-narrowing entries never shadow later lookups.
+        self.sem_memo.clear();
+        self.ty_memo.clear();
         for &b in &blocks {
             let index = self.block_index(b);
             let fb = f.block(b);

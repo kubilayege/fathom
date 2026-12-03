@@ -95,6 +95,19 @@ public sealed class TrackedRange : IEnumerable<int>
     }
 }
 
+public static class InitHolder
+{
+    public static string[] Labels = { "x", "y", "z" };
+    public static int Calls;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static string Format(string s, int n)
+    {
+        Calls++;
+        return s + ":" + n;
+    }
+}
+
 public static class Program
 {
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -276,6 +289,27 @@ public static class Program
         return total;
     }
 
+    // 10. Static class/metadata init inside a try block (where synthetic EH
+    //     branches split the init slow path across multiple blocks) and a
+    //     post-class_init static field reload.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static string InitInsideTry(int idx, int kind)
+    {
+        try
+        {
+            int v = MaybeThrow(kind);
+            if (idx >= 0 && idx < InitHolder.Labels.Length)
+            {
+                return InitHolder.Format(InitHolder.Labels[idx], v);
+            }
+            return "oob:" + v;
+        }
+        catch (Exception ex)
+        {
+            return "err:" + ex.Message;
+        }
+    }
+
     public static void Main()
     {
         Console.WriteLine("swallow0=" + SwallowFallback(0));
@@ -312,5 +346,10 @@ public static class Program
 
         Console.WriteLine("iface-ok=" + SumInterfaceEnumerable(new TrackedRange("i1", 3), 2));
         RunProtected("iface-err", () => SumInterfaceEnumerable(new TrackedRange("i2", 4), -1));
+
+        Console.WriteLine("init0=" + InitInsideTry(1, 0));
+        Console.WriteLine("init1=" + InitInsideTry(5, 0));
+        Console.WriteLine("init2=" + InitInsideTry(0, 1));
+        Console.WriteLine("init-calls=" + InitHolder.Calls);
     }
 }
