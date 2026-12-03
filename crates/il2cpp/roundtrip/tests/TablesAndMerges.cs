@@ -165,22 +165,6 @@ public static class Program
         return maybe != null ? maybe.A : fallback.B;
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    static void TestMergedPlaces(DualBox box)
-    {
-        Console.WriteLine(box.PickThree(0) + "," + box.PickThree(1) + "," + box.PickThree(2) + "," + box.PickThree(3));
-        var c1 = box.PickColor(true);
-        var c2 = box.PickColor(false);
-        Console.WriteLine(c1.R + "," + c1.G + "," + c1.B + "," + c1.A + "|" + c2.R + "," + c2.G + "," + c2.B + "," + c2.A);
-        for (int p = 0; p <= 3; p++)
-        {
-            var a = box.PickAnim(p);
-            Console.WriteLine(p + ":" + a.State + ":" + a.Blend);
-        }
-        Console.WriteLine(box.PickItem(-1) + "," + box.PickItem(0) + "," + box.PickItem(1) + "," + box.PickItem(2) + "," + box.PickItem(5));
-        Console.WriteLine(PickNullable(box, box) + "," + PickNullable(null, box));
-    }
-
     public static void Main()
     {
         var box = new DualBox("L", "R", 11, 22);
@@ -199,7 +183,17 @@ public static class Program
         box.Run.State = "run";
         box.Run.Blend = 0.5f;
         Console.WriteLine(box.PickText(true) + "," + box.PickText(false) + "," + box.PickNum(true) + "," + box.PickNum(false));
-        TestMergedPlaces(box);
+        Console.WriteLine(box.PickThree(0) + "," + box.PickThree(1) + "," + box.PickThree(2) + "," + box.PickThree(3));
+        var c1 = box.PickColor(true);
+        var c2 = box.PickColor(false);
+        Console.WriteLine(c1.R + "," + c1.G + "," + c1.B + "," + c1.A + "|" + c2.R + "," + c2.G + "," + c2.B + "," + c2.A);
+        for (int p = 0; p <= 3; p++)
+        {
+            var a = box.PickAnim(p);
+            Console.WriteLine(p + ":" + a.State + ":" + a.Blend);
+        }
+        Console.WriteLine(box.PickItem(-1) + "," + box.PickItem(0) + "," + box.PickItem(1) + "," + box.PickItem(2) + "," + box.PickItem(5));
+        Console.WriteLine(PickNullable(box, box) + "," + PickNullable(null, box));
         Console.WriteLine("[" + MaybeLabel(true) + "][" + MaybeLabel(false) + "]");
         Console.WriteLine(MaybeFallback(true) + "/" + MaybeFallback(false));
         for (int i = -1; i <= 6; i++)

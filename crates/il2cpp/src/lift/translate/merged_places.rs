@@ -832,7 +832,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.place_addr_share.insert(m, root);
             }
         }
-        for (&m, rm) in &resolved {
+        let mut resolved_keys: Vec<VarnodeId> = resolved.keys().copied().collect();
+        resolved_keys.sort_unstable_by_key(|v| v.0);
+        for m in resolved_keys {
+            let rm = &resolved[&m];
             self.sem_overrides.insert(m, Sem::PlaceAddr(rm.ty.clone()));
             let canon_m = self.place_addr_share.get(&m).copied().unwrap_or(m);
             for (pred, source) in &rm.arms {

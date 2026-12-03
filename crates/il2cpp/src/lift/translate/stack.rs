@@ -463,15 +463,86 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// The local a stack slot lives in: the high variable Ghidra made of
     /// it, or a new local of the type the use wants.
     pub(super) fn stack_local(&mut self, slot: u64, want: Option<&Ty>) -> R<u16> {
-        // The first written varnode there (several variables may share the
-        // slot: the choice must not depend on hashing).
-        let found = self
+        let want_size = self
+            .stack_types
+            .get(&slot)
+            .or(want)
+            .map(|t| self.size_of(t));
+        // Ignore Ghidra-combined `Piece` stack classes (which `emit_stack_piece`
+        // splits across adjacent scalar slots) so they never shadow the actual
+        // scalar local at `slot`.
+        let is_piece_class = |m: VarnodeId| -> bool {
+            self.key(m).is_some_and(|h| {
+                self.members.get(&h).is_some_and(|ms| {
+                    ms.iter().any(|&x| {
+                        self.space(x) == "stack"
+                            && self.def(x).is_some_and(|d| d.code() == OpCode::Piece)
+                    })
+                })
+            })
+        };
+        let real_at_slot: Vec<VarnodeId> = self
             .members
             .values()
             .flatten()
             .copied()
-            .filter(|&m| self.space(m) == "stack" && self.f.vn(m).get_offset() == slot)
-            .min_by_key(|&m| m.0);
+            .filter(|&m| {
+                self.space(m) == "stack" && self.f.vn(m).get_offset() == slot && !is_piece_class(m)
+            })
+            .collect();
+        let is_zero_init_wide = |m: VarnodeId, ws: i64| -> bool {
+            if i64::from(self.f.vn(m).get_size()) <= ws {
+                return false;
+            }
+            let Some(h) = self.key(m) else {
+                return false;
+            };
+            let Some(ms) = self.members.get(&h) else {
+                return false;
+            };
+            let mut saw_def = false;
+            for &x in ms {
+                let Some(d) = self.def(x) else {
+                    continue;
+                };
+                match d.code() {
+                    OpCode::Multiequal => {}
+                    OpCode::Indirect if !self.folded_stack_store(d) => {}
+                    OpCode::Copy if self.is_zero(d.get_in(0)) => saw_def = true,
+                    _ => return false,
+                }
+            }
+            saw_def
+        };
+        let found = match want_size {
+            Some(ws) => {
+                let exact = real_at_slot
+                    .iter()
+                    .copied()
+                    .filter(|&m| i64::from(self.f.vn(m).get_size()) == ws)
+                    .min_by_key(|&m| m.0);
+                if exact.is_some() {
+                    exact
+                } else if !real_at_slot.is_empty() {
+                    let zero_wide = real_at_slot
+                        .iter()
+                        .copied()
+                        .filter(|&m| is_zero_init_wide(m, ws))
+                        .min_by_key(|&m| m.0);
+                    if zero_wide.is_some() {
+                        zero_wide
+                    } else {
+                        fail!("stack slot reused with incompatible size");
+                    }
+                } else {
+                    None
+                }
+            }
+            None => real_at_slot
+                .iter()
+                .copied()
+                .min_by_key(|&m| (self.f.vn(m).get_size(), m.0)),
+        };
         if let Some(m) = found
             && let Holder::Local(l) = self.slot_of(m)?
         {
