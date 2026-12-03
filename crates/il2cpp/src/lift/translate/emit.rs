@@ -585,7 +585,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     return Ok(true);
                 }
                 let (false_out, true_out) = (outs[0], outs[1]);
-                let flip = self.emit_branch_condition(op.get_in(1), op.is_boolean_flip())?;
+                let flip = self.emit_branch_condition(op, op.get_in(1), op.is_boolean_flip())?;
                 let mut trampolines = Vec::new();
                 let t = self.branch_label(block, true_out, &mut trampolines);
                 if flip {

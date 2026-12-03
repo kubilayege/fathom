@@ -184,6 +184,22 @@ pub trait Arch: Sync {
     fn float_op(&self, _image: &Image, _address: u64) -> Option<FloatOp> {
         None
     }
+
+    /// Decodes an instruction at `address` that tests or produces a
+    /// floating-point comparison (`B.cond`, `CSET`/`CSETM`, `FCSEL`/`CSEL`/
+    /// `CSINC`/`CSINV`/`CSNEG`, `FCMP`/`FCMPE`, `FMAX*`/`FMIN*`, `FCCMP*`),
+    /// preserving the exact NaN (unordered) behavior of the machine condition.
+    fn float_cond_instr(&self, _image: &Image, _address: u64) -> Option<FloatCondInstr> {
+        None
+    }
+
+    /// Starting after an `FCMP`/`FCMPE` at `fcmp_addr`, finds the unique
+    /// `CSET`/`CSETM` instruction that consumes its NZCV flags before any
+    /// branch, call, return, or flag-modifying instruction. Returns
+    /// `(cset_addr, nan_true)`.
+    fn next_cset_after_fcmp(&self, _image: &Image, _fcmp_addr: u64) -> Option<(u64, bool)> {
+        None
+    }
 }
 
 /// Where one stored field of a leaf struct constructor comes from.
@@ -224,6 +240,30 @@ pub enum FloatOp {
         unsigned: bool,
         wide: bool,
     },
+}
+
+/// Decoded machine instruction that tests or produces a floating-point
+/// comparison, with the exact NaN (unordered) truth value of its condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatCondInstr {
+    /// Conditional branch (`B.cond target`): jumps to `target` when its
+    /// condition holds (`nan_true` on NaN), otherwise falls through to `addr + 4`.
+    Branch { target: u64, nan_true: bool },
+    /// `CSET`/`CSETM` (`CSINC`/`CSINV Rd, wzr/xzr, wzr/xzr, invert(cond)`):
+    /// produces a nonzero result iff the aliased condition holds (`nan_true`
+    /// on NaN).
+    Cset { nan_true: bool },
+    /// Conditional select (`FCSEL` or `CSEL`/`CSINC`/`CSINV`/`CSNEG`): selects
+    /// `Rn` when its condition holds (`nan_true` on NaN) and `Rm` otherwise.
+    Select { nan_true: bool },
+    /// `FCMP` / `FCMPE`: sets NZCV flags consumed by a later conditional op.
+    Compare,
+    /// `FMAX`/`FMIN`/`FMAXNM`/`FMINNM`: `is_nm` is true for the number-preferring
+    /// variants (`FMAXNM`/`FMINNM`), which return the non-NaN operand when one
+    /// operand is NaN.
+    MinMax { is_max: bool, is_nm: bool },
+    /// `FCCMP` / `FCCMPE`: conditional floating-point compare.
+    CondCompare { nan_true: bool, nzcv: u8 },
 }
 
 /// What [`Arch::static_getter`] finds.
@@ -1869,6 +1909,173 @@ impl Arch for Arm64 {
     fn float_op(&self, image: &Image, address: u64) -> Option<FloatOp> {
         decode_float_op(code_word(image, address)?)
     }
+
+    fn float_cond_instr(&self, image: &Image, address: u64) -> Option<FloatCondInstr> {
+        decode_float_cond_instr(code_word(image, address)?, address)
+    }
+
+    fn next_cset_after_fcmp(&self, image: &Image, fcmp_addr: u64) -> Option<(u64, bool)> {
+        for step in 1..=16u64 {
+            let addr = fcmp_addr.wrapping_add(step * 4);
+            let word = code_word(image, addr)?;
+            if let Some(instr) = decode_float_cond_instr(word, addr) {
+                return match instr {
+                    FloatCondInstr::Cset { nan_true } => Some((addr, nan_true)),
+                    _ => None,
+                };
+            }
+            if is_arm64_nzcv_or_control(word) {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+/// Truth value of an AArch64 condition code (`0..=13`) when `FCMP`/`FCMPE`
+/// compared an unordered (NaN) pair, which sets `NZCV = 0011` (`N=0, Z=0, C=1, V=1`).
+pub fn arm64_float_cond_nan_true(cond: u8) -> Option<bool> {
+    match cond {
+        // NE(1), CS/HS(2), PL(5), VS(6), HI(8), LT(11), LE(13) -> true
+        1 | 2 | 5 | 6 | 8 | 11 | 13 => Some(true),
+        // EQ(0), CC/LO(3), MI(4), VC(7), LS(9), GE(10), GT(12) -> false
+        0 | 3 | 4 | 7 | 9 | 10 | 12 => Some(false),
+        _ => None,
+    }
+}
+
+/// Decodes AArch64 instructions that test or produce floating-point comparisons.
+fn decode_float_cond_instr(word: u32, addr: u64) -> Option<FloatCondInstr> {
+    // B.cond: 0101_0100 | imm19[23:5] | 0 | cond[3:0]
+    if word & 0xff00_0010 == 0x5400_0000 {
+        let cond = (word & 0xf) as u8;
+        let nan_true = arm64_float_cond_nan_true(cond)?;
+        let offset = (((word >> 5) & 0x7_ffff) as i64) << 45 >> 43;
+        return Some(FloatCondInstr::Branch {
+            target: addr.wrapping_add_signed(offset),
+            nan_true,
+        });
+    }
+    // FCSEL: 0001_1110 | ftype[23:22] | 1 | Rm[20:16] | cond[15:12] | 11 | Rn[9:5] | Rd[4:0]
+    if word & 0xff20_0c00 == 0x1e20_0c00 {
+        let ftype = (word >> 22) & 3;
+        if ftype > 1 {
+            return None;
+        }
+        let cond = ((word >> 12) & 0xf) as u8;
+        return Some(FloatCondInstr::Select {
+            nan_true: arm64_float_cond_nan_true(cond)?,
+        });
+    }
+    // CSEL / CSINC / CSINV / CSNEG (including CSET / CSETM aliases):
+    // sf[31] | op[30] | 0 | 1101_0100 | Rm[20:16] | cond[15:12] | 0 | o2[10] | Rn[9:5] | Rd[4:0]
+    if word & 0x3fe0_0800 == 0x1a80_0000 {
+        let cond = ((word >> 12) & 0xf) as u8;
+        let nan_true = arm64_float_cond_nan_true(cond)?;
+        let op = (word >> 30) & 1;
+        let o2 = (word >> 10) & 1;
+        let rm = (word >> 16) & 0x1f;
+        let rn = (word >> 5) & 0x1f;
+        if rn == 31 && rm == 31 {
+            // CSET: CSINC Rd, wzr/xzr, wzr/xzr, invert(cond) (op=0, o2=1)
+            // CSETM: CSINV Rd, wzr/xzr, wzr/xzr, invert(cond) (op=1, o2=0)
+            // Both write 0 when the encoded `cond` is true and 1/-1 when false.
+            if (op == 0 && o2 == 1) || (op == 1 && o2 == 0) {
+                return Some(FloatCondInstr::Cset {
+                    nan_true: !nan_true,
+                });
+            }
+            return None;
+        }
+        return Some(FloatCondInstr::Select { nan_true });
+    }
+    // FCMP / FCMPE: 0001_1110 | ftype[23:22] | 1 | Rm[20:16] | 001000 | Rn[9:5] | opc[4:3] | 000
+    if word & 0xff20_fc07 == 0x1e20_2000 {
+        let ftype = (word >> 22) & 3;
+        if ftype <= 1 {
+            return Some(FloatCondInstr::Compare);
+        }
+        return None;
+    }
+    // FMAX / FMIN / FMAXNM / FMINNM (scalar floating-point 2-source):
+    // 0001_1110 | ftype[23:22] | 1 | Rm[20:16] | opcode[15:12] | 10 | Rn[9:5] | Rd[4:0]
+    if word & 0xff20_0c00 == 0x1e20_0800 {
+        let ftype = (word >> 22) & 3;
+        if ftype > 1 {
+            return None;
+        }
+        return match (word >> 12) & 0xf {
+            4 => Some(FloatCondInstr::MinMax {
+                is_max: true,
+                is_nm: false,
+            }),
+            5 => Some(FloatCondInstr::MinMax {
+                is_max: false,
+                is_nm: false,
+            }),
+            6 => Some(FloatCondInstr::MinMax {
+                is_max: true,
+                is_nm: true,
+            }),
+            7 => Some(FloatCondInstr::MinMax {
+                is_max: false,
+                is_nm: true,
+            }),
+            _ => None,
+        };
+    }
+    // FCCMP / FCCMPE: 0001_1110 | ftype[23:22] | 1 | Rm[20:16] | cond[15:12] | 01 | Rn[9:5] | op[4] | nzcv[3:0]
+    if word & 0xff20_0c00 == 0x1e20_0400 {
+        let ftype = (word >> 22) & 3;
+        if ftype > 1 {
+            return None;
+        }
+        let cond = ((word >> 12) & 0xf) as u8;
+        return Some(FloatCondInstr::CondCompare {
+            nan_true: arm64_float_cond_nan_true(cond)?,
+            nzcv: (word & 0xf) as u8,
+        });
+    }
+    None
+}
+
+/// Conservative check for AArch64 instructions that modify NZCV flags or transfer
+/// control (branches, calls, returns, traps).
+fn is_arm64_nzcv_or_control(word: u32) -> bool {
+    // Branches, exception generation, system instructions (includes B/BL, B.cond,
+    // CBZ/CBNZ, TBZ/TBNZ, BR/BLR/RET, SVC/BRK/HLT, MSR NZCV).
+    if word & 0x1c00_0000 == 0x1400_0000 {
+        return true;
+    }
+    // ADDS/SUBS (immediate): sf | op | S=1 | 10001 ...
+    if word & 0x3f00_0000 == 0x3100_0000 {
+        return true;
+    }
+    // ADDS/SUBS (shifted/extended reg): sf | op | S=1 | 01011 ...
+    if word & 0x3f00_0000 == 0x2b00_0000 {
+        return true;
+    }
+    // ANDS (immediate): sf | 11 | 100100 ...
+    if word & 0x7f80_0000 == 0x7200_0000 {
+        return true;
+    }
+    // ANDS/BICS (shifted register): sf | 11 | 01010 ...
+    if word & 0x7f00_0000 == 0x6a00_0000 {
+        return true;
+    }
+    // ADCS/SBCS: sf | op | S=1 | 11010000 ...
+    if word & 0x3fe0_fc00 == 0x3a00_0000 {
+        return true;
+    }
+    // CCMP/CCMN (register/immediate): sf | op | 1 | 11010010 ...
+    if word & 0x3fe0_0400 == 0x3a40_0000 {
+        return true;
+    }
+    // RMIF / SETF8 / SETF16: 0011_1010_0000_0000 ...
+    if word & 0x7fe0_0000 == 0x3a00_0000 {
+        return true;
+    }
+    false
 }
 
 /// Decodes AArch64 `FRINT*` (float-to-float rounding) and `FCVT{N,P,M,Z,A}{S,U}`
@@ -1994,6 +2201,110 @@ mod tests {
                 kind: FloatRoundKind::Trunc,
                 unsigned: true,
                 wide: true,
+            })
+        );
+    }
+
+    #[test]
+    fn decodes_arm64_float_condition_instructions() {
+        // Verify all 14 ARM64 condition codes on unordered NZCV = 0011.
+        let expected = [
+            (0, false),  // EQ
+            (1, true),   // NE
+            (2, true),   // CS/HS
+            (3, false),  // CC/LO
+            (4, false),  // MI
+            (5, true),   // PL
+            (6, true),   // VS
+            (7, false),  // VC
+            (8, true),   // HI
+            (9, false),  // LS
+            (10, false), // GE
+            (11, true),  // LT
+            (12, false), // GT
+            (13, true),  // LE
+        ];
+        for (cond, nan_true) in expected {
+            assert_eq!(arm64_float_cond_nan_true(cond), Some(nan_true));
+        }
+        assert_eq!(arm64_float_cond_nan_true(14), None);
+        assert_eq!(arm64_float_cond_nan_true(15), None);
+
+        // b.ls 0x2ca5f5c at 0x2ca5df4 (PlayLaunchScale)
+        assert_eq!(
+            decode_float_cond_instr(0x5400_0b49, 0x2ca5_df4),
+            Some(FloatCondInstr::Branch {
+                target: 0x2ca5_f5c,
+                nan_true: false,
+            })
+        );
+        // b.mi 0x2ca5f5c at 0x2ca5e5c (PlayLaunchScale)
+        assert_eq!(
+            decode_float_cond_instr(0x5400_0804, 0x2ca5_e5c),
+            Some(FloatCondInstr::Branch {
+                target: 0x2ca5_f5c,
+                nan_true: false,
+            })
+        );
+        // b.pl 0x2cc8714 at 0x2cc86e4 (AssignReturnLane)
+        assert_eq!(
+            decode_float_cond_instr(0x5400_0185, 0x2cc8_6e4),
+            Some(FloatCondInstr::Branch {
+                target: 0x2cc8_714,
+                nan_true: true,
+            })
+        );
+        // b.ge 0x2b995e8 at 0x2b995c8 (GetFPSColor)
+        assert_eq!(
+            decode_float_cond_instr(0x5400_010a, 0x2b99_5c8),
+            Some(FloatCondInstr::Branch {
+                target: 0x2b99_5e8,
+                nan_true: false,
+            })
+        );
+        // Negative offset b.hi -8 at 0x1000
+        assert_eq!(
+            decode_float_cond_instr(0x54ff_ffc8, 0x1000),
+            Some(FloatCondInstr::Branch {
+                target: 0x0ff8,
+                nan_true: true,
+            })
+        );
+        // fcsel s0, s0, s2, gt (PlayLaunchScale)
+        assert_eq!(
+            decode_float_cond_instr(0x1e22_cc00, 0x2ca5_e54),
+            Some(FloatCondInstr::Select { nan_true: false })
+        );
+        // csel x10, x11, x10, mi (AssignReturnLane)
+        assert_eq!(
+            decode_float_cond_instr(0x9a8a_416a, 0x2cc8_6c4),
+            Some(FloatCondInstr::Select { nan_true: false })
+        );
+        // cset w0, mi == csinc w0, wzr, wzr, pl (Program.Near)
+        assert_eq!(
+            decode_float_cond_instr(0x1a9f_57e0, 0x4ace_74),
+            Some(FloatCondInstr::Cset { nan_true: false })
+        );
+        // cset w0, hi == csinc w0, wzr, wzr, ls (0x1a9f_97e0)
+        assert_eq!(
+            decode_float_cond_instr(0x1a9f_97e0, 0x1000),
+            Some(FloatCondInstr::Cset { nan_true: true })
+        );
+        // fcmp s8, #0.0 / fcmp s0, s2
+        assert_eq!(
+            decode_float_cond_instr(0x1e20_2108, 0x2ca5_de8),
+            Some(FloatCondInstr::Compare)
+        );
+        assert_eq!(
+            decode_float_cond_instr(0x1e22_2000, 0x2ca5_e50),
+            Some(FloatCondInstr::Compare)
+        );
+        // fmaxnm s0, s0, s1 (PlayLaunchScale)
+        assert_eq!(
+            decode_float_cond_instr(0x1e21_6800, 0x2ca5_e38),
+            Some(FloatCondInstr::MinMax {
+                is_max: true,
+                is_nm: true,
             })
         );
     }

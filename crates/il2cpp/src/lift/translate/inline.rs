@@ -1666,8 +1666,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Emits a `Cbranch` condition, folding deferred `BoolNegate`, boolean
     /// `== 0`/`!= 0`, `masked_bool`, and negated comparisons (`!=`, `<=`) into
     /// the branch sense (`brtrue` vs `brfalse`) instead of emitting redundant
-    /// `ldc.i4.0; ceq` inversions. Returns the final `flip` sense.
-    pub(super) fn emit_branch_condition(&mut self, mut v: VarnodeId, mut flip: bool) -> R<bool> {
+    /// `ldc.i4.0; ceq` inversions. For floating-point comparisons, derives the
+    /// exact ordered/unordered CIL opcode from the machine condition code so
+    /// NaN semantics are preserved. Returns the final `flip` sense.
+    pub(super) fn emit_branch_condition(
+        &mut self,
+        cbranch_op: &PcodeOp,
+        mut v: VarnodeId,
+        mut flip: bool,
+    ) -> R<bool> {
         let bool_ty = Some(Ty::Primitive(kind::BOOLEAN));
         for _ in 0..8 {
             v = self.resolve_alias(v);
@@ -1722,17 +1729,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         return Ok(!flip);
                     }
                 }
-                OpCode::FloatNotequal
-                | OpCode::IntSlessequal
-                | OpCode::IntLessequal
-                | OpCode::FloatLessequal => {
+                OpCode::IntSlessequal | OpCode::IntLessequal => {
                     if !self.deferred_emitted.insert(def) {
                         break;
                     }
-                    let il = match op.code() {
-                        OpCode::FloatNotequal => 1,
-                        OpCode::IntSlessequal => 2,
-                        _ => 3,
+                    let il = if op.code() == OpCode::IntSlessequal {
+                        2
+                    } else {
+                        3
                     };
                     let prev = self.current;
                     self.current = Some(def);
@@ -1740,9 +1744,68 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     self.current = prev;
                     return Ok(!flip);
                 }
+                OpCode::FloatLess
+                | OpCode::FloatLessequal
+                | OpCode::FloatEqual
+                | OpCode::FloatNotequal => {
+                    if !self.deferred_emitted.insert(def) {
+                        break;
+                    }
+                    let jump_on_nan = self
+                        .cbranch_float_jump_on_nan(cbranch_op, op)
+                        .or_else(|| self.float_compare_cset_nan(op).map(|n| n ^ flip));
+                    let (il, negate) = Self::float_compare_il(op.code(), flip, jump_on_nan);
+                    let prev = self.current;
+                    self.current = Some(def);
+                    self.emit_unnegated_compare(op, il)?;
+                    self.current = prev;
+                    return Ok(negate);
+                }
                 _ => {}
             }
             break;
+        }
+        // If `v` is a non-deferred float comparison reused across multiple
+        // `Cbranch`es with different ARM64 condition codes (e.g. one `fcmp`
+        // feeding `csel mi`, `csel ge`, `csel pl`, `csel lt`), its stored
+        // boolean may have the wrong NaN truth value for this branch. Re-emit
+        // the comparison directly with this branch's exact ordered/unordered
+        // CIL opcode when its operands are safely reloadable.
+        {
+            let mut cur = self.resolve_alias(v);
+            let mut extra_flip = false;
+            for _ in 0..4 {
+                let Some(def_op) = self.def(cur) else {
+                    break;
+                };
+                match def_op.code() {
+                    OpCode::Copy | OpCode::Cast => cur = self.resolve_alias(def_op.get_in(0)),
+                    OpCode::BoolNegate => {
+                        extra_flip = !extra_flip;
+                        cur = self.resolve_alias(def_op.get_in(0));
+                    }
+                    OpCode::FloatLess
+                    | OpCode::FloatLessequal
+                    | OpCode::FloatEqual
+                    | OpCode::FloatNotequal => {
+                        let total_flip = flip ^ extra_flip;
+                        if let Some(&stored_nan) = self.float_cmp_nan.get(&cur)
+                            && let Some(want_jump) =
+                                self.cbranch_float_jump_on_nan(cbranch_op, def_op)
+                            && (stored_nan ^ total_flip) != want_jump
+                            && self.can_reload_float_operand(def_op.get_in(0))
+                            && self.can_reload_float_operand(def_op.get_in(1))
+                        {
+                            let (il, negate) =
+                                Self::float_compare_il(def_op.code(), total_flip, Some(want_jump));
+                            self.emit_unnegated_compare(def_op, il)?;
+                            return Ok(negate);
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
         }
         self.condition(v)?;
         Ok(flip)

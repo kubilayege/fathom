@@ -221,7 +221,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 compare(self, 1, false, false)?;
             }
-            OpCode::FloatEqual => compare(self, 1, false, false)?,
+            OpCode::FloatEqual
+            | OpCode::FloatNotequal
+            | OpCode::FloatLess
+            | OpCode::FloatLessequal => {
+                let want_nan = self.float_compare_want_nan(op);
+                let (il, negate) = Self::float_compare_il(op.code(), false, want_nan);
+                self.float_cmp_nan
+                    .insert(v, Self::il_compare_nan_truth(il, negate));
+                compare(self, il, negate, false)?;
+            }
             OpCode::IntNotequal => {
                 let bool_ty = Some(Ty::Primitive(kind::BOOLEAN));
                 let (x, y) = (op.get_in(0), op.get_in(1));
@@ -233,13 +242,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     compare(self, 1, true, false)?;
                 }
             }
-            OpCode::FloatNotequal => compare(self, 1, true, false)?,
             OpCode::IntSless => compare(self, 4, false, false)?,
             OpCode::IntLess => compare(self, 5, false, false)?,
-            OpCode::FloatLess => compare(self, 4, false, false)?,
             OpCode::IntSlessequal => compare(self, 2, true, false)?,
             OpCode::IntLessequal => compare(self, 3, true, false)?,
-            OpCode::FloatLessequal => compare(self, 3, true, false)?,
             OpCode::FloatNan => {
                 self.load(a, None)?;
                 self.load(a, None)?;
@@ -492,5 +498,320 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.asm.unary(0x6b); // conv.r4
         }
         Ok(())
+    }
+
+    /// Truth value of a CIL compare opcode (`1=ceq`, `2=cgt`, `3=cgt.un`,
+    /// `4=clt`, `5=clt.un`) with optional boolean negation on NaN inputs.
+    pub(super) fn il_compare_nan_truth(il: u8, negate: bool) -> bool {
+        matches!(il, 3 | 5) ^ negate
+    }
+
+    /// Whether operand `x` of a previously emitted float comparison can safely
+    /// be re-loaded at a later `Cbranch` (i.e. it is a constant, an unmodified
+    /// input parameter, or a single-definition local not taken from the stack).
+    pub(super) fn can_reload_float_operand(&self, x: VarnodeId) -> bool {
+        let x = self.resolve_alias(x);
+        if self.f.vn(x).is_constant() {
+            return true;
+        }
+        if self.deferred_vn.contains_key(&x) || self.taken.contains(&x) {
+            return false;
+        }
+        if self.is_reg_input(x) {
+            return self
+                .key(x)
+                .is_none_or(|h| self.members.get(&h).is_none_or(|m| m.len() == 1));
+        }
+        self.key(x)
+            .is_some_and(|h| self.members.get(&h).is_some_and(|m| m.len() == 1))
+    }
+
+    /// Maps a Ghidra float comparison `code` with boolean inversion `flip` and
+    /// desired NaN truth value `want_nan` to `(il_compare_opcode, negate)` for
+    /// the original `(in0, in1)` operand order.
+    ///
+    /// CIL compare opcodes: `1 = ceq`, `2 = cgt`, `3 = cgt.un`, `4 = clt`,
+    /// `5 = clt.un`. On NaN, `ceq`/`cgt`/`clt` push `0` and `cgt.un`/`clt.un`
+    /// push `1`, giving an exact bijection for all ordered and unordered
+    /// relations.
+    pub(super) fn float_compare_il(code: OpCode, flip: bool, want_nan: Option<bool>) -> (u8, bool) {
+        match (code, flip) {
+            // Finite: a < b
+            (OpCode::FloatLess, false) => match want_nan {
+                Some(true) => (5, false),         // clt.un -> !(a >= b)
+                Some(false) | None => (4, false), // clt -> a < b
+            },
+            // Finite: a >= b
+            (OpCode::FloatLess, true) => match want_nan {
+                Some(false) => (5, true),       // !clt.un -> a >= b
+                Some(true) | None => (4, true), // !clt -> !(a < b)
+            },
+            // Finite: a <= b
+            (OpCode::FloatLessequal, false) => match want_nan {
+                Some(true) => (2, true),         // !cgt -> !(a > b)
+                Some(false) | None => (3, true), // !cgt.un -> a <= b
+            },
+            // Finite: a > b
+            (OpCode::FloatLessequal, true) => match want_nan {
+                Some(false) => (2, false),       // cgt -> a > b
+                Some(true) | None => (3, false), // cgt.un -> !(a <= b)
+            },
+            // Finite: a == b
+            (OpCode::FloatEqual, false) | (OpCode::FloatNotequal, true) => (1, false),
+            // Finite: a != b
+            (OpCode::FloatEqual, true) | (OpCode::FloatNotequal, false) => (1, true),
+            _ => unreachable!("non-float comparison opcode: {code:?}"),
+        }
+    }
+
+    fn is_finite_float_const(&self, v: VarnodeId) -> bool {
+        let n = self.f.vn(v);
+        if !n.is_constant() {
+            return false;
+        }
+        let bits = n.get_offset();
+        match n.get_size() {
+            4 => !f32::from_bits(bits as u32).is_nan(),
+            8 => !f64::from_bits(bits).is_nan(),
+            _ => false,
+        }
+    }
+
+    /// Whether the machine instruction at `cbranch_op` jumps to `Cbranch`'s
+    /// true outgoing edge (`fb.get_out(1)`) when the float operands are NaN.
+    pub(super) fn cbranch_float_jump_on_nan(
+        &self,
+        cbranch_op: &PcodeOp,
+        cmp_op: &PcodeOp,
+    ) -> Option<bool> {
+        let parent = cbranch_op.get_parent()?;
+        let fb = self.f.block(parent);
+        if fb.size_out() != 2 {
+            return None;
+        }
+        let false_blk = fb.get_out(0);
+        let true_blk = fb.get_out(1);
+        let addr = cbranch_op.get_addr().get_offset();
+        let instr = self.rt.arch.float_cond_instr(self.rt.image, addr)?;
+        match instr {
+            FloatCondInstr::Branch { target, nan_true } => {
+                let fb_true = self.f.block(true_blk);
+                let fb_false = self.f.block(false_blk);
+                let t_start =
+                    (!fb_true.get_start().is_invalid()).then(|| fb_true.get_start().get_offset());
+                let f_start =
+                    (!fb_false.get_start().is_invalid()).then(|| fb_false.get_start().get_offset());
+                if t_start == Some(target) && f_start != Some(target) {
+                    Some(nan_true)
+                } else if f_start == Some(target) && t_start != Some(target) {
+                    Some(!nan_true)
+                } else if f_start == Some(addr + 4) && t_start != Some(addr + 4) {
+                    Some(nan_true)
+                } else if t_start == Some(addr + 4) && f_start != Some(addr + 4) {
+                    Some(!nan_true)
+                } else if self.space(cbranch_op.get_in(0)) == "ram"
+                    && self.f.vn(cbranch_op.get_in(0)).get_offset() == target
+                {
+                    Some(nan_true)
+                } else {
+                    None
+                }
+            }
+            FloatCondInstr::Select { nan_true } => {
+                let fb_false = self.f.block(false_blk);
+                let fb_true = self.f.block(true_blk);
+                let false_to_true = fb_false.size_out() == 1 && fb_false.get_out(0) == true_blk;
+                let true_to_false = fb_true.size_out() == 1 && fb_true.get_out(0) == false_blk;
+                if false_to_true && !true_to_false {
+                    Some(nan_true)
+                } else if true_to_false && !false_to_true {
+                    Some(!nan_true)
+                } else {
+                    None
+                }
+            }
+            FloatCondInstr::MinMax { is_nm, .. } => {
+                let fb_false = self.f.block(false_blk);
+                let fb_true = self.f.block(true_blk);
+                let false_to_true = fb_false.size_out() == 1 && fb_false.get_out(0) == true_blk;
+                let true_to_false = fb_true.size_out() == 1 && fb_true.get_out(0) == false_blk;
+                if false_to_true == true_to_false {
+                    return None;
+                }
+                let skip_is_true = false_to_true;
+                let else_blk = if skip_is_true { false_blk } else { true_blk };
+                let mut else_src = None;
+                let mut cur = self.f.block(else_blk).get_op_list().front();
+                while let Some(oid) = cur {
+                    let eop = self.op(oid);
+                    if matches!(eop.code(), OpCode::Copy | OpCode::Cast) {
+                        else_src = Some(eop.get_in(0));
+                        break;
+                    }
+                    cur = self.f.obank.next_in_list(oid, PcodeOp::BASIC_LIST);
+                }
+                let else_src = else_src?;
+                let else_is_finite_const = self.is_finite_float_const(else_src);
+                let (a, b) = (cmp_op.get_in(0), cmp_op.get_in(1));
+                let a_const = self.is_finite_float_const(a);
+                let b_const = self.is_finite_float_const(b);
+                let other_is_finite_const = if else_is_finite_const {
+                    a_const && b_const
+                } else {
+                    a_const || b_const
+                };
+                if is_nm {
+                    if else_is_finite_const && !other_is_finite_const {
+                        // Prefer the finite constant in `else_blk` when the variable is NaN.
+                        Some(!skip_is_true)
+                    } else if !else_is_finite_const && other_is_finite_const {
+                        // Prefer the finite constant kept on the skip edge when the variable is NaN.
+                        Some(skip_is_true)
+                    } else {
+                        None
+                    }
+                } else if else_is_finite_const && !other_is_finite_const {
+                    // NaN-propagating FMAX/FMIN: keep the NaN variable on the skip edge.
+                    Some(skip_is_true)
+                } else if !else_is_finite_const && other_is_finite_const {
+                    // NaN-propagating FMAX/FMIN: take `else_blk` holding the NaN variable.
+                    Some(!skip_is_true)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Recovers the NaN truth value of `cmp_op` when it produces a boolean via
+    /// `CSET`/`CSETM` (either directly at `cset`'s address or at `fcmp`'s
+    /// address immediately preceding `cset`).
+    pub(super) fn float_compare_cset_nan(&self, cmp_op: &PcodeOp) -> Option<bool> {
+        let cmp_addr = cmp_op.get_addr().get_offset();
+        let (cset_addr, cset_nan_true) =
+            match self.rt.arch.float_cond_instr(self.rt.image, cmp_addr)? {
+                FloatCondInstr::Cset { nan_true } => (cmp_addr, nan_true),
+                FloatCondInstr::Compare => {
+                    self.rt.arch.next_cset_after_fcmp(self.rt.image, cmp_addr)?
+                }
+                _ => return None,
+            };
+        // If SLEIGH/Ghidra placed a `BoolNegate` at `cmp_addr` or `cset_addr`
+        // as part of the `cset` lowering itself, flip `cset_nan_true` so the
+        // pre-negation compare produces the right final value after negation.
+        let mut neg = false;
+        let mut cur = cmp_op.get_out()?;
+        for _ in 0..4 {
+            let users = self.f.vn(cur).descend();
+            if users.len() != 1 {
+                break;
+            }
+            let uop = self.op(users[0]);
+            let uaddr = uop.get_addr().get_offset();
+            if uaddr != cmp_addr && uaddr != cset_addr {
+                break;
+            }
+            match uop.code() {
+                OpCode::BoolNegate => {
+                    neg = !neg;
+                    cur = uop.get_out()?;
+                }
+                OpCode::Copy | OpCode::Cast => {
+                    cur = uop.get_out()?;
+                }
+                _ => break,
+            }
+        }
+        Some(cset_nan_true ^ neg)
+    }
+
+    /// Recovers the desired NaN truth value for a non-deferred float
+    /// comparison emitted directly by [`Self::arithmetic`].
+    fn float_compare_want_nan(&self, cmp_op: &PcodeOp) -> Option<bool> {
+        let out = cmp_op.get_out()?;
+        // First trace through copies/negations to consumer `Cbranch` ops (e.g.
+        // when `fcmp` is separated from `b.cond` by `sdiv` or other ops).
+        let mut stack: Vec<(VarnodeId, bool, u8)> = vec![(out, false, 0)];
+        let mut seen: HashSet<(VarnodeId, bool)> = HashSet::new();
+        let mut branch_want: Option<bool> = None;
+        let mut saw_branch = false;
+        let mut all_branches = true;
+        while let Some((vn, neg, depth)) = stack.pop() {
+            if !seen.insert((vn, neg)) {
+                continue;
+            }
+            let users = self.f.vn(vn).descend();
+            if users.is_empty() || depth >= 8 {
+                all_branches = false;
+                break;
+            }
+            for &uid in users {
+                let uop = self.op(uid);
+                match uop.code() {
+                    OpCode::Cbranch if uop.get_in(1) == vn => {
+                        let Some(jump_on_nan) = self.cbranch_float_jump_on_nan(uop, cmp_op) else {
+                            all_branches = false;
+                            break;
+                        };
+                        let val_on_nan = jump_on_nan ^ uop.is_boolean_flip() ^ neg;
+                        match branch_want {
+                            None => {
+                                branch_want = Some(val_on_nan);
+                                saw_branch = true;
+                            }
+                            Some(prev) if prev == val_on_nan => {}
+                            Some(_) => {
+                                all_branches = false;
+                                break;
+                            }
+                        }
+                    }
+                    OpCode::Copy | OpCode::Cast => {
+                        if let Some(o) = uop.get_out() {
+                            stack.push((o, neg, depth + 1));
+                        } else {
+                            all_branches = false;
+                            break;
+                        }
+                    }
+                    OpCode::BoolNegate => {
+                        if let Some(o) = uop.get_out() {
+                            stack.push((o, !neg, depth + 1));
+                        } else {
+                            all_branches = false;
+                            break;
+                        }
+                    }
+                    OpCode::IntEqual | OpCode::IntNotequal => {
+                        let other = if uop.get_in(0) == vn {
+                            uop.get_in(1)
+                        } else {
+                            uop.get_in(0)
+                        };
+                        if self.constant(other) == Some(0)
+                            && let Some(o) = uop.get_out()
+                        {
+                            let flip = uop.code() == OpCode::IntEqual;
+                            stack.push((o, neg ^ flip, depth + 1));
+                        } else {
+                            all_branches = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        all_branches = false;
+                        break;
+                    }
+                }
+            }
+            if !all_branches {
+                break;
+            }
+        }
+        if all_branches && saw_branch {
+            return branch_want;
+        }
+        self.float_compare_cset_nan(cmp_op)
     }
 }

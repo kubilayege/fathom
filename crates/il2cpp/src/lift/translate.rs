@@ -19,7 +19,7 @@
 //! Anything else fails the method, which then keeps a `throw null` body.
 
 use super::abi;
-use super::arch::{Arch, CtorSource, FloatOp, FloatRoundKind};
+use super::arch::{Arch, CtorSource, FloatCondInstr, FloatOp, FloatRoundKind};
 use super::ctors::{Source, Template};
 use super::ghidra::{CallRegisters, Slot};
 use super::il::Asm;
@@ -720,6 +720,11 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     /// Synthetic zero-argument void instance calls replacing a rewritten op
     /// (e.g. `List<T>.Clear()` replacing the final `_size = 0` / `_version++` store).
     synthetic_calls: HashMap<OpId, (Callee, VarnodeId)>,
+    /// Emitted NaN truth value for each non-deferred float comparison varnode
+    /// (`FloatLess`/`FloatLessequal`/`FloatEqual`/`FloatNotequal`), so a later
+    /// `Cbranch` whose ARM64 condition disagrees on NaN can re-emit the exact
+    /// ordered/unordered comparison instead of reusing the mismatched local.
+    float_cmp_nan: HashMap<VarnodeId, bool>,
     /// Optional substituted prototype request for an indirect call re-analysis.
     call_proto_req: &'e mut Option<CallProtoRequest>,
 }
@@ -856,6 +861,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             callee_overrides: HashMap::new(),
             synthetic_calls: HashMap::new(),
             fill_stack: Vec::new(),
+            float_cmp_nan: HashMap::new(),
             call_proto_req,
         }
     }
