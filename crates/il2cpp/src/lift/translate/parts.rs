@@ -1036,7 +1036,8 @@ impl Translator<'_, '_, '_, '_> {
             let Some(m) = self.rt.metadata.method(mi) else {
                 continue;
             };
-            if m.name != ".ctor"
+            if mi == self.method
+                || m.name != ".ctor"
                 || m.flags & 0x10 != 0
                 || m.parameter_count == 0
                 || !self.accessible(owner, u32::from(m.flags & 7))

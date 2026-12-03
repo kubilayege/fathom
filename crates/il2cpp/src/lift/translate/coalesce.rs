@@ -470,13 +470,32 @@ impl Translator<'_, '_, '_, '_> {
     }
 
     fn place_stack_range(&self, p: &Place) -> Option<(i64, i64)> {
+        let mut chain: Vec<(&Ty, u32)> = Vec::new();
+        let mut leaf_ty: Option<&Ty> = None;
         let mut cur = p;
-        while let Place::Inner { outer, .. } = cur {
+        while let Place::Inner {
+            outer,
+            field,
+            owner_ty,
+            ty,
+            ..
+        } = cur
+        {
+            if leaf_ty.is_none() {
+                leaf_ty = Some(ty);
+            }
+            chain.push((owner_ty, *field));
             cur = outer;
         }
         if let Place::Slot { start, ty } = cur {
-            let s = *start as i64;
-            return Some((s, s.wrapping_add(self.size_of(ty))));
+            let mut off = *start as i64;
+            for &(owner_ty, field) in chain.iter().rev() {
+                let (_, fields) = self.struct_fields(owner_ty)?;
+                let (_, fo, _) = fields.into_iter().find(|(i, _, _)| *i == field)?;
+                off = off.wrapping_add(fo);
+            }
+            let sz = self.size_of(leaf_ty.unwrap_or(ty));
+            return Some((off, off.wrapping_add(sz)));
         }
         None
     }
@@ -655,7 +674,8 @@ impl Translator<'_, '_, '_, '_> {
             return true;
         }
         for mi in d.method_start..d.method_start + u32::from(d.method_count) {
-            if let Some(m) = self.rt.metadata.method(mi)
+            if mi != self.method
+                && let Some(m) = self.rt.metadata.method(mi)
                 && m.name == ".ctor"
                 && m.flags & 0x10 == 0
                 && m.parameter_count > 0
@@ -874,7 +894,82 @@ impl Translator<'_, '_, '_, '_> {
             read_highs: HashSet<u32>,
             read_stack_ranges: Vec<(i64, i64)>,
             target_stack_range: Option<(i64, i64)>,
+            pending: Option<CoalescedKind>,
         }
+
+        let place_depth = |mut p: &Place| -> usize {
+            let mut d = 0;
+            while let Place::Inner { outer, .. } = p {
+                d += 1;
+                p = outer;
+            }
+            d
+        };
+        let is_outer_run = |a: &Run, b: &Run| -> bool {
+            (a.covered.len() > b.covered.len()
+                || (a.covered.len() == b.covered.len()
+                    && place_depth(&a.place) < place_depth(&b.place)))
+                && a.ops
+                    .iter()
+                    .any(|(aw, ..)| b.ops.iter().any(|(bw, ..)| bw == aw))
+        };
+        let commit_run = |run: Run,
+                          struct_writes: &mut HashMap<OpId, Option<CoalescedWrite>>,
+                          kind: CoalescedKind| {
+            let last = run.ops.last().unwrap().0;
+            for &(wop, ..) in &run.ops[..run.ops.len() - 1] {
+                struct_writes.insert(wop, None);
+            }
+            struct_writes.insert(
+                last,
+                Some(CoalescedWrite {
+                    place: run.place,
+                    ty: run.ty,
+                    kind,
+                }),
+            );
+        };
+        let flush_pending =
+            |dropped: Vec<Run>,
+             alive: &[Run],
+             deferred_pending: &mut Vec<Run>,
+             struct_writes: &mut HashMap<OpId, Option<CoalescedWrite>>| {
+                let mut ready: Vec<Run> = Vec::new();
+                let mut still_waiting: Vec<Run> = Vec::new();
+                for r in dropped.into_iter().chain(deferred_pending.drain(..)) {
+                    if r.pending.is_none()
+                        || r.ops
+                            .iter()
+                            .any(|(wop, ..)| struct_writes.contains_key(wop))
+                    {
+                        continue;
+                    }
+                    if alive.iter().any(|a| is_outer_run(a, &r)) {
+                        still_waiting.push(r);
+                    } else {
+                        ready.push(r);
+                    }
+                }
+                *deferred_pending = still_waiting;
+                // Commit outermost completed runs first.
+                ready.sort_by(|a, b| {
+                    b.covered
+                        .len()
+                        .cmp(&a.covered.len())
+                        .then_with(|| place_depth(&a.place).cmp(&place_depth(&b.place)))
+                });
+                for mut r in ready {
+                    if r.ops
+                        .iter()
+                        .any(|(wop, ..)| struct_writes.contains_key(wop))
+                    {
+                        continue;
+                    }
+                    if let Some(kind) = r.pending.take() {
+                        commit_run(r, struct_writes, kind);
+                    }
+                }
+            };
 
         let collect_vn_reads = |t: &Self,
                                 v: VarnodeId,
@@ -899,6 +994,7 @@ impl Translator<'_, '_, '_, '_> {
             let op_pos: HashMap<OpId, usize> =
                 ops.iter().enumerate().map(|(i, &o)| (o, i)).collect();
             let mut runs: Vec<Run> = Vec::new();
+            let mut deferred_pending: Vec<Run> = Vec::new();
             let mut mem_writes: Vec<(usize, Option<(Addr, i64)>)> = Vec::new();
 
             for (pos, &o) in ops.iter().enumerate() {
@@ -912,7 +1008,12 @@ impl Translator<'_, '_, '_, '_> {
                 {
                     if matches!(code, OpCode::Call | OpCode::Callind) && !self.dropped.contains(&o)
                     {
-                        runs.clear();
+                        flush_pending(
+                            std::mem::take(&mut runs),
+                            &[],
+                            &mut deferred_pending,
+                            &mut self.struct_writes,
+                        );
                         mem_writes.push((pos, None));
                     }
                     continue;
@@ -928,7 +1029,12 @@ impl Translator<'_, '_, '_, '_> {
                     continue;
                 }
                 if matches!(code, OpCode::Call | OpCode::Callind | OpCode::Callother) {
-                    runs.clear();
+                    flush_pending(
+                        std::mem::take(&mut runs),
+                        &[],
+                        &mut deferred_pending,
+                        &mut self.struct_writes,
+                    );
                     mem_writes.push((pos, None));
                     continue;
                 }
@@ -990,10 +1096,13 @@ impl Translator<'_, '_, '_, '_> {
                     let store_pair = (code == OpCode::Store)
                         .then(|| write_info.as_ref().map(|(a, s, _, _)| (a, *s)));
 
-                    runs.retain(|run| {
+                    let mut kept = Vec::with_capacity(runs.len());
+                    let mut dropped = Vec::new();
+                    for run in runs.drain(..) {
                         let targets_this = ancestors
                             .iter()
                             .any(|(p, t, _)| t == &run.ty && self.same_place(p, &run.place));
+                        let mut alive = true;
                         // A memory Store to an address that may alias `run.place`
                         // ends the run; provably disjoint stores (e.g. another field
                         // of the same object) leave the run intact.
@@ -1008,65 +1117,83 @@ impl Translator<'_, '_, '_, '_> {
                                 .place_may_alias_store(&run.place, sa, sz)
                                 .unwrap_or(true)
                             {
-                                return false;
+                                alive = false;
                             }
                         }
-                        if !targets_this {
+                        if alive && !targets_this {
                             if let Some(h) = out_high
                                 && run.read_highs.contains(&h)
                             {
-                                return false;
+                                alive = false;
                             }
-                            if let Some((os, oe)) = out_stack {
+                            if alive && let Some((os, oe)) = out_stack {
                                 if run
                                     .read_stack_ranges
                                     .iter()
                                     .any(|&(rs, re)| os < re && rs < oe)
                                 {
-                                    return false;
+                                    alive = false;
                                 }
-                                if let Some((ts, te)) = run.target_stack_range
+                                if alive
+                                    && let Some((ts, te)) = run.target_stack_range
                                     && os < te
                                     && ts < oe
                                 {
-                                    return false;
+                                    alive = false;
                                 }
                             }
                         }
                         // Reading from the run's stack target ends the run.
-                        if let Some((ts, te)) = run.target_stack_range {
-                            for i in 0..op.num_input() {
-                                let iv = op.get_in(i);
-                                if self.space(iv) == "stack" {
-                                    let n = self.f.vn(iv);
-                                    let is = n.get_offset() as i64;
-                                    let ie = is.wrapping_add(i64::from(n.get_size()));
-                                    if is < te && ts < ie {
-                                        return false;
+                        if alive {
+                            if let Some((ts, te)) = run.target_stack_range {
+                                for i in 0..op.num_input() {
+                                    let iv = op.get_in(i);
+                                    if self.space(iv) == "stack" {
+                                        let n = self.f.vn(iv);
+                                        let is = n.get_offset() as i64;
+                                        let ie = is.wrapping_add(i64::from(n.get_size()));
+                                        if is < te && ts < ie {
+                                            alive = false;
+                                            break;
+                                        }
                                     }
                                 }
-                            }
-                            if let Some((ls, le)) = load_stack
-                                && ls < te
-                                && ts < le
-                            {
-                                return false;
-                            }
-                        } else if code == OpCode::Load && load_stack.is_none() {
-                            if let Ok(Some(lp)) = self.place_of(op.get_in(1)) {
-                                if self.same_place(&lp, &run.place)
-                                    || self
-                                        .enclosing(&lp, &run.ty)
-                                        .is_some_and(|e| self.same_place(&e, &run.place))
+                                if alive
+                                    && let Some((ls, le)) = load_stack
+                                    && ls < te
+                                    && ts < le
                                 {
-                                    return false;
+                                    alive = false;
                                 }
-                            } else {
-                                return false;
+                            } else if code == OpCode::Load && load_stack.is_none() {
+                                if let Ok(Some(lp)) = self.place_of(op.get_in(1)) {
+                                    if self.same_place(&lp, &run.place)
+                                        || self
+                                            .enclosing(&lp, &run.ty)
+                                            .is_some_and(|e| self.same_place(&e, &run.place))
+                                    {
+                                        alive = false;
+                                    }
+                                } else {
+                                    alive = false;
+                                }
                             }
                         }
-                        true
-                    });
+                        if alive {
+                            kept.push(run);
+                        } else {
+                            dropped.push(run);
+                        }
+                    }
+                    runs = kept;
+                    if !dropped.is_empty() {
+                        flush_pending(
+                            dropped,
+                            &runs,
+                            &mut deferred_pending,
+                            &mut self.struct_writes,
+                        );
+                    }
                 }
 
                 if ancestors.is_empty() {
@@ -1109,6 +1236,7 @@ impl Translator<'_, '_, '_, '_> {
                                 read_highs: HashSet::new(),
                                 read_stack_ranges: Vec::new(),
                                 target_stack_range,
+                                pending: None,
                             });
                             runs.last_mut().unwrap()
                         }
@@ -1118,6 +1246,7 @@ impl Translator<'_, '_, '_, '_> {
                             *c = true;
                         }
                     }
+                    run.pending = None;
                     run.ops.push((o, *rel_off, wsize, val, use_op));
                     if use_op {
                         for i in 0..op.num_input() {
@@ -1147,9 +1276,12 @@ impl Translator<'_, '_, '_, '_> {
                 }
 
                 // Check completed runs, preferring the outermost non-settable struct.
+                // Defer committing an inner run while an enclosing run sharing ops
+                // with it is still live.
                 let mut completed_idx: Option<(usize, CoalescedKind)> = None;
+                let mut deferred: Vec<(usize, CoalescedKind)> = Vec::new();
                 for (ri, run) in runs.iter().enumerate() {
-                    if run.ops.len() < 2 {
+                    if run.ops.len() < 2 || run.pending.is_some() {
                         continue;
                     }
                     let whole = run.leaves.iter().all(|(off, _, t)| {
@@ -1216,38 +1348,47 @@ impl Translator<'_, '_, '_, '_> {
                         &run_op_positions,
                     )? {
                         Some(CoalescedKind::Copy(src))
-                    } else if self.has_accessible_ctor(&run.ty) {
+                    } else if self.has_accessible_ctor(&run.ty)
+                        && !(matches!(run.place, Place::Pointee { arg: 0, .. })
+                            && self.rt.layouts.def_of(&run.ty) == Some(self.owner)
+                            && self
+                                .rt
+                                .metadata
+                                .method(self.method)
+                                .is_some_and(|m| m.name == ".ctor"))
+                    {
                         Some(CoalescedKind::Fields(parts))
                     } else {
                         None
                     };
                     if let Some(k) = kind {
-                        completed_idx = Some((ri, k));
-                        break;
+                        let has_enclosing = runs
+                            .iter()
+                            .enumerate()
+                            .any(|(oi, other)| oi != ri && is_outer_run(other, run));
+                        if has_enclosing {
+                            deferred.push((ri, k));
+                        } else {
+                            completed_idx = Some((ri, k));
+                            break;
+                        }
                     }
+                }
+                for (ri, k) in deferred {
+                    runs[ri].pending = Some(k);
                 }
 
                 if let Some((ri, kind)) = completed_idx {
                     let run = runs.remove(ri);
                     let claimed: HashSet<OpId> = run.ops.iter().map(|&(wop, ..)| wop).collect();
-                    let last = run.ops.last().unwrap().0;
-                    for &(wop, ..) in &run.ops[..run.ops.len() - 1] {
-                        self.struct_writes.insert(wop, None);
-                    }
-                    self.struct_writes.insert(
-                        last,
-                        Some(CoalescedWrite {
-                            place: run.place,
-                            ty: run.ty,
-                            kind,
-                        }),
-                    );
+                    commit_run(run, &mut self.struct_writes, kind);
                     runs.retain(|r| !r.ops.iter().any(|(wop, ..)| claimed.contains(wop)));
                 }
                 if code == OpCode::Store {
                     mem_writes.push((pos, Some((store_addr_opt, wsize))));
                 }
             }
+            flush_pending(runs, &[], &mut deferred_pending, &mut self.struct_writes);
         }
         self.current = None;
         Ok(())

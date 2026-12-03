@@ -1677,6 +1677,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         {
                             return Ok(Some(sty));
                         }
+                        if let Place::Static { owner, field, .. } = &p
+                            && !self.field_visible(*owner, *field)
+                            && let Some(mi) = self.static_getter(*owner, *field)
+                            && let Some(gm) = self.rt.metadata.method(mi)
+                        {
+                            return Ok(Some(self.rt.registration.ty(gm.return_type)));
+                        }
                         self.place_ty(&p)
                     }
                     None => self

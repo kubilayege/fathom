@@ -1336,10 +1336,25 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         };
         for mi in d.method_start..d.method_start + u32::from(d.method_count) {
             let m = self.rt.metadata.method(mi)?;
+            let ret_ty = self.rt.registration.ty(m.return_type);
+            let compatible = ret_ty == declared
+                || matches!(
+                    (&declared, &ret_ty),
+                    (
+                        Ty::Def {
+                            def: d_decl,
+                            value_type: false,
+                        },
+                        Ty::Def {
+                            def: d_ret,
+                            value_type: false,
+                        }
+                    ) if self.derives(*d_decl, *d_ret)
+                );
             if m.flags & 0x10 == 0
                 || m.parameter_count != 0
                 || !self.accessible(owner, u32::from(m.flags & 7))
-                || self.rt.registration.ty(m.return_type) != declared
+                || !compatible
             {
                 continue;
             }

@@ -573,7 +573,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if self.is_struct(&ret) {
             has_struct = true;
         }
-        if !fixed && has_struct {
+        if !fixed && (has_struct || op.num_input() < types.len() as i32 + 2) {
             *self.call_proto_req = Some((callpoint, invoke, class, Vec::new()));
             fail!("NEEDCALLPROTO:{callpoint}:{invoke}");
         }

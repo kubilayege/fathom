@@ -155,6 +155,7 @@ pub fn inline(
     fields: &Fields,
     params: &[String],
     reserved: &HashSet<String>,
+    in_struct: bool,
 ) -> String {
     if fields.is_empty() {
         return text.to_string();
@@ -179,9 +180,15 @@ pub fn inline(
     }
     candidates.reverse();
     for (variable, owner) in candidates {
-        if let Some(rewritten) =
-            inline_one(&text, &variable, &owner, &fields[&owner], params, reserved)
-        {
+        if let Some(rewritten) = inline_one(
+            &text,
+            &variable,
+            &owner,
+            &fields[&owner],
+            params,
+            reserved,
+            in_struct,
+        ) {
             text = rewritten;
         }
     }
@@ -195,6 +202,7 @@ fn inline_one(
     fields: &BTreeMap<String, String>,
     params: &[String],
     reserved: &HashSet<String>,
+    in_struct: bool,
 ) -> Option<String> {
     // A closure class is made with `new`; a struct one, for local
     // functions, starts as `default`.
@@ -249,7 +257,9 @@ fn inline_one(
         let root = value.split('.').next().unwrap_or(value);
         let link = is_generated_field(field)
             && is_path(value)
-            && (root == "this" || crate::lambda::is_generated(root) || parameter(root));
+            && ((!in_struct && root == "this")
+                || crate::lambda::is_generated(root)
+                || parameter(root));
         let parameter = parameter(value);
         if !link && !parameter {
             break;
@@ -398,7 +408,7 @@ mod tests {
         let text = "    C l0 = new C();\n    l0.x = 1;\n    f = () => l0.x + 1;\n    l0.x = 2;";
         let all = fields("C", &[("x", "int")]);
         assert_eq!(
-            inline(text, &all, &[], &HashSet::new()),
+            inline(text, &all, &[], &HashSet::new(), false),
             "    int x = default;\n    x = 1;\n    f = () => x + 1;\n    x = 2;"
         );
     }
@@ -408,16 +418,23 @@ mod tests {
         let text = "    C v0 = new C();\n    v0.____4__this = this;\n    v0.scale = scale;\n    return () => v0.____4__this.count * v0.scale;";
         let all = fields("C", &[("____4__this", "P"), ("scale", "int")]);
         assert_eq!(
-            inline(text, &all, &["scale".to_string()], &HashSet::new()),
+            inline(text, &all, &["scale".to_string()], &HashSet::new(), false),
             "    return () => this.count * scale;"
         );
+    }
+
+    #[test]
+    fn struct_closures_do_not_substitute_this() {
+        let text = "    C v0 = new C();\n    v0.____4__this = this.____4__this;\n    return () => v0.____4__this.Run();";
+        let all = fields("C", &[("____4__this", "P")]);
+        assert_eq!(inline(text, &all, &[], &HashSet::new(), true), text);
     }
 
     #[test]
     fn other_uses_keep_the_closure() {
         let text = "    C l0 = new C();\n    l0.x = 1;\n    M(l0);";
         let all = fields("C", &[("x", "int")]);
-        assert_eq!(inline(text, &all, &[], &HashSet::new()), text);
+        assert_eq!(inline(text, &all, &[], &HashSet::new(), false), text);
     }
 
     #[test]
@@ -437,7 +454,7 @@ mod tests {
         let text = "    int x = 3;\n    C l0 = new C();\n    l0.x = x;\n    f = () => l0.x;";
         let all = fields("C", &[("x", "int")]);
         assert_eq!(
-            inline(text, &all, &[], &HashSet::new()),
+            inline(text, &all, &[], &HashSet::new(), false),
             "    int x = 3;\n    int x_2 = default;\n    x_2 = x;\n    f = () => x_2;"
         );
     }

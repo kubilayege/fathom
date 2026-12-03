@@ -1171,6 +1171,106 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 fail!("a call of a struct method");
             }
         }
+        // IL2CPP lowers `new string(...)` (`String..ctor`, internalcall) into
+        // calls to private `System.String::CreateString(...)`. Rewrite back to
+        // `newobj System.String..ctor(...)` with matching parameter signature.
+        if m.name == "CreateString"
+            && !shared_ret
+            && callee.ret == Ty::Primitive(kind::STRING)
+            && self
+                .rt
+                .metadata
+                .type_def(m.declaring_type)
+                .is_some_and(|d| d.namespace == "System" && d.name == "String")
+        {
+            let td = self
+                .rt
+                .metadata
+                .type_def(m.declaring_type)
+                .ok_or("String")?;
+            let want_params: Vec<Ty> = (0..u32::from(m.parameter_count))
+                .filter_map(|p| {
+                    self.rt
+                        .metadata
+                        .parameter(m.parameter_start + p)
+                        .map(|pp| self.rt.registration.ty(pp.type_index))
+                })
+                .collect();
+            let matching_ctor = (want_params.len() == usize::from(m.parameter_count))
+                .then(|| {
+                    (td.method_start..td.method_start + u32::from(td.method_count)).find(|&mi| {
+                        let Some(cm) = self.rt.metadata.method(mi) else {
+                            return false;
+                        };
+                        if cm.name != ".ctor"
+                            || cm.flags & 0x10 != 0
+                            || cm.parameter_count != m.parameter_count
+                            || !self.accessible(m.declaring_type, u32::from(cm.flags & 7))
+                        {
+                            return false;
+                        }
+                        (0..u32::from(cm.parameter_count)).all(|p| {
+                            self.rt
+                                .metadata
+                                .parameter(cm.parameter_start + p)
+                                .is_some_and(|pp| {
+                                    self.rt.registration.ty(pp.type_index)
+                                        == want_params[p as usize]
+                                })
+                        })
+                    })
+                })
+                .flatten();
+            if let Some(ctor) = matching_ctor {
+                let skip = usize::from(!callee.is_static);
+                let mut filled: HashMap<usize, u16> = HashMap::new();
+                for (k, &arg) in args.iter().enumerate().skip(skip) {
+                    if let Some(t) = param_types[k].clone()
+                        && !by_ref[k]
+                        && !shared_param[k]
+                        && self.is_struct(&t)
+                        && self.passes(&t) != abi::Pass::Indirect
+                        && let parts::StructOf::Fields(parts) = self.struct_of(arg, &t)?
+                    {
+                        let local = self.fill(&t, &parts)?;
+                        filled.insert(k, local);
+                    }
+                }
+                for (k, &arg) in args.iter().enumerate().skip(skip) {
+                    let want = param_types[k].clone();
+                    match want {
+                        _ if filled.contains_key(&k) => self.asm.ldloc(filled[&k]),
+                        Some(t) if shared_param[k] && !is_ref(&t) => {
+                            if self.is_struct(&t) {
+                                self.struct_at(arg, &t)?;
+                            } else {
+                                let place = self
+                                    .place_of(arg)?
+                                    .ok_or("a fully shared argument's value")?;
+                                self.load_place(&place)?;
+                            }
+                        }
+                        Some(t) if by_ref[k] => self.load(arg, Some(&Ty::Ptr(Box::new(t))))?,
+                        Some(t) if self.is_struct(&t) => {
+                            if self.passes(&t) == abi::Pass::Indirect {
+                                self.struct_at(arg, &t)?;
+                            } else {
+                                self.build_struct(arg, &t)?;
+                            }
+                        }
+                        want => self.load(arg, want.as_ref())?,
+                    }
+                }
+                let ctor_tok = self.e.method_ref(ctor, None);
+                self.asm.newobj(ctor_tok, (args.len() - skip) as i32);
+                if let Some(out) = op.get_out() {
+                    self.store(out)?;
+                } else {
+                    self.asm.pop();
+                }
+                return Ok(());
+            }
+        }
         self.widen_method(callee.method)?;
         let token = self.method_token(callee.method, callee.spec.as_ref());
         let returns = callee.ret != Ty::Primitive(kind::VOID);

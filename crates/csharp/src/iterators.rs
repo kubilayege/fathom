@@ -1391,15 +1391,15 @@ pub(crate) fn dispatch(
         let only_reads = b.insts.iter().all(|i| {
             matches!(
                 i.op,
-                Op::LdArg(_)
-                    | Op::LdFld(_)
-                    | Op::LdLoc(_)
-                    | Op::StLoc(_)
-                    | Op::Const(_)
-                    | Op::Binary(_)
-            )
+                Op::LdArg(_) | Op::LdLoc(_) | Op::StLoc(_) | Op::Const(_) | Op::Binary(_)
+            ) || matches!(i.op, Op::LdFld(t) if is_state(t))
         });
-        if block != BlockId(0) && !only_reads
+        let enters_inner_try = block != BlockId(0)
+            && matches!(b.terminator, Terminator::Jump(_))
+            && f.regions
+                .iter()
+                .any(|r| r.kind == RegionKind::Try && r.parent.is_some() && r.start == b.il_start);
+        if block != BlockId(0) && (!only_reads || enters_inner_try)
             || b.insts
                 .iter()
                 .any(|i| matches!(i.op, Op::StFld(t) if is_state(t)))

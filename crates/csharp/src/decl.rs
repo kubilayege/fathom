@@ -2087,6 +2087,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     &self.closure_fields,
                     &params,
                     &HashSet::new(),
+                    in_struct,
                 ));
                 translated.initializer = translated
                     .initializer
@@ -3031,6 +3032,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             &self.closure_fields,
             &param_names,
             &reserved,
+            in_struct,
         ));
         // C# forbids anonymous functions inside structs from accessing `this` (CS1673).
         if in_struct && crate::lambda::mentions(&body, "this") {
