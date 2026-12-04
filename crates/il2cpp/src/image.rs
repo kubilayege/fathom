@@ -42,6 +42,9 @@ pub struct EhSite {
     pub end: u64,
     pub landing_pad: u64,
     pub action: u64,
+    /// Whether the site's action chain has a catch-all clause (a null
+    /// type info: `catch (...)`, or clang's terminate landing pad).
+    pub catch_all: bool,
 }
 
 /// Exception-handling metadata recovered from `PT_GNU_EH_FRAME` for a function.
@@ -617,6 +620,28 @@ impl<'a> Image<'a> {
         Some((Some(res), next))
     }
 
+    /// The start of every function `.eh_frame_hdr`'s search table lists.
+    pub fn eh_function_starts(&self) -> Vec<u64> {
+        let list = || -> Option<Vec<u64>> {
+            let (eh_va, _) = self.eh_frame_hdr?;
+            let hdr = self.bytes(eh_va, 4)?;
+            if hdr[0] != 1 || hdr[3] != 0x3b {
+                return None;
+            }
+            let (_, pos) = self.read_eh_ptr(eh_va + 4, hdr[1], eh_va)?;
+            let (Some(count), table) = self.read_eh_ptr(pos, hdr[2], eh_va)? else {
+                return None;
+            };
+            (0..count)
+                .map(|k| {
+                    let pc_rel = self.u32_at(table + k * 8)? as i32;
+                    Some(eh_va.wrapping_add_signed(i64::from(pc_rel)))
+                })
+                .collect()
+        };
+        list().unwrap_or_default()
+    }
+
     /// Parses the `.eh_frame_hdr` / `.eh_frame` FDE and `.gcc_except_table`
     /// LSDA for the function containing `address`.
     pub fn eh_info(&self, address: u64) -> Option<EhInfo> {
@@ -739,13 +764,55 @@ impl<'a> Image<'a> {
                 let lp_start = lp_start_opt.unwrap_or(pc_begin);
                 let ttype_enc = self.bytes(lp, 1)?[0];
                 let mut lp = lp + 1;
+                // The type table ends this far after the offset.
+                let mut ttype_base = None;
                 if ttype_enc != 0xff {
-                    let (_, next) = self.read_uleb(lp)?;
+                    let (offset, next) = self.read_uleb(lp)?;
                     lp = next;
+                    ttype_base = next.checked_add(offset);
                 }
                 let cs_enc = self.bytes(lp, 1)?[0];
                 let (cs_len, mut lp) = self.read_uleb(lp + 1)?;
                 let cs_end = lp.checked_add(cs_len)?;
+                // The action table follows the call-site table; a type
+                // filter `k > 0` names the type info `k` entries before the
+                // end of the type table, null for a catch-all.
+                let catch_all = |action: u64| -> bool {
+                    let Some(base) = ttype_base else {
+                        return false;
+                    };
+                    let size = match ttype_enc & 0x0f {
+                        0x02 | 0x0a => 2,
+                        0x03 | 0x0b => 4,
+                        0x00 | 0x04 | 0x0c => 8,
+                        _ => return false,
+                    };
+                    let mut at = cs_end.wrapping_add(action).wrapping_sub(1);
+                    for _ in 0..64 {
+                        let Some((filter, next)) = self.read_sleb(at) else {
+                            return false;
+                        };
+                        if filter > 0 {
+                            let entry = base.wrapping_sub((filter as u64).wrapping_mul(size));
+                            // A null type info is encoded as 0 whatever the
+                            // encoding.
+                            if self
+                                .bytes(entry, size)
+                                .is_some_and(|b| b.iter().all(|&x| x == 0))
+                            {
+                                return true;
+                            }
+                        }
+                        let Some((displacement, _)) = self.read_sleb(next) else {
+                            return false;
+                        };
+                        if displacement == 0 {
+                            return false;
+                        }
+                        at = next.wrapping_add_signed(displacement);
+                    }
+                    false
+                };
                 while lp < cs_end {
                     let (Some(cs_s), n1) = self.read_eh_ptr(lp, cs_enc, eh_va)? else {
                         break;
@@ -764,6 +831,7 @@ impl<'a> Image<'a> {
                             end: pc_begin.wrapping_add(cs_s).wrapping_add(cs_l),
                             landing_pad: lp_start.wrapping_add(cs_lp),
                             action: cs_act,
+                            catch_all: cs_act != 0 && catch_all(cs_act),
                         });
                     }
                 }
@@ -876,6 +944,74 @@ mod tests {
     }
 
     #[test]
+    fn eh_info_finds_catch_all_actions() {
+        // Layout inside segment starting at VA 0x1000:
+        // 0x1000: .eh_frame_hdr (20 bytes)
+        // 0x1020: CIE (version 1, "zPLR")
+        // 0x1040: FDE for [0x1200, 0x1280) with LSDA at 0x1080
+        // 0x1080: LSDA with 2 call sites (one without LP, one with LP at 0x1260, action 1)
+        let mut buf = vec![0u8; 0x100];
+        let put_u32 = |b: &mut [u8], off: usize, v: u32| {
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // .eh_frame_hdr at off 0 (VA 0x1000): version=1, eh_ptr=pcrel sdata4, cnt=udata4, tbl=datarel sdata4
+        buf[0..4].copy_from_slice(&[1, 0x1b, 0x03, 0x3b]);
+        put_u32(&mut buf, 4, 0x1c); // eh_frame_ptr relative to 0x1004 -> 0x1020
+        put_u32(&mut buf, 8, 1); // fde_count = 1
+        put_u32(&mut buf, 12, 0x200); // func_pc - eh_va = 0x1200 - 0x1000
+        put_u32(&mut buf, 16, 0x40); // fde_va - eh_va = 0x1040 - 0x1000
+
+        // CIE at off 0x20 (VA 0x1020)
+        put_u32(&mut buf, 0x20, 20); // length
+        put_u32(&mut buf, 0x24, 0); // cie_id = 0
+        buf[0x28] = 1; // version 1
+        buf[0x29..0x2e].copy_from_slice(b"zPLR\0");
+        buf[0x2e] = 4; // code_alignment_factor
+        buf[0x2f] = 0x78; // data_alignment_factor = -8
+        buf[0x30] = 30; // return_address_register (x30)
+        buf[0x31] = 7; // augmentation length
+        buf[0x32] = 0x1b; // P encoding: pcrel sdata4
+        put_u32(&mut buf, 0x33, 0); // personality placeholder
+        buf[0x37] = 0x1b; // L encoding: pcrel sdata4
+        buf[0x38] = 0x1b; // R encoding: pcrel sdata4
+
+        // FDE at off 0x40 (VA 0x1040)
+        put_u32(&mut buf, 0x40, 24); // length
+        put_u32(&mut buf, 0x44, 0x24); // cie_delta = 0x1044 - 0x1020 = 0x24
+        put_u32(&mut buf, 0x48, 0x1b8); // pc_begin = 0x1048 + 0x1b8 = 0x1200
+        put_u32(&mut buf, 0x4c, 0x80); // pc_range = 0x80 -> pc_end = 0x1280
+        buf[0x50] = 4; // augmentation length
+        put_u32(&mut buf, 0x51, 0x2f); // lsda = 0x1051 + 0x2f = 0x1080
+
+        // LSDA at off 0x80 (VA 0x1080), with a type table ending at 0x1098:
+        // filter 1 is a null type info (catch-all), filter 2 a real one.
+        buf[0x80] = 0xff; // lp_start omitted -> pc_begin (0x1200)
+        buf[0x81] = 0x9b; // ttype: indirect pcrel sdata4
+        buf[0x82] = 0x15; // type table end = 0x1083 + 0x15 = 0x1098
+        buf[0x83] = 0x01; // call-site encoding = uleb128
+        buf[0x84] = 8; // call-site table length
+        // Site 1: start=+0x00, len=+0x10, lp=+0x40, action=1 (filter 1)
+        buf[0x85..0x89].copy_from_slice(&[0x00, 0x10, 0x40, 0x01]);
+        // Site 2: start=+0x10, len=+0x20, lp=+0x60, action=3 (filter 2)
+        buf[0x89..0x8d].copy_from_slice(&[0x10, 0x20, 0x60, 0x03]);
+        // Action table at 0x108d: (1, no next), (2, no next).
+        buf[0x8d..0x91].copy_from_slice(&[0x01, 0x00, 0x02, 0x00]);
+        // Type table: filter 2 at 0x1090, filter 1 at 0x1094.
+        put_u32(&mut buf, 0x90, 0x10);
+        put_u32(&mut buf, 0x94, 0);
+
+        let img = test_image(&buf, Some((0x1000, 20)));
+        let info = img.eh_info(0x1200).expect("eh info");
+        let flags: Vec<_> = info
+            .sites
+            .iter()
+            .map(|s| (s.landing_pad, s.catch_all))
+            .collect();
+        assert_eq!(flags, vec![(0x1240, true), (0x1260, false)]);
+        assert_eq!(img.eh_function_starts(), vec![0x1200]);
+    }
+
+    #[test]
     fn eh_info_decodes_fde_and_lsda_call_sites() {
         // Layout inside segment starting at VA 0x1000:
         // 0x1000: .eh_frame_hdr (20 bytes)
@@ -937,6 +1073,7 @@ mod tests {
                     end: 0x1230,
                     landing_pad: 0x1260,
                     action: 1,
+                    catch_all: false,
                 }],
             })
         );

@@ -331,6 +331,9 @@ pub struct Runtime<'a> {
     /// library's classes.
     pub defaults: Option<u64>,
     noreturn: RefCell<HashMap<u64, bool>>,
+    /// Clang's `__clang_call_terminate`, found by its role in the exception
+    /// tables (see [`Self::terminate_by_role`]).
+    terminate_role: std::cell::OnceCell<Option<u64>>,
     /// Base library methods found by name: (type, method, parameter
     /// types) to the method definition.
     library: RefCell<HashMap<(String, String, Vec<Ty>), Option<u32>>>,
@@ -524,6 +527,7 @@ impl<'a> Runtime<'a> {
             cas8: None,
             defaults: None,
             noreturn: RefCell::new(HashMap::new()),
+            terminate_role: std::cell::OnceCell::new(),
             library: RefCell::new(HashMap::new()),
             inline_index: std::cell::OnceCell::new(),
             inline_cache: RefCell::new(HashMap::new()),
@@ -906,6 +910,11 @@ impl<'a> Runtime<'a> {
         if let Some(&known) = self.noreturn.borrow().get(&target) {
             return known;
         }
+        // Its code may be unreadable (PairIP encrypts the start of `.text`).
+        if self.terminate_by_role() == Some(target) {
+            self.noreturn.borrow_mut().insert(target, true);
+            return true;
+        }
         if depth > 4 {
             return false;
         }
@@ -939,6 +948,75 @@ impl<'a> Runtime<'a> {
         };
         self.noreturn.borrow_mut().insert(target, result);
         result
+    }
+
+    /// Clang's `__clang_call_terminate(void*)` (`__cxa_begin_catch` then
+    /// `std::terminate`, never returning), found without reading its code:
+    /// clang calls it, and only it, as the first instruction of a terminate
+    /// landing pad, whose action is a catch-all; a `catch (...)` pad calls
+    /// `__cxa_begin_catch` itself. So it is the one non-`__cxa_begin_catch`
+    /// function every catch-all landing pad that starts with a call calls,
+    /// provided no other code calls or branches to it. (On a build whose code
+    /// is readable, `is_clang_terminate` recognizes the same function.)
+    pub fn terminate_by_role(&self) -> Option<u64> {
+        *self.terminate_role.get_or_init(|| {
+            let begin_catch = |callee: u64| {
+                let unwrapped = self.arch.unwrap(self.image, callee);
+                self.internals
+                    .get(&unwrapped)
+                    .or_else(|| self.internals.get(&callee))
+                    == Some(&Helper::CxaBeginCatch)
+            };
+            let mut pads = BTreeSet::new();
+            let mut callees = BTreeSet::new();
+            for start in self.image.eh_function_starts() {
+                let Some(info) = self.image.eh_info(start) else {
+                    continue;
+                };
+                for site in info.sites.iter().filter(|s| s.catch_all) {
+                    match self.arch.call_at(self.image, site.landing_pad) {
+                        Some(callee) if !begin_catch(callee) => {
+                            pads.insert(site.landing_pad);
+                            callees.insert(callee);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut callees = callees.into_iter();
+            let (Some(terminate), None) = (callees.next(), callees.next()) else {
+                return None;
+            };
+            // Every other call to it is in landing-pad code too: after a
+            // catch-all landing pad of its own function (a terminate pad
+            // that first runs a cleanup, such as `__cxa_guard_abort`).
+            let in_pad = |site: u64| {
+                pads.contains(&site)
+                    || self.image.eh_info(site).is_some_and(|info| {
+                        info.sites
+                            .iter()
+                            .any(|s| s.catch_all && s.landing_pad <= site && site < info.pc_end)
+                    })
+            };
+            let only_from_pads = self
+                .image
+                .executable_segments()
+                .into_iter()
+                .all(|(address, _, size)| {
+                    self.arch
+                        .branches_to(self.image, address, address + size, terminate)
+                        .into_iter()
+                        .all(in_pad)
+                });
+            if std::env::var_os("FATHOM_TERMINATE_DEBUG").is_some() {
+                eprintln!(
+                    "terminate by role: {terminate:#x} from {} pads, only from pads {only_from_pads}, helper {:?}",
+                    pads.len(),
+                    self.helper(terminate)
+                );
+            }
+            only_from_pads.then_some(terminate)
+        })
     }
 
     /// The extent of the function at `address`: up to the next known

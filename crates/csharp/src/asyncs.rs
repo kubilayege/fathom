@@ -47,6 +47,9 @@ pub struct Setup<'a> {
     /// Whether the build proves that the awaiter's `IsCompleted` is
     /// `task.Status != Pending` for this UniTask `get_Status`.
     pub is_completed_is_status: &'a dyn Fn(Token) -> bool,
+    /// Whether a method token is an instance method (`Some(false)` for a
+    /// static one, such as an extension `GetAwaiter`).
+    pub has_this: &'a dyn Fn(Token) -> Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -289,6 +292,11 @@ pub fn rewrite(
                         "awaiter from something other than GetAwaiter: {}",
                         name_of(get_method)
                     ));
+                }
+                // `await x` finds an extension GetAwaiter only through a
+                // `using` of its namespace, which the writer does not write.
+                if (setup.has_this)(get_method) != Some(true) {
+                    return Err("awaiter from an extension GetAwaiter".into());
                 }
                 *get.args.first().ok_or("GetAwaiter without an awaitable")?
             }

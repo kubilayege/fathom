@@ -2187,6 +2187,28 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
     }
 
     /// The name of a method token, and whether it returns a value.
+    /// Whether a method token of this module is an instance method.
+    fn method_has_this(&self, token: Token) -> Option<bool> {
+        let signature = match token.table_id()? {
+            TableId::MethodDef => {
+                MethodDefRow::read(self.tables(), token.rid())
+                    .ok()?
+                    .signature
+            }
+            TableId::MemberRef => {
+                MemberRefRow::read(self.tables(), token.rid())
+                    .ok()?
+                    .signature
+            }
+            TableId::MethodSpec => {
+                let row = MethodSpecRow::read(self.tables(), token.rid()).ok()?;
+                return self.method_has_this(row.method);
+            }
+            _ => return None,
+        };
+        Some(sig::method(self.blob(signature)).ok()?.header & 0x20 != 0)
+    }
+
     fn method_token_info(&self, token: Token) -> Option<(String, bool)> {
         let (name, signature) = match token.table_id() {
             Some(TableId::MethodDef) => {
@@ -2556,6 +2578,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         let method_owner = |t: Token| self.method_owner(t);
         let get_awaiter_is_ctor = |t: Token| self.get_awaiter_is_ctor(t);
         let is_completed_is_status = |t: Token| self.is_completed_is_status(t);
+        let has_this = |t: Token| self.method_has_this(t);
         let setup = crate::asyncs::Setup {
             fields: &fields,
             argument_fields,
@@ -2566,6 +2589,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             method_owner: &method_owner,
             get_awaiter_is_ctor: &get_awaiter_is_ctor,
             is_completed_is_status: &is_completed_is_status,
+            has_this: &has_this,
         };
         self.dump_machine(&name, &function);
         let mut rewritten = match crate::asyncs::rewrite(&function, &setup, &|t| self.field_row(t))

@@ -73,6 +73,13 @@ pub trait Arch: Sync {
     /// `is_raiser` when `x0 == 0`.
     fn is_null_check(&self, image: &Image, address: u64, is_raiser: &dyn Fn(u64) -> bool) -> bool;
 
+    /// The target of the call instruction at `address`, if it is one.
+    fn call_at(&self, image: &Image, address: u64) -> Option<u64>;
+
+    /// Every call or branch instruction in `[start, end)` whose target is
+    /// `target`.
+    fn branches_to(&self, image: &Image, start: u64, end: u64, target: u64) -> Vec<u64>;
+
     /// Whether the code at `address` is Clang's `__clang_call_terminate`
     /// stub (a short sequence calling `__cxa_begin_catch` then `std::terminate`).
     fn is_clang_terminate(
@@ -715,6 +722,26 @@ impl Arch for Arm64 {
             }
         }
         None
+    }
+
+    fn call_at(&self, image: &Image, address: u64) -> Option<u64> {
+        let word = code_word(image, address)?;
+        is_bl(word).then(|| branch_target(word, address))
+    }
+
+    fn branches_to(&self, image: &Image, start: u64, end: u64, target: u64) -> Vec<u64> {
+        let mut sites = Vec::new();
+        let mut at = start & !3;
+        while at < end {
+            if let Some(word) = image.u32_at(at)
+                && (is_bl(word) || is_b(word))
+                && branch_target(word, at) == target
+            {
+                sites.push(at);
+            }
+            at += 4;
+        }
+        sites
     }
 
     fn first_call(&self, image: &Image, address: u64) -> Option<u64> {
