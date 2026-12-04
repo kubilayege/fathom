@@ -49,6 +49,7 @@ mod analysis;
 mod arith;
 mod builtins;
 mod calls;
+mod checks;
 mod coalesce;
 mod collections;
 mod dispatch;
@@ -613,6 +614,15 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     /// InvalidCastException: (object, Il2CppType index of the class). The
     /// cast is written where the test is, before what follows it runs.
     cast_checks: HashMap<i32, (VarnodeId, u32)>,
+    /// Null checks no dereference covers, kept: at the end of these
+    /// blocks, and at these outlined `NullCheck` calls.
+    null_checks: HashMap<i32, VarnodeId>,
+    null_check_ops: HashMap<OpId, VarnodeId>,
+    /// Bounds checks whose raiser was dropped: (block, array, index).
+    bounds_checked: Vec<(i32, VarnodeId, VarnodeId)>,
+    /// Bounds checks no element access covers, kept at the end of these
+    /// blocks: (array, index).
+    bounds_checks: HashMap<i32, (VarnodeId, VarnodeId)>,
     /// The classes (Il2CppType indices) each variable is tested for.
     tests: HashMap<u32, Vec<u32>>,
     /// Call arguments (op, input slot) the caller left unset because the
@@ -846,6 +856,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             current: None,
             castclass: HashSet::default(),
             cast_checks: HashMap::default(),
+            null_checks: HashMap::default(),
+            null_check_ops: HashMap::default(),
+            bounds_checked: Vec::new(),
+            bounds_checks: HashMap::default(),
             tests: HashMap::default(),
             null_checked: Vec::new(),
             receivers: HashMap::default(),

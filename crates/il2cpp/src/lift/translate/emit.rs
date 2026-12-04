@@ -35,6 +35,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.current = Some(o);
         let out = op.get_out();
         let code = op.code();
+        if let Some(&x) = self.null_check_ops.get(&o) {
+            self.emit_null_check(x)?;
+        }
         if self.dropped.contains(&o) || self.inline_skip.contains(&o) {
             return Ok(false);
         }
@@ -612,6 +615,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.emit_block_end_counter_steps(block);
                 let outs = successors.get(&block).cloned().unwrap_or_default();
                 if forced || outs.len() == 1 {
+                    if let Some(&x) = self.null_checks.get(&block) {
+                        self.emit_null_check(x)?;
+                    }
+                    if let Some(&(array, at)) = self.bounds_checks.get(&block) {
+                        self.emit_bounds_check(array, at)?;
+                    }
                     if let Some(&(object, class)) = self.cast_checks.get(&block) {
                         self.emit_cast_check(object, class)?;
                     }

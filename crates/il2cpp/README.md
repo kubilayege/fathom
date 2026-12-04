@@ -107,7 +107,14 @@ assemblies from their ARM64 code (`src/lift`):
    placed by the registers the call's prototype assigns), and usage
    variables become string literals, classes and field handles.
 4. The null, bounds, class-initialisation and metadata-initialisation checks
-   are dropped, together with the branches that lead to them.
+   are dropped, together with the branches that lead to them. A null or
+   bounds check stays where the code makes it (`if (x == null) throw new
+   NullReferenceException();`, `if ((uint)i >= (uint)a.Length) throw new
+   IndexOutOfRangeException();`) when, on some path after it, the code does
+   something observable (a call, a store outside the stack, a return,
+   another exception) before it reads or writes through the value, or an
+   element of the array (`translate/checks.rs`): the compiler moved the
+   access, or inlined the call that made it.
 
 What Clang's whole-program optimisation did to the code is undone where the
 metadata says how:
@@ -141,7 +148,9 @@ metadata says how:
   type-hierarchy test IL2CPP inlines: the object's class's ancestor at the
   tested class's depth compared with the class. A cast is an `IsInst` whose
   null result raises `InvalidCastException`. After a test, the object is
-  read as the tested class.
+  read as the tested class. An inlined test that raises is a cast checked
+  where the test is (`_ = (K)x;`), before the code after it runs, unless the
+  same cast of the same variable always follows with only loads between.
 - Generic methods whose reference-type instances share one body (including
   generic methods on generic classes) are called through it with the
   instance's MethodInfo, which names the method. That body is also what the

@@ -1110,6 +1110,26 @@ impl<'a> Runtime<'a> {
         found
     }
 
+    /// The public parameterless constructor of the base library's
+    /// `System.<ty>`.
+    pub fn library_ctor(&self, ty: &str) -> Option<u32> {
+        (0..self.metadata.image_count())
+            .filter_map(|i| self.metadata.image(i))
+            .filter(|image| matches!(image.name, "mscorlib.dll" | "System.Private.CoreLib.dll"))
+            .flat_map(|image| image.type_start..image.type_start + image.type_count)
+            .filter_map(|t| self.metadata.type_def(t))
+            .filter(|d| d.namespace == "System" && d.name == ty)
+            .flat_map(|d| d.method_start..d.method_start + u32::from(d.method_count))
+            .find(|&mi| {
+                self.metadata.method(mi).is_some_and(|m| {
+                    m.name == ".ctor"
+                        && m.flags & 0x10 == 0
+                        && m.flags & 7 == 6
+                        && m.parameter_count == 0
+                })
+            })
+    }
+
     /// Finds the outline `__aarch64_cas8_acq_rel` helper called by
     /// `System.Threading.Interlocked.CompareExchange`, when built with
     /// outline atomics.

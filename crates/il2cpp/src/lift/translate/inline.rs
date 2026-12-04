@@ -527,14 +527,32 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // are not listed in the op's raw P-code inputs (e.g. `plans` reads
         // arguments from `self.dropped` field stores that follow the call).
         let mut extra_users: HashMap<VarnodeId, Vec<OpId>> = HashMap::default();
-        // The cast check at the end of a type-test block reads its object.
-        for (&b, &(object, _)) in &self.cast_checks {
+        // A cast or null check at the end of a block reads its object, and
+        // a null check kept at an outlined `NullCheck` call reads its value.
+        let block_checks: Vec<(i32, VarnodeId)> = self
+            .cast_checks
+            .iter()
+            .map(|(&b, &(object, _))| (b, object))
+            .chain(self.null_checks.iter().map(|(&b, &x)| (b, x)))
+            .chain(
+                self.bounds_checks
+                    .iter()
+                    .flat_map(|(&b, &(array, at))| [(b, array), (b, at)]),
+            )
+            .collect();
+        for (b, object) in block_checks {
             if let Some(&last) = by_block.get(&b).and_then(|ops| ops.last()) {
                 extra_users
                     .entry(self.resolve_alias(object))
                     .or_default()
                     .push(last);
             }
+        }
+        for (&o, &x) in &self.null_check_ops {
+            extra_users
+                .entry(self.resolve_alias(x))
+                .or_default()
+                .push(o);
         }
         for &b in order {
             for &o in by_block.get(&b).unwrap_or(&empty) {

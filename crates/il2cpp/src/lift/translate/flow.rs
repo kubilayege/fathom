@@ -990,6 +990,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 }
                             }
                         }
+                        // A bounds check: the index against the array's length.
+                        if raise_block.is_some_and(|rb| {
+                            self.raises_named(
+                                by_block.get(&rb).unwrap_or(&empty),
+                                "IndexOutOfRangeException",
+                            )
+                        }) && let Some(&last) = by_block.get(&index).and_then(|ops| ops.last())
+                            && f.op(last).code() == OpCode::Cbranch
+                            && let Some((array, at)) = self.bounds_test(f.op(last).get_in(1))?
+                        {
+                            self.bounds_checked.push((index, array, at));
+                        }
                         break;
                     }
                 }
@@ -1368,48 +1380,59 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
-        while let Some(v) = work.pop() {
-            let Some(h) = self.key(v) else { continue };
-            if f.vn(v).is_constant() || !self.needed.insert(h) {
-                continue;
-            }
-            let mut members = self.members.get(&h).cloned().unwrap_or_default();
-            members.push(v);
-            for m in members {
-                if self
-                    .eh
-                    .as_ref()
-                    .is_some_and(|eh| eh.catch_ex_loads.contains_key(&m))
-                {
+        // What the kept effects read decides which null checks a
+        // dereference covers (a load nothing reads is not written); the
+        // values of the ones kept are read too.
+        let mut null_checks_planned = false;
+        loop {
+            while let Some(v) = work.pop() {
+                let Some(h) = self.key(v) else { continue };
+                if f.vn(v).is_constant() || !self.needed.insert(h) {
                     continue;
                 }
-                if let Some(ptr) = self.eh.as_ref().and_then(|eh| {
-                    eh.finally_reloads
-                        .values()
-                        .flatten()
-                        .find_map(|&(out, p)| (out == m).then_some(p))
-                }) {
-                    work.push(ptr);
-                    continue;
-                }
-                if let Some(op) = self.def(m)
-                    && !matches!(op.code(), OpCode::Call | OpCode::Callind | OpCode::Indirect)
-                {
-                    // A type test reads only the object.
-                    if let Ok(Some((object, _))) = self.type_test(op) {
-                        work.push(object);
+                let mut members = self.members.get(&h).cloned().unwrap_or_default();
+                members.push(v);
+                for m in members {
+                    if self
+                        .eh
+                        .as_ref()
+                        .is_some_and(|eh| eh.catch_ex_loads.contains_key(&m))
+                    {
                         continue;
                     }
-                    work.extend((0..op.num_input()).map(|i| op.get_in(i)));
-                }
-                for loads in self.edge_place_loads.values() {
-                    for item in loads {
-                        if item.target == m {
-                            work.extend(item.source.varnodes());
+                    if let Some(ptr) = self.eh.as_ref().and_then(|eh| {
+                        eh.finally_reloads
+                            .values()
+                            .flatten()
+                            .find_map(|&(out, p)| (out == m).then_some(p))
+                    }) {
+                        work.push(ptr);
+                        continue;
+                    }
+                    if let Some(op) = self.def(m)
+                        && !matches!(op.code(), OpCode::Call | OpCode::Callind | OpCode::Indirect)
+                    {
+                        // A type test reads only the object.
+                        if let Ok(Some((object, _))) = self.type_test(op) {
+                            work.push(object);
+                            continue;
+                        }
+                        work.extend((0..op.num_input()).map(|i| op.get_in(i)));
+                    }
+                    for loads in self.edge_place_loads.values() {
+                        for item in loads {
+                            if item.target == m {
+                                work.extend(item.source.varnodes());
+                            }
                         }
                     }
                 }
             }
+            if null_checks_planned {
+                break;
+            }
+            null_checks_planned = true;
+            work = self.plan_null_checks(&by_block, &by_index, &successors)?;
         }
         // Allocate the entry selector of each multi-entry `try` dispatcher.
         if let Some(mut eh) = self.eh.take() {
