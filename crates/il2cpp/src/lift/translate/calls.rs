@@ -1394,10 +1394,48 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let place = self
                     .place_of_type(place, &owner)
                     .ok_or("a value receiver of another type")?;
-                if self.is_struct(&owner) {
-                    self.writable(&place)?;
+                let has_private_field = {
+                    let mut cur = &place;
+                    let mut priv_found = false;
+                    loop {
+                        match cur {
+                            Place::Field { owner, field, .. }
+                            | Place::Static { owner, field, .. } => {
+                                if !self.field_visible(*owner, *field) {
+                                    priv_found = true;
+                                }
+                                break;
+                            }
+                            Place::Inner {
+                                outer,
+                                owner,
+                                field,
+                                ..
+                            } => {
+                                if !self.field_visible(*owner, *field) {
+                                    priv_found = true;
+                                    break;
+                                }
+                                cur = outer;
+                            }
+                            _ => break,
+                        }
+                    }
+                    priv_found
+                };
+                let readonly_call = m.name.starts_with("get_")
+                    || matches!(
+                        m.name,
+                        "ToString" | "GetHashCode" | "Equals" | "CompareTo" | "GetValueOrDefault"
+                    );
+                if has_private_field && readonly_call {
+                    self.read_address(&place)?;
+                } else {
+                    if self.is_struct(&owner) {
+                        self.writable(&place)?;
+                    }
+                    self.place_address(&place)?;
                 }
-                self.place_address(&place)?;
                 continue;
             }
             // Never emit a constant null or raw stack/managed address as the

@@ -904,7 +904,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             OpCode::IntDiv | OpCode::IntSdiv | OpCode::IntRem | OpCode::IntSrem => {
                 Effect::SideEffect
             }
-            _ => Effect::Pure,
+            OpCode::Multiequal => Effect::Pure,
+            _ => {
+                if op.get_out().is_some_and(|out| self.space(out) == "stack") {
+                    Effect::SideEffect
+                } else {
+                    let mut reads_stack = false;
+                    for i in 0..op.num_input() {
+                        let inp = op.get_in(i);
+                        if self.space(inp) == "stack" || self.byref_arg(inp)?.is_some() {
+                            reads_stack = true;
+                            break;
+                        }
+                    }
+                    if reads_stack {
+                        Effect::ReadsMem
+                    } else {
+                        Effect::Pure
+                    }
+                }
+            }
         })
     }
 

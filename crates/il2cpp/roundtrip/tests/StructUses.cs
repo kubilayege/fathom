@@ -79,6 +79,7 @@ public class Holder
     public Mixed[] Items = new Mixed[3];
     public Coord3[] Coords = new Coord3[4];
     public Wide Large;
+    public Coord3? Selected;
 
     public virtual Quad Turn(Quad q, float by)
     {
@@ -242,6 +243,22 @@ public static class Program
         return cell.Mix(seed) + UnitSteps.Length;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int ReadOptionalCoord(Holder h)
+    {
+        Coord3? sel = h.Selected;
+        if (!sel.HasValue)
+            return -1;
+        Coord3 c = sel.Value;
+        return c.X * 100 + c.Y * 10 + c.Z;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static DateTime PickTimestamp(DateTime input, bool useFallback, long fallbackTicks)
+    {
+        return useFallback ? new DateTime(fallbackTicks, DateTimeKind.Utc) : input;
+    }
+
     public static int Main()
     {
         var h = new Holder();
@@ -266,6 +283,11 @@ public static class Program
         var lens = BuildCoordLengths(h);
         Console.WriteLine((int)lens[0] + " " + (int)lens[1] + " " + (int)lens[2] + " " + (int)lens[3]);
         Console.WriteLine(HashCoord(h.Coords[2], 13));
+        Console.WriteLine(ReadOptionalCoord(h));
+        h.Selected = new Coord3 { X = 2, Y = 4, Z = 6 };
+        Console.WriteLine(ReadOptionalCoord(h));
+        var dt0 = new DateTime(1000000L, DateTimeKind.Utc);
+        Console.WriteLine(PickTimestamp(dt0, false, 2000000L).Ticks + " " + PickTimestamp(dt0, true, 2000000L).Ticks);
         return 0;
     }
 }

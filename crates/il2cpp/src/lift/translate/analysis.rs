@@ -605,6 +605,176 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
+        drop(add_event);
+        // Propagate struct slot types across whole-struct stack-to-stack copies
+        // (e.g. untyped intermediate scratch buffers used across `ClassInit`
+        // for `PrimeTween.TweenSettings` / `Easing` or `UnityEngine.Ray`).
+        let mut stack_copies: Vec<(i32, OpId, u64, u64, i64)> = Vec::new();
+        for &b in order {
+            for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+                if self.dropped.contains(&o) {
+                    continue;
+                }
+                let op = self.op(o);
+                if self.is_stack_self_view(op) {
+                    continue;
+                }
+                let Some(out) = op.get_out() else {
+                    continue;
+                };
+                if self.space(out) != "stack" {
+                    continue;
+                }
+                let dst_off = self.f.vn(out).get_offset();
+                if (dst_off as i64) >= 0 {
+                    continue;
+                }
+                let width = i64::from(self.f.vn(out).get_size());
+                let src_off = match op.code() {
+                    OpCode::Copy | OpCode::Cast => {
+                        let inp = op.get_in(0);
+                        (self.space(inp) == "stack"
+                            && i64::from(self.f.vn(inp).get_size()) == width)
+                            .then(|| self.f.vn(inp).get_offset())
+                    }
+                    OpCode::Indirect if self.folded_stack_store(op) => {
+                        let inp = op.get_in(0);
+                        (self.space(inp) == "stack"
+                            && i64::from(self.f.vn(inp).get_size()) == width)
+                            .then(|| self.f.vn(inp).get_offset())
+                    }
+                    OpCode::Subpiece => {
+                        let inp = op.get_in(0);
+                        (self.space(inp) == "stack")
+                            .then(|| {
+                                self.constant(op.get_in(1))
+                                    .map(|c| self.f.vn(inp).get_offset().wrapping_add(c))
+                            })
+                            .flatten()
+                    }
+                    _ => None,
+                };
+                if let Some(src_off) = src_off
+                    && (src_off as i64) < 0
+                    && src_off != dst_off
+                {
+                    stack_copies.push((b, o, dst_off, src_off, width));
+                }
+            }
+        }
+        if !stack_copies.is_empty() {
+            let covers_all_leaves =
+                |t: &Self, ty: &Ty, spans: &[(i64, i64)], require_multi_leaf: bool| -> bool {
+                    if t.fields_settable(ty) {
+                        return false;
+                    }
+                    let probe = Place::Local {
+                        local: u16::MAX,
+                        ty: ty.clone(),
+                    };
+                    let Some(leaves) = t.leaves(probe, ty) else {
+                        return false;
+                    };
+                    if leaves.is_empty() || (require_multi_leaf && leaves.len() <= 1) {
+                        return false;
+                    }
+                    leaves.iter().all(|(off, _, fty)| {
+                        let w = t.size_of(fty);
+                        (0..w).all(|k| spans.iter().any(|&(s, e)| s <= *off + k && *off + k < e))
+                    })
+                };
+            let range_overlaps_any = |events: &[(OpId, u64, Ty, bool, Vec<VarnodeId>)],
+                                      t: &Self,
+                                      start: u64,
+                                      size: i64|
+             -> bool {
+                let a = start as i64;
+                let b = a.wrapping_add(size);
+                events.iter().any(|&(_, es, ref et, _, _)| {
+                    let ea = es as i64;
+                    let eb = ea.wrapping_add(t.size_of(et));
+                    a < eb && ea < b
+                })
+            };
+            let slot_is_uncontested = |events: &[(OpId, u64, Ty, bool, Vec<VarnodeId>)],
+                                       t: &Self,
+                                       start: u64,
+                                       ty: &Ty|
+             -> bool {
+                events
+                    .iter()
+                    .all(|&(_, es, ref et, _, _)| t.slots_compatible(start, ty, es, et))
+            };
+            let mut propagated: HashSet<(u64, Ty, bool)> = HashSet::new();
+            for _ in 0..4 {
+                let mut changed = false;
+                // Forward: uncontested typed source stack slot -> completely untyped destination stack slot.
+                let mut fwd: HashMap<(i32, u64, u64, Ty), (Vec<(i64, i64)>, Vec<OpId>)> =
+                    HashMap::new();
+                // Backward: uncontested typed destination stack slot -> completely untyped source stack slot.
+                let mut bwd: HashMap<(i32, u64, u64, Ty), (Vec<(i64, i64)>, Vec<OpId>)> =
+                    HashMap::new();
+                for &(b, o, dst_off, src_off, width) in &stack_copies {
+                    if let Some((src_start, ty)) = self.slot_in_map(&self.struct_slots, src_off) {
+                        let rel = src_off.wrapping_sub(src_start) as i64;
+                        let dst_start = dst_off.wrapping_sub(rel as u64);
+                        if (dst_start as i64) < 0
+                            && dst_start != src_start
+                            && rel + width <= self.size_of(&ty)
+                            && slot_is_uncontested(&events, self, src_start, &ty)
+                        {
+                            let entry = fwd.entry((b, src_start, dst_start, ty)).or_default();
+                            entry.0.push((rel, rel + width));
+                            entry.1.push(o);
+                        }
+                    }
+                    if let Some((dst_start, ty)) = self.slot_in_map(&self.struct_slots, dst_off) {
+                        let rel = dst_off.wrapping_sub(dst_start) as i64;
+                        let src_start = src_off.wrapping_sub(rel as u64);
+                        if (src_start as i64) < 0
+                            && src_start != dst_start
+                            && rel + width <= self.size_of(&ty)
+                            && slot_is_uncontested(&events, self, dst_start, &ty)
+                        {
+                            let entry = bwd.entry((b, src_start, dst_start, ty)).or_default();
+                            entry.0.push((rel, rel + width));
+                            entry.1.push(o);
+                        }
+                    }
+                }
+                for ((_, _, dst_start, ty), (spans, ops)) in fwd {
+                    let sz = self.size_of(&ty);
+                    if sz > 0
+                        && !range_overlaps_any(&events, self, dst_start, sz)
+                        && covers_all_leaves(self, &ty, &spans, false)
+                        && propagated.insert((dst_start, ty.clone(), true))
+                    {
+                        for op_id in ops {
+                            self.record_struct_slot(dst_start, ty.clone());
+                            events.push((op_id, dst_start, ty.clone(), true, Vec::new()));
+                        }
+                        changed = true;
+                    }
+                }
+                for ((_, src_start, _, ty), (spans, ops)) in bwd {
+                    let sz = self.size_of(&ty);
+                    if sz > 0
+                        && !range_overlaps_any(&events, self, src_start, sz)
+                        && covers_all_leaves(self, &ty, &spans, true)
+                        && propagated.insert((src_start, ty.clone(), false))
+                    {
+                        for op_id in ops {
+                            self.record_struct_slot(src_start, ty.clone());
+                            events.push((op_id, src_start, ty.clone(), false, Vec::new()));
+                        }
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
         // Drop nested struct slots that are fields of an enclosing struct
         // slot, and scalar stack_types covered by a struct slot.
         let all: Vec<(u64, Ty, u64)> = self
@@ -1432,6 +1602,32 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 Some(d) if d.code() == OpCode::Subpiece => {
                     at += self.constant(d.get_in(1)).ok_or("subpiece")? as i64;
                     v = d.get_in(0);
+                }
+                Some(d) if d.code() == OpCode::Piece => {
+                    let hi = d.get_in(0);
+                    let lo = d.get_in(1);
+                    let lo_w = i64::from(self.f.vn(lo).get_size());
+                    let load_outer = |t: &mut Self, x: VarnodeId| -> R<Option<(Place, Ty, i64)>> {
+                        let Some(ld) = t.def(x) else {
+                            return Ok(None);
+                        };
+                        if ld.code() != OpCode::Load {
+                            return Ok(None);
+                        }
+                        let Some(p) = t.place_of(ld.get_in(1))? else {
+                            return Ok(None);
+                        };
+                        Ok(t.outermost_struct(&p))
+                    };
+                    if let (Some((lo_o, lo_ty, lo_off)), Some((hi_o, hi_ty, hi_off))) =
+                        (load_outer(self, lo)?, load_outer(self, hi)?)
+                        && lo_ty == hi_ty
+                        && self.same_place(&lo_o, &hi_o)
+                        && lo_off + lo_w == hi_off
+                    {
+                        return Ok(Some((at + lo_off, lo_ty)));
+                    }
+                    return Ok(None);
                 }
                 _ => return Ok(None),
             }

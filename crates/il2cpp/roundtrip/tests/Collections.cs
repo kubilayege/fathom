@@ -26,6 +26,7 @@ public class ListBench
     public List<PointerEntry> Pointers = new List<PointerEntry>();
     public List<BigRecord> Records = new List<BigRecord>();
     public Dictionary<string, int> Scores = new Dictionary<string, int>();
+    public Dictionary<string, BigRecord> RecordMap = new Dictionary<string, BigRecord>();
     public HashSet<int> Seen = new HashSet<int>();
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -147,6 +148,28 @@ public class ListBench
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
+    public long ForeachBigRecords()
+    {
+        long acc = 0;
+        foreach (BigRecord r in Records)
+        {
+            acc += r.A + r.B + r.C;
+        }
+        return acc;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public long ForeachBigDict()
+    {
+        long acc = 0;
+        foreach (KeyValuePair<string, BigRecord> kv in RecordMap)
+        {
+            acc += kv.Key.Length + kv.Value.A + kv.Value.C;
+        }
+        return acc;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
     public int ForeachNamesAndClear()
     {
         int acc = 0;
@@ -213,6 +236,11 @@ public static class Program
         Console.WriteLine(
             "foreach:" + b.ForeachListNames() + "," + b.ForeachInts() + "," + b.ForeachDict() + "," + b.ForeachHashSet()
         );
+        b.AddRecord(1L, 2L, 3L);
+        b.AddRecord(4L, 5L, 6L);
+        b.RecordMap["k1"] = new BigRecord { A = 10L, B = 20L, C = 30L };
+        b.RecordMap["k22"] = new BigRecord { A = 40L, B = 50L, C = 60L };
+        Console.WriteLine("big:" + b.ForeachBigRecords() + "," + b.ForeachBigDict());
         int clearedLen = b.ForeachNamesAndClear();
         Console.WriteLine("clearedLen:" + clearedLen + ",rem:" + b.Names.Count);
     }

@@ -850,8 +850,20 @@ impl Translator<'_, '_, '_, '_> {
             if self.struct_value(v)?.as_ref() == Some(ty) {
                 return Ok(StructOf::Whole);
             }
-            if self.struct_variable(v)?.as_ref() == Some(ty) {
-                match self.holder_of(v)? {
+            let rv = self.root(v);
+            let var_vn = if self.struct_variable(v)?.as_ref() == Some(ty) {
+                Some(v)
+            } else if rv != v
+                && self.f.vn(rv).get_size() == self.f.vn(v).get_size()
+                && self.sem(rv)? == Sem::Value
+                && self.struct_variable(rv)?.as_ref() == Some(ty)
+            {
+                Some(rv)
+            } else {
+                None
+            };
+            if let Some(vn) = var_vn {
+                match self.holder_of(vn)? {
                     Holder::Local(local) if self.local_types.get(&local) == Some(ty) => {
                         return Ok(StructOf::At(Place::Local {
                             local,
@@ -970,6 +982,76 @@ impl Translator<'_, '_, '_, '_> {
                 local,
                 ty: ty.clone(),
             };
+            // Check direct struct-typed fields first so private struct fields
+            // with public property setters (e.g. `Bounds.set_center` /
+            // `Bounds.set_extents`, `Ray.set_origin`) are filled as sub-structs
+            // and stored through their setters rather than flattened to private
+            // scalar leaves.
+            if let Some((def, mut fields)) = self.struct_fields(ty) {
+                fields.sort_by_key(|f| f.1);
+                let mut handled_any_struct_field = false;
+                for &(fi, _, ref fty) in &fields {
+                    if self.is_struct(fty)
+                        && ((!self.field_visible(def, fi)
+                            && self.trivial_setter(def, fi, ty).is_some())
+                            || (self.field_visible(def, fi) && !self.fields_settable(fty)))
+                    {
+                        handled_any_struct_field = true;
+                        break;
+                    }
+                }
+                if handled_any_struct_field {
+                    let leaves = self
+                        .leaves(holder.clone(), ty)
+                        .ok_or("the fields of a struct")?;
+                    for (fi, foff, fty) in fields {
+                        let fend = foff + self.size_of(&fty);
+                        let sub_indices: Vec<usize> = leaves
+                            .iter()
+                            .enumerate()
+                            .filter(|&(_, &(loff, _, _))| loff >= foff && loff < fend)
+                            .map(|(idx, _)| idx)
+                            .collect();
+                        if sub_indices
+                            .iter()
+                            .all(|&idx| matches!(parts[idx], Part::Const(0, _)))
+                        {
+                            continue;
+                        }
+                        let field_place = Place::Inner {
+                            outer: Box::new(holder.clone()),
+                            owner: def,
+                            field: fi,
+                            owner_ty: ty.clone(),
+                            ty: fty.clone(),
+                        };
+                        if self.is_struct(&fty)
+                            && ((!self.field_visible(def, fi)
+                                && self.trivial_setter(def, fi, ty).is_some())
+                                || (self.field_visible(def, fi) && !self.fields_settable(&fty)))
+                        {
+                            let sub_parts: Vec<Part> =
+                                sub_indices.iter().map(|&idx| parts[idx].clone()).collect();
+                            let sub_local = self.fill(&fty, &sub_parts)?;
+                            self.store_place(&field_place, |t| {
+                                t.asm.ldloc(sub_local);
+                                Ok(())
+                            })?;
+                        } else {
+                            for idx in sub_indices {
+                                if matches!(parts[idx], Part::Const(0, _)) {
+                                    continue;
+                                }
+                                let (_, ref place, ref leaf_ty) = leaves[idx];
+                                self.store_place(place, |t| {
+                                    t.emit_part(&parts[idx], Some(leaf_ty))
+                                })?;
+                            }
+                        }
+                    }
+                    return Ok(local);
+                }
+            }
             let leaves = self.leaves(holder, ty).ok_or("the fields of a struct")?;
             for ((_, place, leaf_ty), part) in leaves.iter().zip(parts) {
                 if matches!(part, Part::Const(0, _)) {
@@ -1801,6 +1883,89 @@ impl Translator<'_, '_, '_, '_> {
                 },
                 |t| t.build_struct(value, &ty),
             );
+        }
+        // When Clang/Ghidra splits a whole-struct stack copy (e.g. `var s = h.Opt;
+        // if (!s.HasValue)`) into a single non-writable leaf write like
+        // `stack[-0x30]:1 = Subpiece(Load(h.Opt), 0)` before a branch, promote it
+        // back to the whole-struct copy `stack[-0x30] = h.Opt` when the source
+        // load is in the same block with no intervening calls or stores.
+        let size = i64::from(n.get_size());
+        let slot_place = Place::Slot {
+            start,
+            ty: ty.clone(),
+        };
+        if size < self.size_of(&ty)
+            && !self.fields_settable(&ty)
+            && matches!(
+                op.code(),
+                OpCode::Subpiece | OpCode::Copy | OpCode::Cast | OpCode::Indirect
+            )
+            && let Some(Part::Place(dst_leaf)) = self.leaf(slot_place.clone(), &ty, a.offset, size)
+            && self.writable(&dst_leaf).is_err()
+        {
+            let shift = if op.code() == OpCode::Subpiece {
+                self.constant(op.get_in(1)).map(|c| c as i64)
+            } else {
+                Some(0)
+            };
+            if let Some(shift) = shift
+                && let Some(
+                    Part::Place(src_leaf)
+                    | Part::Wide {
+                        place: src_leaf, ..
+                    },
+                ) = self.part(op.get_in(0), shift, size)?
+                && let Some(whole) = self.enclosing(&src_leaf, &ty)
+                && !self.same_place(&whole, &slot_place)
+                && self
+                    .inside(whole.clone(), &ty, a.offset)
+                    .is_some_and(|exp| self.same_place(&exp, &src_leaf))
+                && let Some(cur_id) = self.current
+                && let Some(cur_blk) = self.op(cur_id).get_parent()
+            {
+                let mut cur_v = op.get_in(0);
+                let mut load_id = None;
+                for _ in 0..6 {
+                    let Some(d) = self.f.vn(cur_v).get_def() else {
+                        break;
+                    };
+                    match self.op(d).code() {
+                        OpCode::Load => {
+                            load_id = Some(d);
+                            break;
+                        }
+                        OpCode::Copy | OpCode::Cast | OpCode::Subpiece => {
+                            cur_v = self.op(d).get_in(0);
+                        }
+                        _ => break,
+                    }
+                }
+                if let Some(lid) = load_id
+                    && self.op(lid).get_parent() == Some(cur_blk)
+                {
+                    let mut safe = true;
+                    let mut scan = self.f.obank.next_in_list(lid, PcodeOp::BASIC_LIST);
+                    while let Some(mo) = scan {
+                        if mo == cur_id {
+                            break;
+                        }
+                        scan = self.f.obank.next_in_list(mo, PcodeOp::BASIC_LIST);
+                        if self.dropped.contains(&mo) {
+                            continue;
+                        }
+                        if matches!(
+                            self.op(mo).code(),
+                            OpCode::Store | OpCode::Call | OpCode::Callind | OpCode::Callother
+                        ) {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    if safe {
+                        return self.store_place(&slot_place, |t| t.load_struct(&whole, &ty));
+                    }
+                }
+            }
         }
         match op.code() {
             OpCode::Copy | OpCode::Cast | OpCode::Indirect => self.store_fields(&a, op.get_in(0)),

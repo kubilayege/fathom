@@ -654,7 +654,49 @@ impl Translator<'_, '_, '_, '_> {
         Ok(out)
     }
 
-    fn has_accessible_ctor(&self, ty: &Ty) -> bool {
+    /// Whether every direct field of struct `ty` can be set either directly
+    /// (recursively settable / constructible) or via a verified trivial setter.
+    pub(super) fn fields_settable_via_setters(&self, ty: &Ty) -> bool {
+        let Some((def, fields)) = self.struct_fields(ty) else {
+            return false;
+        };
+        if fields.is_empty() {
+            return false;
+        }
+        let mut any_setter = false;
+        for (fi, _, fty) in fields {
+            let index = self.rt.metadata.type_def(def).map_or(0, |d| d.field_start) + fi;
+            let read_only = self
+                .rt
+                .metadata
+                .field(index)
+                .is_none_or(|f| self.rt.registration.type_use(f.type_index).attrs & 0x20 != 0);
+            let own = self.e.layout.fields[index as usize].0 == self.e.image;
+            let visible = self.field_visible(def, fi);
+            if !visible {
+                if self.trivial_setter(def, fi, ty).is_none() {
+                    return false;
+                }
+                if self.is_struct(&fty)
+                    && !self.fields_settable(&fty)
+                    && !self.has_accessible_ctor(&fty)
+                {
+                    return false;
+                }
+                any_setter = true;
+            } else if read_only && !own {
+                return false;
+            } else if self.is_struct(&fty)
+                && !self.fields_settable(&fty)
+                && !self.has_accessible_ctor(&fty)
+            {
+                return false;
+            }
+        }
+        any_setter
+    }
+
+    pub(super) fn has_accessible_ctor(&self, ty: &Ty) -> bool {
         let owner = match ty {
             Ty::Def {
                 def,
@@ -786,17 +828,138 @@ impl Translator<'_, '_, '_, '_> {
         Ok(true)
     }
 
+    /// Whether an op `mo` may overwrite `whole` (treating calls other than GC
+    /// write barriers as clobbering, and checking alias for `Store` and stack
+    /// writes).
+    fn op_may_clobber_place(&mut self, mo: OpId, whole: &Place) -> R<bool> {
+        if self.dropped.contains(&mo) || self.zeroings.contains_key(&mo) {
+            return Ok(false);
+        }
+        let op = self.op(mo);
+        let code = op.code();
+        if code == OpCode::Multiequal
+            || (code == OpCode::Indirect && !self.folded_stack_store(op))
+            || self.is_stack_self_view(op)
+        {
+            return Ok(false);
+        }
+        if code == OpCode::Call && self.upkeep(op)?.is_some() {
+            return Ok(false);
+        }
+        if matches!(code, OpCode::Call | OpCode::Callind | OpCode::Callother) {
+            return Ok(true);
+        }
+        if code == OpCode::Store {
+            let saved = self.current;
+            self.current = Some(mo);
+            let val = op.get_in(2);
+            let wsize = i64::from(self.f.vn(val).get_size());
+            let sa = self.addr_of(op.get_in(1))?;
+            let res = self.place_may_alias_store(whole, sa.as_ref(), wsize);
+            self.current = saved;
+            return res;
+        }
+        if let Some(out) = op.get_out()
+            && self.space(out) == "stack"
+            && let Some((ps, pe)) = self.place_stack_range(whole)
+        {
+            let s = self.f.vn(out).get_offset() as i64;
+            let e = s.wrapping_add(i64::from(self.f.vn(out).get_size()));
+            return Ok(s < pe && ps < e);
+        }
+        Ok(false)
+    }
+
+    /// Checks that a load at `(def_b, load_pos)` dominates `cur_b` and that no
+    /// aliasing store, stack write, or call lies on any CFG path from
+    /// `(def_b, load_pos)` to `cur_b`'s run.
+    #[allow(clippy::too_many_arguments)]
+    fn cross_block_load_unclobbered(
+        &mut self,
+        whole: &Place,
+        def_b: i32,
+        load_pos: usize,
+        cur_b: i32,
+        run_end_pos: usize,
+        run_op_positions: &HashSet<usize>,
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        preds: &HashMap<i32, Vec<i32>>,
+    ) -> R<bool> {
+        let mut intermediate: HashSet<i32> = HashSet::new();
+        let mut work: Vec<i32> = Vec::new();
+        let Some(cur_preds) = preds.get(&cur_b) else {
+            return Ok(false);
+        };
+        if cur_preds.is_empty() {
+            return Ok(false);
+        }
+        for &p in cur_preds {
+            if p != def_b && intermediate.insert(p) {
+                work.push(p);
+            }
+        }
+        while let Some(b) = work.pop() {
+            if intermediate.len() > 32 {
+                return Ok(false);
+            }
+            let Some(ps) = preds.get(&b) else {
+                return Ok(false);
+            };
+            if ps.is_empty() {
+                // Reached entry without passing through `def_b`: does not dominate.
+                return Ok(false);
+            }
+            for &p in ps {
+                if p != def_b && intermediate.insert(p) {
+                    work.push(p);
+                }
+            }
+        }
+        // Check ops after `load_pos` in `def_b`.
+        if let Some(ops) = by_block.get(&def_b) {
+            for &mo in &ops[load_pos + 1..] {
+                if self.op_may_clobber_place(mo, whole)? {
+                    return Ok(false);
+                }
+            }
+        }
+        // Check all ops in strictly intermediate blocks.
+        for &mid in &intermediate {
+            if let Some(ops) = by_block.get(&mid) {
+                for &mo in ops {
+                    if self.op_may_clobber_place(mo, whole)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        // Check ops before `run_end_pos` in `cur_b` (excluding ops of this run).
+        if let Some(ops) = by_block.get(&cur_b) {
+            for (pos, &mo) in ops[..run_end_pos].iter().enumerate() {
+                if !run_op_positions.contains(&pos) && self.op_may_clobber_place(mo, whole)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn whole_source_of_parts(
         &mut self,
         target: &Place,
         ty: &Ty,
         leaves: &[(i64, Place, Ty)],
         parts: &[Part],
-        op_pos: &HashMap<OpId, usize>,
+        cur_b: i32,
+        run_end_pos: usize,
+        op_loc: &HashMap<OpId, (i32, usize)>,
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        preds: &HashMap<i32, Vec<i32>>,
         mem_writes: &[(usize, Option<(Addr, i64)>)],
         run_op_positions: &HashSet<usize>,
     ) -> R<Option<Place>> {
-        let mut src_places: Vec<(Place, Option<usize>)> = Vec::with_capacity(parts.len());
+        let mut src_places: Vec<(Place, Option<(i32, usize)>)> = Vec::with_capacity(parts.len());
         for part in parts {
             match part {
                 Part::Place(p) => {
@@ -804,12 +967,12 @@ impl Translator<'_, '_, '_, '_> {
                         && let Place::Value { v, ty: vty } = outer.as_ref()
                         && let Some(def) = self.f.vn(*v).get_def()
                         && self.op(def).code() == OpCode::Load
-                        && let Some(&pos) = op_pos.get(&def)
+                        && let Some(&loc) = op_loc.get(&def)
                         && let Some(lp) = self.place_of(self.op(def).get_in(1))?
                         && self.enclosing(&lp, vty).is_some()
                         && self.place_ty(&lp) == self.place_ty(p)
                     {
-                        src_places.push((lp, Some(pos)));
+                        src_places.push((lp, Some(loc)));
                     } else {
                         src_places.push((p.clone(), None));
                     }
@@ -818,10 +981,10 @@ impl Translator<'_, '_, '_, '_> {
                     let Some(def) = self.f.vn(*load).get_def() else {
                         return Ok(None);
                     };
-                    let Some(&pos) = op_pos.get(&def) else {
+                    let Some(&loc) = op_loc.get(&def) else {
                         return Ok(None);
                     };
-                    src_places.push((place.clone(), Some(pos)));
+                    src_places.push((place.clone(), Some(loc)));
                 }
                 Part::Value(v) => {
                     let Some(def) = self.f.vn(*v).get_def() else {
@@ -831,13 +994,13 @@ impl Translator<'_, '_, '_, '_> {
                     if dop.code() != OpCode::Load {
                         return Ok(None);
                     }
-                    let Some(&pos) = op_pos.get(&def) else {
+                    let Some(&loc) = op_loc.get(&def) else {
                         return Ok(None);
                     };
                     let Some(p) = self.place_of(dop.get_in(1))? else {
                         return Ok(None);
                     };
-                    src_places.push((p, Some(pos)));
+                    src_places.push((p, Some(loc)));
                 }
                 Part::Const(..) | Part::Masked { .. } => return Ok(None),
             }
@@ -848,20 +1011,52 @@ impl Translator<'_, '_, '_, '_> {
         let Some(whole) = self.enclosing(first_p, ty) else {
             return Ok(None);
         };
-        let earliest_load = src_places.iter().filter_map(|(_, pos)| *pos).min();
-        if let Some(load_pos) = earliest_load {
+        let has_loads = src_places.iter().any(|(_, loc)| loc.is_some());
+        if has_loads {
             if self.same_place(&whole, target) {
                 return Ok(None);
             }
-            for (wpos, winfo) in mem_writes {
-                if *wpos > load_pos && !run_op_positions.contains(wpos) {
-                    let (sa, sz) = match winfo {
-                        Some((a, s)) => (Some(a), *s),
-                        None => (None, 0),
-                    };
-                    if self.place_may_alias_store(&whole, sa, sz)? {
-                        return Ok(None);
+            let same_block_earliest = src_places
+                .iter()
+                .filter_map(|(_, loc)| loc.filter(|&(lb, _)| lb == cur_b).map(|(_, p)| p))
+                .min();
+            if let Some(load_pos) = same_block_earliest {
+                for (wpos, winfo) in mem_writes {
+                    if *wpos > load_pos && !run_op_positions.contains(wpos) {
+                        let (sa, sz) = match winfo {
+                            Some((a, s)) => (Some(a), *s),
+                            None => (None, 0),
+                        };
+                        if self.place_may_alias_store(&whole, sa, sz)? {
+                            return Ok(None);
+                        }
                     }
+                }
+            }
+            // Verify each cross-block load dominates `cur_b` with no clobber on any path.
+            let mut cross_earliest: HashMap<i32, usize> = HashMap::new();
+            for &(_, loc) in &src_places {
+                if let Some((lb, lpos)) = loc
+                    && lb != cur_b
+                {
+                    cross_earliest
+                        .entry(lb)
+                        .and_modify(|e| *e = (*e).min(lpos))
+                        .or_insert(lpos);
+                }
+            }
+            for (lb, lpos) in cross_earliest {
+                if !self.cross_block_load_unclobbered(
+                    &whole,
+                    lb,
+                    lpos,
+                    cur_b,
+                    run_end_pos,
+                    run_op_positions,
+                    by_block,
+                    preds,
+                )? {
+                    return Ok(None);
                 }
             }
         }
@@ -986,6 +1181,34 @@ impl Translator<'_, '_, '_, '_> {
                 highs.insert(h);
             }
         };
+
+        let in_order: HashSet<i32> = order.iter().copied().collect();
+        let mut op_loc: HashMap<OpId, (i32, usize)> = HashMap::new();
+        for &b in order {
+            if let Some(ops) = by_block.get(&b) {
+                for (i, &o) in ops.iter().enumerate() {
+                    op_loc.insert(o, (b, i));
+                }
+            }
+        }
+        let mut preds: HashMap<i32, Vec<i32>> = order.iter().map(|&b| (b, Vec::new())).collect();
+        let graph = self.f.block(self.f.get_basic_blocks());
+        for idx in 0..graph.get_size() {
+            let bid = graph.get_block(idx);
+            let bi = self.block_index(bid);
+            if !in_order.contains(&bi) {
+                continue;
+            }
+            let fb = self.f.block(bid);
+            for k in 0..fb.size_out() {
+                let si = self.block_index(fb.get_out(k));
+                if let Some(ps) = preds.get_mut(&si)
+                    && !ps.contains(&bi)
+                {
+                    ps.push(bi);
+                }
+            }
+        }
 
         for &b in order {
             let Some(ops) = by_block.get(&b) else {
@@ -1343,12 +1566,17 @@ impl Translator<'_, '_, '_, '_> {
                         &run.ty,
                         &run.leaves,
                         &parts,
-                        &op_pos,
+                        b,
+                        pos,
+                        &op_loc,
+                        by_block,
+                        &preds,
                         &mem_writes,
                         &run_op_positions,
                     )? {
                         Some(CoalescedKind::Copy(src))
-                    } else if self.has_accessible_ctor(&run.ty)
+                    } else if (self.has_accessible_ctor(&run.ty)
+                        || self.fields_settable_via_setters(&run.ty))
                         && !(matches!(run.place, Place::Pointee { arg: 0, .. })
                             && self.rt.layouts.def_of(&run.ty) == Some(self.owner)
                             && self

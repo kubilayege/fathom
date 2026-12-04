@@ -1260,6 +1260,158 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     self.zero_slot(start, &ty)?;
                     continue;
                 }
+                if covers_all_fields && !self.fields_settable(&ty) {
+                    let probe = Place::Local {
+                        local: u16::MAX,
+                        ty: ty.clone(),
+                    };
+                    if let Some(leaves) = self.leaves(probe, &ty)
+                        && !leaves.is_empty()
+                    {
+                        let mut parts = Vec::with_capacity(leaves.len());
+                        let mut all_parts = true;
+                        for (leaf_off, _, leaf_ty) in &leaves {
+                            let w = self.size_of(leaf_ty);
+                            let mut found_part = None;
+                            for &(go, gv) in &group {
+                                let gn = self.f.vn(go);
+                                let rel = gn.get_offset().wrapping_sub(start) as i64;
+                                let sz = i64::from(gn.get_size());
+                                if rel <= *leaf_off && *leaf_off + w <= rel + sz {
+                                    found_part = self.part(gv, *leaf_off - rel, w)?;
+                                    if found_part.is_some() {
+                                        break;
+                                    }
+                                }
+                            }
+                            match found_part {
+                                Some(p) => parts.push(p),
+                                None => {
+                                    all_parts = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_parts {
+                            let target_slot = Place::Slot {
+                                start,
+                                ty: ty.clone(),
+                            };
+                            // Check if all leaves come from one source struct
+                            // (e.g. a by-value struct parameter loaded in `src`
+                            // before a ClassInit branch).
+                            let mut src_places: Vec<(Place, Option<OpId>)> =
+                                Vec::with_capacity(parts.len());
+                            let mut all_places = true;
+                            for part in &parts {
+                                match part {
+                                    super::parts::Part::Place(p) => {
+                                        src_places.push((p.clone(), None));
+                                    }
+                                    super::parts::Part::Wide { load, place, .. } => {
+                                        if let Some(def) = self.f.vn(*load).get_def() {
+                                            src_places.push((place.clone(), Some(def)));
+                                        } else {
+                                            all_places = false;
+                                            break;
+                                        }
+                                    }
+                                    super::parts::Part::Value(v) => {
+                                        if let Some(def) = self.f.vn(*v).get_def()
+                                            && self.op(def).code() == OpCode::Load
+                                            && let Some(p) =
+                                                self.place_of(self.op(def).get_in(1))?
+                                        {
+                                            src_places.push((p, Some(def)));
+                                        } else {
+                                            all_places = false;
+                                            break;
+                                        }
+                                    }
+                                    _ => {
+                                        all_places = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            let mut whole_src_place = None;
+                            if all_places
+                                && let Some((first_p, _)) = src_places.first()
+                                && let Some(whole) = self.enclosing(first_p, &ty)
+                                && !self.same_place(&whole, &target_slot)
+                            {
+                                let same_leaves = leaves.iter().zip(&src_places).all(
+                                    |((off, _, lty), (at, _))| {
+                                        self.inside(whole.clone(), &ty, *off)
+                                            .is_some_and(|exp| self.same_place(&exp, at))
+                                            && self.place_ty(at).as_ref() == Some(lty)
+                                    },
+                                );
+                                // Soundness: any load must live in `src` with no
+                                // following call or store in `src`.
+                                let loads_safe = if same_leaves {
+                                    let mut safe = true;
+                                    for &(_, def_opt) in &src_places {
+                                        let Some(def_id) = def_opt else {
+                                            continue;
+                                        };
+                                        let Some(parent_bid) = self.op(def_id).get_parent() else {
+                                            safe = false;
+                                            break;
+                                        };
+                                        if self.block_index(parent_bid) != src {
+                                            safe = false;
+                                            break;
+                                        }
+                                        let mut cur_op =
+                                            self.f.obank.next_in_list(def_id, PcodeOp::BASIC_LIST);
+                                        while let Some(mo) = cur_op {
+                                            cur_op =
+                                                self.f.obank.next_in_list(mo, PcodeOp::BASIC_LIST);
+                                            if self.dropped.contains(&mo) {
+                                                continue;
+                                            }
+                                            let mop = self.op(mo);
+                                            if matches!(
+                                                mop.code(),
+                                                OpCode::Store
+                                                    | OpCode::Call
+                                                    | OpCode::Callind
+                                                    | OpCode::Callother
+                                            ) {
+                                                safe = false;
+                                                break;
+                                            }
+                                        }
+                                        if !safe {
+                                            break;
+                                        }
+                                    }
+                                    safe
+                                } else {
+                                    false
+                                };
+                                if loads_safe {
+                                    whole_src_place = Some(whole);
+                                }
+                            }
+                            if let Some(whole) = whole_src_place {
+                                self.store_place(&target_slot, |t| t.load_struct(&whole, &ty))?;
+                                continue;
+                            }
+                            if self.has_accessible_ctor(&ty)
+                                || self.fields_settable_via_setters(&ty)
+                            {
+                                let l = self.fill(&ty, &parts)?;
+                                self.store_place(&target_slot, |t| {
+                                    t.asm.ldloc(l);
+                                    Ok(())
+                                })?;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 for (go, gv) in group {
                     let gn = self.f.vn(go);
                     let rel = gn.get_offset().wrapping_sub(start) as i64;

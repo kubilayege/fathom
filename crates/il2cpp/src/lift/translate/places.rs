@@ -196,6 +196,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if self.field_visible(owner, field)
             || self.trivial_getter(owner, field, &owner_ty).is_none()
         {
+            if let Place::Inner { outer, .. } = p {
+                self.read_address(outer)?;
+                let token = self.field_token(owner, field, &owner_ty)?;
+                self.asm.ldflda(token);
+                return Ok(());
+            }
             return self.place_address(p);
         }
         match p {
@@ -1212,104 +1218,136 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .registration
                 .ty(self.rt.metadata.field(d.field_start + field)?.type_index);
         // The value's registers: returned, or passed after the object.
-        let expected = self.value_registers(&field_ty, offset, u32::from(setter))?;
+        let expected = self.value_registers(&field_ty, offset, u32::from(setter));
         let is_wb = |target: u64| self.rt.helper(target) == Some(Helper::WriteBarrier);
         let void = Ty::Primitive(kind::VOID);
-        for mi in d.method_start..d.method_start + u32::from(d.method_count) {
-            let m = self.rt.metadata.method(mi)?;
-            let shape = if setter {
-                m.parameter_count == 1
-                    && self.rt.registration.ty(m.return_type) == void
-                    && self
-                        .rt
-                        .metadata
-                        .parameter(m.parameter_start)
-                        .is_some_and(|p| self.rt.registration.ty(p.type_index) == declared)
-            } else {
-                m.parameter_count == 0 && self.rt.registration.ty(m.return_type) == declared
-            };
-            if m.flags & 0x10 != 0
-                || (m.flags & 0x40 != 0 && m.flags & 0x20 == 0)
-                || !self.accessible(owner, u32::from(m.flags & 7))
-                || !shape
-            {
-                continue;
-            }
-            if let Some(address) = self.code_of(mi, &class) {
-                let found = if setter {
-                    self.rt.arch.setter_stores(self.rt.image, address, &is_wb)
+        if let Some(expected) = expected {
+            for mi in d.method_start..d.method_start + u32::from(d.method_count) {
+                let m = self.rt.metadata.method(mi)?;
+                let shape = if setter {
+                    m.parameter_count == 1
+                        && self.rt.registration.ty(m.return_type) == void
+                        && self
+                            .rt
+                            .metadata
+                            .parameter(m.parameter_start)
+                            .is_some_and(|p| self.rt.registration.ty(p.type_index) == declared)
                 } else {
-                    self.rt.getter_loads(address)
+                    m.parameter_count == 0 && self.rt.registration.ty(m.return_type) == declared
                 };
-                if found.as_ref() == Some(&expected) {
-                    return Some(mi);
-                }
-                continue;
-            }
-            // When this concrete instantiation of a generic class method was
-            // inlined away (or only a fully-shared body exists, e.g.
-            // `List<__Il2CppFullySharedGenericAny>.get_Count`), verify the
-            // accessor against another compiled instantiation's layout.
-            if !class.is_empty()
-                && let Some((rep_args, rep_addr)) = self.rt.generic_class_method_rep.get(&mi)
-            {
-                let rep_declared = crate::lift::layout::subst(&declared, rep_args, &[]);
-                if self.rt.fully_shared.contains(rep_addr)
-                    && self.rt.is_fully_shared_type(&rep_declared)
+                if m.flags & 0x10 != 0
+                    || (m.flags & 0x40 != 0 && m.flags & 0x20 == 0)
+                    || !self.accessible(owner, u32::from(m.flags & 7))
+                    || !shape
                 {
                     continue;
                 }
-                let rep_inst = Ty::GenericInst {
-                    def: owner,
-                    value_type: d.is_value_type(),
-                    args: rep_args.clone(),
-                };
-                let Some((mut rep_offset, rep_field_ty)) = self
-                    .rt
-                    .layouts
-                    .of(&rep_inst)
-                    .and_then(|l| l.fields.iter().find(|f| f.0 == field).cloned())
-                    .map(|(_, o, t)| (i64::from(o), t))
-                else {
+                if let Some(address) = self.code_of(mi, &class) {
+                    let found = if setter {
+                        self.rt.arch.setter_stores(self.rt.image, address, &is_wb)
+                    } else {
+                        self.rt.getter_loads(address)
+                    };
+                    if found.as_ref() == Some(&expected) {
+                        return Some(mi);
+                    }
                     continue;
-                };
-                if d.is_value_type() {
-                    rep_offset -= 0x10;
                 }
-                let Some(rep_expected) =
-                    self.value_registers(&rep_field_ty, rep_offset, u32::from(setter))
-                else {
-                    continue;
-                };
-                let found = if setter {
-                    self.rt.arch.setter_stores(self.rt.image, *rep_addr, &is_wb)
-                } else {
-                    self.rt.getter_loads(*rep_addr)
-                };
-                if found.as_ref() == Some(&rep_expected) {
-                    return Some(mi);
+                // When this concrete instantiation of a generic class method was
+                // inlined away (or only a fully-shared body exists, e.g.
+                // `List<__Il2CppFullySharedGenericAny>.get_Count`), verify the
+                // accessor against another compiled instantiation's layout.
+                if !class.is_empty()
+                    && let Some((rep_args, rep_addr)) = self.rt.generic_class_method_rep.get(&mi)
+                {
+                    let rep_declared = crate::lift::layout::subst(&declared, rep_args, &[]);
+                    if self.rt.fully_shared.contains(rep_addr)
+                        && self.rt.is_fully_shared_type(&rep_declared)
+                    {
+                        continue;
+                    }
+                    let rep_inst = Ty::GenericInst {
+                        def: owner,
+                        value_type: d.is_value_type(),
+                        args: rep_args.clone(),
+                    };
+                    let Some((mut rep_offset, rep_field_ty)) = self
+                        .rt
+                        .layouts
+                        .of(&rep_inst)
+                        .and_then(|l| l.fields.iter().find(|f| f.0 == field).cloned())
+                        .map(|(_, o, t)| (i64::from(o), t))
+                    else {
+                        continue;
+                    };
+                    if d.is_value_type() {
+                        rep_offset -= 0x10;
+                    }
+                    let Some(rep_expected) =
+                        self.value_registers(&rep_field_ty, rep_offset, u32::from(setter))
+                    else {
+                        continue;
+                    };
+                    let found = if setter {
+                        self.rt.arch.setter_stores(self.rt.image, *rep_addr, &is_wb)
+                    } else {
+                        self.rt.getter_loads(*rep_addr)
+                    };
+                    if found.as_ref() == Some(&rep_expected) {
+                        return Some(mi);
+                    }
                 }
             }
         }
-        // System.Nullable<T> getters are frequently fully inlined or only
-        // compiled as fully-shared code; HasValue and GetValueOrDefault have
-        // fixed ECMA-335 semantics.
-        if !setter && d.namespace == "System" && d.name == "Nullable`1" {
+        // Standard ECMA-335 BCL struct getters that are frequently fully
+        // inlined, only compiled as fully-shared code, or return large (>16B)
+        // generic value types via indirect sret.
+        if !setter {
             let fname = self.rt.metadata.field(d.field_start + field)?.name;
-            let target_name = match fname {
-                "hasValue" | "has_value" => "get_HasValue",
-                "value" => "GetValueOrDefault",
-                _ => return None,
+            let enclosing = self
+                .e
+                .layout
+                .enclosing
+                .get(owner as usize)
+                .copied()
+                .filter(|&e| e != NONE)
+                .and_then(|e| self.rt.metadata.type_def(e));
+            let target_name = if d.namespace == "System" && d.name == "Nullable`1" {
+                match fname {
+                    "hasValue" | "has_value" => Some("get_HasValue"),
+                    "value" => Some("GetValueOrDefault"),
+                    _ => None,
+                }
+            } else if d.namespace == "System.Collections.Generic" && d.name == "KeyValuePair`2" {
+                match fname {
+                    "key" => Some("get_Key"),
+                    "value" => Some("get_Value"),
+                    _ => None,
+                }
+            } else if d.name == "Enumerator"
+                && enclosing.is_some_and(|enc| {
+                    enc.namespace == "System.Collections.Generic"
+                        && matches!(enc.name, "List`1" | "Dictionary`2")
+                })
+            {
+                match fname {
+                    "_current" | "current" => Some("get_Current"),
+                    _ => None,
+                }
+            } else {
+                None
             };
-            for mi in d.method_start..d.method_start + u32::from(d.method_count) {
-                let m = self.rt.metadata.method(mi)?;
-                if m.name == target_name
-                    && m.flags & 0x10 == 0
-                    && m.parameter_count == 0
-                    && self.rt.registration.ty(m.return_type) == declared
-                    && self.accessible(owner, u32::from(m.flags & 7))
-                {
-                    return Some(mi);
+            if let Some(target_name) = target_name {
+                for mi in d.method_start..d.method_start + u32::from(d.method_count) {
+                    let m = self.rt.metadata.method(mi)?;
+                    if m.name == target_name
+                        && m.flags & 0x10 == 0
+                        && m.parameter_count == 0
+                        && self.rt.registration.ty(m.return_type) == declared
+                        && self.accessible(owner, u32::from(m.flags & 7))
+                    {
+                        return Some(mi);
+                    }
                 }
             }
         }

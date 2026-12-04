@@ -4896,17 +4896,34 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     .get(index.0)
                     .is_ok_and(|n| ident(&n) == name)
             };
+            let is_override_assoc = |assoc: Token| -> bool {
+                module.relations.semantics.get(&assoc).is_some_and(|rids| {
+                    !rids.is_empty()
+                        && rids.iter().all(|&srid| {
+                            MethodSemanticsRow::read(&metadata.tables, srid).is_ok_and(|s| {
+                                MethodDefRow::read(&metadata.tables, s.method)
+                                    .is_ok_and(|m| m.flags & 0x40 != 0 && m.flags & 0x100 == 0)
+                            })
+                        })
+                })
+            };
             let declares = declares
                 || metadata
                     .type_properties(current.rid)
                     .unwrap_or_default()
                     .into_iter()
-                    .any(|p| PropertyRow::read(&metadata.tables, p).is_ok_and(|r| named(r.name)))
+                    .any(|p| {
+                        PropertyRow::read(&metadata.tables, p).is_ok_and(|r| named(r.name))
+                            && !is_override_assoc(Token::new(TableId::Property, p))
+                    })
                 || metadata
                     .type_events(current.rid)
                     .unwrap_or_default()
                     .into_iter()
-                    .any(|e| EventRow::read(&metadata.tables, e).is_ok_and(|r| named(r.name)))
+                    .any(|e| {
+                        EventRow::read(&metadata.tables, e).is_ok_and(|r| named(r.name))
+                            && !is_override_assoc(Token::new(TableId::Event, e))
+                    })
                 || metadata
                     .type_fields(current.rid)
                     .unwrap_or_default()
