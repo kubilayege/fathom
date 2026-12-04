@@ -11,18 +11,16 @@ Scans `<corpus>/<group>/<pkg>/lift/cs/Assembly-CSharp.cs` for every game in
   (a) zeroed-place receiver: a field or element place `P = default(...)`
       followed, on a forward path with no intervening write to `P`, by a
       call (or property access) whose receiver is `P`.
-  (b) default-local receiver: a local initialized or assigned `default`
+  (b) default-local receiver: a local declared bare, initialized or assigned `default`
       and then used as a call receiver on such a path.
   (c) bool-to-enum: a Boolean value (bool local, `?:` with 0/1 arms, or
       integer arithmetic over those) flowing into an enum cast, return,
       assignment or initializer.
 
-The forward path is lexical and conservative. It walks later statements in
-the same block and leaves through `if`/`else`/`try` to the statements after
-them. It stops at a label (a join point), at a loop or `switch` boundary, and
-after `return`/`goto`/`throw`/`break`/`continue`. A write to `P` stops the
-scan: assignment, `ref`/`out`, `++`/`--`, or an assignment to a member
-of `P`.
+The forward search handles if/else arms separately and stops at labels,
+loops, switches, exception regions and jumps. Expressions are scanned
+lexically. A whole-place write kills the origin. A child write ends the
+search for that child but can leave other parts of the receiver zeroed.
 
 Receivers whose type is fieldless (for example `UniTaskVoid`) read nothing,
 so they go to a separate `benign` count and are excluded from the gate.
@@ -57,16 +55,15 @@ except ImportError:
 SCRIPT_DIR = Path(__file__).resolve().parent
 PARSER = ts.Parser(ts.Language(tscs.language()))
 
-# Types with no instance fields: reading a default value of these observes
-# nothing, so calls on a default receiver are benign.
-FIELDLESS = {
-    "Cysharp.Threading.Tasks.UniTaskVoid",
-    "Cysharp.Threading.Tasks.SwitchToThreadPoolAwaitable",
-    "Cysharp.Threading.Tasks.SwitchToThreadPoolAwaitable.Awaiter",
-    "Cysharp.Threading.Tasks.SwitchToTaskPoolAwaitable",
-    "Cysharp.Threading.Tasks.SwitchToTaskPoolAwaitable.Awaiter",
-    "System.Runtime.CompilerServices.YieldAwaitable",
-    "System.Runtime.CompilerServices.YieldAwaitable.YieldAwaiter",
+# Observed, receiver-independent members. Keep the explicit type and
+# member together so this exclusion never applies to an extension method
+# or to a different member that has not been checked.
+BENIGN_RECEIVERS = {
+    "Cysharp.Threading.Tasks.UniTaskVoid": {"Forget"},
+    "Cysharp.Threading.Tasks.SwitchToThreadPoolAwaitable.Awaiter": {
+        "GetResult", "IsCompleted",
+    },
+    "System.Runtime.CompilerServices.YieldAwaitable": {"GetAwaiter"},
 }
 
 # Common external enums that the lifted assembly does not declare.
@@ -79,7 +76,9 @@ EXTERNAL_ENUMS = {
     "PrimitiveType", "CameraClearFlags", "RenderMode", "ProductType",
 }
 
-FUNCS = {
+NESTED_FUNCS = {"lambda_expression", "anonymous_method_expression"}
+
+FUNCS = NESTED_FUNCS | {
     "method_declaration", "constructor_declaration", "destructor_declaration",
     "accessor_declaration", "operator_declaration",
     "conversion_operator_declaration", "local_function_statement",
@@ -120,12 +119,18 @@ def unwrap(n):
     return n
 
 
-def walk(n):
+def walk(n, *, owned=False):
     stack = [n]
     while stack:
         x = stack.pop()
+        if owned and x != n and x.type in FUNCS:
+            continue
         yield x
         stack.extend(reversed(x.named_children))
+
+
+def initializer(declarator):
+    return next((c.next_sibling for c in declarator.children if c.type == "="), None)
 
 
 def is_default(n):
@@ -157,7 +162,7 @@ def events(node, key):
     right side evaluates; an assignment to a member or element of `key` is a
     partial write and also ends the scan.
     """
-    for n in walk(node):
+    for n in walk(node, owned=True):
         t = n.type
         if t == "assignment_expression":
             left = norm(txt(n.child_by_field_name("left")))
@@ -173,9 +178,17 @@ def events(node, key):
         elif t == "argument":
             m = re.match(r"^(ref|out)\s+(.*)$", txt(n).strip(), re.S)
             if m and norm(m.group(2)) == key:
-                yield (n.start_byte, "write", None, n)
+                # A ref/out argument can overwrite the place only when its
+                # callee runs, after other argument expressions have run.
+                call = n.parent.parent if n.parent is not None else None
+                yield ((call.end_byte if call is not None else n.end_byte),
+                       "write", None, n)
+        elif t == "variable_declarator":
+            if txt(n.child_by_field_name("name")) == key and initializer(n) is not None:
+                yield (n.end_byte, "write", None, n)
         elif t == "member_access_expression":
             e = unwrap(n.child_by_field_name("expression"))
+            cast_receiver = e is not None and e.type == "cast_expression"
             while e is not None and e.type == "cast_expression":
                 e = unwrap(e.child_by_field_name("value"))
             if e is None or norm(txt(e)) != key:
@@ -183,7 +196,7 @@ def events(node, key):
             parent = n.parent
             if parent is not None and parent.type == "invocation_expression" \
                     and parent.child_by_field_name("function") == n:
-                yield (n.start_byte, "use", "call", parent)
+                yield (n.start_byte, "use", "cast call" if cast_receiver else "call", parent)
             elif not is_write_target(n) and txt(n.child_by_field_name("name")) in PROPS:
                 yield (n.start_byte, "use", "prop", n)
 
@@ -221,60 +234,62 @@ def first_event(node, key, limit=None):
 
 # --- forward lexical path --------------------------------------------------
 
-STOP_OWNERS = FUNCS | LOOPS | {
-    "switch_section", "switch_statement", "switch_body", "lambda_expression",
-    "anonymous_method_expression",
-}
-PASS_OWNERS = {
-    "if_statement", "else_clause", "try_statement", "catch_clause",
-    "finally_clause", "labeled_statement", "using_statement", "lock_statement",
-    "fixed_statement", "unsafe_statement", "checked_statement",
-}
+BOUNDARIES = FUNCS | LOOPS | {"switch_statement", "try_statement", "labeled_statement"}
 
 
-def scan_forward(stmt, key):
-    """From the statement after `stmt`, finds the first receiver use of `key`.
+def scan_stmt(stmt, key):
+    """Return (first use, can reach the next statement with the origin live)."""
+    if stmt.type in BOUNDARIES:
+        return None, False
+    if stmt.type == "block":
+        for child in stmt.named_children:
+            use, live = scan_stmt(child, key)
+            if use is not None or not live:
+                return use, live
+        return None, True
+    if stmt.type == "if_statement":
+        condition = stmt.child_by_field_name("condition")
+        ev = first_event(condition, key) if condition is not None else None
+        if ev is not None:
+            return (ev, True) if ev[1] == "use" else (None, False)
+        live = False
+        for arm in ("consequence", "alternative"):
+            child = stmt.child_by_field_name(arm)
+            use, reaches = scan_stmt(child, key) if child is not None else (None, True)
+            if use is not None:
+                return use, reaches
+            live |= reaches
+        return None, live
+    ev = first_event(stmt, key)
+    if ev is not None:
+        return (ev, True) if ev[1] == "use" else (None, False)
+    return None, stmt.type not in JUMPS
 
-    Returns (pos, "use", kind, node) or None.
-    """
+
+def scan_forward(stmt, key, *, after=None):
+    """Find a live use on a supported forward path from the origin."""
+    if after is not None:
+        for sibling in stmt.named_children:
+            if sibling.type == "variable_declaration":
+                for declarator in sibling.named_children:
+                    if declarator.start_byte > after:
+                        use, live = scan_stmt(declarator, key)
+                        if use is not None or not live:
+                            return use
     cur = stmt
-    while True:
+    while cur.parent is not None:
         parent = cur.parent
-        if parent is None or parent.type in STOP_OWNERS:
-            return None
         if parent.type == "block":
-            sib = cur.next_named_sibling
-            while sib is not None:
-                r = scan_stmt(sib, key)
-                if r == "stop":
-                    return None
-                if r is not None:
-                    return r
-                if sib.type in JUMPS:
-                    return None
-                sib = sib.next_named_sibling
-            cur = parent
-            continue
-        if parent.type in PASS_OWNERS:
-            cur = parent
-            continue
-        return None
-
-
-def scan_stmt(s, key):
-    """First event in statement `s`: a use, "stop", or None."""
-    if s.type == "labeled_statement":
-        return "stop"
-    label_at = None
-    for n in walk(s):
-        if n.type == "labeled_statement":
-            label_at = n.start_byte if label_at is None else min(label_at, n.start_byte)
-    ev = first_event(s, key, label_at)
-    if ev is None:
-        return "stop" if label_at is not None else None
-    if ev[1] == "write":
-        return "stop"
-    return ev
+            sibling = cur.next_named_sibling
+            while sibling is not None:
+                use, live = scan_stmt(sibling, key)
+                if use is not None or not live:
+                    return use
+                sibling = sibling.next_named_sibling
+        elif parent.type != "if_statement":
+            break
+        cur = parent
+    return None
 
 
 # --- shape (c) -------------------------------------------------------------
@@ -284,7 +299,13 @@ def bool_flow(expr, at, ctx, seen=frozenset()):
     expr = unwrap(expr)
     if expr is None:
         return False
+    if expr.type in {"boolean_literal", "is_expression", "is_pattern_expression"}:
+        return True
+    if expr.type == "prefix_unary_expression" and expr.children[0].type == "!":
+        return True
     if expr.type == "cast_expression":
+        if norm(txt(expr.child_by_field_name("type"))) in {"bool", "System.Boolean"}:
+            return True
         return bool_flow(expr.child_by_field_name("value"), at, ctx, seen)
     if expr.type == "conditional_expression":
         a = expr.child_by_field_name("consequence")
@@ -294,7 +315,7 @@ def bool_flow(expr, at, ctx, seen=frozenset()):
         return bool_flow(a, at, ctx, seen) or bool_flow(b, at, ctx, seen)
     if expr.type == "identifier":
         name = txt(expr)
-        if types.get(name) == "bool":
+        if types.get(name) in {"bool", "System.Boolean"}:
             return True
         if name in seen:
             return False
@@ -306,7 +327,9 @@ def bool_flow(expr, at, ctx, seen=frozenset()):
         )
     if expr.type == "binary_expression":
         op = txt(expr.child_by_field_name("operator"))
-        if op in {"+", "-", "*", "&", "|", "^", "<<", ">>"}:
+        if op in {"==", "!=", "<", ">", "<=", ">=", "&&", "||"}:
+            return True
+        if op in {"+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>"}:
             return any(
                 bool_flow(expr.child_by_field_name(k), at, ctx, seen)
                 for k in ("left", "right")
@@ -314,9 +337,14 @@ def bool_flow(expr, at, ctx, seen=frozenset()):
     return False
 
 
-def fn_context(body):
+def fn_context(fn, body):
     types, inits, writes = {}, {}, {}
-    for n in walk(body):
+    params = fn.child_by_field_name("parameters")
+    if params is not None:
+        for param in params.named_children:
+            if param.type == "parameter":
+                types[txt(param.child_by_field_name("name"))] = norm(txt(param.child_by_field_name("type")))
+    for n in walk(body, owned=True):
         if n.type == "variable_declaration":
             typ = norm(txt(n.child_by_field_name("type")))
             for d in n.named_children:
@@ -324,8 +352,9 @@ def fn_context(body):
                     continue
                 name = txt(d.child_by_field_name("name"))
                 types[name] = typ
-                if d.named_child_count > 1:
-                    inits[name] = (d, d.named_children[-1])
+                value = initializer(d)
+                if value is not None:
+                    inits[name] = (d, value)
         elif n.type == "assignment_expression":
             left = unwrap(n.child_by_field_name("left"))
             if left is not None and left.type == "identifier":
@@ -337,20 +366,22 @@ def is_enum(typ, enums):
     return "<" not in typ and typ.rsplit(".", 1)[-1] in enums
 
 
-def scan_enums(body, ret, ctx, enums):
+def scan_enums(body, ret, ctx, enums, fields):
     types, inits, _ = ctx
     out = []
-    for n in walk(body):
+    for n in walk(body, owned=True):
         if n.type == "cast_expression":
             typ, val = norm(txt(n.child_by_field_name("type"))), n.child_by_field_name("value")
-        elif n.type == "return_statement":
+        elif n.type in {"return_statement", "arrow_expression_clause"}:
             if not n.named_child_count:
                 continue
             typ, val = ret, n.named_children[-1]
             if unwrap(val).type == "cast_expression":
                 continue
         elif n.type == "assignment_expression":
-            typ, val = types.get(txt(n.child_by_field_name("left")), ""), n.child_by_field_name("right")
+            lhs = norm(txt(n.child_by_field_name("left")))
+            typ = fields.get(lhs[5:], "") if lhs.startswith("this.") else types.get(lhs, fields.get(lhs, ""))
+            val = n.child_by_field_name("right")
             if val is None or unwrap(val).type == "cast_expression":
                 continue
         elif n.type == "variable_declarator":
@@ -382,6 +413,8 @@ def enclosing_type_and_member(fn):
                 names.append(txt(nm))
             elif n.type == "accessor_declaration":
                 names.append(txt(n).split("{")[0].split()[-1] if txt(n).strip() else "accessor")
+        if n.type in NESTED_FUNCS:
+            names.append(f"lambda@{n.start_point.row + 1}")
         if n.type == "property_declaration" or n.type == "indexer_declaration":
             nm = n.child_by_field_name("name")
             names.append(txt(nm) if nm is not None else "this[]")
@@ -392,8 +425,12 @@ def enclosing_type_and_member(fn):
 def scan_file(path, max_examples):
     src = Path(path).read_bytes()
     tree = PARSER.parse(src)
-    enums = set(re.findall(rb"\benum\s+(\w+)", src))
-    enums = {e.decode() for e in enums} | EXTERNAL_ENUMS
+    enums = {
+        txt(n.child_by_field_name("name"))
+        for n in walk(tree.root_node)
+        if n.type == "enum_declaration"
+    } | EXTERNAL_ENUMS
+    type_fields = {}
     counts = Counter()
     examples = {"a": [], "b": [], "c": [], "benign": []}
     by_type = {"a": Counter(), "b": Counter(), "benign": Counter()}
@@ -419,57 +456,78 @@ def scan_file(path, max_examples):
         body = fn.child_by_field_name("body")
         if body is None:
             continue
-        local_types = {}
-        for n in walk(body):
-            if n.type == "variable_declaration":
-                typ = norm(txt(n.child_by_field_name("type")))
-                for d in n.named_children:
-                    if d.type == "variable_declarator":
-                        local_types[txt(d.child_by_field_name("name"))] = typ
+        owner = fn.parent
+        while owner is not None and owner.type not in {"class_declaration", "struct_declaration", "record_declaration"}:
+            owner = owner.parent
+        fields = {}
+        if owner is not None:
+            if owner.id not in type_fields:
+                declarations = owner.child_by_field_name("body")
+                fields = {}
+                for member in declarations.named_children if declarations is not None else ():
+                    if member.type == "field_declaration":
+                        decl = next((c for c in member.named_children if c.type == "variable_declaration"), None)
+                        if decl is not None:
+                            typ = norm(txt(decl.child_by_field_name("type")))
+                            for d in decl.named_children:
+                                if d.type == "variable_declarator":
+                                    fields[txt(d.child_by_field_name("name"))] = typ
+                    elif member.type == "property_declaration":
+                        fields[txt(member.child_by_field_name("name"))] = norm(txt(member.child_by_field_name("type")))
+                type_fields[owner.id] = fields
+            fields = type_fields[owner.id]
 
-        for n in walk(body):
-            key = typ = stmt = None
+        ctx = fn_context(fn, body)
+        local_types, _, _ = ctx
+
+        def receiver(origin, stmt, key, typ, shape, after=None):
+            ev = scan_forward(stmt, key, after=after)
+            if ev is None:
+                return
+            _, _, kind, use = ev
+            member = use.child_by_field_name("function") if kind == "call" else use if kind == "prop" else None
+            name = txt(member.child_by_field_name("name")) if member is not None else ""
+            text = f"{norm(txt(origin))} => {txt(use).strip()}"
+            if name in BENIGN_RECEIVERS.get(typ, ()):
+                shape = "benign"
+            note(shape, fn, use.start_point.row + 1, text, typ)
+
+        for n in walk(body, owned=True):
             if n.type == "expression_statement" and n.named_child_count == 1:
-                a = n.named_children[0]
-                if a.type == "assignment_expression" and txt(a.child_by_field_name("operator")) == "=" \
-                        and is_default(a.child_by_field_name("right")):
-                    left = unwrap(a.child_by_field_name("left"))
-                    key = norm(txt(left))
-                    typ = default_type(a.child_by_field_name("right"))
-                    if not typ and left is not None and left.type == "identifier":
-                        typ = local_types.get(key, "")
-                    stmt = n
-                    shape = "b" if left is not None and left.type == "identifier" else "a"
+                assignment = n.named_children[0]
+                if assignment.type != "assignment_expression" or txt(assignment.child_by_field_name("operator")) != "=":
+                    continue
+                right = assignment.child_by_field_name("right")
+                if not is_default(right):
+                    continue
+                left = unwrap(assignment.child_by_field_name("left"))
+                key = norm(txt(left))
+                if not key or key == "this":
+                    continue
+                name = key[5:] if key.startswith("this.") else key
+                is_local = left.type == "identifier" and name in local_types
+                typ = default_type(right) or (local_types.get(name, "") if is_local else fields.get(name, ""))
+                receiver(n, n, key, typ, "b" if is_local else "a")
             elif n.type == "local_declaration_statement":
                 decl = next((c for c in n.named_children if c.type == "variable_declaration"), None)
-                if decl is not None:
-                    dtyp = norm(txt(decl.child_by_field_name("type")))
-                    for d in decl.named_children:
-                        if d.type == "variable_declarator" and d.named_child_count > 1 \
-                                and is_default(d.named_children[-1]):
-                            key = txt(d.child_by_field_name("name"))
-                            typ = default_type(d.named_children[-1]) or dtyp
-                            stmt = n
-                            shape = "b"
-                            break
-            if key is None or not key or key == "this":
-                continue
-            ev = scan_forward(stmt, key)
-            if ev is None:
-                continue
-            _, _, kind, use = ev
-            line = use.start_point[0] + 1
-            text = f"{norm(txt(stmt))} => {txt(use).strip()}"
-            if typ in FIELDLESS:
-                note("benign", fn, line, text, typ)
-            else:
-                note(shape, fn, line, text, typ)
+                if decl is None:
+                    continue
+                dtyp = norm(txt(decl.child_by_field_name("type")))
+                for d in decl.named_children:
+                    if d.type != "variable_declarator":
+                        continue
+                    val = initializer(d)
+                    if val is None or is_default(val):
+                        key = txt(d.child_by_field_name("name"))
+                        receiver(d, n, key, default_type(val) or dtyp, "b", after=d.start_byte)
 
         ret_node = fn.child_by_field_name("returns") or fn.child_by_field_name("type")
-        ret = norm(txt(ret_node)) if ret_node is not None else ""
-        ctx = fn_context(body)
-        for sink in scan_enums(body, ret, ctx, enums):
-            note("c", fn, sink.start_point[0] + 1, txt(sink).strip())
+        if fn.type == "accessor_declaration" and any(c.type == "get" for c in fn.children):
+            prop = fn.parent.parent
+            ret_node = prop.child_by_field_name("type")
+        ret = norm(txt(ret_node))
+        for sink in scan_enums(body, ret, ctx, enums, fields):
+            note("c", fn, sink.start_point.row + 1, txt(sink).strip())
 
     return {
         "sites": dict(counts),
