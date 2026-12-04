@@ -340,10 +340,23 @@ fn copies(stmts: &mut Vec<Stmt>, whole: &str) {
                 || direct_assign
                 || target
         });
-        // A local copied from another variable is a copy (of a struct,
-        // maybe, that its use then changes): only temporaries go.
+        // A local is a copy (of a struct, maybe) its use could change in
+        // place: one whose value is not a call goes only where the use
+        // reads it as a value, not as the receiver of a member or element.
+        let receiver = occurrences(use_text, &name).first().is_some_and(|&at| {
+            let after = &use_text[at + name.len()..];
+            after.starts_with(['.', '[', '?']) || after.starts_with("->")
+        });
+        // A value whose type comes from where it goes (`default`, `null`, a
+        // conditional, a lambda) would bind another way in the use.
+        let target_typed = value == "default"
+            || value == "null"
+            || value.contains(" ? ")
+            || (value.contains("=>") && !value.starts_with("new "));
         if !generated
-            || (!is_temporary(&name) && (simple || !value.ends_with(')')))
+            || (!is_temporary(&name)
+                && (simple || !value.ends_with(')'))
+                && (receiver || target_typed))
             || occurrences(whole, &name).len() != 2
             || writes(use_text)
             || by_reference
@@ -511,6 +524,20 @@ mod tests {
         let whole = printed(&stmts);
         fold_temporaries(&mut stmts, &whole);
         assert_eq!(stmts.len(), 3);
+    }
+
+    #[test]
+    fn locals_fold_into_value_uses() {
+        let mut stmts = lines(&["int l0 = 30;", "return l0;"]);
+        fold_temporaries(&mut stmts, "int l0 = 30;\nreturn l0;");
+        assert_eq!(printed(&stmts), "return 30;");
+        let mut stmts = lines(&["Foo l1 = this;", "M(l1);"]);
+        fold_temporaries(&mut stmts, "Foo l1 = this;\nM(l1);");
+        assert_eq!(printed(&stmts), "M(this);");
+        // A struct copy whose method may change it stays a copy.
+        let mut stmts = lines(&["S l2 = this.s;", "l2.Move();"]);
+        fold_temporaries(&mut stmts, "S l2 = this.s;\nl2.Move();");
+        assert_eq!(printed(&stmts), "S l2 = this.s;\nl2.Move();");
     }
 
     #[test]
