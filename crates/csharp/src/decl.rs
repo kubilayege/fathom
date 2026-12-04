@@ -440,6 +440,10 @@ pub struct ModuleWriter<'u, 'a> {
     /// Compiler-generated types and methods, left out when nothing else
     /// refers to them once their lambdas are written in place.
     generated: Vec<Generated>,
+    /// When set, the method rows whose code was not recovered: their bodies
+    /// and the bodies this writer cannot translate go between fallback
+    /// marker lines.
+    fallbacks: Option<HashSet<u32>>,
 }
 
 /// A property whose accessors the compiler generated around a backing
@@ -586,6 +590,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             field_initializers: HashMap::new(),
             closure_fields: Default::default(),
             generated: Vec::new(),
+            fallbacks: None,
         }
     }
 
@@ -635,6 +640,31 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
     }
 
     /// The whole module as one C# file.
+    /// Marks the bodies of `not_recovered` (method rows) and of the methods
+    /// this writer cannot translate (see `crate::decompile_module_marked`).
+    pub fn mark_fallbacks(&mut self, not_recovered: HashSet<u32>) {
+        self.fallbacks = Some(not_recovered);
+    }
+
+    /// Whether method `rid`'s code was not recovered (see
+    /// `mark_fallbacks`): its body is a stub to be replaced, so it is not
+    /// written into another (as a lambda, a local function or a state
+    /// machine's method), where no marker could stand for it.
+    fn not_recovered(&self, rid: u32) -> bool {
+        self.fallbacks.as_ref().is_some_and(|f| f.contains(&rid))
+    }
+
+    /// `text`, a body, between fallback marker lines.
+    fn marked(rid: u32, reason: &str, text: &str) -> String {
+        format!(
+            "{}{:08x} {}\n{text}\n{}",
+            crate::FALLBACK_MARK,
+            0x0600_0000 | rid,
+            reason.replace('\n', " "),
+            crate::FALLBACK_END
+        )
+    }
+
     pub fn write(mut self) -> (String, Stats) {
         let tables = self.tables().clone();
         let relations = &self.universe.module(self.module).relations;
@@ -2121,6 +2151,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 if translated.goto_regions > 0 {
                     self.stats.goto_methods += 1;
                 }
+                if self.fallbacks.as_ref().is_some_and(|f| f.contains(&rid)) {
+                    translated.text = Self::marked(rid, "", &translated.text);
+                }
                 (
                     translated.text,
                     translated.initializer,
@@ -2570,6 +2603,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 MethodDefRow::read(self.tables(), m)
                     .is_ok_and(|r| self.string(r.name) == "MoveNext")
             })?;
+        if self.not_recovered(move_next) {
+            return None;
+        }
         let function = Importer::in_universe(self.universe, self.module)
             .import(move_next)
             .ok()?;
@@ -2747,6 +2783,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 MethodDefRow::read(self.tables(), m)
                     .is_ok_and(|r| self.string(r.name) == "MoveNext")
             })?;
+        if self.not_recovered(move_next) {
+            return None;
+        }
         let function = Importer::in_universe(self.universe, self.module)
             .import(move_next)
             .ok()?;
@@ -2760,6 +2799,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 .strip_prefix("<>m__Finally")
                 .and_then(|n| n.parse::<u32>().ok())
             {
+                if self.not_recovered(m) {
+                    return None;
+                }
                 let body = Importer::in_universe(self.universe, self.module)
                     .import(m)
                     .ok()?;
@@ -3137,6 +3179,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             return None;
         }
         // Its body, as the method's own would be written.
+        if self.not_recovered(method) {
+            return None;
+        }
         let function = Importer::in_universe(self.universe, self.module)
             .import(method)
             .ok()?;
@@ -3296,7 +3341,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             }
         }
         let (_, params, context) = self.signature_parts(rid, &generics, false).ok()?;
-        if !context.generics.method_params.is_empty() {
+        if !context.generics.method_params.is_empty() || self.not_recovered(rid) {
             return None;
         }
         let function = Importer::in_universe(self.universe, self.module)
@@ -3392,13 +3437,14 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         self.stats
             .unsupported_methods
             .push(format!("{:#010x} {name}: {reason}", 0x0600_0000 | rid));
-        (
-            format!(
-                "    throw null; // fathom: unsupported: {}",
-                reason.replace('\n', " ")
-            ),
-            None,
-        )
+        let text = format!(
+            "    throw null; // fathom: unsupported: {}",
+            reason.replace('\n', " ")
+        );
+        if self.fallbacks.is_some() {
+            return (Self::marked(rid, reason, &text), None);
+        }
+        (text, None)
     }
 
     fn method_modifiers(&self, rid: u32, interface: bool) -> (Vec<&'static str>, bool) {

@@ -2,6 +2,11 @@
 # Lifts Assembly-CSharp of the corpus games listed in games.txt and compiles
 # each with Roslyn against Unity's reference assemblies.
 #
+# il2cs writes two C# files per game (FATHOM_CS_MODE=both): lift/cs, where a
+# method that does not lift keeps a `throw null` stub (what Roslyn compiles
+# and diff-cs.py, bugshapes.py and fidelity.sh read), and lift/readable,
+# where it shows its native pseudocode instead (bugshapes.py shape f).
+#
 # Environment variables:
 #   FATHOM_CORPUS   Root containing <group>/<pkg>/in/ (default: ~/.cache/fathom/corpus)
 #   UNITY_CONTENTS  Unity.app/Contents path (default: /Applications/Unity/Hub/Editor/6000.0.68f1/Unity.app/Contents)
@@ -51,13 +56,14 @@ while read -r grp pkg _rest; do
   mkdir -p "$out_dir"
   rm -rf "$out_dir/lift"
   s=$(date +%s)
-  FATHOM_LIFT=Assembly-CSharp "$IL2CS_BIN" \
+  FATHOM_CS_MODE=both FATHOM_LIFT=Assembly-CSharp "$IL2CS_BIN" \
     "$in_dir/lib/arm64-v8a/libil2cpp.so" \
     "$in_dir/assets/bin/Data/Managed/Metadata/global-metadata.dat" \
     "$out_dir/lift" Assembly-CSharp > "$out_dir/lift.log" 2>&1 || true
   elapsed=$(( $(date +%s) - s ))
   lifted_line=$(grep '^lifted' "$out_dir/lift.log" || echo "FAILED (see $out_dir/lift.log)")
-  echo "== $pkg ($grp): $lifted_line in ${elapsed}s"
+  pseudocode_line=$(grep '^pseudocode:' "$out_dir/lift.log" || true)
+  echo "== $pkg ($grp): $lifted_line in ${elapsed}s${pseudocode_line:+ ($pseudocode_line)}"
   if [ -f "$out_dir/lift/cs/Assembly-CSharp.cs" ]; then
     "$SCRIPT_DIR/compile-il2cs.sh" "$out_dir/lift" Assembly-CSharp "$UNITY_CONTENTS" 2>&1 | head -4
     grep -o "error CS[0-9]*: .*" "$out_dir/lift/build/Assembly-CSharp.log" 2>/dev/null | head -5 || true

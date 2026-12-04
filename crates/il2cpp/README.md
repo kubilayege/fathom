@@ -39,6 +39,24 @@ cargo run --release -p fathom-il2cpp --example il2cs -- \
 This writes every assembly to `out/dll` and the C# of `Assembly-CSharp` to
 `out/cs`.
 
+In the C#, a lifted assembly's method whose body does not lift, or that the
+C# writer cannot write, keeps its signature and gets a body of comments:
+`// fathom: not lifted: <reason>`, then the method's native pseudocode with
+managed names as `fathom decompile` prints it, in a block comment (with
+`*/` written `*\/`). PairIP-encrypted methods get it too, their encrypted
+usages left unnamed. A generic definition the build never compiled says so
+and has no pseudocode. The engine runs once for all such bodies of a run,
+in worker processes of `il2cs` itself. Such bodies do not compile, so
+`FATHOM_CS_MODE` picks what is written:
+
+| `FATHOM_CS_MODE` | `out/cs` | `out/readable` |
+| --- | --- | --- |
+| `readable` (default) | pseudocode bodies | - |
+| `compile` | `throw null` stubs, which compile | - |
+| `both` | `throw null` stubs | pseudocode bodies |
+
+The assemblies in `out/dll` keep a stub (`throw null`) in IL either way.
+
 ## Checked
 
 `FATHOM_IL2CPP=<folder with both files> cargo test -p fathom-il2cpp --release -- --ignored`
@@ -301,7 +319,9 @@ registration has two fields fewer before the generic method pointers in
 some builds; the generic method table says which layout fits.
 
 A method that uses something the lifter does not model fails and keeps
-`throw null`, rather than being written with code that guesses.
+its native pseudocode (a `throw null` stub in IL and with
+`FATHOM_CS_MODE=compile`), rather than being written with code that
+guesses.
 
 `roundtrip/roundtrip.sh` builds the programs in `roundtrip/tests` into an
 Android IL2CPP player with Unity, lifts them back, and compares what the

@@ -164,44 +164,18 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
         prepare_output(directory)?;
     }
 
-    // The engine reopens the library, the metadata and the method table by path.
-    let symbols = symbols(&index, &bodies);
-    let work = WorkDirectory::create()?;
-    let table_path = work.path.join("methods.tsv");
     let fathom_input::Game { library, metadata } = game;
-    let called = direct_targets(&index, &targets, &library.bytes);
-    std::fs::write(
-        &table_path,
-        method_table(&index, &bodies, &symbols, &called),
-    )?;
     let library_origin = library.origin.clone();
     let metadata_origin = metadata.origin.clone();
-    let library_path = on_disk(&library, &work.path.join("libil2cpp.so"))?;
-    let metadata_path = on_disk(&metadata, &work.path.join("global-metadata.dat"))?;
-    drop(metadata);
-
+    let symbols = symbols(&index, &bodies);
     let decompile_started = Instant::now();
-    let mut sink = Progress {
-        bytes: Vec::new(),
-        done: 0,
-        total: targets.len(),
-        shown: Instant::now(),
-        enabled: progress,
-    };
-    crate::deep::decompile_map(
-        library.bytes,
-        &library_path,
-        &table_path,
-        Some(&metadata_path),
-        &mut sink,
+    let lines = engine(
+        &index, &bodies, &targets, &symbols, library, metadata, progress,
     )?;
-    sink.finish();
-    drop(work);
     let decompile_seconds = decompile_started.elapsed().as_secs_f64();
 
     let format_started = Instant::now();
-    let lines: Vec<&[u8]> = sink
-        .bytes
+    let lines: Vec<&[u8]> = lines
         .split(|&byte| byte == b'\n')
         .filter(|line| !line.is_empty())
         .collect();
@@ -271,7 +245,7 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
             version: env!("CARGO_PKG_VERSION"),
             library: &library_origin,
             metadata: &metadata_origin,
-            metadata_version: crate::il2cpp_meta::VERSION,
+            metadata_version: index.metadata_version,
             assemblies,
             types: selected_types,
             methods: targets.len(),
@@ -286,6 +260,163 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
         std::fs::write(directory.join("summary.json"), text)?;
     }
     Ok(())
+}
+
+/// Runs the ARM64 engine over `targets`: one JSON row per target, in order.
+fn engine(
+    index: &Index,
+    bodies: &BTreeMap<u64, Body>,
+    targets: &[&Body],
+    symbols: &HashMap<u64, String>,
+    library: Part,
+    metadata: Part,
+    progress: bool,
+) -> Result<Vec<u8>> {
+    // The engine reopens the library, the metadata and the method table by path.
+    let work = WorkDirectory::create()?;
+    let table_path = work.path.join("methods.tsv");
+    let called = direct_targets(index, targets, &library.bytes);
+    std::fs::write(&table_path, method_table(index, bodies, symbols, &called))?;
+    let library_path = on_disk(&library, &work.path.join("libil2cpp.so"))?;
+    let metadata_path = on_disk(&metadata, &work.path.join("global-metadata.dat"))?;
+    drop(metadata);
+    let mut sink = Progress {
+        bytes: Vec::new(),
+        done: 0,
+        total: targets.len(),
+        shown: Instant::now(),
+        enabled: progress,
+    };
+    crate::deep::decompile_map(
+        library.bytes,
+        &library_path,
+        &table_path,
+        Some(&metadata_path),
+        &mut sink,
+    )?;
+    sink.finish();
+    drop(work);
+    Ok(sink.bytes)
+}
+
+/// A managed method to write as pseudocode.
+pub struct PseudocodeRequest {
+    /// Its native body, when the caller knows it; otherwise the method's
+    /// own body, or its first instantiation's.
+    pub address: Option<u64>,
+    /// The length of that body in bytes, when the caller knows it: for a
+    /// body the index does not list (shared generic code, say).
+    pub length: Option<u64>,
+    /// The assembly's name without `.dll`, and the method's token in it.
+    pub assembly: String,
+    pub token: u32,
+}
+
+/// The pseudocode of the requested methods of an IL2CPP build, as
+/// `fathom decompile` writes it (with managed names), in request order; or
+/// why there is none.
+///
+/// `inputs` are what `fathom decompile` takes: the library and its
+/// metadata, an APK, or a folder of them. The engine runs in worker
+/// processes of the current executable, started with `--decompile-worker`
+/// as their first argument: a program that calls this hands such a command
+/// line to [`crate::run_cli`].
+pub fn pseudocode(
+    inputs: &[PathBuf],
+    requests: &[PseudocodeRequest],
+) -> std::result::Result<Vec<std::result::Result<String, String>>, Box<dyn std::error::Error>> {
+    let game = fathom_input::load(inputs)?;
+    let index = Index::build(&game.library.bytes, &game.metadata.bytes)?;
+    let mut by_token: HashMap<(&str, u32), u32> = HashMap::new();
+    for (number, method) in index.methods.iter().enumerate() {
+        let assembly = &index.assemblies[index.types[method.owner as usize].assembly].name;
+        by_token.insert((assembly.as_str(), method.token), number as u32);
+    }
+    let everything = fathom::Selection {
+        all: true,
+        ..fathom::Selection::default()
+    };
+    let mut bodies = fathom::collect_bodies(&index, &everything);
+    for body in bodies.values_mut() {
+        body.selected = false;
+    }
+    // Each request's body, read as the requested method.
+    let mut chosen: Vec<std::result::Result<u64, String>> = Vec::with_capacity(requests.len());
+    for request in requests {
+        let Some(&number) = by_token.get(&(request.assembly.as_str(), request.token)) else {
+            chosen.push(Err("the metadata has no such method".to_owned()));
+            continue;
+        };
+        let method = &index.methods[number as usize];
+        let address = request
+            .address
+            .or(method.address)
+            .or_else(|| method.instances.first().map(|instance| instance.address));
+        let Some(address) = address else {
+            chosen.push(Err("no native code".to_owned()));
+            continue;
+        };
+        // Code the index lists for no method (code generic instances
+        // share, say): read as the requested method.
+        let body = bodies.entry(address).or_insert_with(|| Body {
+            address,
+            length: request.length.unwrap_or_else(|| index.length(address)),
+            owners: Vec::new(),
+            selected: false,
+        });
+        if body.owners.iter().all(|owner| owner.method != number) {
+            body.owners.push(fathom::BodyOwner {
+                method: number,
+                instance: None,
+                returns: None,
+            });
+        }
+        body.selected = true;
+        if let Some(at) = body.owners.iter().position(|owner| owner.method == number) {
+            let owner = body.owners.remove(at);
+            body.owners.insert(0, owner);
+        }
+        chosen.push(Ok(body.address));
+    }
+    let targets: Vec<&Body> = bodies.values().filter(|body| body.selected).collect();
+    let mut found: HashMap<u64, std::result::Result<String, String>> = HashMap::new();
+    if !targets.is_empty() {
+        let symbols = symbols(&index, &bodies);
+        let fathom_input::Game { library, metadata } = game;
+        let lines = engine(
+            &index, &bodies, &targets, &symbols, library, metadata, false,
+        )?;
+        let lines: Vec<&[u8]> = lines
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .collect();
+        if lines.len() != targets.len() {
+            return Err("The engine did not return one row per selected method".into());
+        }
+        let options = Options {
+            inputs: Vec::new(),
+            selection: fathom::Selection::default(),
+            output: None,
+            json: false,
+            raw: false,
+            evidence: false,
+            quiet: true,
+        };
+        let rendered = render_all(&index, &targets, &lines, &options)?;
+        for (body, row) in targets.iter().zip(rendered) {
+            found.insert(
+                body.address,
+                match (row.code, row.error) {
+                    (Some(code), _) => Ok(code),
+                    (None, error) => Err(error.unwrap_or_else(|| "no method body".to_owned())),
+                },
+            );
+        }
+    }
+    Ok(chosen
+        .into_iter()
+        .map(|address| address.and_then(|address| found[&address].clone()))
+        .collect())
 }
 
 fn primary<'a>(index: &'a Index, body: &'a Body) -> (&'a MethodInfo, Option<&'a str>) {

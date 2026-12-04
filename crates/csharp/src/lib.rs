@@ -31,3 +31,33 @@ use fathom_cil::universe::ModuleId;
 pub fn decompile_module(universe: &Universe, module: ModuleId) -> (String, Stats) {
     decl::ModuleWriter::new(universe, module).write()
 }
+
+/// As [`decompile_module`], with the body of every method whose code the
+/// caller could not recover (`not_recovered`, method rows) and of every
+/// method this writer cannot translate between marker lines:
+///
+/// ```text
+/// //@fathom-fallback 06001234 why
+/// throw (global::System.Exception)(null);
+/// //@fathom-fallback-end
+/// ```
+///
+/// The reason is the writer's, or empty for a method of `not_recovered`.
+/// The caller replaces each marked body, with the original code's
+/// pseudocode say. A method of `not_recovered` is not written into another
+/// (as a lambda, a local function or a state machine's body), where no
+/// marker could stand for it: it stays a method of its own.
+pub fn decompile_module_marked(
+    universe: &Universe,
+    module: ModuleId,
+    not_recovered: std::collections::HashSet<u32>,
+) -> (String, Stats) {
+    let mut writer = decl::ModuleWriter::new(universe, module);
+    writer.mark_fallbacks(not_recovered);
+    writer.write()
+}
+
+/// The first line of a body [`decompile_module_marked`] marks.
+pub const FALLBACK_MARK: &str = "//@fathom-fallback ";
+/// The line after a marked body.
+pub const FALLBACK_END: &str = "//@fathom-fallback-end";

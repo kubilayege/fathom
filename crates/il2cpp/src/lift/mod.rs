@@ -1130,6 +1130,7 @@ impl<'a> Lifter<'a> {
             .method_pointer(info.name, m.token)
             .or_else(|| self.runtime.shared_bodies.get(&method).copied())
             .or_else(|| self.runtime.class_method_code.get(&method).copied())
+            .or_else(|| self.runtime.fully_shared_bodies.get(&method).copied())
     }
 
     /// The size of `method`'s code in bytes (0 when it has none): how long

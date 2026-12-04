@@ -41,7 +41,7 @@ rm -rf "$work/apk"; mkdir -p "$work/apk"
 cargo build --release -q -p fathom-il2cpp --example il2cs --manifest-path "$root/Cargo.toml"
 names=$(for f in "$tests"/*.cs; do printf "Fathom.Tests.%s," "$(basename "$f" .cs)"; done)
 rm -rf "$work/out"
-FATHOM_LIFT=${names%,} "$root/target/release/examples/il2cs" "$work/apk/lib/arm64-v8a/libil2cpp.so" \
+FATHOM_CS_MODE=compile FATHOM_LIFT=${names%,} "$root/target/release/examples/il2cs" "$work/apk/lib/arm64-v8a/libil2cpp.so" \
   "$work/apk/assets/bin/Data/Managed/Metadata/global-metadata.dat" "$work/out" $(echo "${names%,}" | tr ',' ' ') \
   > "$work/lift.log" 2>&1 || { tail -5 "$work/lift.log"; exit 1; }
 grep -E "^lifted" "$work/lift.log" || true

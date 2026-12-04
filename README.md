@@ -68,7 +68,7 @@ Each of these comes from a fact checked against the binary. Where the check fail
 ### Limits
 
 - ARM64 only (`lib/arm64-v8a/libil2cpp.so`). A build with only 32-bit ARM or x86 libraries is rejected with a message that says so.
-- IL2CPP metadata version 31 only (Unity 2022.3 and Unity 6000). Other versions are rejected with their version number.
+- IL2CPP metadata versions 31 (Unity 2022.3 and 6000.0) and 39 (Unity 6000.1 and later). Other versions are rejected with their version number. On version 39, calls through interfaces are not named yet.
 - Plain `RELA` relocations. `RELR` is read from the file bytes and has not been tried on a real build. Android packed relocations (`DT_ANDROID_RELA`) are rejected.
 - An encrypted or obfuscated `global-metadata.dat` is not recovered.
 - Mono builds have no `libil2cpp.so` and are out of scope.

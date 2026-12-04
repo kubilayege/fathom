@@ -158,6 +158,8 @@ pub(crate) struct Instance {
 }
 
 pub(crate) struct Index {
+    /// The `global-metadata.dat` version it was built from.
+    pub(crate) metadata_version: u32,
     pub(crate) assemblies: Vec<Assembly>,
     pub(crate) types: Vec<TypeInfo>,
     pub(crate) methods: Vec<MethodInfo>,
@@ -420,22 +422,22 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
         let Some(modules) = modules.filter(|modules| modules.len() == image_names.len()) else {
             continue;
         };
-        let base = slot
-            .checked_sub(120)
-            .ok_or("Implausible code registration address")?;
-        let generic_pointers = (
-            image
-                .pointer(base + 24)
-                .ok_or("Missing generic method pointers")?,
-            image
-                .u64_at(base + 16)
-                .ok_or("Missing generic method count")?,
-        );
-        if code.replace((modules, generic_pointers)).is_some() {
+        // The fields between the generic method pointers and the module
+        // count differ between versions (later ones have two more tables of
+        // unresolved call stubs): both are candidates until the metadata
+        // registration says how many generic method pointers there are.
+        let generic: Vec<(u64, u64)> = [120u64, 104]
+            .iter()
+            .filter_map(|&back| {
+                let base = slot.checked_sub(back)?;
+                Some((image.pointer(base + 24)?, image.u64_at(base + 16)?))
+            })
+            .collect();
+        if code.replace((modules, generic)).is_some() {
             return Err("The library has more than one IL2CPP code registration".into());
         }
     }
-    let (modules, generic_pointers) =
+    let (modules, generic_candidates) =
         code.ok_or("Could not find the IL2CPP code registration for this metadata")?;
 
     // Il2CppMetadataRegistration holds the type count twice in a row: once for the
@@ -488,6 +490,18 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
     }
     let (generic_instances, generic_table, types, method_specs, field_offsets) =
         registration.ok_or("Could not find the IL2CPP metadata registration for this metadata")?;
+    // The generic method table indexes the pointers: the candidate that has
+    // all of them.
+    let needed = (0..generic_table.1)
+        .filter_map(|index| image.u32_at(generic_table.0 + 16 * index + 4))
+        .map(|pointer| u64::from(pointer) + 1)
+        .max()
+        .unwrap_or(0);
+    let generic_pointers = generic_candidates
+        .into_iter()
+        .filter(|&(_, count)| count >= needed && count < 1 << 24)
+        .min_by_key(|&(_, count)| count)
+        .ok_or("Could not find the IL2CPP generic method pointers")?;
     Ok(Registration {
         modules,
         generic_pointers,
@@ -797,6 +811,7 @@ impl Index {
                 .push(index as u32);
         }
         Ok(Self {
+            metadata_version: metadata.version(),
             assemblies,
             types,
             methods,
@@ -820,6 +835,7 @@ impl Index {
         let mut starts: Vec<u64> = methods.iter().filter_map(|method| method.address).collect();
         starts.sort_unstable();
         Self {
+            metadata_version: 31,
             assemblies: vec![Assembly {
                 name: "Assembly-CSharp".to_owned(),
                 types: 0..types.len(),

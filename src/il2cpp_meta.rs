@@ -1,12 +1,15 @@
-//! Typed rows of `global-metadata.dat`, metadata version 31 (Unity 2022.3 and 6000).
+//! Typed rows of `global-metadata.dat`, metadata versions 31 (Unity 2022.3 and
+//! 6000.0) and 39 (Unity 6000.1 and later).
+//!
+//! Version 39 gives each section a row count besides its offset and size, and
+//! writes some indices as narrowly as the table they index allows.
 
 use std::collections::HashMap;
 
 use crate::inspect::Result;
 
 const MAGIC: u32 = 0xfab1_1baf;
-pub(crate) const VERSION: u32 = 31;
-const HEADER_SIZE: usize = 256;
+pub(crate) const VERSIONS: [u32; 2] = [31, 39];
 pub(crate) const NONE: u32 = u32::MAX;
 
 pub(crate) const TYPE_INTERFACE: u32 = 0x20;
@@ -34,7 +37,84 @@ impl<'a> Table<'a> {
     }
 }
 
+/// The bytes of the indices whose width varies (version 39).
+#[derive(Clone, Copy)]
+struct Widths {
+    ty: usize,
+    def: usize,
+    container: usize,
+    parameter: usize,
+}
+
+fn index_width(count: usize) -> usize {
+    if count <= 0xff {
+        1
+    } else if count <= 0xffff {
+        2
+    } else {
+        4
+    }
+}
+
+/// Reads a row's fields in order.
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        let value = u32_at(self.bytes, self.at)?;
+        self.at += 4;
+        Some(value)
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        let value = u16_at(self.bytes, self.at)?;
+        self.at += 2;
+        Some(value)
+    }
+
+    /// An index `width` bytes wide; all bits set is none.
+    fn index(&mut self, width: usize) -> Option<u32> {
+        let value = match width {
+            1 => {
+                let byte = *self.bytes.get(self.at)?;
+                if byte == u8::MAX {
+                    NONE
+                } else {
+                    u32::from(byte)
+                }
+            }
+            2 => {
+                let half = u16_at(self.bytes, self.at)?;
+                if half == u16::MAX {
+                    NONE
+                } else {
+                    u32::from(half)
+                }
+            }
+            _ => u32_at(self.bytes, self.at)?,
+        };
+        self.at += width;
+        Some(value)
+    }
+
+    fn skip(&mut self, bytes: usize) {
+        self.at += bytes;
+    }
+}
+
 pub(crate) struct Metadata<'a> {
+    version: u32,
+    widths: Widths,
+    /// The Il2CppType index of `System.Enum` (version 39 writes an enum's
+    /// underlying type where the base type goes).
+    enum_type: u32,
     strings: &'a [u8],
     default_data: &'a [u8],
     methods: Table<'a>,
@@ -110,46 +190,92 @@ impl<'a> Metadata<'a> {
             return Err("The metadata file does not start with the IL2CPP signature".into());
         }
         let version = u32_at(data, 4).unwrap_or(0);
-        if version != VERSION {
+        if !VERSIONS.contains(&version) {
             return Err(format!(
-                "IL2CPP metadata version {version} is not supported yet (this build reads version {VERSION}, Unity 2022.3 and 6000)"
+                "IL2CPP metadata version {version} is not supported yet (versions 31, Unity 2022.3 to 6000.0, and 39, Unity 6000.1 and later, are)"
             )
             .into());
         }
-        let table = |index: usize, row: usize| -> Result<Table<'a>> {
-            let start = u32_at(data, 8 + index * 8).ok_or("Truncated metadata header")? as usize;
-            let size = u32_at(data, 12 + index * 8).ok_or("Truncated metadata header")? as usize;
-            let bytes = start
+        let v39 = version >= 39;
+        // Each section: offset and size; version 39 adds the row count.
+        let entry = if v39 { 12 } else { 8 };
+        let header = 8 + 31 * entry;
+        let section = |index: usize| -> Result<&'a [u8]> {
+            let start =
+                u32_at(data, 8 + index * entry).ok_or("Truncated metadata header")? as usize;
+            let size =
+                u32_at(data, 12 + index * entry).ok_or("Truncated metadata header")? as usize;
+            Ok(start
                 .checked_add(size)
-                .filter(|_| start >= HEADER_SIZE)
+                .filter(|_| start >= header)
                 .and_then(|end| data.get(start..end))
-                .ok_or("A metadata table lies outside the file")?;
-            if !size.is_multiple_of(row) {
+                .ok_or("A metadata table lies outside the file")?)
+        };
+        let count = |index: usize| -> Result<usize> {
+            Ok(u32_at(data, 16 + index * entry).ok_or("Truncated metadata header")? as usize)
+        };
+        let widths = if v39 {
+            let parameters = count(10)?;
+            Widths {
+                ty: section(10)?
+                    .len()
+                    .checked_div(parameters)
+                    .and_then(|row| row.checked_sub(8))
+                    .filter(|width| matches!(width, 1 | 2 | 4))
+                    .unwrap_or(4),
+                def: index_width(count(19)?),
+                container: index_width(count(14)?),
+                parameter: index_width(parameters),
+            }
+        } else {
+            Widths {
+                ty: 4,
+                def: 4,
+                container: 4,
+                parameter: 4,
+            }
+        };
+        let w = widths;
+        let table = |index: usize, row: usize| -> Result<Table<'a>> {
+            let bytes = section(index)?;
+            if !bytes.len().is_multiple_of(row) || (v39 && bytes.len() / row != count(index)?) {
                 return Err("A metadata table has a partial row".into());
             }
             Ok(Table { bytes, row })
         };
-        let defaults = |rows: Table<'a>| -> HashMap<u32, (u32, u32)> {
+        let mut metadata = Self {
+            version,
+            widths,
+            enum_type: NONE,
+            strings: section(2)?,
+            default_data: section(8)?,
+            methods: table(5, 20 + w.def + w.ty + w.parameter + w.container)?,
+            parameters: table(10, 8 + w.ty)?,
+            fields: table(11, 8 + w.ty)?,
+            types: table(19, if v39 { 68 + 3 * w.ty + w.container } else { 88 })?,
+            images: table(20, 32 + 2 * w.def)?,
+            nested: table(15, 4)?,
+            generic_parameters: table(12, 12 + w.container)?,
+            field_defaults: HashMap::new(),
+            parameter_defaults: HashMap::new(),
+        };
+        let defaults = |rows: Table<'a>, owner: usize| -> HashMap<u32, (u32, u32)> {
             (0..rows.len())
                 .filter_map(|index| {
-                    let row = rows.get(index)?;
-                    Some((u32_at(row, 0)?, (u32_at(row, 4)?, u32_at(row, 8)?)))
+                    let mut c = Cursor::new(rows.get(index)?);
+                    Some((c.index(owner)?, (c.index(w.ty)?, c.u32()?)))
                 })
                 .collect()
         };
-        Ok(Self {
-            strings: table(2, 1)?.bytes,
-            default_data: table(8, 1)?.bytes,
-            methods: table(5, 36)?,
-            parameters: table(10, 12)?,
-            fields: table(11, 12)?,
-            types: table(19, 88)?,
-            images: table(20, 40)?,
-            nested: table(15, 4)?,
-            generic_parameters: table(12, 16)?,
-            field_defaults: defaults(table(7, 12)?),
-            parameter_defaults: defaults(table(6, 12)?),
-        })
+        metadata.field_defaults = defaults(table(7, 8 + w.ty)?, 4);
+        metadata.parameter_defaults = defaults(table(6, 4 + w.parameter + w.ty)?, w.parameter);
+        if v39 {
+            metadata.enum_type = (0..metadata.type_count())
+                .filter_map(|index| metadata.type_row(index))
+                .find(|row| row.namespace == "System" && row.name == "Enum")
+                .map_or(NONE, |row| row.byval_type);
+        }
+        Ok(metadata)
     }
 
     pub(crate) fn string(&self, offset: u32) -> &'a str {
@@ -172,62 +298,115 @@ impl<'a> Metadata<'a> {
         self.methods.len()
     }
 
+    pub(crate) fn version(&self) -> u32 {
+        self.version
+    }
+
     pub(crate) fn image(&self, index: usize) -> Option<ImageRow<'a>> {
-        let row = self.images.get(index)?;
+        let mut c = Cursor::new(self.images.get(index)?);
+        let name = self.string(c.u32()?);
+        c.skip(4);
         Some(ImageRow {
-            name: self.string(u32_at(row, 0)?),
-            type_start: u32_at(row, 8)?,
-            type_count: u32_at(row, 12)?,
+            name,
+            type_start: c.index(self.widths.def)?,
+            type_count: c.u32()?,
         })
     }
 
     pub(crate) fn type_row(&self, index: usize) -> Option<TypeRow<'a>> {
-        let row = self.types.get(index)?;
-        let bits = u32_at(row, 80)?;
+        let w = self.widths;
+        let mut c = Cursor::new(self.types.get(index)?);
+        let name = self.string(c.u32()?);
+        let namespace = self.string(c.u32()?);
+        let byval_type = c.index(w.ty)?;
+        let _declaring_type = c.index(w.ty)?;
+        let mut parent_type = c.index(w.ty)?;
+        let mut element_type = if self.version >= 39 {
+            NONE
+        } else {
+            c.index(w.ty)?
+        };
+        let generic_container = c.index(w.container)?;
+        let flags = c.u32()?;
+        let field_start = c.u32()?;
+        let method_start = c.u32()?;
+        c.skip(8);
+        let nested_start = c.u32()?;
+        c.skip(12);
+        let method_count = c.u16()?;
+        c.skip(2);
+        let field_count = c.u16()?;
+        c.skip(2);
+        let nested_count = c.u16()?;
+        c.skip(6);
+        let bits = c.u32()?;
+        let is_enum = bits & 2 != 0;
+        // Version 39 keeps an enum's underlying type where the base type
+        // goes; the base type is System.Enum.
+        if self.version >= 39 {
+            if is_enum {
+                element_type = parent_type;
+                parent_type = self.enum_type;
+            } else {
+                element_type = byval_type;
+            }
+        }
         Some(TypeRow {
-            name: self.string(u32_at(row, 0)?),
-            namespace: self.string(u32_at(row, 4)?),
-            byval_type: u32_at(row, 8)?,
-            parent_type: u32_at(row, 16)?,
-            element_type: u32_at(row, 20)?,
-            generic_container: u32_at(row, 24)?,
-            flags: u32_at(row, 28)?,
-            field_start: u32_at(row, 32)?,
-            method_start: u32_at(row, 36)?,
-            nested_start: u32_at(row, 48)?,
-            method_count: u16_at(row, 64)?,
-            field_count: u16_at(row, 68)?,
-            nested_count: u16_at(row, 72)?,
+            name,
+            namespace,
+            byval_type,
+            parent_type,
+            element_type,
+            generic_container,
+            flags,
+            field_start,
+            method_start,
+            nested_start,
+            method_count,
+            field_count,
+            nested_count,
             is_value_type: bits & 1 != 0,
-            is_enum: bits & 2 != 0,
+            is_enum,
         })
     }
 
     pub(crate) fn method(&self, index: usize) -> Option<MethodRow<'a>> {
-        let row = self.methods.get(index)?;
+        let w = self.widths;
+        let mut c = Cursor::new(self.methods.get(index)?);
+        let name = self.string(c.u32()?);
+        let _declaring_type = c.index(w.def)?;
+        let return_type = c.index(w.ty)?;
+        c.skip(4);
+        let parameter_start = c.index(w.parameter)?;
+        let _generic_container = c.index(w.container)?;
+        let token = c.u32()?;
+        let flags = c.u16()?;
+        c.skip(4);
         Some(MethodRow {
-            name: self.string(u32_at(row, 0)?),
-            return_type: u32_at(row, 8)?,
-            parameter_start: u32_at(row, 16)?,
-            token: u32_at(row, 24)?,
-            flags: u16_at(row, 28)?,
-            parameter_count: u16_at(row, 34)?,
+            name,
+            return_type,
+            parameter_start,
+            token,
+            flags,
+            parameter_count: c.u16()?,
         })
     }
 
     pub(crate) fn parameter(&self, index: usize) -> Option<ParameterRow<'a>> {
-        let row = self.parameters.get(index)?;
+        let mut c = Cursor::new(self.parameters.get(index)?);
+        let name = self.string(c.u32()?);
+        c.skip(4);
         Some(ParameterRow {
-            name: self.string(u32_at(row, 0)?),
-            type_index: u32_at(row, 8)?,
+            name,
+            type_index: c.index(self.widths.ty)?,
         })
     }
 
     pub(crate) fn field(&self, index: usize) -> Option<FieldRow<'a>> {
-        let row = self.fields.get(index)?;
+        let mut c = Cursor::new(self.fields.get(index)?);
         Some(FieldRow {
-            name: self.string(u32_at(row, 0)?),
-            type_index: u32_at(row, 4)?,
+            name: self.string(c.u32()?),
+            type_index: c.index(self.widths.ty)?,
         })
     }
 
@@ -237,12 +416,15 @@ impl<'a> Metadata<'a> {
 
     pub(crate) fn generic_parameter_name(&self, index: u32) -> Option<&'a str> {
         let row = self.generic_parameters.get(index as usize)?;
-        Some(self.string(u32_at(row, 4)?))
+        Some(self.string(u32_at(row, self.widths.container)?))
     }
 
     /// Where a generic parameter sits in its owner's parameter list.
     pub(crate) fn generic_parameter_position(&self, index: u32) -> Option<u16> {
-        u16_at(self.generic_parameters.get(index as usize)?, 12)
+        u16_at(
+            self.generic_parameters.get(index as usize)?,
+            self.widths.container + 8,
+        )
     }
 
     /// The type index and blob offset of a field's constant.
@@ -330,6 +512,21 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_indices_read_all_bits_set_as_none() {
+        let row = [0x05, 0xff, 0x34, 0x12, 0xff, 0xff, 0x78, 0x56, 0x34, 0x12];
+        let mut cursor = Cursor::new(&row);
+        assert_eq!(cursor.index(1), Some(5));
+        assert_eq!(cursor.index(1), Some(NONE));
+        assert_eq!(cursor.index(2), Some(0x1234));
+        assert_eq!(cursor.index(2), Some(NONE));
+        assert_eq!(cursor.index(4), Some(0x1234_5678));
+        assert_eq!(cursor.index(1), None);
+        assert_eq!(index_width(0xff), 1);
+        assert_eq!(index_width(0x100), 2);
+        assert_eq!(index_width(0x1_0000), 4);
+    }
 
     #[test]
     fn compressed_integers_follow_the_il2cpp_encoding() {

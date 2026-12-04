@@ -8,3 +8,7 @@ description = "Reads IL2CPP builds (global-metadata.dat and libil2cpp.so) and wr
 fathom-cil = { path = "../cil" }
 fathom-csharp = { path = "../csharp" }
 ghidra-decompiler = { version = "=2.1.0", default-features = false, features = ["aarch64"] }
+
+[dev-dependencies]
+# il2cs writes the native pseudocode of methods that do not lift.
+binary-inspector = { path = "../.." }

@@ -170,6 +170,7 @@ dependencies = [
 name = "fathom-il2cpp"
 version = "0.1.0"
 dependencies = [
+ "binary-inspector",
  "fathom-cil",
  "fathom-csharp",
  "ghidra-decompiler",

@@ -366,8 +366,7 @@ pub(crate) fn info(options: &Options, out: &mut dyn Write) -> Result<()> {
     writeln!(
         out,
         "metadata  {} (version {})",
-        game.metadata.origin,
-        crate::il2cpp_meta::VERSION
+        game.metadata.origin, index.metadata_version
     )?;
     writeln!(
         out,

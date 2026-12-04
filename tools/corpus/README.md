@@ -22,7 +22,11 @@ $FATHOM_CORPUS/<group>/<package>/in/
 
 - `games.txt` — canonical list of corpus games (`<group> <package>`).
 - `run.sh` — lifts `Assembly-CSharp` for every game in `games.txt` and compiles
-  it with Roslyn via `compile-il2cs.sh`.
+  it with Roslyn via `compile-il2cs.sh`. `il2cs` runs with
+  `FATHOM_CS_MODE=both`: `lift/cs` keeps `throw null` stubs for methods
+  that do not lift (what Roslyn compiles and the other tools read), and
+  `lift/readable` has their native pseudocode instead. The log line ends
+  with the time the pseudocode took.
   - Env vars: `FATHOM_CORPUS`, `UNITY_CONTENTS`, `IL2CS_BIN`, `OUT_ROOT`,
     `GAMES` (optional space-separated filter of packages or groups).
 - `compile-il2cs.sh OUT_DIR NAME [UNITY_CONTENTS]` — compiles
@@ -52,8 +56,10 @@ $FATHOM_CORPUS/<group>/<package>/in/
   used as a call receiver before assignment, (c) a Boolean flowing into an
   enum, (d) an `async` method that never reads a parameter but reads a
   same-typed `default` local, (e) a shift by 32 or more of a 32-bit value
-  (or a 32-bit cast of such a left shift). Calls on fieldless receivers (`UniTaskVoid`) are counted separately
-  as benign. Run it at every checkpoint; the counts must not increase.
+  (or a 32-bit cast of such a left shift), (f) a `throw null` stub in the
+  readable output (`lift/readable`), which must be 0. Calls on fieldless
+  receivers (`UniTaskVoid`) are counted separately as benign. Run it at
+  every checkpoint; the counts must not increase.
   `uv run tools/corpus/bugshapes.py` (or `python3` with `tree_sitter` and
   `tree_sitter_c_sharp` importable; `--json OUT` for a full report).
 - `fidelity-triage.json` — seeded random sample of `differs` methods triaged as

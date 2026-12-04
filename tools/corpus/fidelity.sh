@@ -64,8 +64,9 @@ fi
 
 # 3. Emit stub reference DLLs (without lifting) and lifted Assembly-CSharp
 rm -rf "$FIDELITY_WORK/stubs" "$FIDELITY_WORK/lifted"
-"$IL2CS_BIN" "$LIB_SO" "$META_DAT" "$FIDELITY_WORK/stubs" Assembly-CSharp > "$FIDELITY_WORK/stubs.log" 2>&1
-FATHOM_LIFT=Assembly-CSharp "$IL2CS_BIN" "$LIB_SO" "$META_DAT" "$FIDELITY_WORK/lifted" Assembly-CSharp > "$FIDELITY_WORK/lift.log" 2>&1
+# (Only the DLLs are compared: the C# keeps its stubs, which is quicker.)
+FATHOM_CS_MODE=compile "$IL2CS_BIN" "$LIB_SO" "$META_DAT" "$FIDELITY_WORK/stubs" Assembly-CSharp > "$FIDELITY_WORK/stubs.log" 2>&1
+FATHOM_CS_MODE=compile FATHOM_LIFT=Assembly-CSharp "$IL2CS_BIN" "$LIB_SO" "$META_DAT" "$FIDELITY_WORK/lifted" Assembly-CSharp > "$FIDELITY_WORK/lift.log" 2>&1
 
 # 4. Compile original Assembly-CSharp, decompile both with csmethods, compare & check triage
 python3 "$SCRIPT_DIR/fidelity_compare.py" \

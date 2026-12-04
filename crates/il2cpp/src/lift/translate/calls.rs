@@ -929,7 +929,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 | Helper::ClassInitReturn
                 | Helper::GetGenericVirtualMethod => Ok(()),
                 Helper::Raise => {
-                    self.load(op.get_in(1), Some(&Ty::Primitive(kind::OBJECT)))?;
+                    // `ldnull; throw` is what the lifter writes after code
+                    // that never returns, where nothing is thrown: a throw of
+                    // null itself is not written the same way.
+                    let thrown = op.get_in(1);
+                    if self.f.vn(thrown).is_constant() && self.f.vn(thrown).get_offset() == 0 {
+                        fail!("a throw of null");
+                    }
+                    self.load(thrown, Some(&Ty::Primitive(kind::OBJECT)))?;
                     self.asm.throw();
                     Ok(())
                 }

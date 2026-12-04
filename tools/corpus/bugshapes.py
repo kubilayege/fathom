@@ -25,6 +25,12 @@ Scans `<corpus>/<group>/<pkg>/lift/cs/Assembly-CSharp.cs` for every game in
       of, `int`/`uint` (C# masks the count to 5 bits, so it shifts by
       `n - 32`; native code shifted a 64-bit value), or `(int)(x << n)`
       with `n >= 32`, which keeps none of the shifted bits.
+  (f) a `throw null` stub in the readable output
+      (`<corpus>/<group>/<pkg>/lift/readable/Assembly-CSharp.cs`, which
+      `il2cs` writes with `FATHOM_CS_MODE=both`): a `throw` of `null`,
+      cast or not. A method that does not lift must show its native
+      pseudocode there instead, so this must be 0. It is not looked for
+      in the compile-check output (`lift/cs`), which keeps the stubs.
 
 The forward search handles if/else arms separately and stops at labels,
 loops, switches, exception regions and jumps. Expressions are scanned
@@ -36,7 +42,7 @@ so they go to a separate `benign` count and are excluded from the gate.
 
 Usage:
   bugshapes.py [--corpus DIR] [--games PKG ...] [--examples N] [--json OUT]
-  bugshapes.py --file Assembly-CSharp.cs
+  bugshapes.py --file Assembly-CSharp.cs [--readable-file Assembly-CSharp.cs]
 
 Run with `uv run tools/corpus/bugshapes.py` (pulls tree-sitter), or plain
 `python3` when `tree_sitter` and `tree_sitter_c_sharp` are importable. If
@@ -635,6 +641,30 @@ def scan_file(path, max_examples):
     }
 
 
+def is_null(n):
+    """Whether an expression is `null`, through parentheses and casts."""
+    while n is not None and n.type in ("parenthesized_expression", "cast_expression"):
+        n = n.child_by_field_name("value") if n.type == "cast_expression" else (
+            n.named_children[0] if n.named_children else None)
+    return n is not None and n.type == "null_literal"
+
+
+def scan_stubs(path, max_examples):
+    """Shape (f): `throw null` stubs (cast or not) in readable output."""
+    tree = PARSER.parse(Path(path).read_bytes())
+    sites = []
+    for n in walk(tree.root_node):
+        if n.type in ("throw_statement", "throw_expression"):
+            value = n.named_children[0] if n.named_children else None
+            if is_null(value):
+                sites.append(n)
+    return {
+        "sites": len(sites),
+        "examples": [{"line": n.start_point.row + 1, "text": txt(n).strip()}
+                     for n in sites[:max_examples]],
+    }
+
+
 def games(corpus, only):
     for line in (SCRIPT_DIR / "games.txt").read_text().splitlines():
         parts = line.split()
@@ -646,6 +676,11 @@ def games(corpus, only):
         yield pkg, corpus / grp / pkg / "lift/cs/Assembly-CSharp.cs"
 
 
+def readable_of(path):
+    """The readable output next to a compile-check `lift/cs` file."""
+    return path.parent.parent / "readable" / path.name
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--corpus", type=Path,
@@ -654,6 +689,8 @@ def main():
     ap.add_argument("--file", type=Path)
     ap.add_argument("--examples", type=int, default=3)
     ap.add_argument("--json", type=Path)
+    ap.add_argument("--readable-file", type=Path,
+                    help="with --file: the readable output to look for (f) in")
     args = ap.parse_args()
 
     targets = [(args.file.name, args.file)] if args.file else list(games(args.corpus, set(args.games)))
@@ -669,13 +706,23 @@ def main():
         total.update(r["sites"])
         total_m.update(r["methods"])
         s = r["sites"]
+        readable = args.readable_file if args.file else readable_of(path)
+        f_count = "missing"
+        if readable is not None and readable.exists():
+            stubs = scan_stubs(readable, args.examples)
+            r["readable"] = stubs
+            s["f"] = stubs["sites"]
+            total["f"] += stubs["sites"]
+            f_count = stubs["sites"]
         print(f"{name}: a={s.get('a', 0)} b={s.get('b', 0)} c={s.get('c', 0)} "
-              f"d={s.get('d', 0)} e={s.get('e', 0)} benign={s.get('benign', 0)}")
+              f"d={s.get('d', 0)} e={s.get('e', 0)} f={f_count} benign={s.get('benign', 0)}")
         for shape in ("a", "b", "c", "d", "e"):
             for ex in r["examples"][shape]:
                 print(f"  ({shape}) {ex['method']}:{ex['line']}  {ex['text']}")
+        for ex in r.get("readable", {}).get("examples", []):
+            print(f"  (f) {readable}:{ex['line']}  {ex['text']}")
     print(f"TOTAL sites: a={total['a']} b={total['b']} c={total['c']} d={total['d']} "
-          f"e={total['e']} benign={total['benign']}  methods: a={total_m['a']} "
+          f"e={total['e']} f={total['f']} benign={total['benign']}  methods: a={total_m['a']} "
           f"b={total_m['b']} c={total_m['c']} d={total_m['d']} e={total_m['e']}")
     if args.json:
         args.json.write_text(json.dumps({"total": dict(total), "total_methods": dict(total_m),

@@ -16,6 +16,7 @@ mod il2cpp_meta;
 mod inspect;
 mod fathom;
 mod fathom_decompile;
+pub use fathom_decompile::{PseudocodeRequest, pseudocode};
 mod fathom_input;
 
 use std::env;
