@@ -296,6 +296,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Sem::Rgctx => self.rgctx_entry(0)?,
                     Sem::SpecRgctx(s) => self.spec_rgctx_entry(s, 0)?,
                     Sem::ClassRgctx => self.class_rgctx_entry(0)?,
+                    Sem::SpecClassRgctx(ty) => self.spec_class_rgctx_entry(&ty, 0)?,
+                    Sem::RgctxMethod(spec) => Sem::RgctxFn(spec),
                     Sem::GenericVirtual {
                         object,
                         spec,
@@ -367,12 +369,33 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         {
                             Sem::ClassRgctx
                         }
+                        (Base::Klass(o), None) if a.offset == self.layout.static_fields + 8 => {
+                            if let Ok(Some(ty @ Ty::GenericInst { .. })) = self.ty(*o) {
+                                Sem::SpecClassRgctx(ty)
+                            } else {
+                                Sem::ClassField {
+                                    of: ClassOf::Object(*o),
+                                    offset: a.offset,
+                                }
+                            }
+                        }
                         (Base::Klass(o), None) => Sem::ClassField {
                             of: ClassOf::Object(*o),
                             offset: a.offset,
                         },
                         (Base::Class(t), None) if a.offset == self.layout.static_fields => {
                             Sem::Statics(self.rt.registration.ty(*t))
+                        }
+                        (Base::Class(t), None) if a.offset == self.layout.static_fields + 8 => {
+                            let ty = self.rt.registration.ty(*t);
+                            if matches!(ty, Ty::GenericInst { .. }) {
+                                Sem::SpecClassRgctx(ty)
+                            } else {
+                                Sem::ClassField {
+                                    of: ClassOf::Type(*t),
+                                    offset: a.offset,
+                                }
+                            }
                         }
                         (Base::Class(t), None) => Sem::ClassField {
                             of: ClassOf::Type(*t),
@@ -382,7 +405,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         (Base::ClassTy(ty), None) if a.offset == self.layout.static_fields => {
                             Sem::Statics(ty.clone())
                         }
+                        (Base::ClassTy(ty), None)
+                            if a.offset == self.layout.static_fields + 8
+                                && matches!(ty, Ty::GenericInst { .. }) =>
+                        {
+                            Sem::SpecClassRgctx(ty.clone())
+                        }
                         (Base::ClassTy(_), _) => Sem::Ignore,
+                        (Base::MethodClass(s), None) if a.offset == self.layout.static_fields => {
+                            match self.method_spec_owner_ty(*s) {
+                                Some(ty) => Sem::Statics(ty),
+                                None => Sem::Ignore,
+                            }
+                        }
+                        (Base::MethodClass(s), None)
+                            if a.offset == self.layout.static_fields + 8 =>
+                        {
+                            match self.method_spec_owner_ty(*s) {
+                                Some(ty @ Ty::GenericInst { .. }) => Sem::SpecClassRgctx(ty),
+                                _ => Sem::Ignore,
+                            }
+                        }
+                        (Base::MethodClass(_), _) => Sem::Ignore,
                         (Base::MethodInfo, None) if a.offset == METHOD_KLASS => {
                             Sem::MethodOwnerClass
                         }
@@ -436,6 +480,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         }
                         (Base::ClassRgctx, None) if a.offset % 8 == 0 && a.offset >= 0 => {
                             self.class_rgctx_entry((a.offset / 8) as usize)?
+                        }
+                        (Base::SpecClassRgctx(ty), None) if a.offset % 8 == 0 && a.offset >= 0 => {
+                            self.spec_class_rgctx_entry(ty, (a.offset / 8) as usize)?
+                        }
+                        (Base::RgctxMethod(spec), None) if a.offset == 0 || a.offset == 8 => {
+                            Sem::RgctxFn(spec.clone())
                         }
                         // A base library class the runtime keeps.
                         (Base::Defaults, None) => {
@@ -903,6 +953,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             .is_some_and(|op| self.is_pairip_usage_address(op.get_in(1)))
     }
 
+    /// Resolves the declaring type of a `MethodSpec` index, instantiating
+    /// generic class arguments when present.
+    pub(super) fn method_spec_owner_ty(&self, spec_idx: u32) -> Option<Ty> {
+        let s = self.rt.registration.method_spec(spec_idx)?;
+        let &owner = self.e.layout.method_owner.get(s.method as usize)?;
+        self.owner_ty(owner, &s.class_args)
+    }
+
     pub(super) fn base_of(&mut self, v: VarnodeId) -> R<Option<Base>> {
         if let Some(a) = self.byref_arg(v)? {
             return Ok(Some(Base::ArgPointee(a)));
@@ -924,6 +982,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             Sem::MethodInfo => Some(Base::MethodInfo),
             Sem::MethodOwnerClass => Some(Base::MethodOwnerClass),
+            Sem::MethodClass(s) => Some(Base::MethodClass(s)),
             Sem::Usage(Usage::MethodSpec(s)) => Some(Base::MethodSpec(s)),
             Sem::Usage(Usage::Method(m)) => Some(Base::MethodDef(m)),
             Sem::GenericVirtual {
@@ -934,6 +993,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             Sem::Rgctx => Some(Base::Rgctx),
             Sem::SpecRgctx(s) => Some(Base::SpecRgctx(s)),
             Sem::ClassRgctx => Some(Base::ClassRgctx),
+            Sem::SpecClassRgctx(ty) => Some(Base::SpecClassRgctx(ty)),
+            Sem::RgctxMethod(spec) => Some(Base::RgctxMethod(spec)),
             Sem::ClassField {
                 of: ClassOf::Object(o),
                 offset,
@@ -1735,43 +1796,55 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     },
                 }
             }
-            OpCode::Callind => match self.sem(op.get_in(0))? {
-                Sem::VSlot {
-                    object,
-                    slot,
-                    interface,
-                    ..
-                } => self
-                    .virtual_method(object, slot, interface)?
-                    .map(|(m, owner)| self.return_type(m, &owner)),
-                Sem::GenericVirtual {
-                    spec,
-                    method: false,
-                    ..
-                } => self.rt.registration.method_spec(spec).and_then(|s| {
-                    let m = self.rt.metadata.method(s.method)?;
-                    Some(subst(
-                        &self.rt.registration.ty(m.return_type),
-                        &s.class_args,
-                        &s.method_args,
-                    ))
-                }),
-                _ => match self.f.vn(v).get_def() {
-                    Some(d) => match self.delegate_invoke(d).ok().flatten() {
-                        Some((_, invoke, dty, _)) => {
-                            let class = match &dty {
-                                Ty::GenericInst { args, .. } => args.clone(),
-                                _ => Vec::new(),
-                            };
-                            self.rt.metadata.method(invoke).map(|m| {
-                                subst(&self.rt.registration.ty(m.return_type), &class, &[])
-                            })
-                        }
+            OpCode::Callind => {
+                if let Some((overridden, _)) = self.callee_overrides.get(&op_key(op)) {
+                    return Ok(Some(overridden.ret.clone()));
+                }
+                match self.sem(op.get_in(0))? {
+                    Sem::VSlot {
+                        object,
+                        slot,
+                        interface,
+                        ..
+                    } => self
+                        .virtual_method(object, slot, interface)?
+                        .map(|(m, owner)| self.return_type(m, &owner)),
+                    Sem::GenericVirtual {
+                        spec,
+                        method: false,
+                        ..
+                    } => self.rt.registration.method_spec(spec).and_then(|s| {
+                        let m = self.rt.metadata.method(s.method)?;
+                        Some(subst(
+                            &self.rt.registration.ty(m.return_type),
+                            &s.class_args,
+                            &s.method_args,
+                        ))
+                    }),
+                    Sem::RgctxFn(spec) => self.rt.metadata.method(spec.method).map(|m| {
+                        subst(
+                            &self.rt.registration.ty(m.return_type),
+                            &spec.class_args,
+                            &spec.method_args,
+                        )
+                    }),
+                    _ => match self.f.vn(v).get_def() {
+                        Some(d) => match self.delegate_invoke(d).ok().flatten() {
+                            Some((_, invoke, dty, _)) => {
+                                let class = match &dty {
+                                    Ty::GenericInst { args, .. } => args.clone(),
+                                    _ => Vec::new(),
+                                };
+                                self.rt.metadata.method(invoke).map(|m| {
+                                    subst(&self.rt.registration.ty(m.return_type), &class, &[])
+                                })
+                            }
+                            None => None,
+                        },
                         None => None,
                     },
-                    None => None,
-                },
-            },
+                }
+            }
             OpCode::FloatTrunc => {
                 match self
                     .rt

@@ -1239,9 +1239,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         // A managed method's last input is its MethodInfo,
                         // which the IL call does not pass: whatever the
                         // register held then is not read.
-                        let end = if op.code() == OpCode::Call
+                        let is_rgctx_callind = op.code() == OpCode::Callind
                             && op.num_input() > 1
-                            && matches!(self.callee(op), Ok(Some(_)))
+                            && (self.callee_overrides.contains_key(&op_key(op))
+                                || matches!(self.sem(op.get_in(0)), Ok(Sem::RgctxFn(_))))
+                            && (self.fixed_calls.contains(&op.get_addr().get_offset())
+                                || matches!(
+                                    self.sem(op.get_in(op.num_input() - 1)),
+                                    Ok(Sem::RgctxMethod(_) | Sem::Usage(Usage::MethodSpec(_)))
+                                ));
+                        let end = if (op.code() == OpCode::Call
+                            && op.num_input() > 1
+                            && matches!(self.callee(op), Ok(Some(_))))
+                            || is_rgctx_callind
                         {
                             op.num_input() - 1
                         } else {

@@ -34,33 +34,46 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 _ => return Ok(None),
             },
-            OpCode::Callind => match self.sem(op.get_in(0))? {
-                Sem::VSlot {
-                    object,
-                    slot,
-                    method: false,
-                    interface,
-                } => match self.virtual_method(object, slot, interface)? {
-                    Some((m, receiver)) => {
-                        let owner = self.e.layout.method_owner[m as usize];
-                        (
-                            m,
-                            self.class_args(&receiver, owner).unwrap_or_default(),
-                            Vec::new(),
-                        )
+            OpCode::Callind => {
+                if let Some((overridden, _)) = self.callee_overrides.get(&op_key(op)) {
+                    let (class, generic) = overridden
+                        .spec
+                        .as_ref()
+                        .map_or((Vec::new(), Vec::new()), |s| {
+                            (s.class_args.clone(), s.method_args.clone())
+                        });
+                    (overridden.method, class, generic)
+                } else {
+                    match self.sem(op.get_in(0))? {
+                        Sem::VSlot {
+                            object,
+                            slot,
+                            method: false,
+                            interface,
+                        } => match self.virtual_method(object, slot, interface)? {
+                            Some((m, receiver)) => {
+                                let owner = self.e.layout.method_owner[m as usize];
+                                (
+                                    m,
+                                    self.class_args(&receiver, owner).unwrap_or_default(),
+                                    Vec::new(),
+                                )
+                            }
+                            None => return Ok(None),
+                        },
+                        Sem::GenericVirtual {
+                            spec,
+                            method: false,
+                            ..
+                        } => match self.rt.registration.method_spec(spec) {
+                            Some(s) => (s.method, s.class_args, s.method_args),
+                            None => return Ok(None),
+                        },
+                        Sem::RgctxFn(spec) => (spec.method, spec.class_args, spec.method_args),
+                        _ => return Ok(None),
                     }
-                    None => return Ok(None),
-                },
-                Sem::GenericVirtual {
-                    spec,
-                    method: false,
-                    ..
-                } => match self.rt.registration.method_spec(spec) {
-                    Some(s) => (s.method, s.class_args, s.method_args),
-                    None => return Ok(None),
-                },
-                _ => return Ok(None),
-            },
+                }
+            }
             _ => return Ok(None),
         };
         let m = self.rt.metadata.method(method).ok_or("method")?;
@@ -133,7 +146,22 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                     ))
                                 })
                                 .unwrap_or(Ty::Primitive(kind::VOID)),
-                            _ => Ty::Primitive(kind::VOID),
+                            Sem::RgctxFn(spec) => self
+                                .rt
+                                .metadata
+                                .method(spec.method)
+                                .map(|md| {
+                                    subst(
+                                        &self.rt.registration.ty(md.return_type),
+                                        &spec.class_args,
+                                        &spec.method_args,
+                                    )
+                                })
+                                .unwrap_or(Ty::Primitive(kind::VOID)),
+                            _ => self
+                                .callee_overrides
+                                .get(&op_key(op))
+                                .map_or(Ty::Primitive(kind::VOID), |(c, _)| c.ret.clone()),
                         };
                         self.passes(&ret) == abi::Pass::Indirect
                     }
@@ -356,15 +384,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     });
                 if fits { hint } else { Sem::Value }
             }
+            Sem::RgctxMethod(ref spec) => {
+                let fits = unnamed
+                    || candidates.contains(&spec.method)
+                    || specs.iter().any(|&x| {
+                        self.rt.registration.method_spec(x).map(|y| y.method) == Some(spec.method)
+                    });
+                if fits { hint } else { Sem::Value }
+            }
             _ => Sem::Value,
         };
-        let named = matches!(hint, Sem::Usage(Usage::MethodSpec(_)));
+        let named = matches!(hint, Sem::Usage(Usage::MethodSpec(_)) | Sem::RgctxMethod(_));
         let (method, spec) = match hint {
             Sem::Usage(Usage::Method(m)) => (m, None),
             Sem::Usage(Usage::MethodSpec(s)) => {
                 let spec = self.rt.registration.method_spec(s).ok_or("a method spec")?;
                 (spec.method, Some(spec))
             }
+            Sem::RgctxMethod(spec) => (spec.method, Some(spec)),
             _ if candidates.len() + specs.len() == 1 => match candidates.first() {
                 Some(&m) => (m, None),
                 None => {
@@ -481,11 +518,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// first, so it is given the method's prototype and the call must then
     /// have its shape.
     pub(super) fn shared_generic_call(&mut self, op: &PcodeOp, hint: &Sem) -> R<bool> {
-        let Sem::Usage(Usage::MethodSpec(s)) = *hint else {
-            return Ok(false);
-        };
-        let Some(spec) = self.rt.registration.method_spec(s) else {
-            return Ok(false);
+        let spec = match hint {
+            Sem::Usage(Usage::MethodSpec(s)) => {
+                let Some(spec) = self.rt.registration.method_spec(*s) else {
+                    return Ok(false);
+                };
+                spec
+            }
+            Sem::RgctxMethod(spec) => spec.clone(),
+            _ => return Ok(false),
         };
         if spec.class_args.is_empty() && spec.method_args.is_empty()
             || !spec.class_args.iter().chain(&spec.method_args).all(is_ref)
@@ -1623,60 +1664,106 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             return Ok(());
         }
-        let (m, class_args, method_args, ret_ty, spec_id) = match self.sem(op.get_in(0))? {
-            Sem::VSlot {
-                object,
-                slot,
-                method: false,
-                interface,
-            } => {
-                let Some((m, owner)) = self.virtual_method(object, slot, interface)? else {
-                    fail!("vtable slot {slot}")
-                };
-                let class = self
-                    .class_args(&owner, self.e.layout.method_owner[m as usize])
-                    .unwrap_or_default();
-                let ret_ty = self.return_type(m, &owner);
-                (m, class, Vec::new(), ret_ty, None)
-            }
-            Sem::GenericVirtual {
-                spec,
-                method: false,
-                ..
-            } => {
-                let s = self
-                    .rt
-                    .registration
-                    .method_spec(spec)
-                    .ok_or("method spec")?;
-                let md = self.rt.metadata.method(s.method).ok_or("method")?;
-                let ret_ty = subst(
-                    &self.rt.registration.ty(md.return_type),
-                    &s.class_args,
-                    &s.method_args,
-                );
-                (s.method, s.class_args, s.method_args, ret_ty, Some(spec))
-            }
-            _ => fail!("an indirect call not through a vtable"),
-        };
+        let (m, class_args, method_args, ret_ty, spec_id, is_rgctx_fn) =
+            if let Some((overridden, _)) = self.callee_overrides.get(&op_key(op)).cloned() {
+                let (class, generic) = overridden
+                    .spec
+                    .as_ref()
+                    .map_or((Vec::new(), Vec::new()), |s| {
+                        (s.class_args.clone(), s.method_args.clone())
+                    });
+                (
+                    overridden.method,
+                    class,
+                    generic,
+                    overridden.ret,
+                    None,
+                    true,
+                )
+            } else {
+                match self.sem(op.get_in(0))? {
+                    Sem::VSlot {
+                        object,
+                        slot,
+                        method: false,
+                        interface,
+                    } => {
+                        let Some((m, owner)) = self.virtual_method(object, slot, interface)? else {
+                            fail!("vtable slot {slot}")
+                        };
+                        let class = self
+                            .class_args(&owner, self.e.layout.method_owner[m as usize])
+                            .unwrap_or_default();
+                        let ret_ty = self.return_type(m, &owner);
+                        (m, class, Vec::new(), ret_ty, None, false)
+                    }
+                    Sem::GenericVirtual {
+                        spec,
+                        method: false,
+                        ..
+                    } => {
+                        let s = self
+                            .rt
+                            .registration
+                            .method_spec(spec)
+                            .ok_or("method spec")?;
+                        let md = self.rt.metadata.method(s.method).ok_or("method")?;
+                        let ret_ty = subst(
+                            &self.rt.registration.ty(md.return_type),
+                            &s.class_args,
+                            &s.method_args,
+                        );
+                        (
+                            s.method,
+                            s.class_args,
+                            s.method_args,
+                            ret_ty,
+                            Some(spec),
+                            false,
+                        )
+                    }
+                    Sem::RgctxFn(spec) => {
+                        let md = self.rt.metadata.method(spec.method).ok_or("method")?;
+                        let ret_ty = subst(
+                            &self.rt.registration.ty(md.return_type),
+                            &spec.class_args,
+                            &spec.method_args,
+                        );
+                        (
+                            spec.method,
+                            spec.class_args,
+                            spec.method_args,
+                            ret_ty,
+                            None,
+                            true,
+                        )
+                    }
+                    _ => fail!("an indirect call not through a vtable"),
+                }
+            };
         let method = self.rt.metadata.method(m).ok_or("method")?;
+        let is_static = method.flags & 0x10 != 0;
         let declared = self.call_params(op)?.map(|(_, t)| t).unwrap_or_default();
-        if declared.len() != usize::from(method.parameter_count) + 1 {
+        if declared.len() != usize::from(method.parameter_count) + usize::from(!is_static) {
             fail!(
                 "virtual call of {} with an unexpected signature",
                 method.name
             );
         }
         // Structs pass in ways only the method's prototype tells: the
-        // call is analysed again with it.
+        // call is analysed again with it. For RGCTX indirect calls whose
+        // arguments Ghidra dropped, also ask for the exact prototype.
         let callpoint = op.get_addr().get_offset();
         let fixed = self.fixed_calls.contains(&callpoint);
+        let param_skip = usize::from(!is_static);
+        let need_rgctx_proto = is_rgctx_fn && op.num_input() < declared.len() as i32 + 2;
         if !fixed
-            && declared
-                .iter()
-                .skip(1)
-                .chain([&ret_ty])
-                .any(|t| self.is_struct(t))
+            && (need_rgctx_proto
+                || declared
+                    .iter()
+                    .skip(param_skip)
+                    .chain([&ret_ty])
+                    .any(|t| self.is_struct(t)))
         {
             if let Some(spec) = spec_id {
                 fail!("NEEDCALLSPEC:{callpoint}:{spec}");
@@ -1690,21 +1777,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             fail!("a virtual call with fewer inputs than parameters");
         }
         let args: Vec<VarnodeId> = slots.iter().map(|&s| op.get_in(s)).collect();
-        if self
-            .current
-            .is_some_and(|c| self.dead_args.contains(&(c, slots[0])))
-        {
-            self.unset_receiver(declared.first().ok_or("receiver")?)?;
-        } else {
-            if self.f.vn(args[0]).is_constant() {
-                fail!("a call whose receiver is null");
-            }
-            if declared.first().is_some_and(is_ref)
-                && matches!(self.sem(args[0])?, Sem::Addr(_) | Sem::Statics(_))
+        if !is_static {
+            if self
+                .current
+                .is_some_and(|c| self.dead_args.contains(&(c, slots[0])))
             {
-                fail!("a managed address used as an object reference");
+                self.unset_receiver(declared.first().ok_or("receiver")?)?;
+            } else {
+                if self.f.vn(args[0]).is_constant() {
+                    fail!("a call whose receiver is null");
+                }
+                if declared.first().is_some_and(is_ref)
+                    && matches!(self.sem(args[0])?, Sem::Addr(_) | Sem::Statics(_))
+                {
+                    fail!("a managed address used as an object reference");
+                }
+                self.load(args[0], None)?;
             }
-            self.load(args[0], None)?;
         }
         for p in 0..u32::from(method.parameter_count) {
             let param = self
@@ -1718,14 +1807,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 &method_args,
             );
             let by_ref = self.rt.registration.type_use(param.type_index).by_ref;
+            let arg_idx = p as usize + usize::from(!is_static);
             if self
                 .current
-                .is_some_and(|c| self.dead_args.contains(&(c, slots[p as usize + 1])))
+                .is_some_and(|c| self.dead_args.contains(&(c, slots[arg_idx])))
             {
                 self.unset_arg(&ty, false)?;
                 continue;
             }
-            let arg = args[p as usize + 1];
+            let arg = args[arg_idx];
             if by_ref {
                 self.load(arg, Some(&Ty::Ptr(Box::new(ty.clone()))))?;
                 continue;
@@ -1757,7 +1847,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             fail!("a virtual call that returns a struct of unknown layout");
         }
         let returns = ret_ty != Ty::Primitive(kind::VOID);
-        self.asm.call(token, true, args.len() as i32, returns);
+        let call_virtual = if is_rgctx_fn {
+            !is_static && method.flags & 0x40 != 0
+        } else {
+            true
+        };
+        self.asm
+            .call(token, call_virtual, args.len() as i32, returns);
         if hidden {
             let place = match self.addr_of(op.get_in(1))? {
                 Some(a) => self.place_at_any(a)?,

@@ -77,7 +77,7 @@ pub struct TypeUse {
 }
 
 /// A method spec: a method definition with class and method type arguments.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MethodSpec {
     pub method: u32,
     pub class_args: Vec<Ty>,

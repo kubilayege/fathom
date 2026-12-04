@@ -836,7 +836,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         | Sem::GenericVirtual { .. }
                         | Sem::ClassField { .. }
                         | Sem::ClassTy(_)
+                        | Sem::TypeTy(_)
+                        | Sem::MethodClass(_)
                         | Sem::MethodSlot(_)
+                        | Sem::SpecClassRgctx(_)
+                        | Sem::RgctxMethod(_)
+                        | Sem::RgctxFn(_)
                         | Sem::Ignore
                 )
             )
@@ -1256,7 +1261,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                     | Sem::GenericVirtual { .. }
                                     | Sem::ClassField { .. }
                                     | Sem::ClassTy(_)
+                                    | Sem::TypeTy(_)
+                                    | Sem::MethodClass(_)
                                     | Sem::MethodSlot(_)
+                                    | Sem::SpecClassRgctx(_)
+                                    | Sem::RgctxMethod(_)
+                                    | Sem::RgctxFn(_)
                                     | Sem::Ignore
                             )
                         );
@@ -1593,7 +1603,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 | Sem::GenericVirtual { .. }
                                 | Sem::ClassField { .. }
                                 | Sem::ClassTy(_)
+                                | Sem::TypeTy(_)
+                                | Sem::MethodClass(_)
                                 | Sem::MethodSlot(_)
+                                | Sem::SpecClassRgctx(_)
+                                | Sem::RgctxMethod(_)
+                                | Sem::RgctxFn(_)
                         )
                     )
                 {

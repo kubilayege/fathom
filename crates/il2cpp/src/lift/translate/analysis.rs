@@ -397,6 +397,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 ),
                             )
                         }
+                        Ok(Sem::RgctxFn(spec)) => {
+                            let Some(md) = self.rt.metadata.method(spec.method) else {
+                                continue;
+                            };
+                            (
+                                spec.method,
+                                subst(
+                                    &self.rt.registration.ty(md.return_type),
+                                    &spec.class_args,
+                                    &spec.method_args,
+                                ),
+                            )
+                        }
                         _ => {
                             if self.fixed_calls.contains(&op.get_addr().get_offset())
                                 && let Ok(Some((_, invoke, dty, args))) = self.delegate_invoke(o)

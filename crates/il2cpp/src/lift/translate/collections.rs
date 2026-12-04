@@ -698,8 +698,38 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 }
                             }
                             OpCode::Callind => {
-                                slow_ok = false;
-                                break;
+                                if let Ok(Sem::RgctxFn(spec)) = self.sem(op.get_in(0))
+                                    && spec.method == info.add_with_resize_method
+                                {
+                                    if add_resize_call.is_some() {
+                                        slow_ok = false;
+                                        break;
+                                    }
+                                    let callpoint = op.get_addr().get_offset();
+                                    let fixed = self.fixed_calls.contains(&callpoint);
+                                    if !fixed
+                                        && (op.num_input() != 4 || self.is_struct(&info.elem_ty))
+                                    {
+                                        *self.call_proto_req = Some((
+                                            callpoint,
+                                            info.add_with_resize_method,
+                                            spec.class_args.clone(),
+                                            spec.method_args.clone(),
+                                        ));
+                                        fail!(
+                                            "NEEDCALLPROTO:{callpoint}:{}",
+                                            info.add_with_resize_method
+                                        );
+                                    }
+                                    if op.num_input() != 4 || !self.same_vn(op.get_in(1), list_vn) {
+                                        slow_ok = false;
+                                        break;
+                                    }
+                                    add_resize_call = Some(o);
+                                } else {
+                                    slow_ok = false;
+                                    break;
+                                }
                             }
                             OpCode::Store => {
                                 // Only stack-slot stores preparing an indirect struct argument
@@ -852,10 +882,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 // Soundness check: verify the scalar/reference item stored in `fast_arm`
                 // matches the item passed to `AddWithResize` in `slow_arm`.
                 let item_arg = self.op(add_resize_call).get_in(2);
-                let resize_target = self.target(self.op(add_resize_call));
-                let shared_item =
+                let shared_item = if self.op(add_resize_call).code() == OpCode::Call {
+                    let resize_target = self.target(self.op(add_resize_call));
                     self.rt
-                        .fully_shared_param(resize_target, info.add_with_resize_method, 0);
+                        .fully_shared_param(resize_target, info.add_with_resize_method, 0)
+                } else {
+                    false
+                };
                 if !self.is_struct(&info.elem_ty) {
                     if elem_stores.len() != 1
                         || !self.same_item_scalar(

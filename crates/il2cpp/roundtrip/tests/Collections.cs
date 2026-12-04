@@ -19,12 +19,44 @@ public struct BigRecord
     public long C;
 }
 
+public struct MixedPair
+{
+    public string Label;
+    public int Value;
+}
+
+public class GenericBag<T>
+{
+    public List<T> Items = new List<T>();
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void AddPair(T first, T second)
+    {
+        Items.Add(first);
+        Items.Add(second);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void ClearItems()
+    {
+        Items.Clear();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public int ClearAndCount(List<T> other)
+    {
+        Items.Clear();
+        return other.Count;
+    }
+}
+
 public class ListBench
 {
     public List<string> Names = new List<string>();
     public List<int> Numbers = new List<int>();
     public List<PointerEntry> Pointers = new List<PointerEntry>();
     public List<BigRecord> Records = new List<BigRecord>();
+    public List<MixedPair> Pairs = new List<MixedPair>();
     public Dictionary<string, int> Scores = new Dictionary<string, int>();
     public Dictionary<string, BigRecord> RecordMap = new Dictionary<string, BigRecord>();
     public HashSet<int> Seen = new HashSet<int>();
@@ -181,6 +213,12 @@ public class ListBench
         Names.Clear();
         return acc;
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void ClearPairs()
+    {
+        Pairs.Clear();
+    }
 }
 
 public static class Program
@@ -243,5 +281,28 @@ public static class Program
         Console.WriteLine("big:" + b.ForeachBigRecords() + "," + b.ForeachBigDict());
         int clearedLen = b.ForeachNamesAndClear();
         Console.WriteLine("clearedLen:" + clearedLen + ",rem:" + b.Names.Count);
+
+        b.Pairs.Add(new MixedPair { Label = "p1", Value = 7 });
+        b.Pairs.Add(new MixedPair { Label = "p2", Value = 9 });
+        int pairsBefore = b.Pairs.Count;
+        b.ClearPairs();
+        Console.WriteLine("pairs:" + pairsBefore + "->" + b.Pairs.Count);
+
+        var strBag = new GenericBag<string>();
+        strBag.AddPair("x", "y");
+        strBag.AddPair("z", "w");
+        var otherStr = new List<string>();
+        otherStr.Add("ok");
+        int sCount = strBag.Items.Count;
+        int otherCount = strBag.ClearAndCount(otherStr);
+        strBag.AddPair("a", "b");
+        strBag.ClearItems();
+
+        var intBag = new GenericBag<int>();
+        intBag.AddPair(11, 22);
+        intBag.AddPair(33, 44);
+        int iCount = intBag.Items.Count;
+        intBag.ClearItems();
+        Console.WriteLine("bags:" + sCount + "," + otherCount + "," + strBag.Items.Count + "," + iCount + "," + intBag.Items.Count);
     }
 }

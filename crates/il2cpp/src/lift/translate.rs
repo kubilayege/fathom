@@ -222,6 +222,8 @@ enum Sem {
     MethodOwnerClass,
     /// A substituted `Il2CppClass*` from a `MethodSpec`'s RGCTX.
     ClassTy(Ty),
+    /// A substituted `Il2CppType*` from a `MethodSpec` or class RGCTX.
+    TypeTy(Ty),
     /// The static fields of a class.
     Statics(Ty),
     /// An address within something.
@@ -246,6 +248,12 @@ enum Sem {
     SpecRgctx(u32),
     /// `Il2CppClass->rgctx_data`: this method's declaring class's runtime generic context.
     ClassRgctx,
+    /// `Il2CppClass->rgctx_data` of a closed generic class `Ty::GenericInst`.
+    SpecClassRgctx(Ty),
+    /// A substituted `MethodInfo*` loaded from a `SpecClassRgctx` or `SpecRgctx` entry.
+    RgctxMethod(crate::registration::MethodSpec),
+    /// Function pointer (`methodPointer`/`virtualMethodPointer`) loaded from `Base::RgctxMethod`.
+    RgctxFn(crate::registration::MethodSpec),
     /// `obj->klass->typeHierarchy[K->typeHierarchyDepth - 1]`: the
     /// ancestor of the object's class at the depth of class `K` (an
     /// Il2CppType index), which is `K` when the object is a `K`.
@@ -286,6 +294,8 @@ enum Base {
     MethodOwnerClass,
     /// A `MethodInfo*` from a metadata usage `Usage::MethodSpec`.
     MethodSpec(u32),
+    /// `MethodSpec(s)->klass`: the declaring class of a generic method spec.
+    MethodClass(u32),
     /// A `MethodInfo*` from a metadata usage `Usage::Method`.
     MethodDef(u32),
     /// The inflated `MethodInfo*` returned by `Runtime::GetGenericVirtualMethod`.
@@ -299,6 +309,10 @@ enum Base {
     SpecRgctx(u32),
     /// This class's runtime generic context (`Il2CppClass->rgctx_data`).
     ClassRgctx,
+    /// A closed generic class's runtime generic context (`Il2CppClass->rgctx_data`).
+    SpecClassRgctx(Ty),
+    /// A substituted `MethodInfo*` loaded from an RGCTX table.
+    RgctxMethod(crate::registration::MethodSpec),
     /// The memory a struct result goes to, which the caller passes in
     /// `x8`.
     Result,

@@ -69,6 +69,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let spec = self.rt.registration.method_spec(s).ok_or("a method spec")?;
                 (spec.method, Some(spec), false)
             }
+            Sem::RgctxMethod(spec) => (spec.method, Some(spec), false),
             Sem::VSlot {
                 object,
                 slot,
@@ -211,10 +212,88 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if sub == raw {
                     Sem::Usage(Usage::Type(t))
                 } else {
-                    fail!("a substituted Type RGCTX entry not understood")
+                    Sem::TypeTy(sub)
                 }
             }
-            Some(&(3, s)) => Sem::Usage(Usage::MethodSpec(s)),
+            Some(&(3, s)) => {
+                if let Some(raw) = self.rt.registration.method_spec(s) {
+                    let sub_class: Vec<Ty> = raw
+                        .class_args
+                        .iter()
+                        .map(|t| subst(t, &spec.class_args, &spec.method_args))
+                        .collect();
+                    let sub_method: Vec<Ty> = raw
+                        .method_args
+                        .iter()
+                        .map(|t| subst(t, &spec.class_args, &spec.method_args))
+                        .collect();
+                    if sub_class != raw.class_args || sub_method != raw.method_args {
+                        Sem::RgctxMethod(crate::registration::MethodSpec {
+                            method: raw.method,
+                            class_args: sub_class,
+                            method_args: sub_method,
+                        })
+                    } else {
+                        Sem::Usage(Usage::MethodSpec(s))
+                    }
+                } else {
+                    Sem::Usage(Usage::MethodSpec(s))
+                }
+            }
+            _ => fail!("a runtime generic context entry not understood"),
+        })
+    }
+
+    /// What entry `i` of a closed generic class `owner_ty`'s runtime generic
+    /// context holds, with `owner_ty`'s class type arguments substituted.
+    pub(super) fn spec_class_rgctx_entry(&self, owner_ty: &Ty, i: usize) -> R<Sem> {
+        let Ty::GenericInst {
+            def,
+            args: class_args,
+            ..
+        } = owner_ty
+        else {
+            fail!("a runtime generic context entry not understood");
+        };
+        let Some(d) = self.rt.metadata.type_def(*def) else {
+            fail!("a runtime generic context entry not understood");
+        };
+        let image = (0..self.rt.metadata.image_count())
+            .filter_map(|idx| self.rt.metadata.image(idx))
+            .find(|im| (im.type_start..im.type_start + im.type_count).contains(def))
+            .ok_or("image")?;
+        let entries = self.rt.registration.rgctx(image.name, d.token);
+        Ok(match entries.get(i) {
+            Some(&(2, t)) => Sem::ClassTy(subst(&self.rt.registration.ty(t), class_args, &[])),
+            Some(&(1, t)) => {
+                let raw = self.rt.registration.ty(t);
+                let sub = subst(&raw, class_args, &[]);
+                if sub == raw {
+                    Sem::Usage(Usage::Type(t))
+                } else {
+                    Sem::TypeTy(sub)
+                }
+            }
+            Some(&(3, s)) => {
+                let Some(raw) = self.rt.registration.method_spec(s) else {
+                    fail!("a runtime generic context entry not understood");
+                };
+                let sub_class: Vec<Ty> = raw
+                    .class_args
+                    .iter()
+                    .map(|t| subst(t, class_args, &[]))
+                    .collect();
+                let sub_method: Vec<Ty> = raw
+                    .method_args
+                    .iter()
+                    .map(|t| subst(t, class_args, &[]))
+                    .collect();
+                Sem::RgctxMethod(crate::registration::MethodSpec {
+                    method: raw.method,
+                    class_args: sub_class,
+                    method_args: sub_method,
+                })
+            }
             _ => fail!("a runtime generic context entry not understood"),
         })
     }
@@ -240,7 +319,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             Sem::MethodInfo if out.is_none_or(|o| self.f.vn(o).descend().is_empty()) => {
                 Ok(Some(None))
             }
-            cls @ (Sem::Usage(Usage::Class(_)) | Sem::ClassTy(_) | Sem::MethodOwnerClass) => {
+            cls @ (Sem::Usage(Usage::Class(_))
+            | Sem::ClassTy(_)
+            | Sem::MethodOwnerClass
+            | Sem::MethodClass(_)) => {
                 let Some(o) = out else {
                     return Ok(Some(Some(cls)));
                 };
