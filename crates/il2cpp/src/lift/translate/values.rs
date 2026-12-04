@@ -1919,6 +1919,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     None => Some(int_ty(size)),
                 }
             }
+            // The high half of a 128-bit product, which its variable keeps.
+            OpCode::IntMult if size == 16 => self
+                .wide_product(v)
+                .map(|(signed, _, _)| Ty::Primitive(if signed { kind::I8 } else { kind::U8 })),
             OpCode::IntZext | OpCode::IntSext | OpCode::Subpiece => Some(int_ty(size)),
             _ if size <= 8 => Some(int_ty(size)),
             _ => None,

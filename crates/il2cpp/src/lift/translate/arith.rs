@@ -8,6 +8,22 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let Some(v) = op.get_out() else {
             fail!("{:?} without an output", op.code())
         };
+        // 128-bit integers: only the high half of a full 64x64 product
+        // (`smulh` / `umulh`, as in division by a constant) has a CIL form.
+        if !matches!(op.code(), OpCode::Subpiece | OpCode::Piece | OpCode::Copy)
+            && (self.f.vn(v).get_size() > 8
+                || (0..op.num_input()).any(|i| self.f.vn(op.get_in(i)).get_size() > 8))
+        {
+            if self.wide_product_operand(v) {
+                // Read by the product itself, from the 64-bit value.
+                return Ok(());
+            }
+            if let Some((signed, x, y)) = self.wide_product(v) {
+                self.multiply_high(signed, x, y)?;
+                return self.store(v);
+            }
+            fail!("integer arithmetic wider than 64 bits");
+        }
         if let Some(b) = self.masked_bool(op)? {
             self.load(b, Some(&Ty::Primitive(kind::BOOLEAN)))?;
             return self.store(v);
@@ -337,10 +353,51 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         return self.store(v);
                     }
                 }
-                self.load(a, None)?;
-                if shift != 0 {
-                    self.asm.ldc_i4((shift * 8) as i32);
-                    self.asm.binary(0x64);
+                // Bytes of the high half of a 128-bit product, which the
+                // product's variable keeps (see `multiply_high`).
+                if let Some((signed, _, _)) = self.wide_product(a) {
+                    if shift < 8 || shift + u64::from(size as u32) > 16 {
+                        fail!("low bytes of a 128-bit product");
+                    }
+                    self.load(a, None)?;
+                    if shift > 8 {
+                        self.asm.ldc_i4(((shift - 8) * 8) as i32);
+                        self.asm.binary(if signed { 0x63 } else { 0x64 });
+                    }
+                } else {
+                    // A shift past the loaded value's width: CIL masks the
+                    // count, so the bytes would come from the wrong place.
+                    // Not checked for a stack slot's upper bytes kept in
+                    // place (Ghidra's model of a narrower store into the
+                    // slot, or of the frame at entry): the bytes are their
+                    // own stack variable, which the slot's type leaves out.
+                    let in_place = self.space(a) == "stack"
+                        && self.space(v) == "stack"
+                        && self.f.vn(v).get_offset()
+                            == self.f.vn(a).get_offset().wrapping_add(shift);
+                    // (Only a shift by 4 bytes or more can be past it, the
+                    // IL stack holding at least 4.)
+                    if shift >= 4 && !in_place {
+                        let typed = match self.ty(a)? {
+                            Some(t) if !self.is_struct(&t) && !is_ref(&t) => Some(self.size_of(&t)),
+                            _ => None,
+                        };
+                        let held = self
+                            .key(self.resolve_alias(a))
+                            .and_then(|h| self.local_of.get(&h))
+                            .and_then(|l| self.local_types.get(l))
+                            .filter(|t| !self.is_struct(t) && !is_ref(t))
+                            .map(|t| self.size_of(t));
+                        let width = typed.into_iter().chain(held).min();
+                        if width.is_some_and(|w| (shift as i64) * 8 >= w) {
+                            fail!("bytes past the width of the value they come from");
+                        }
+                    }
+                    self.load(a, None)?;
+                    if shift != 0 {
+                        self.asm.ldc_i4((shift * 8) as i32);
+                        self.asm.binary(0x64);
+                    }
                 }
                 self.asm.unary(match size {
                     1 => 0xd2,
@@ -845,5 +902,148 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return branch_want;
         }
         self.float_compare_cset_nan(cmp_op)
+    }
+
+    /// `v` as the full 128-bit product of two 64-bit values, both sign- or
+    /// both zero-extended: `(signed, x, y)`. Its variable keeps only the
+    /// high half, so every reader must take bytes from that half.
+    pub(super) fn wide_product(&self, v: VarnodeId) -> Option<(bool, VarnodeId, VarnodeId)> {
+        let n = self.f.vn(v);
+        if n.get_size() != 16 || n.is_constant() {
+            return None;
+        }
+        let op = self.def(v)?;
+        if op.code() != OpCode::IntMult {
+            return None;
+        }
+        let mut signed = None;
+        let mut halves = [v; 2];
+        for (k, half) in halves.iter_mut().enumerate() {
+            let ext = self.def(op.get_in(k as i32))?;
+            let s = match ext.code() {
+                OpCode::IntSext => true,
+                OpCode::IntZext => false,
+                _ => return None,
+            };
+            if *signed.get_or_insert(s) != s || self.f.vn(ext.get_in(0)).get_size() != 8 {
+                return None;
+            }
+            *half = ext.get_in(0);
+        }
+        // Only the product reads the extensions, and only high bytes of
+        // the product are read, by `Subpiece`s alone.
+        let readers_ok = n.descend().iter().all(|&r| {
+            let r = self.op(r);
+            r.code() == OpCode::Subpiece
+                && r.get_in(0) == v
+                && self.constant(r.get_in(1)).is_some_and(|k| {
+                    let size = r.get_out().map_or(0, |o| self.f.vn(o).get_size());
+                    k >= 8 && k + u64::from(size as u32) <= 16
+                })
+        });
+        let single = self
+            .key(v)
+            .and_then(|h| self.members.get(&h))
+            .is_none_or(|ms| ms.iter().all(|&m| m == v));
+        (readers_ok && single).then_some((signed?, halves[0], halves[1]))
+    }
+
+    /// `v` is a 64-to-128-bit extension read only by products that
+    /// `wide_product` lowers.
+    fn wide_product_operand(&self, v: VarnodeId) -> bool {
+        let n = self.f.vn(v);
+        let Some(op) = self.def(v) else {
+            return false;
+        };
+        n.get_size() == 16
+            && matches!(op.code(), OpCode::IntSext | OpCode::IntZext)
+            && !n.descend().is_empty()
+            && n.descend().iter().all(|&r| {
+                self.op(r)
+                    .get_out()
+                    .is_some_and(|o| self.wide_product(o).is_some())
+            })
+    }
+
+    /// Pushes the high 64 bits of the 128-bit product of `x` and `y`
+    /// (Hacker's Delight `mulhs` / `mulhu` on 32-bit halves, exact in
+    /// 64-bit arithmetic): with `xh`, `xl` the halves of `x` (`xh` shifted
+    /// arithmetically when signed) and likewise for `y`,
+    /// `t = xh*yl + (xl*yl >>> 32)`, `w = xl*yh + (uint)t`,
+    /// `hi = xh*yh + (t >> 32) + (w >> 32)`.
+    fn multiply_high(&mut self, signed: bool, x: VarnodeId, y: VarnodeId) -> R<()> {
+        // A constant goes second, so its halves are constants.
+        let (x, y) = if self.f.vn(x).is_constant() {
+            (y, x)
+        } else {
+            (x, y)
+        };
+        let long = Ty::Primitive(if signed { kind::I8 } else { kind::U8 });
+        let shr = if signed { 0x63 } else { 0x64 };
+        let halves = |t: &mut Self, v: VarnodeId| -> R<[Box<dyn Fn(&mut Self)>; 2]> {
+            if let Some(c) = t.constant(v) {
+                let hi = if signed {
+                    ((c as i64) >> 32) as u64
+                } else {
+                    c >> 32
+                };
+                let lo = c & 0xffff_ffff;
+                return Ok([
+                    Box::new(move |t: &mut Self| t.asm.ldc_i8(hi as i64)),
+                    Box::new(move |t: &mut Self| t.asm.ldc_i8(lo as i64)),
+                ]);
+            }
+            let hi = t.temp(&long);
+            let lo = t.temp(&long);
+            t.load(v, Some(&long))?;
+            t.asm.ldc_i4(32);
+            t.asm.binary(shr);
+            t.asm.stloc(hi);
+            t.load(v, Some(&long))?;
+            t.asm.unary(0x6d); // conv.u4
+            t.asm.unary(0x6e); // conv.u8
+            t.asm.stloc(lo);
+            Ok([
+                Box::new(move |t: &mut Self| t.asm.ldloc(hi)),
+                Box::new(move |t: &mut Self| t.asm.ldloc(lo)),
+            ])
+        };
+        let [xh, xl] = halves(self, x)?;
+        let [yh, yl] = halves(self, y)?;
+        // t = xh*yl + (xl*yl >>> 32)
+        let t = self.temp(&long);
+        xh(self);
+        yl(self);
+        self.asm.binary(0x5a);
+        xl(self);
+        yl(self);
+        self.asm.binary(0x5a);
+        self.asm.ldc_i4(32);
+        self.asm.binary(0x64);
+        self.asm.binary(0x58);
+        self.asm.stloc(t);
+        // w = xl*yh + (uint)t
+        let w = self.temp(&long);
+        xl(self);
+        yh(self);
+        self.asm.binary(0x5a);
+        self.asm.ldloc(t);
+        self.asm.unary(0x6d); // conv.u4
+        self.asm.unary(0x6e); // conv.u8
+        self.asm.binary(0x58);
+        self.asm.stloc(w);
+        // hi = xh*yh + (t >> 32) + (w >> 32)
+        xh(self);
+        yh(self);
+        self.asm.binary(0x5a);
+        self.asm.ldloc(t);
+        self.asm.ldc_i4(32);
+        self.asm.binary(shr);
+        self.asm.binary(0x58);
+        self.asm.ldloc(w);
+        self.asm.ldc_i4(32);
+        self.asm.binary(shr);
+        self.asm.binary(0x58);
+        Ok(())
     }
 }
