@@ -313,6 +313,10 @@ pub struct Runtime<'a> {
     pub placeholders: HashSet<u32>,
     /// The placeholder `MethodSpec` compiled at a fully shared `(address, method)`.
     pub fully_shared_specs: HashMap<(u64, u32), crate::registration::MethodSpec>,
+    /// The fully shared code of each generic method definition that has
+    /// some (the lowest address when several), for definitions no other
+    /// code stands for.
+    pub fully_shared_bodies: HashMap<u32, u64>,
     /// Every known function start, sorted.
     pub(super) starts: Vec<u64>,
     internals: HashMap<u64, Helper>,
@@ -414,6 +418,7 @@ impl<'a> Runtime<'a> {
             .collect();
         let mut fully_shared = HashSet::new();
         let mut fully_shared_specs = HashMap::new();
+        let mut fully_shared_bodies: HashMap<u32, u64> = HashMap::new();
         let mut class_method_code = HashMap::new();
         let mut instance_code = HashMap::new();
         let mut generic_class_method_rep: HashMap<u32, (Vec<Ty>, u64)> = HashMap::new();
@@ -427,6 +432,8 @@ impl<'a> Runtime<'a> {
                     .any(|t| mentions(t, &placeholders))
             {
                 fully_shared.insert(address);
+                let lowest = fully_shared_bodies.entry(s.method).or_insert(address);
+                *lowest = (*lowest).min(address);
                 fully_shared_specs.entry((address, s.method)).or_insert(s);
             }
             if let Some(s) = registration.method_spec(spec)
@@ -518,6 +525,7 @@ impl<'a> Runtime<'a> {
             fully_shared,
             placeholders,
             fully_shared_specs,
+            fully_shared_bodies,
             starts: starts.into_iter().collect(),
             internals: HashMap::new(),
             helpers: RefCell::new(HashMap::new()),

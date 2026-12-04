@@ -44,10 +44,16 @@ pub struct Failure {
     pub reason: String,
 }
 
+/// Why a method has no body: the build compiled no code for it (a
+/// generic definition never instantiated).
+pub const NO_CODE: &str = "no code: the build never compiled this generic definition";
+
 #[derive(Debug, Default)]
 pub struct Stats {
     pub lifted: usize,
     pub failed: usize,
+    /// Methods the build has no code for (see [`NO_CODE`]): not failures.
+    pub uncompiled: Vec<Failure>,
     /// Why methods failed, with how many failed so.
     pub reasons: BTreeMap<String, usize>,
     /// Every method that failed to lift, with its full reason.
@@ -694,12 +700,31 @@ impl<'a> Lifter<'a> {
             .method_pointer(image.name, m.token)
         {
             Some(a) => a,
-            None => *self
+            None => match self
                 .runtime
                 .shared_bodies
                 .get(&method)
                 .or_else(|| self.runtime.class_method_code.get(&method))
-                .ok_or("no code")?,
+            {
+                Some(&a) => a,
+                // Only code shared by every instance, value types included:
+                // it stands for the definition when the method's own
+                // parameters and return do not go through the sharing ABI
+                // (by address), so that it takes them as the definition
+                // says.
+                None => match self.runtime.fully_shared_bodies.get(&method) {
+                    Some(&a) => {
+                        let shared_abi = self.runtime.fully_shared_ret(a, method)
+                            || (0..u32::from(m.parameter_count))
+                                .any(|i| self.runtime.fully_shared_param(a, method, i));
+                        if shared_abi {
+                            return Err("only fully shared code, which takes a value of a type parameter by address".into());
+                        }
+                        a
+                    }
+                    None => return Err(NO_CODE.into()),
+                },
+            },
         };
         let eh_sites = self
             .runtime
@@ -1126,7 +1151,7 @@ impl<'a> Lifter<'a> {
         self.known_failures.insert(method, reason);
     }
 
-    fn record_failure(&mut self, e: &Emitter, method: u32, reason: String) {
+    fn failure_record(&self, e: &Emitter, method: u32, reason: String) -> Failure {
         let metadata = self.runtime.metadata;
         let assembly = metadata
             .image(e.image)
@@ -1149,7 +1174,7 @@ impl<'a> Lifter<'a> {
         };
         let address = self.method_address(e.image, method);
         let code_size = address.map_or(0, |a| self.runtime.extent(a));
-        self.stats.failures.push(Failure {
+        Failure {
             assembly,
             type_name,
             method: method_name,
@@ -1158,7 +1183,7 @@ impl<'a> Lifter<'a> {
             address,
             code_size,
             reason,
-        });
+        }
     }
 
     /// The lifted body of `method`, or None (and the reason counted).
@@ -1193,10 +1218,16 @@ impl<'a> Lifter<'a> {
                     let name = self.runtime.metadata.method(method).map_or("?", |m| m.name);
                     eprintln!("lift {method} {name}: {reason}");
                 }
+                if reason == NO_CODE {
+                    let record = self.failure_record(e, method, reason);
+                    self.stats.uncompiled.push(record);
+                    return None;
+                }
                 self.stats.failed += 1;
                 let key: String = reason.chars().take(60).collect();
                 *self.stats.reasons.entry(key).or_default() += 1;
-                self.record_failure(e, method, reason);
+                let record = self.failure_record(e, method, reason);
+                self.stats.failures.push(record);
                 None
             }
         }
