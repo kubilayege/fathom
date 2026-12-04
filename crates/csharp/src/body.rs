@@ -823,6 +823,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let mut printed = Vec::new();
         structure::print(&stmts, 0, &mut printed);
         crate::tidy::fold_temporaries(&mut stmts, &printed.join("\n"));
+        crate::tidy::implicit_local_casts(&mut stmts);
         // Falling off the end of a void method returns implicitly.
         if matches!(stmts.last(), Some(Stmt::Line(line)) if line == "return;") {
             stmts.pop();
@@ -2690,10 +2691,14 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                         self.address_as(&args[0], pointee.as_ref())?
                     )
                 } else {
+                    // Keeps its conversion: tidy may fold the local into its
+                    // one use, where the value must keep the local's type.
+                    // `tidy::implicit_local_casts` drops the casts the
+                    // assignments left then do not need.
                     format!(
                         "{} = {};",
                         target.text,
-                        self.assigned(&args[0], target.ty.as_ref().unwrap_or(&int()))?
+                        self.convert(&args[0], target.ty.as_ref().unwrap_or(&int()))?
                     )
                 };
                 self.statement(text)?;

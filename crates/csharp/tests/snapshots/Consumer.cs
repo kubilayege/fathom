@@ -40,7 +40,7 @@ namespace Consumer
             {
             });
             global::Consumer.Uses uses = target;
-            object obj = (object)(eventHandler);
+            object obj = eventHandler;
             uses.Changed += (global::System.EventHandler)(obj);
             double num3 = (((global::Fixture.IShape<double>)(target)).Area) + target.Area;
             global::Consumer.Uses uses2 = global::Fixture.Square<global::Consumer.Uses>.Make<string, global::Consumer.Uses>("x");

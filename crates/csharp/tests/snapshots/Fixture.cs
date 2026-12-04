@@ -133,7 +133,7 @@ namespace Fixture
             ref string text3 = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<string>();
             string text4 = default;
             label = default;
-            label = (string)null;
+            label = null;
             if (value > 2)
             {
                 if (value == 7)

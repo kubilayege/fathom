@@ -108,6 +108,70 @@ pub fn fold_temporaries(stmts: &mut Vec<Stmt>, whole: &str) {
     }
 }
 
+/// Assignments to a local of a value cast to object (boxing or a reference
+/// conversion, the only casts to object C# has) or of a typed null, after
+/// folding: an assignment converts implicitly, so the cast says nothing.
+/// The body writer keeps these casts until here, as a local folded into
+/// its use carries its value there and the value must keep the local's
+/// type (`M(l0)` with `object l0 = f();` is not `M(f())`).
+pub fn implicit_local_casts(stmts: &mut [Stmt]) {
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            Stmt::Line(text) => {
+                if let Some(plain) = without_implicit_cast(text) {
+                    *text = plain;
+                }
+            }
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                implicit_local_casts(then);
+                implicit_local_casts(otherwise);
+            }
+            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => implicit_local_casts(body),
+            Stmt::Switch { cases, .. } => {
+                for (_, body) in cases {
+                    implicit_local_casts(body);
+                }
+            }
+            Stmt::Try { body, handlers, .. } => {
+                implicit_local_casts(body);
+                for (_, body) in handlers {
+                    implicit_local_casts(body);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `x = (object)(e);` as `x = e;` and `x = (T)null;` as `x = null;`, with
+/// or without a declaration, for a local `x` (a name, not a member).
+fn without_implicit_cast(line: &str) -> Option<String> {
+    let indent = &line[..line.len() - line.trim_start().len()];
+    let statement = line.trim().strip_suffix(';')?;
+    let (left, value) = statement.split_once(" = ")?;
+    let name = left.rsplit(' ').next()?;
+    if !is_ident(name) || left.contains(['.', '[', '(']) || value.contains('"') {
+        return None;
+    }
+    let plain = if let Some(inner) = value.strip_prefix("(object)")
+        && structure::wrapped(inner)
+    {
+        &inner[1..inner.len() - 1]
+    } else if let Some(ty) = value
+        .strip_prefix('(')
+        .and_then(|v| v.strip_suffix(")null"))
+        && !ty.contains(['(', ')'])
+        && !ty.ends_with('*')
+    {
+        "null"
+    } else {
+        return None;
+    };
+    Some(format!("{indent}{left} = {plain};"))
+}
+
 fn line(stmt: &Stmt) -> Option<&str> {
     match stmt {
         Stmt::Line(text) => Some(text.trim()),
@@ -389,6 +453,21 @@ pub fn handles(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implicit_casts_on_local_assignments() {
+        assert_eq!(
+            without_implicit_cast("    object l0 = (object)(A());").as_deref(),
+            Some("    object l0 = A();")
+        );
+        assert_eq!(
+            without_implicit_cast("l1 = (global::Foo)null;").as_deref(),
+            Some("l1 = null;")
+        );
+        assert_eq!(without_implicit_cast("this.f = (object)(x);"), None);
+        assert_eq!(without_implicit_cast("l2 = (object)(a) + b;"), None);
+        assert_eq!(without_implicit_cast("int* p = (int*)null;"), None);
+    }
 
     fn lines(text: &[&str]) -> Vec<Stmt> {
         text.iter().map(|t| Stmt::Line(t.to_string())).collect()
