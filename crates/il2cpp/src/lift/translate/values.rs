@@ -1082,10 +1082,64 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// The classes the code tests the variable of `v` for.
+    ///
+    /// Also propagates tests through `Multiequal` merges whose non-null arms
+    /// share a tested class (e.g. ARM64 `csel` for `x as T`, which produces
+    /// `Multiequal(0, x, 0)` where `x` was tested for `T`).
     pub(super) fn tested(&self, v: VarnodeId) -> Vec<u32> {
-        self.key(self.root(v))
+        let rv = self.root(v);
+        let mut out = self
+            .key(rv)
             .and_then(|h| self.tests.get(&h).cloned())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(d) = self.def(rv)
+            && d.code() == OpCode::Multiequal
+        {
+            let mut leaves: Vec<VarnodeId> = Vec::new();
+            let mut work = vec![rv];
+            let mut seen = HashSet::new();
+            while let Some(cur) = work.pop() {
+                let r = self.root(cur);
+                if !seen.insert(r) {
+                    continue;
+                }
+                if self.constant(r) == Some(0) {
+                    continue;
+                }
+                if let Some(op) = self.def(r) {
+                    match op.code() {
+                        OpCode::Multiequal => {
+                            for i in 0..op.num_input() {
+                                work.push(op.get_in(i));
+                            }
+                            continue;
+                        }
+                        OpCode::Indirect if !self.f.vn(op.get_in(0)).is_constant() => {
+                            work.push(op.get_in(0));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                leaves.push(r);
+            }
+            if let Some((&first, rest)) = leaves.split_first()
+                && let Some(first_tests) = self.key(first).and_then(|h| self.tests.get(&h))
+            {
+                for &k in first_tests {
+                    if !out.contains(&k)
+                        && rest.iter().all(|&leaf| {
+                            self.key(leaf)
+                                .and_then(|h| self.tests.get(&h))
+                                .is_some_and(|ts| ts.contains(&k))
+                        })
+                    {
+                        out.push(k);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Whether class `want` is `have` or derives from it.

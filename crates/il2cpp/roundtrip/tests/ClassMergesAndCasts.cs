@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 
 public interface IGreeter
@@ -120,6 +121,37 @@ public static class Program
         return e is Dog;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string AcceptDog(Dog d)
+    {
+        return d != null ? ("dog:" + d.Id + ":" + d.Barks) : "dog:null";
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string PassAsDog(object o)
+    {
+        return AcceptDog(o as Dog);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string PassMergedAsDog(bool useExisting, Dog existing, object o)
+    {
+        Dog chosen = useExisting ? existing : (o as Dog);
+        return AcceptDog(chosen);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int CountDict(Dictionary<string, object> dict)
+    {
+        return dict != null ? dict.Count : -1;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int PassAsDict(object o)
+    {
+        return CountDict(o as Dictionary<string, object>);
+    }
+
     public static void Main()
     {
         SetGreeter(null);
@@ -145,5 +177,13 @@ public static class Program
             var selfDog = e != null ? e.AsDog() : null;
             Console.WriteLine((asDog != null ? asDog.Id : "null") + ":" + (selfDog != null ? selfDog.Id : "null") + ":" + CheckAndReadDog(e) + ":" + IsDogValue(e));
         }
+
+        Console.WriteLine(PassAsDog(null) + "|" + PassAsDog(e2) + "|" + PassAsDog(e3));
+        var extraDog = new Dog("bolt", 9, 4);
+        Console.WriteLine(PassMergedAsDog(true, extraDog, e2) + "|" + PassMergedAsDog(false, extraDog, e2) + "|" + PassMergedAsDog(false, extraDog, e3));
+        var d = new Dictionary<string, object>();
+        d["a"] = 1;
+        d["b"] = "two";
+        Console.WriteLine(PassAsDict(null) + ":" + PassAsDict("nope") + ":" + PassAsDict(d));
     }
 }

@@ -2070,6 +2070,74 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(true)
     }
 
+    /// Returns whether `arg` (a `Sem::Value` / `Sem::Uninit` call argument) is
+    /// type-compatible with `param`, either directly, via a recorded type test
+    /// (`is`/`as`), or across all non-null arms of a `Multiequal` merge (e.g.
+    /// `cond ? existingT : (obj as T)` where the merged type widened to a base
+    /// class / `object`).
+    fn arg_fits_param(&mut self, arg: VarnodeId, param: &Ty) -> R<bool> {
+        let Some(actual) = self.ty(arg)? else {
+            return Ok(true);
+        };
+        if self.fits(&actual, param)
+            || self
+                .tested(arg)
+                .iter()
+                .any(|&k| self.fits(&self.rt.registration.ty(k), param))
+        {
+            return Ok(true);
+        }
+        let rv = self.root(arg);
+        if self.def(rv).is_none_or(|d| d.code() != OpCode::Multiequal) {
+            return Ok(false);
+        }
+        let mut leaves = Vec::new();
+        let mut work = vec![rv];
+        let mut seen = HashSet::new();
+        while let Some(cur) = work.pop() {
+            let r = self.root(cur);
+            if !seen.insert(r) {
+                continue;
+            }
+            if self.constant(r) == Some(0) {
+                continue;
+            }
+            if let Some(op) = self.def(r) {
+                match op.code() {
+                    OpCode::Multiequal => {
+                        for i in 0..op.num_input() {
+                            work.push(op.get_in(i));
+                        }
+                        continue;
+                    }
+                    OpCode::Indirect if !self.f.vn(op.get_in(0)).is_constant() => {
+                        work.push(op.get_in(0));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            leaves.push(r);
+        }
+        if leaves.is_empty() {
+            return Ok(false);
+        }
+        for leaf in leaves {
+            if !matches!(self.sem(leaf)?, Sem::Value | Sem::Uninit(_)) {
+                return Ok(false);
+            }
+            let fits_ty = self.ty(leaf)?.is_none_or(|lt| self.fits(&lt, param));
+            let fits_tested = self
+                .tested(leaf)
+                .iter()
+                .any(|&k| self.fits(&self.rt.registration.ty(k), param));
+            if !fits_ty && !fits_tested {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Finds call arguments the caller never set: the register still holds
     /// a value of a type the parameter cannot take.
     pub(super) fn find_dead_args(
@@ -2147,15 +2215,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             // A register clobbered by an earlier call (or merged
                             // with one on an init path): the callee never reads it.
                             Sem::Ignore => true,
-                            Sem::Value | Sem::Uninit(_) => {
-                                let tested = self.tested(arg);
-                                self.ty(arg)?.is_some_and(|actual| {
-                                    !self.fits(&actual, param)
-                                        && !tested
-                                            .iter()
-                                            .any(|&k| self.fits(&self.rt.registration.ty(k), param))
-                                })
-                            }
+                            Sem::Value | Sem::Uninit(_) => !self.arg_fits_param(arg, param)?,
                             _ => false,
                         }
                     };

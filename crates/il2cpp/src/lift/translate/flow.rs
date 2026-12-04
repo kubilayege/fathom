@@ -688,16 +688,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         }
                         // Twin pure fail-arms (e.g. ARM64 `csel` for `x as K`):
                         // `d` and one arm `f` of `k` both purely materialize the
-                        // same value (typically `null`) into the same join block.
+                        // same value (typically `null`) into the same join block
+                        // (either directly `f -> join` or via a pure intermediate
+                        // merge `f -> mid -> join` when `x as K` itself feeds an
+                        // outer ternary merge).
                         if d_outs.len() == 1 && pure_fail(d_ops) {
                             let join = d_outs[0];
                             if let Some(idx_d) = pred_index(&self, join, d) {
                                 let join_ops = by_block.get(&join).unwrap_or(&empty_ops);
                                 for &f_arm in &test_outs {
                                     let fb_arm = f.block(by_index[&f_arm]);
-                                    if fb_arm.size_out() == 1
-                                        && self.block_index(fb_arm.get_out(0)) == join
-                                        && pure_fail(by_block.get(&f_arm).unwrap_or(&empty_ops))
+                                    if fb_arm.size_out() != 1
+                                        || !pure_fail(by_block.get(&f_arm).unwrap_or(&empty_ops))
+                                    {
+                                        continue;
+                                    }
+                                    let f_next = self.block_index(fb_arm.get_out(0));
+                                    if f_next == join
                                         && let Some(idx_f) = pred_index(&self, join, f_arm)
                                         && join_ops.iter().all(|&jo| {
                                             let jop = f.op(jo);
@@ -713,6 +720,56 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                                 jop.get_in(idx_d),
                                                 jop.get_in(idx_f),
                                             )
+                                        })
+                                    {
+                                        keep = Some(k);
+                                        break;
+                                    }
+                                    // One-hop pure intermediate merge `f_arm -> mid -> join`.
+                                    let mid = f_next;
+                                    let fb_mid = f.block(by_index[&mid]);
+                                    let mid_pure =
+                                        by_block.get(&mid).unwrap_or(&empty_ops).iter().all(
+                                            |&mo| {
+                                                matches!(
+                                                    f.op(mo).code(),
+                                                    OpCode::Copy
+                                                        | OpCode::Cast
+                                                        | OpCode::Branch
+                                                        | OpCode::Indirect
+                                                        | OpCode::Multiequal
+                                                )
+                                            },
+                                        );
+                                    if fb_mid.size_out() == 1
+                                        && self.block_index(fb_mid.get_out(0)) == join
+                                        && mid_pure
+                                        && let Some(idx_mid_in_join) = pred_index(&self, join, mid)
+                                        && let Some(idx_f_in_mid) = pred_index(&self, mid, f_arm)
+                                        && join_ops.iter().all(|&jo| {
+                                            let jop = f.op(jo);
+                                            if jop.code() != OpCode::Multiequal
+                                                || jop
+                                                    .get_out()
+                                                    .is_none_or(|ov| self.space(ov) == "ram")
+                                            {
+                                                return true;
+                                            }
+                                            let v_mid =
+                                                unwrap_phi(&self, jop.get_in(idx_mid_in_join));
+                                            let v_from_f = match self.def(v_mid) {
+                                                Some(mop)
+                                                    if mop.code() == OpCode::Multiequal
+                                                        && mop
+                                                            .get_parent()
+                                                            .map(|b| self.block_index(b))
+                                                            == Some(mid) =>
+                                                {
+                                                    mop.get_in(idx_f_in_mid)
+                                                }
+                                                _ => v_mid,
+                                            };
+                                            same_phi_val(&self, jop.get_in(idx_d), v_from_f)
                                         })
                                     {
                                         keep = Some(k);
@@ -1141,12 +1198,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         for &b in &order {
             for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
                 let op = self.op(o);
-                if let Some((object, class)) = self.type_test(op)?
-                    && let Some(h) = self.key(object)
-                {
-                    let tests = self.tests.entry(h).or_default();
-                    if !tests.contains(&class) {
-                        tests.push(class);
+                if let Some((object, class)) = self.type_test(op)? {
+                    for v in [object, self.root(object)] {
+                        if let Some(h) = self.key(v) {
+                            let tests = self.tests.entry(h).or_default();
+                            if !tests.contains(&class) {
+                                tests.push(class);
+                            }
+                        }
                     }
                 }
             }
