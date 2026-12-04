@@ -4,6 +4,13 @@ use super::eh::*;
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
 
+/// A value fixed for the whole method body (see `invariant_behind`).
+#[derive(Clone, PartialEq, Debug)]
+pub(super) enum Invariant {
+    Usage(Usage),
+    StackAddr(u64),
+}
+
 macro_rules! eh_fail {
     ($tag:expr) => {
         if std::env::var_os("FATHOM_LIFT_DEBUG").is_some() {
@@ -611,6 +618,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if lp_vs.is_empty() {
                     continue;
                 }
+                // Every edge brings the same metadata usage or the same
+                // address in this frame (e.g. a spilled `&enumerator`
+                // reloaded in `lp`): the value at `finally_entry` does not
+                // depend on the unemitted `lp`.
+                if let Some(inv) = self.invariant_behind(out)
+                    && lp_vs
+                        .iter()
+                        .chain(normal_vs.iter().map(|(_, v)| v))
+                        .all(|&v| self.invariant_behind(v).as_ref() == Some(&inv))
+                {
+                    continue;
+                }
                 let needs_lp_work = lp_vs.iter().any(|&lv| {
                     let slv = strip(lv);
                     lp_defs.contains(&lv)
@@ -689,6 +708,110 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             endfinally_ops,
             reloads,
         )))
+    }
+
+    /// A value that is the same on every path through it, if any: one
+    /// metadata usage (a usage slot read from `ram`, directly or through a
+    /// constant or GOT pointer) or one address in this frame (`sp + c`).
+    /// Followed through copies, casts, `Indirect`s (a call's may-modify
+    /// annotation keeps the slot's value; a folded store carries the stored
+    /// value) and `Multiequal`s, so a register spilled to a stack slot and
+    /// reloaded resolves to what was spilled. Every leaf must agree. Pure
+    /// (no `sem` memo), so it is safe while exception regions are parsed.
+    pub(super) fn invariant_behind(&self, v: VarnodeId) -> Option<Invariant> {
+        // Work items are (varnode, byte offset of the tracked value in it).
+        let width = self.f.vn(v).get_size() as u64;
+        let mut seen: HashSet<(VarnodeId, u64)> = HashSet::new();
+        let mut work = vec![(v, 0u64)];
+        let mut found: Option<Invariant> = None;
+        while let Some((x, off)) = work.pop() {
+            if !seen.insert((x, off)) {
+                continue;
+            }
+            if seen.len() > 128 {
+                return None;
+            }
+            let n = self.f.vn(x);
+            if n.is_constant() || off + width > n.get_size() as u64 {
+                return None;
+            }
+            let whole = off == 0 && n.get_size() as u64 == width;
+            let leaf = if self.space(x) == "ram" {
+                if !whole {
+                    return None;
+                }
+                Invariant::Usage(self.rt.usage(n.get_offset())?)
+            } else {
+                let op = self.def(x)?;
+                match op.code() {
+                    OpCode::Copy | OpCode::Cast | OpCode::Indirect => {
+                        work.push((op.get_in(0), off));
+                        continue;
+                    }
+                    OpCode::Multiequal => {
+                        for i in 0..op.num_input() {
+                            work.push((op.get_in(i), off));
+                        }
+                        continue;
+                    }
+                    // Byte moves: track where the value's bytes come from.
+                    OpCode::Subpiece => {
+                        work.push((op.get_in(0), off + self.constant(op.get_in(1))?));
+                        continue;
+                    }
+                    OpCode::Piece => {
+                        let low = op.get_in(1);
+                        let lsz = self.f.vn(low).get_size() as u64;
+                        if off + width <= lsz {
+                            work.push((low, off));
+                        } else if off >= lsz {
+                            work.push((op.get_in(0), off - lsz));
+                        } else {
+                            return None;
+                        }
+                        continue;
+                    }
+                    OpCode::IntZext => {
+                        let inner = op.get_in(0);
+                        if off + width > self.f.vn(inner).get_size() as u64 {
+                            return None;
+                        }
+                        work.push((inner, off));
+                        continue;
+                    }
+                    OpCode::IntLeft => {
+                        let bits = self.constant(op.get_in(1))?;
+                        if bits % 8 != 0 || off < bits / 8 {
+                            return None;
+                        }
+                        work.push((op.get_in(0), off - bits / 8));
+                        continue;
+                    }
+                    _ if !whole => return None,
+                    OpCode::Ptrsub => Invariant::StackAddr(self.stack_ptr_offset(x)?),
+                    OpCode::Load => {
+                        let ptr = op.get_in(1);
+                        if let Some(c) = self.constant(ptr) {
+                            Invariant::Usage(self.rt.usage(c)?)
+                        } else if self.space(ptr) == "ram"
+                            && self.f.vn(ptr).get_size() == 8
+                            && let Some(target) = self.rt.image.pointer(self.f.vn(ptr).get_offset())
+                        {
+                            Invariant::Usage(self.rt.usage(target)?)
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            };
+            match &found {
+                None => found = Some(leaf),
+                Some(f) if *f == leaf => {}
+                Some(_) => return None,
+            }
+        }
+        found
     }
 
     /// Parses a clang-duplicated `finally` landing pad `lp` (where clang
