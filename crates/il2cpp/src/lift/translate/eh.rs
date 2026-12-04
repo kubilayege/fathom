@@ -1661,6 +1661,142 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
 
+        // A merge in a catch handler (or in the landing pad before it) takes,
+        // over each exception edge, the value a register had when the call
+        // threw. Ghidra puts that edge's copy after the call (where the
+        // call's exception skips it) or in the landing pad (which is not
+        // emitted), so the handler only sees it when the input is the same
+        // variable as the merge (I2 `LoadFile` logs `fileName` or
+        // `UpdateFilename(...)`'s result, depending on which call threw).
+        // Stack and global merges are memory, kept in place.
+        // Landing-pad blocks: from each exception edge's target up to the
+        // block that begins the catch.
+        let mut lp_blocks: HashSet<i32> = lp_begin_ops.keys().copied().collect();
+        for bs in lp_dispatch_blocks.values() {
+            lp_blocks.extend(bs.iter().copied());
+        }
+        {
+            let mut work: Vec<i32> = Vec::new();
+            for &o in &eh_cbranch_ops {
+                let Some(bid) = self.op(o).get_parent() else {
+                    continue;
+                };
+                let b = self.block_index(bid);
+                let normal = successors.get(&b).and_then(|s| s.first().copied());
+                let fb = self.f.block(bid);
+                for j in 0..fb.size_out() {
+                    let t = self.block_index(fb.get_out(j));
+                    if Some(t) != normal {
+                        work.push(t);
+                    }
+                }
+            }
+            while let Some(b) = work.pop() {
+                if !lp_blocks.insert(b) || lp_begin_ops.contains_key(&b) {
+                    continue;
+                }
+                let Some(&bid) = by_index.get(&b) else {
+                    continue;
+                };
+                let fb = self.f.block(bid);
+                for j in 0..fb.size_out() {
+                    work.push(self.block_index(fb.get_out(j)));
+                }
+            }
+        }
+        for r in &regions {
+            let HandlerKind::Catches(arms) = &r.handler else {
+                continue;
+            };
+            for arm in arms {
+                let read_in_arm = |t: &Self, v: VarnodeId| -> bool {
+                    let mut work = vec![(v, 0)];
+                    while let Some((x, depth)) = work.pop() {
+                        for &u in t.f.vn(x).descend() {
+                            let uop = t.op(u);
+                            let ub = uop.get_parent().map(|b| t.block_index(b));
+                            if ub.is_some_and(|b| arm.blocks.contains(&b))
+                                && !dropped_ops.contains(&u)
+                            {
+                                if !matches!(uop.code(), OpCode::Multiequal | OpCode::Indirect) {
+                                    return true;
+                                }
+                            }
+                            if depth < 6
+                                && matches!(
+                                    uop.code(),
+                                    OpCode::Copy | OpCode::Cast | OpCode::Multiequal
+                                )
+                                && let Some(o) = uop.get_out()
+                            {
+                                work.push((o, depth + 1));
+                            }
+                        }
+                    }
+                    false
+                };
+                for (&b, ops) in by_block.iter() {
+                    if !arm.blocks.contains(&b) && !lp_blocks.contains(&b) {
+                        continue;
+                    }
+                    let Some(&bid) = by_index.get(&b) else {
+                        continue;
+                    };
+                    let fb = self.f.block(bid);
+                    for &o in ops {
+                        let op = self.op(o);
+                        if op.code() != OpCode::Multiequal || dropped_ops.contains(&o) {
+                            continue;
+                        }
+                        let Some(out) = op.get_out() else { continue };
+                        if !matches!(self.space(out).as_str(), "register" | "unique")
+                            || self.key(out).is_some_and(|h| active_ex_highs.contains(&h))
+                            || !read_in_arm(self, out)
+                        {
+                            continue;
+                        }
+                        for i in 0..op.num_input().min(fb.size_in()) {
+                            let pred = self.block_index(fb.get_in(i));
+                            if !r.try_blocks.contains(&pred) && !lp_blocks.contains(&pred) {
+                                continue;
+                            }
+                            // The value the variable gets over this edge,
+                            // and where it is written into the variable.
+                            let u = op.get_in(i);
+                            if self.f.vn(u).is_constant() || self.key(u) != self.key(out) {
+                                eh_fail!(format!(
+                                    "catch merge over an exception edge: block {b} input {i} from {pred}"
+                                ));
+                            }
+                            let Some(d) = self.f.vn(u).get_def() else {
+                                continue;
+                            };
+                            let Some(db) = self.op(d).get_parent().map(|x| self.block_index(x))
+                            else {
+                                continue;
+                            };
+                            if lp_blocks.contains(&db) {
+                                eh_fail!(format!(
+                                    "catch merge over an exception edge: block {b} input {i} set in landing pad {db}"
+                                ));
+                            }
+                            if r.try_blocks.contains(&db) {
+                                let ops = by_block.get(&db).map(Vec::as_slice).unwrap_or(&[]);
+                                let at = ops.iter().position(|&x| x == d).unwrap_or(0);
+                                if ops[..at].iter().any(|&x| {
+                                    matches!(self.op(x).code(), OpCode::Call | OpCode::Callind)
+                                }) {
+                                    eh_fail!(format!(
+                                        "catch merge over an exception edge: block {b} input {i} set after a call in {db}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let _ = eh_cbranch_ops;
         Ok(EhPlan {
             regions,
