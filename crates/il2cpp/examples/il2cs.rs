@@ -15,8 +15,8 @@
 //!   compile   `throw null` stubs instead, which compile, in OUT_DIR/cs
 //!   both      the stubs in OUT_DIR/cs and the pseudocode in OUT_DIR/readable
 
+use fathom_cil::det::{HashMap, HashSet};
 use fathom_cil::{LoadedFile, Universe};
-use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::time::Instant;
 
@@ -204,7 +204,7 @@ fn main() {
     let metadata = std::fs::read(metadata).expect("read metadata");
     // Methods whose code did not lift: by (assembly, method row), the
     // reason and the native body tried, with its length.
-    let mut not_lifted: HashMap<(String, u32), (String, Option<(u64, u64)>)> = HashMap::new();
+    let mut not_lifted: HashMap<(String, u32), (String, Option<(u64, u64)>)> = HashMap::default();
     // FATHOM_LIFT=Name,Name lifts the bodies of those assemblies.
     let lift: Vec<String> = std::env::var("FATHOM_LIFT")
         .map(|v| v.split(',').map(str::to_string).collect())

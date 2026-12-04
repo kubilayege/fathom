@@ -8,8 +8,8 @@
 //! which C# allows inside try blocks and which runs the finally blocks the
 //! same way.
 
+use fathom_cil::det::HashSet;
 use fathom_cil::ir::*;
-use std::collections::HashSet;
 
 /// The function with direct returns, or None when nothing changed.
 pub fn direct(f: &Function) -> Option<Function> {
@@ -79,7 +79,7 @@ pub fn direct(f: &Function) -> Option<Function> {
         })
         .collect();
     let mut out = f.clone();
-    let mut redirected: HashSet<u16> = HashSet::new();
+    let mut redirected: HashSet<u16> = HashSet::default();
     let mut changed = false;
     for b in 0..f.blocks.len() {
         let target = match &f.blocks[b].terminator {

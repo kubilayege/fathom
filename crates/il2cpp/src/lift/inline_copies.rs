@@ -11,7 +11,7 @@
 //! flags, and absolute call targets) recovers the canonical method with exact
 //! structural matching.
 
-use std::collections::{HashMap, HashSet};
+use fathom_cil::det::{HashMap, HashSet};
 
 use super::runtime::{Runtime, Usage};
 
@@ -66,9 +66,12 @@ pub struct InlineCopyIndex {
 impl InlineCopyIndex {
     /// Builds the index over all canonical `methods` and `specs` addresses.
     pub fn build(rt: &Runtime) -> Self {
-        let mut by_fp: HashMap<Vec<Tok>, Vec<u64>> = HashMap::new();
-        let mut by_anchors: HashMap<u64, Vec<u64>> = HashMap::new();
-        let mut seen_addr = HashSet::with_capacity(rt.methods.len() + rt.specs.len());
+        let mut by_fp: HashMap<Vec<Tok>, Vec<u64>> = HashMap::default();
+        let mut by_anchors: HashMap<u64, Vec<u64>> = HashMap::default();
+        let mut seen_addr = HashSet::with_capacity_and_hasher(
+            rt.methods.len() + rt.specs.len(),
+            Default::default(),
+        );
         for &addr in rt.methods.keys().chain(rt.specs.keys()) {
             if !seen_addr.insert(addr) {
                 continue;

@@ -7,7 +7,7 @@
 use super::abi::{self, Pass};
 use super::ghidra::Slot;
 use crate::image::Image;
-use std::collections::HashMap;
+use fathom_cil::det::HashMap;
 
 /// A target processor.
 pub trait Arch: Sync {
@@ -963,9 +963,9 @@ impl Arch for Arm64 {
             Float,
             Quad,
         }
-        let mut iregs: HashMap<u32, Val> = HashMap::new();
-        let mut fregs: HashMap<u32, CtorSource> = HashMap::new();
-        let mut qregs: HashMap<u32, CtorSource> = HashMap::new();
+        let mut iregs: HashMap<u32, Val> = HashMap::default();
+        let mut fregs: HashMap<u32, CtorSource> = HashMap::default();
+        let mut qregs: HashMap<u32, CtorSource> = HashMap::default();
         iregs.insert(0, Val::This(0));
         for r in 1..8u32 {
             iregs.insert(r, Val::Src(CtorSource::Param(false, r)));
@@ -1299,7 +1299,7 @@ impl Arch for Arm64 {
     /// `ldr` and `ldp` with an unsigned offset from `x0` (until `x0` is
     /// overwritten) and `mov` between integer registers, then `ret`.
     fn getter_loads(&self, image: &Image, address: u64) -> Option<Vec<(bool, u32, i64, i32)>> {
-        let mut regs: HashMap<(bool, u32), (i64, i32)> = HashMap::new();
+        let mut regs: HashMap<(bool, u32), (i64, i32)> = HashMap::default();
         let mut base = true;
         for i in 0..6u64 {
             let word = code_word(image, address + 4 * i)?;
@@ -1395,8 +1395,8 @@ impl Arch for Arm64 {
             This(i64),
             Param(u32),
         }
-        let mut iregs: HashMap<u32, Val> = HashMap::new();
-        let mut fregs: HashMap<u32, u32> = HashMap::new();
+        let mut iregs: HashMap<u32, Val> = HashMap::default();
+        let mut fregs: HashMap<u32, u32> = HashMap::default();
         iregs.insert(0, Val::This(0));
         for r in 1..8u32 {
             iregs.insert(r, Val::Param(r));
@@ -1601,8 +1601,8 @@ impl Arch for Arm64 {
         type Regs = HashMap<(bool, u32), Symbol>;
         // The registers on each way into an address: only forward
         // branches, so every way in is known when the address is reached.
-        let mut incoming: HashMap<u64, Vec<Regs>> = HashMap::new();
-        let mut current: Option<Regs> = Some(Regs::new());
+        let mut incoming: HashMap<u64, Vec<Regs>> = HashMap::default();
+        let mut current: Option<Regs> = Some(Regs::default());
         let mut calls = Vec::new();
         let merge = |ways: Vec<Regs>| -> Regs {
             let mut ways = ways.into_iter();

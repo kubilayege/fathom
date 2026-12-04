@@ -465,7 +465,7 @@ impl Function {
     pub fn verify(&self) -> Result<(), String> {
         for (b, block) in self.blocks.iter().enumerate() {
             let here = BlockId(b as u32);
-            let mut available: std::collections::HashSet<ValueId> = Default::default();
+            let mut available: crate::det::HashSet<ValueId> = Default::default();
             for (index, &param) in block.params.iter().enumerate() {
                 if self.value(param).def
                     != (ValueDef::Param {

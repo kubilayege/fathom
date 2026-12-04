@@ -1604,7 +1604,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     ) -> Vec<OpId> {
         let mut out = Vec::new();
         let mut stack = vec![addr_vn];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(v) = stack.pop() {
             if v == target || !seen.insert(v) {
                 continue;
@@ -1656,9 +1656,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let empty_ops: Vec<OpId> = Vec::new();
         let empty_blocks: Vec<i32> = Vec::new();
         let emitted: HashSet<i32> = order.iter().copied().collect();
-        let mut block_ops: HashMap<i32, Vec<OpId>> = HashMap::new();
-        let mut op_loc: HashMap<OpId, (i32, usize)> = HashMap::new();
-        let mut preds: HashMap<i32, Vec<i32>> = HashMap::new();
+        let mut block_ops: HashMap<i32, Vec<OpId>> = HashMap::default();
+        let mut op_loc: HashMap<OpId, (i32, usize)> = HashMap::default();
+        let mut preds: HashMap<i32, Vec<i32>> = HashMap::default();
         for &b in order {
             let mut active = Vec::new();
             for &o in by_block.get(&b).unwrap_or(&empty_ops) {
@@ -1726,7 +1726,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 // Cross-block: find blocks that can reach `b_use` without crossing
                 // past `def_block`.
-                let mut can_reach = HashSet::new();
+                let mut can_reach = HashSet::default();
                 let mut bw = vec![b_use];
                 can_reach.insert(b_use);
                 while let Some(cur) = bw.pop() {
@@ -1748,7 +1748,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         return true;
                     }
                 }
-                let mut seen = HashSet::new();
+                let mut seen = HashSet::default();
                 let mut fw = Vec::new();
                 for &s in successors.get(&b_src).unwrap_or(&empty_blocks) {
                     if can_reach.contains(&s) && seen.insert(s) {
@@ -1789,7 +1789,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 false
             };
 
-        let mut snap_local_for_vn: HashMap<VarnodeId, u16> = HashMap::new();
+        let mut snap_local_for_vn: HashMap<VarnodeId, u16> = HashMap::default();
         for &b in order {
             let ops = block_ops.get(&b).cloned().unwrap_or_default();
             for o_use in ops {

@@ -331,7 +331,7 @@ fn ser_string(text: Option<&str>, out: &mut Vec<u8>) {
 
 /// Adds the CustomAttribute rows of image `e.image`. `owners` maps original
 /// tokens to the tokens of the rows written for them.
-pub fn write(e: &mut Emitter, owners: &std::collections::HashMap<u32, Token>) -> Result<()> {
+pub fn write(e: &mut Emitter, owners: &fathom_cil::det::HashMap<u32, Token>) -> Result<()> {
     let image = e.metadata.image(e.image).ok_or("image index")?;
     let mut tokens: Vec<u32> = owners.keys().copied().collect();
     tokens.sort_unstable();

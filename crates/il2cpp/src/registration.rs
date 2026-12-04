@@ -5,7 +5,7 @@
 use crate::Result;
 use crate::image::Image;
 use crate::metadata::{Metadata, NONE};
-use std::collections::{HashMap, HashSet};
+use fathom_cil::det::{HashMap, HashSet};
 
 /// IL2CPP_TYPE_* element kinds, which are ECMA-335 element types.
 pub mod kind {
@@ -229,9 +229,9 @@ impl<'a> Registration<'a> {
             method_specs,
             generic_instances,
             generic_method_table,
-            definitions: HashMap::new(),
+            definitions: HashMap::default(),
         };
-        let mut definitions = HashMap::new();
+        let mut definitions = HashMap::default();
         for index in 0..types.1.min(u64::from(u32::MAX)) as u32 {
             if let Some(pointer) = registration.type_pointer(index)
                 && let Some((kind, data, _, _)) = registration.raw(pointer)

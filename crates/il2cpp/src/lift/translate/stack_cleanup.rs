@@ -24,7 +24,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         successors: &HashMap<i32, Vec<i32>>,
     ) -> R<()> {
         let empty_ops: Vec<OpId> = Vec::new();
-        let mut active_blocks: HashSet<BlockId> = HashSet::new();
+        let mut active_blocks: HashSet<BlockId> = HashSet::default();
         for &b in order {
             if let Some(&bid) = by_index.get(&b) {
                 active_blocks.insert(bid);
@@ -39,8 +39,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // Write-only indirect return buffers (`x8` / fully-shared return pointer)
         // of `Call` ops are excluded because the callee overwrites them without
         // reading their prior bytes.
-        let mut reads_by_block: HashMap<i32, Vec<(usize, i64, i64)>> = HashMap::new();
-        let mut direct_reads_by_block: HashMap<i32, Vec<(usize, i64, i64)>> = HashMap::new();
+        let mut reads_by_block: HashMap<i32, Vec<(usize, i64, i64)>> = HashMap::default();
+        let mut direct_reads_by_block: HashMap<i32, Vec<(usize, i64, i64)>> = HashMap::default();
 
         for &b in order {
             let ops = by_block.get(&b).unwrap_or(&empty_ops).clone();
@@ -163,9 +163,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
 
         // Reachability helper: blocks reachable from `b`'s outgoing edges.
-        let mut reachable_after: HashMap<i32, HashSet<i32>> = HashMap::new();
+        let mut reachable_after: HashMap<i32, HashSet<i32>> = HashMap::default();
         for &b in order {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             let mut work = successors.get(&b).cloned().unwrap_or_default();
             while let Some(cur) = work.pop() {
                 if seen.insert(cur)
@@ -215,7 +215,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     // Condition 1: zero live non-SSA readers of `out` (transitively
                     // through `Multiequal` and non-folded `Indirect`).
                     let mut work = vec![out];
-                    let mut seen = HashSet::new();
+                    let mut seen = HashSet::default();
                     let mut has_ssa_reader = false;
                     while let Some(cur) = work.pop() {
                         if !seen.insert(cur) {
@@ -421,7 +421,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         let mut saw_unknown = false;
         let mut work = vec![v];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(cur) = work.pop() {
             if !seen.insert(cur) || self.f.vn(cur).is_constant() {
                 continue;
@@ -491,9 +491,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let empty_ops: Vec<OpId> = Vec::new();
         let all_blocks: Vec<i32> = by_block.keys().copied().collect();
         let mut escaped_stack_ranges: Vec<(i64, i64)> = Vec::new();
-        let mut indirect_owner: HashMap<OpId, OpId> = HashMap::new();
+        let mut indirect_owner: HashMap<OpId, OpId> = HashMap::default();
         // `None` means the op may write any stack address (unknown Store destination).
-        let mut owner_writes: HashMap<OpId, Option<Vec<(i64, i64)>>> = HashMap::new();
+        let mut owner_writes: HashMap<OpId, Option<Vec<(i64, i64)>>> = HashMap::default();
 
         for &b in &all_blocks {
             let ops = by_block.get(&b).unwrap_or(&empty_ops).clone();
@@ -617,7 +617,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
         // Group candidate `Multiequal` and non-clobbering non-folded `Indirect`
         // ops by 8-byte negative stack slot.
-        let mut by_slot: HashMap<u64, Vec<(OpId, VarnodeId)>> = HashMap::new();
+        let mut by_slot: HashMap<u64, Vec<(OpId, VarnodeId)>> = HashMap::default();
         for &b in &all_blocks {
             for &o in by_block.get(&b).unwrap_or(&empty_ops) {
                 if self.dropped.contains(&o) {
@@ -670,7 +670,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         for (off, cands) in by_slot {
             let mut state: HashMap<VarnodeId, Lat> =
                 cands.iter().map(|&(_, v)| (v, Lat::Top)).collect();
-            let mut ext_cache: HashMap<VarnodeId, Lat> = HashMap::new();
+            let mut ext_cache: HashMap<VarnodeId, Lat> = HashMap::default();
             let resolve_input = |this: &mut Self,
                                  mut x: VarnodeId,
                                  state: &HashMap<VarnodeId, Lat>,

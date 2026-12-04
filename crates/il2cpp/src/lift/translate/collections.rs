@@ -378,8 +378,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let empty = Vec::new();
         // Live CFG edges reflecting already-folded `forced` branches.
         let build_edges = |f: &Funcdata, forced: &HashMap<i32, i32>| {
-            let mut live_succs: HashMap<i32, Vec<i32>> = HashMap::new();
-            let mut live_preds: HashMap<i32, Vec<i32>> = HashMap::new();
+            let mut live_succs: HashMap<i32, Vec<i32>> = HashMap::default();
+            let mut live_preds: HashMap<i32, Vec<i32>> = HashMap::default();
             for &b in blocks {
                 let idx = f.block(b).get_index();
                 let succs: Vec<i32> = if let Some(&k) = forced.get(&idx) {
@@ -979,7 +979,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 // Collect ops to drop in `pre_chain` (including trivial single-purpose
                 // casts/extensions like `x10 = IntSext(Cast(size))` that only fed `fast_arm`
                 // or the dropped condition, and forced null-check ops on `items_vn`).
-                let mut forced_null_ops: HashSet<OpId> = HashSet::new();
+                let mut forced_null_ops: HashSet<OpId> = HashSet::default();
                 for &pb in &pre_chain {
                     if pb == head || !forced.contains_key(&pb) {
                         continue;
@@ -1011,7 +1011,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         }
                     }
                 }
-                let mut drop_set: HashSet<OpId> = HashSet::new();
+                let mut drop_set: HashSet<OpId> = HashSet::default();
                 drop_set.insert(ver_load_op);
                 drop_set.insert(ver_add_op);
                 drop_set.insert(ver_store_op);

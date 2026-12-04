@@ -299,6 +299,9 @@ fn engine(
     Ok(sink.bytes)
 }
 
+/// How long [`pseudocode`] lets one body take, in seconds.
+const PSEUDOCODE_METHOD_SECONDS: u64 = 600;
+
 /// A managed method to write as pseudocode.
 pub struct PseudocodeRequest {
     /// Its native body, when the caller knows it; otherwise the method's
@@ -325,6 +328,9 @@ pub fn pseudocode(
     inputs: &[PathBuf],
     requests: &[PseudocodeRequest],
 ) -> std::result::Result<Vec<std::result::Result<String, String>>, Box<dyn std::error::Error>> {
+    // Every body gets its pseudocode however busy the machine is (the
+    // limit is wall-clock time), so two runs write the same.
+    crate::deep_pool::set_method_timeout(PSEUDOCODE_METHOD_SECONDS);
     let game = fathom_input::load(inputs)?;
     let index = Index::build(&game.library.bytes, &game.metadata.bytes)?;
     let mut by_token: HashMap<(&str, u32), u32> = HashMap::new();

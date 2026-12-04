@@ -838,7 +838,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // First trace through copies/negations to consumer `Cbranch` ops (e.g.
         // when `fcmp` is separated from `b.cond` by `sdiv` or other ops).
         let mut stack: Vec<(VarnodeId, bool, u8)> = vec![(out, false, 0)];
-        let mut seen: HashSet<(VarnodeId, bool)> = HashSet::new();
+        let mut seen: HashSet<(VarnodeId, bool)> = HashSet::default();
         let mut branch_want: Option<bool> = None;
         let mut saw_branch = false;
         let mut all_branches = true;

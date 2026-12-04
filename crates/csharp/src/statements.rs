@@ -14,7 +14,7 @@ use crate::structure::{self, Stmt};
 /// What the passes need from the method.
 pub struct Context<'a> {
     /// Declared type of each local, by name.
-    pub local_types: &'a std::collections::HashMap<String, String>,
+    pub local_types: &'a fathom_cil::det::HashMap<String, String>,
 }
 
 /// Rewrites the statements in place; returns the locals now declared by a

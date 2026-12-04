@@ -13,12 +13,13 @@ use super::dump::ops_by_block;
 use super::layout::subst;
 use super::runtime::{Helper, Runtime, Usage};
 use crate::registration::{Ty, kind};
+use fathom_cil::det::{HashMap, HashSet};
 use ghidra_decompiler::architecture::Architecture;
 use ghidra_decompiler::funcdata::Funcdata;
 use ghidra_decompiler::op::{OpId, PcodeOp};
 use ghidra_decompiler::opcodes::OpCode;
 use ghidra_decompiler::varnode::VarnodeId;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
 pub struct ExtTemplate {
@@ -321,7 +322,7 @@ fn extract_call_float_lanes(
     }
     let sz = f.vn(rv).get_size();
     if f.vn(rv).get_space().is_some_and(|s| s.get_name() == "join") && sz == (want as i32) * 4 {
-        let mut by_reg = HashMap::new();
+        let mut by_reg = HashMap::default();
         for &bo in ops {
             if bo == call_op_id {
                 break;
@@ -587,10 +588,10 @@ fn extract_wrapper_call(
 
     // Build public parameter float-register map `s_idx -> (param_idx, lane_idx)` for AAPCS64 HFA/f32 params.
     let mut pub_params: Vec<(Ty, Option<usize>)> = Vec::new();
-    let mut s_reg_map: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut s_reg_map: HashMap<usize, (usize, usize)> = HashMap::default();
     let mut next_s = 0usize;
     let mut next_x = 0usize;
-    let mut x_reg_map: HashMap<usize, usize> = HashMap::new();
+    let mut x_reg_map: HashMap<usize, usize> = HashMap::default();
     for pi in 0..u32::from(m.parameter_count) {
         let param = rt.metadata.parameter(m.parameter_start + pi)?;
         let tu = rt.registration.type_use(param.type_index);
@@ -634,7 +635,7 @@ fn extract_wrapper_call(
         raw_inputs.pop();
     }
     let mut transforms: Vec<ExtParamTransform> = Vec::new();
-    let mut used_pub_params: HashSet<usize> = HashSet::new();
+    let mut used_pub_params: HashSet<usize> = HashSet::default();
 
     // Case A: callee takes `cm.parameter_count` logical parameters.
     // Note: in v31, an HFA `Vector3` param may appear as 3 scalar `s0, s1, s2` inputs OR 1 `join:12` input!
@@ -1243,7 +1244,7 @@ fn extract_guarded_iface(
 
     // Build basic-block successor map.
     let graph = f.block(f.get_basic_blocks());
-    let mut succs: HashMap<i32, Vec<i32>> = HashMap::new();
+    let mut succs: HashMap<i32, Vec<i32>> = HashMap::default();
     for i in 0..graph.get_size() {
         let bid = graph.get_block(i);
         let fb = f.block(bid);
@@ -1367,7 +1368,7 @@ fn extract_guarded_iface(
 
     // Map public method parameters (0-based, excluding `this` in `x0`) to incoming registers.
     let mut param_tys: Vec<Ty> = Vec::new();
-    let mut reg_to_param: HashMap<String, usize> = HashMap::new();
+    let mut reg_to_param: HashMap<String, usize> = HashMap::default();
     let mut next_x = 1usize; // x0 is `this`
     let mut next_s = 0usize;
     for pi in 0..u32::from(m.parameter_count) {
@@ -1413,7 +1414,7 @@ fn extract_guarded_iface(
     };
 
     // Compute blocks reachable from `ci_blk` (to distinguish post-merge `join` from `null_blk`).
-    let mut from_ci: HashSet<i32> = HashSet::new();
+    let mut from_ci: HashSet<i32> = HashSet::default();
     {
         let mut st = vec![ci_blk];
         while let Some(cur) = st.pop() {
@@ -1426,7 +1427,7 @@ fn extract_guarded_iface(
     }
     // Verify `nonnull_blk` reaches `ci_blk` cleanly.
     {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut st = vec![nonnull_blk];
         let mut reached_ci = false;
         while let Some(cur) = st.pop() {

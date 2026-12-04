@@ -572,7 +572,7 @@ impl Translator<'_, '_, '_, '_> {
         order: &[i32],
         by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
     ) -> R<()> {
-        let mut live_ops = HashSet::new();
+        let mut live_ops = HashSet::default();
         let mut multiequals = Vec::new();
         for &b in order {
             for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
@@ -593,7 +593,7 @@ impl Translator<'_, '_, '_, '_> {
             }
             let Some(h) = self.key(m) else { continue };
             let mut work: Vec<VarnodeId> = (0..op.num_input()).map(|i| op.get_in(i)).collect();
-            let mut seen: HashSet<VarnodeId> = HashSet::new();
+            let mut seen: HashSet<VarnodeId> = HashSet::default();
             while let Some(x) = work.pop() {
                 if !seen.insert(x)
                     || self.key(x) != Some(h)
@@ -1208,8 +1208,8 @@ impl Translator<'_, '_, '_, '_> {
             else {
                 continue;
             };
-            let mut reg_map: HashMap<(bool, u32), (usize, i64, i32)> = HashMap::new();
-            let mut byref_reg_map: HashMap<u32, (usize, i32)> = HashMap::new();
+            let mut reg_map: HashMap<(bool, u32), (usize, i64, i32)> = HashMap::default();
+            let mut byref_reg_map: HashMap<u32, (usize, i32)> = HashMap::default();
             let (mut ireg, mut freg) = (1u32, 0u32);
             let mut abi_ok = true;
             for (p, (pty, _, by_ref)) in param_tys.iter().enumerate() {
@@ -1274,7 +1274,7 @@ impl Translator<'_, '_, '_, '_> {
             if !abi_ok {
                 continue;
             }
-            let mut assigned: HashMap<(usize, i64), Part> = HashMap::new();
+            let mut assigned: HashMap<(usize, i64), Part> = HashMap::default();
             let mut matched_stores = vec![false; stores.len()];
             let mut all_leaves_ok = true;
             for ((leaf_off, _, leaf_ty), part) in leaves.iter().zip(parts) {
@@ -1695,7 +1695,7 @@ impl Translator<'_, '_, '_, '_> {
     fn ranges_read(&self, v: VarnodeId) -> Option<Vec<(i64, i64)>> {
         let mut out = Vec::new();
         let mut work = vec![(v, 0i64)];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some((x, base)) = work.pop() {
             if !seen.insert(x) {
                 continue;

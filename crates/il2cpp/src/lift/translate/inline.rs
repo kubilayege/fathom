@@ -45,8 +45,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         forced: &HashMap<i32, i32>,
     ) -> R<()> {
         let empty = Vec::new();
-        let mut active_ops: HashSet<OpId> = HashSet::new();
-        let mut op_block: HashMap<OpId, i32> = HashMap::new();
+        let mut active_ops: HashSet<OpId> = HashSet::default();
+        let mut op_block: HashMap<OpId, i32> = HashMap::default();
         for &b in order {
             for &o in by_block.get(&b).unwrap_or(&empty) {
                 if !self.dropped.contains(&o) {
@@ -65,7 +65,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let order_idx: HashMap<i32, usize> =
             order.iter().enumerate().map(|(idx, &b)| (b, idx)).collect();
         let entry_block = order.first().copied();
-        let mut emitted_succs: HashMap<i32, Vec<i32>> = HashMap::new();
+        let mut emitted_succs: HashMap<i32, Vec<i32>> = HashMap::default();
         for &b in order {
             let succs: Vec<i32> = if let Some(&f) = forced.get(&b) {
                 vec![f]
@@ -84,7 +84,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         // Only count reachable blocks as predecessors so skipped `ClassInit` /
         // `NullCheck` blocks (bypassed via `forced`) do not prevent merging.
-        let mut reachable: HashSet<i32> = HashSet::new();
+        let mut reachable: HashSet<i32> = HashSet::default();
         let mut bfs: Vec<i32> = Vec::new();
         if let Some(entry) = entry_block {
             reachable.insert(entry);
@@ -108,7 +108,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
-        let mut emitted_preds: HashMap<i32, Vec<i32>> = HashMap::new();
+        let mut emitted_preds: HashMap<i32, Vec<i32>> = HashMap::default();
         for &b in order {
             if !reachable.contains(&b) {
                 continue;
@@ -154,7 +154,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 })
             })
         };
-        let mut merged_into_pred: HashSet<i32> = HashSet::new();
+        let mut merged_into_pred: HashSet<i32> = HashSet::default();
         for &b in order {
             if let Some([next]) = emitted_succs.get(&b).map(Vec::as_slice)
                 && can_merge(b, *next)
@@ -162,9 +162,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 merged_into_pred.insert(*next);
             }
         }
-        let mut visited_blocks: HashSet<i32> = HashSet::new();
+        let mut visited_blocks: HashSet<i32> = HashSet::default();
         let mut superblocks: Vec<Vec<OpId>> = Vec::new();
-        let mut op_sb: HashMap<OpId, (usize, usize)> = HashMap::new();
+        let mut op_sb: HashMap<OpId, (usize, usize)> = HashMap::default();
         let mut push_chain = |start: i32, visited: &mut HashSet<i32>| {
             let mut sb_ops = Vec::new();
             let sb_idx = superblocks.len();
@@ -204,9 +204,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
         // Count definitions per high variable and identify variables pinned to
         // arguments, stack slots, snapshots, inductions, or EH reloads.
-        let mut def_count: HashMap<u32, usize> = HashMap::new();
-        let mut pinned_highs: HashSet<u32> = HashSet::new();
-        let mut multiequal_highs: HashSet<u32> = HashSet::new();
+        let mut def_count: HashMap<u32, usize> = HashMap::default();
+        let mut pinned_highs: HashSet<u32> = HashSet::default();
+        let mut multiequal_highs: HashSet<u32> = HashSet::default();
         for &h in self.arg_of_high.keys() {
             pinned_highs.insert(h);
         }
@@ -468,7 +468,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     fn feeds_multiequal(&self, root: VarnodeId, active_ops: &HashSet<OpId>) -> bool {
         let mut work = vec![root];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(v) = work.pop() {
             if !seen.insert(v) {
                 continue;
@@ -507,14 +507,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     ) -> R<()> {
         let empty = Vec::new();
         // Reverse map: root -> all varnodes aliased to `root` (including `root`).
-        let mut alias_group: HashMap<VarnodeId, Vec<VarnodeId>> = HashMap::new();
+        let mut alias_group: HashMap<VarnodeId, Vec<VarnodeId>> = HashMap::default();
         for &v in self.copy_alias.keys() {
             let root = self.resolve_alias(v);
             alias_group.entry(root).or_default().push(v);
         }
 
         // Any varnode referenced as a `finally_reload` pointer must stay materialized.
-        let mut reload_ptrs: HashSet<VarnodeId> = HashSet::new();
+        let mut reload_ptrs: HashSet<VarnodeId> = HashSet::default();
         if let Some(ref eh) = self.eh {
             for reloads in eh.finally_reloads.values() {
                 for &(_, ptr) in reloads {
@@ -526,7 +526,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // `struct_writes`, `delegate_invoke`, `receivers`) whose runtime reads
         // are not listed in the op's raw P-code inputs (e.g. `plans` reads
         // arguments from `self.dropped` field stores that follow the call).
-        let mut extra_users: HashMap<VarnodeId, Vec<OpId>> = HashMap::new();
+        let mut extra_users: HashMap<VarnodeId, Vec<OpId>> = HashMap::default();
         for &b in order {
             for &o in by_block.get(&b).unwrap_or(&empty) {
                 if self.dropped.contains(&o) || self.inline_skip.contains(&o) {
@@ -613,8 +613,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
 
         // Pre-compute each op's intrinsic effect level and written high variable.
-        let mut op_effect: HashMap<OpId, Effect> = HashMap::new();
-        let mut op_writes: HashMap<OpId, Option<u32>> = HashMap::new();
+        let mut op_effect: HashMap<OpId, Effect> = HashMap::default();
+        let mut op_writes: HashMap<OpId, Option<u32>> = HashMap::default();
         for &b in order {
             for &o in by_block.get(&b).unwrap_or(&empty) {
                 if self.dropped.contains(&o) || self.inline_skip.contains(&o) {
@@ -643,8 +643,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // Walk each linear superblock forward so any deferred child op's effect
         // level and read-set automatically propagate into its parent op before
         // the parent itself is considered for deferral.
-        let mut tree_effect: HashMap<OpId, Effect> = HashMap::new();
-        let mut tree_reads: HashMap<OpId, (HashSet<u32>, bool)> = HashMap::new();
+        let mut tree_effect: HashMap<OpId, Effect> = HashMap::default();
+        let mut tree_reads: HashMap<OpId, (HashSet<u32>, bool)> = HashMap::default();
 
         for (sb_idx, ops) in superblocks.iter().enumerate() {
             for (i, &def) in ops.iter().enumerate() {
@@ -716,7 +716,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 // Compute transitive effect & reads of `def` (including any
                 // already-deferred children whose user is `def`).
                 let mut eff = own_eff;
-                let mut reads_highs: HashSet<u32> = HashSet::new();
+                let mut reads_highs: HashSet<u32> = HashSet::default();
                 let mut reads_stack = false;
                 if self
                     .collect_op_reads(
@@ -1174,7 +1174,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if let Some(aliases) = alias_group.get(&root) {
             work.extend(aliases.iter().copied());
         }
-        let mut seen_vns: HashSet<VarnodeId> = HashSet::new();
+        let mut seen_vns: HashSet<VarnodeId> = HashSet::default();
         let mut users: Vec<OpId> = Vec::new();
         while let Some(v) = work.pop() {
             if !seen_vns.insert(v) {
@@ -1420,7 +1420,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// strip the op and reload its input directly.
     fn feeds_addr(&mut self, root: VarnodeId, active_ops: &HashSet<OpId>) -> bool {
         let mut work = vec![(root, 0usize)];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some((v, depth)) = work.pop() {
             if depth > 6 || !seen.insert(v) {
                 continue;
@@ -1463,7 +1463,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// where `part_of_op()` may strip the op and reload its input directly.
     fn feeds_packed(&mut self, root: VarnodeId, active_ops: &HashSet<OpId>) -> bool {
         let mut work = vec![(root, 0usize)];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some((v, depth)) = work.pop() {
             if depth > 6 || !seen.insert(v) {
                 continue;
@@ -1535,7 +1535,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// strip `IntZext`/`Copy`/`Cast` and reload its input directly.
     fn feeds_masked_bool(&mut self, root: VarnodeId, active_ops: &HashSet<OpId>) -> bool {
         let mut work = vec![(root, 0usize)];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some((v, depth)) = work.pop() {
             if depth > 4 || !seen.insert(v) {
                 continue;
@@ -1573,7 +1573,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         reads_stack: &mut bool,
     ) -> R<()> {
         let mut work_ops = vec![root];
-        let mut seen_ops: HashSet<OpId> = HashSet::new();
+        let mut seen_ops: HashSet<OpId> = HashSet::default();
         while let Some(o) = work_ops.pop() {
             if !seen_ops.insert(o) {
                 continue;

@@ -100,7 +100,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         merges: &[OpId],
         by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
     ) {
-        let mut op_block: HashMap<OpId, i32> = HashMap::new();
+        let mut op_block: HashMap<OpId, i32> = HashMap::default();
         for (&b, ops) in by_block {
             for &o in ops {
                 op_block.insert(o, b);
@@ -264,8 +264,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let empty_ops: Vec<OpId> = Vec::new();
         let empty_blocks: Vec<i32> = Vec::new();
         let emitted: HashSet<i32> = order.iter().copied().collect();
-        let mut active_ops: HashSet<OpId> = HashSet::new();
-        let mut op_block: HashMap<OpId, i32> = HashMap::new();
+        let mut active_ops: HashSet<OpId> = HashSet::default();
+        let mut op_block: HashMap<OpId, i32> = HashMap::default();
         for &b in order {
             for &o in by_block.get(&b).unwrap_or(&empty_ops) {
                 if !self.dropped.contains(&o) {
@@ -276,9 +276,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         // Collect `int_inductions` actually used as `Index::Counter(h)` in live
         // address-consuming ops (ignoring dead GC write barriers / metadata init).
-        let mut used_blocks: HashMap<u32, HashSet<i32>> = HashMap::new();
-        let mut used_ops: HashMap<u32, HashSet<OpId>> = HashMap::new();
-        let mut edge_use_blocks: HashMap<u32, HashSet<i32>> = HashMap::new();
+        let mut used_blocks: HashMap<u32, HashSet<i32>> = HashMap::default();
+        let mut used_ops: HashMap<u32, HashSet<OpId>> = HashMap::default();
+        let mut edge_use_blocks: HashMap<u32, HashSet<i32>> = HashMap::default();
         for &b in order {
             for &o in by_block.get(&b).unwrap_or(&empty_ops) {
                 if self.dropped.contains(&o) {
@@ -390,7 +390,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             // reading the pre-step value after `counter++`).
             let use_bs = &used_blocks[&h];
             let my_use_ops = used_ops.get(&h);
-            let mut deferred_steps: HashSet<VarnodeId> = HashSet::new();
+            let mut deferred_steps: HashSet<VarnodeId> = HashSet::default();
             for &sv in &ind.steps {
                 let Some(sop) = self.f.vn(sv).get_def() else {
                     continue;
@@ -412,7 +412,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         list.push(h);
                     }
                 }
-                let mut seen: HashSet<i32> = HashSet::new();
+                let mut seen: HashSet<i32> = HashSet::default();
                 let mut stack: Vec<i32> = successors
                     .get(&sb)
                     .unwrap_or(&empty_blocks)
@@ -442,7 +442,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 members.push(ind.merge);
             }
             'outer: for v in members {
-                let mut visited: HashSet<VarnodeId> = HashSet::new();
+                let mut visited: HashSet<VarnodeId> = HashSet::default();
                 let mut q: Vec<VarnodeId> = vec![v];
                 while let Some(cur) = q.pop() {
                     if !visited.insert(cur) {

@@ -12,7 +12,27 @@ const GIB: u64 = 1024 * 1024 * 1024;
 const MAX_WORKERS: usize = 8;
 const WORKER_LIMIT: u64 = 4 * GIB;
 const AGGREGATE_LIMIT: u64 = 16 * GIB;
-const METHOD_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one method may take, in seconds (30 unless a caller asks for
+/// more, see [`set_method_timeout`]).
+static METHOD_TIMEOUT_SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(30);
+
+/// Lets each method take up to `seconds`. The limit is wall-clock time, so
+/// whether a long method makes it depends on the machine's load: a caller
+/// that must give the same output on every run asks for a generous one.
+pub(crate) fn set_method_timeout(seconds: u64) {
+    METHOD_TIMEOUT_SECONDS.store(seconds.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn method_timeout() -> Duration {
+    Duration::from_secs(METHOD_TIMEOUT_SECONDS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn method_limit_message() -> String {
+    format!(
+        "decompile worker exceeded the {}-second method limit",
+        method_timeout().as_secs()
+    )
+}
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const CHECK_PERIOD: Duration = Duration::from_millis(100);
 const OUTPUT_WINDOW: usize = 512;
@@ -283,7 +303,7 @@ pub(crate) fn run(
                 }
                 (State::Running { ordinal, started }, Ok(mut row)) => {
                     let ordinal = *ordinal;
-                    let overdue = arrived.saturating_duration_since(*started) >= METHOD_TIMEOUT;
+                    let overdue = arrived.saturating_duration_since(*started) >= method_timeout();
                     let requested_recycle = row.first() == Some(&RECYCLE_AFTER_ROW);
                     if requested_recycle {
                         row.remove(0);
@@ -298,10 +318,7 @@ pub(crate) fn run(
                         worker.state = State::Idle;
                     }
                     let row = if overdue {
-                        failure(
-                            ordinal,
-                            "decompile worker exceeded the 30-second method limit",
-                        )?
+                        failure(ordinal, &method_limit_message())?
                     } else {
                         row
                     };
@@ -328,12 +345,9 @@ pub(crate) fn run(
                         id,
                         format!("decompile worker exceeded its memory budget ({footprint} bytes)"),
                     ));
-                } else if matches!(worker.state, State::Running { started, .. } if now.duration_since(started) >= METHOD_TIMEOUT)
+                } else if matches!(worker.state, State::Running { started, .. } if now.duration_since(started) >= method_timeout())
                 {
-                    exceeded.push((
-                        id,
-                        "decompile worker exceeded the 30-second method limit".into(),
-                    ));
+                    exceeded.push((id, method_limit_message()));
                 } else if matches!(worker.state, State::Starting(started) if now.duration_since(started) >= STARTUP_TIMEOUT)
                 {
                     exceeded.push((

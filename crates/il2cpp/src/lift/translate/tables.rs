@@ -1083,7 +1083,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         let mut cases: std::collections::BTreeMap<i64, i32> = std::collections::BTreeMap::new();
-        let mut seen_pos: HashSet<i32> = HashSet::new();
+        let mut seen_pos: HashSet<i32> = HashSet::default();
         for pair in &jt.block2addr {
             let pos = pair.block_position;
             if pos < 0 || (pos as usize) >= outs.len() {

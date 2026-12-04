@@ -50,7 +50,7 @@ pub fn decompile_module(universe: &Universe, module: ModuleId) -> (String, Stats
 pub fn decompile_module_marked(
     universe: &Universe,
     module: ModuleId,
-    not_recovered: std::collections::HashSet<u32>,
+    not_recovered: fathom_cil::det::HashSet<u32>,
 ) -> (String, Stats) {
     let mut writer = decl::ModuleWriter::new(universe, module);
     writer.mark_fallbacks(not_recovered);

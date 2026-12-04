@@ -199,9 +199,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let empty_ops: Vec<OpId> = Vec::new();
         let empty_blocks: Vec<i32> = Vec::new();
         let emitted: HashSet<i32> = order.iter().copied().collect();
-        let mut active_ops: HashSet<OpId> = HashSet::new();
-        let mut op_block: HashMap<OpId, i32> = HashMap::new();
-        let mut preds_of: HashMap<i32, Vec<i32>> = HashMap::new();
+        let mut active_ops: HashSet<OpId> = HashSet::default();
+        let mut op_block: HashMap<OpId, i32> = HashMap::default();
+        let mut preds_of: HashMap<i32, Vec<i32>> = HashMap::default();
         for &b in order {
             for &o in by_block.get(&b).unwrap_or(&empty_ops) {
                 if !self.dropped.contains(&o) {
@@ -217,7 +217,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
 
         // Phase A: collect `Sem::Mixed` `Multiequal` candidates.
-        let mut candidates: HashMap<VarnodeId, (i32, OpId)> = HashMap::new();
+        let mut candidates: HashMap<VarnodeId, (i32, OpId)> = HashMap::default();
         for &b in order {
             for &o in by_block.get(&b).unwrap_or(&empty_ops) {
                 if self.dropped.contains(&o) {
@@ -277,12 +277,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             direct_load: bool,
             downstream_merges: Vec<VarnodeId>,
         }
-        let mut sink_info: HashMap<VarnodeId, SinkInfo> = HashMap::new();
+        let mut sink_info: HashMap<VarnodeId, SinkInfo> = HashMap::default();
         loop {
             sink_info.clear();
             let mut to_remove: Vec<VarnodeId> = Vec::new();
             for &m in candidates.keys() {
-                let mut visited: HashSet<(VarnodeId, bool)> = HashSet::new();
+                let mut visited: HashSet<(VarnodeId, bool)> = HashSet::default();
                 let mut stack: Vec<(VarnodeId, bool)> = vec![(m, true)];
                 let mut loads: Vec<(OpId, VarnodeId)> = Vec::new();
                 let mut load_size: Option<i64> = None;
@@ -393,8 +393,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             leaf_addrs: Vec<Addr>,
             upstream: Vec<VarnodeId>,
         }
-        let mut resolved: HashMap<VarnodeId, ResolvedMerge> = HashMap::new();
-        let mut failed_resolve: HashSet<VarnodeId> = HashSet::new();
+        let mut resolved: HashMap<VarnodeId, ResolvedMerge> = HashMap::default();
+        let mut failed_resolve: HashSet<VarnodeId> = HashSet::default();
         let max_rounds = candidates.len().max(1);
         for _ in 0..max_rounds {
             let mut progress = false;
@@ -738,7 +738,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
         // Phase C: verify control-flow and memory stability between each
         // resolved merge's block and its terminal `Load`s; prune transitively.
-        let mut non_trapping_loads: HashSet<OpId> = HashSet::new();
+        let mut non_trapping_loads: HashSet<OpId> = HashSet::default();
         for &b in order {
             for &o in by_block.get(&b).unwrap_or(&empty_ops) {
                 if self.dropped.contains(&o) {
@@ -781,8 +781,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 let my_loads: HashSet<OpId> = info.loads.iter().map(|&(lo, _)| lo).collect();
                 let arms_non_trapping = non_trapping_merges.contains(&m);
-                let mut visiting = HashSet::new();
-                let mut verified = HashSet::new();
+                let mut visiting = HashSet::default();
+                let mut verified = HashSet::default();
                 if !self.paths_safe_to_loads(
                     rm.block,
                     &my_loads,
@@ -811,7 +811,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
         // Phase D: share locals across single-consumer same-type merge chains,
         // install `Sem::PlaceAddr(ty)` overrides, and schedule edge loads.
-        let mut parent_share: HashMap<VarnodeId, VarnodeId> = HashMap::new();
+        let mut parent_share: HashMap<VarnodeId, VarnodeId> = HashMap::default();
         for (&m, rm) in &resolved {
             let info = &sink_info[&m];
             if !info.direct_load
@@ -948,7 +948,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             // Walk backwards from `pred` stopping at `u_block` and ensure no
             // clobbering definition of `h` lies on any path between `u` and
             // the end of `pred`.
-            let mut visited: HashSet<i32> = HashSet::new();
+            let mut visited: HashSet<i32> = HashSet::default();
             let mut work: Vec<i32> = vec![pred];
             while let Some(cur) = work.pop() {
                 if !visited.insert(cur) {
@@ -988,7 +988,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         ty_size: i64,
         active_ops: &HashSet<OpId>,
     ) -> bool {
-        let mut visited: HashSet<VarnodeId> = HashSet::new();
+        let mut visited: HashSet<VarnodeId> = HashSet::default();
         let mut stack: Vec<VarnodeId> = vec![lv];
         let mut saw_use = false;
         while let Some(cur) = stack.pop() {

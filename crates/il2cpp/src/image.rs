@@ -1,7 +1,7 @@
 //! Loaded-address view of an AArch64 `libil2cpp.so`: bytes by virtual address and
 //! the pointers the dynamic loader would write, without applying a load bias.
 
-use std::collections::HashMap;
+use fathom_cil::det::HashMap;
 
 use crate::Result;
 
@@ -121,10 +121,10 @@ impl<'a> Image<'a> {
             segments,
             eh_frame_hdr,
             relro,
-            relocated: HashMap::new(),
+            relocated: HashMap::default(),
             has_pairip: false,
         };
-        let mut tags: HashMap<u64, u64> = HashMap::new();
+        let mut tags: HashMap<u64, u64> = HashMap::default();
         let mut needed = Vec::new();
         if let Some((address, size)) = dynamic {
             let rows = image
@@ -172,7 +172,7 @@ impl<'a> Image<'a> {
                 .bytes(address, size)
                 .ok_or("The IL2CPP library's relocation table is outside its loaded data")?;
             let (rows, _) = table.as_chunks::<RELA_SIZE>();
-            let mut relocated = HashMap::with_capacity(rows.len());
+            let mut relocated = HashMap::with_capacity_and_hasher(rows.len(), Default::default());
             for row in rows {
                 let slot = u64::from_le_bytes(row[0..8].try_into().expect("offset"));
                 let info = u64::from_le_bytes(row[8..16].try_into().expect("info"));
@@ -390,7 +390,7 @@ impl<'a> Image<'a> {
             .map(|(_, _, _, _, off, sz, _)| (off, sz));
 
         // Build GOT slot -> symbol name from SHT_RELA R_AARCH64_JUMP_SLOT entries.
-        let mut jump_slots: HashMap<u64, &'a str> = HashMap::new();
+        let mut jump_slots: HashMap<u64, &'a str> = HashMap::default();
         for index in 0..count {
             let Some((_, kind, _, _, offset, size, link)) = section(index) else {
                 continue;
@@ -867,7 +867,7 @@ mod tests {
             }],
             eh_frame_hdr,
             relro: None,
-            relocated: HashMap::new(),
+            relocated: HashMap::default(),
             has_pairip: false,
         }
     }

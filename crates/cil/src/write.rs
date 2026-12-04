@@ -9,9 +9,9 @@
 //! are sorted when the image is written, and every reference to a moved
 //! row follows it.
 
+use crate::det::HashMap;
 use crate::sig::{ArrayShape, MethodSig, Primitive, TypeKind, TypeSig, element};
 use crate::tables::{CodedIndex, Column, TableId, Token};
-use std::collections::HashMap;
 
 /// Appends `value` in the compressed unsigned integer encoding (II.23.2).
 pub fn compressed_u32(value: u32, out: &mut Vec<u8>) {
@@ -265,11 +265,11 @@ impl Builder {
     pub fn new() -> Self {
         Self {
             strings: vec![0],
-            string_map: HashMap::new(),
+            string_map: HashMap::default(),
             blobs: vec![0],
-            blob_map: HashMap::new(),
+            blob_map: HashMap::default(),
             user_strings: vec![0],
-            user_string_map: HashMap::new(),
+            user_string_map: HashMap::default(),
             guids: Vec::new(),
             rows: vec![Vec::new(); 64],
             il: Vec::new(),

@@ -13,7 +13,7 @@
 
 mod gotos;
 
-use std::collections::HashSet;
+use fathom_cil::det::HashSet;
 
 use gotos::{combine_if_gotos, duplicate_small_returns, pull_try_catch_tail};
 
@@ -149,7 +149,7 @@ impl Analysis {
             }
             b = idom[b];
         };
-        let mut loop_headers = HashSet::new();
+        let mut loop_headers = HashSet::default();
         let mut forward_preds = vec![0usize; n];
         for (node, successors) in graph.successors.iter().enumerate() {
             if !reached(node) {
@@ -166,7 +166,7 @@ impl Analysis {
                 }
             }
         }
-        let mut merge = HashSet::new();
+        let mut merge = HashSet::default();
         for (node, &count) in forward_preds.iter().enumerate() {
             if node != graph.entry && count >= 2 {
                 merge.insert(node);
@@ -445,7 +445,7 @@ pub fn simplify(stmts: &mut Vec<Stmt>) {
     loop {
         let before = stmts.clone();
         drop_fallthrough_jumps(stmts, Next::Labels(&[]));
-        let mut used = HashSet::new();
+        let mut used = HashSet::default();
         collect_targets(stmts, &mut used);
         remove_unused_labels(stmts, &used);
         hoist_guards(stmts);
@@ -607,7 +607,7 @@ fn collect_labels(stmts: &[Stmt], labels: &mut HashSet<String>) {
 /// the statement holding both would jump into a block, which C# does not
 /// allow.
 fn jumps_into(from: &[Stmt], into: &[Stmt]) -> bool {
-    let (mut targets, mut labels) = (HashSet::new(), HashSet::new());
+    let (mut targets, mut labels) = (HashSet::default(), HashSet::default());
     collect_targets(from, &mut targets);
     collect_labels(into, &mut labels);
     !targets.is_disjoint(&labels)
@@ -1745,7 +1745,7 @@ mod tests {
                 ],
             },
         ];
-        let mut local_types = std::collections::HashMap::new();
+        let mut local_types = fathom_cil::det::HashMap::default();
         local_types.insert("i".into(), "int".into());
         crate::statements::recover(
             &mut for_stmts,

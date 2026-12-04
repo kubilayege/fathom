@@ -25,7 +25,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Collects the varnodes representing `wrapper` (output of `__cxa_begin_catch`
     /// and any direct `Cast`/`Copy` of it).
     pub(super) fn wrapper_varnodes(&self, begin_op: OpId) -> HashSet<VarnodeId> {
-        let mut set = HashSet::new();
+        let mut set = HashSet::default();
         let Some(out) = self.op(begin_op).get_out() else {
             return set;
         };
@@ -178,9 +178,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     ) -> R<Option<(Vec<(Ty, i32)>, HashSet<i32>)>> {
         let empty = Vec::new();
         let mut cur = lp;
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut arms: Vec<(Ty, i32)> = Vec::new();
-        let mut excluded = HashSet::new();
+        let mut excluded = HashSet::default();
         loop {
             if !seen.insert(cur) {
                 eh_fail!("step6");
@@ -365,7 +365,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         let finally_entry = outs[0];
         // Collect the exception varnode(s) loaded from `wrapper` in `lp`.
-        let mut ex_vns: HashSet<VarnodeId> = HashSet::new();
+        let mut ex_vns: HashSet<VarnodeId> = HashSet::default();
         for &o in ops {
             let op = self.op(o);
             if op.code() == OpCode::Load
@@ -386,8 +386,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // In `finally_entry`, find the `Multiequal` merging `ex_vns` (from `lp`)
         // with 0 (from normal exits) to identify `active_ex`.
         let entry_ops = by_block.get(&finally_entry).unwrap_or(&empty);
-        let mut active_ex_vns: HashSet<VarnodeId> = HashSet::new();
-        let mut active_ex_highs: HashSet<u32> = HashSet::new();
+        let mut active_ex_vns: HashSet<VarnodeId> = HashSet::default();
+        let mut active_ex_highs: HashSet<u32> = HashSet::default();
         for &o in entry_ops {
             let op = self.op(o);
             if op.code() != OpCode::Multiequal {
@@ -420,11 +420,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
         // BFS from `finally_entry` to find the `finally` body and its
         // `if (active_ex != 0) raise(active_ex); else goto continuation;` exit(s).
-        let mut finally_blocks: HashSet<i32> = HashSet::new();
-        let mut exits: HashSet<i32> = HashSet::new();
-        let mut raise_blocks: HashSet<i32> = HashSet::new();
-        let mut endfinally_ops: HashSet<OpId> = HashSet::new();
-        let mut continuations: HashSet<i32> = HashSet::new();
+        let mut finally_blocks: HashSet<i32> = HashSet::default();
+        let mut exits: HashSet<i32> = HashSet::default();
+        let mut raise_blocks: HashSet<i32> = HashSet::default();
+        let mut endfinally_ops: HashSet<OpId> = HashSet::default();
+        let mut continuations: HashSet<i32> = HashSet::default();
         let mut queue = VecDeque::new();
         queue.push_back(finally_entry);
         while let Some(b) = queue.pop_front() {
@@ -493,8 +493,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // annotations on `__cxa_begin_catch`/`__cxa_end_catch` (not folding a
         // store) and `Multiequal` joins whose inputs are all non-constant
         // pre-`lp` members of the same high variable.
-        let mut lp_defs: HashSet<VarnodeId> = HashSet::new();
-        let mut lp_passthroughs: HashSet<VarnodeId> = HashSet::new();
+        let mut lp_defs: HashSet<VarnodeId> = HashSet::default();
+        let mut lp_passthroughs: HashSet<VarnodeId> = HashSet::default();
         for &o in ops {
             let op = self.op(o);
             let Some(out) = op.get_out() else { continue };
@@ -545,7 +545,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         };
         let used_in_finally = |root: VarnodeId| -> bool {
             let mut work = vec![root];
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             while let Some(v) = work.pop() {
                 if !seen.insert(v) {
                     continue;
@@ -721,7 +721,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     pub(super) fn invariant_behind(&self, v: VarnodeId) -> Option<Invariant> {
         // Work items are (varnode, byte offset of the tracked value in it).
         let width = self.f.vn(v).get_size() as u64;
-        let mut seen: HashSet<(VarnodeId, u64)> = HashSet::new();
+        let mut seen: HashSet<(VarnodeId, u64)> = HashSet::default();
         let mut work = vec![(v, 0u64)];
         let mut found: Option<Invariant> = None;
         while let Some((x, off)) = work.pop() {
@@ -842,8 +842,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return Ok(None);
         };
         // Collect `ex` varnodes loaded from `wrapper` inside `lp` before `__cxa_end_catch`.
-        let mut ex_vns: HashSet<VarnodeId> = HashSet::new();
-        let mut dropped: HashSet<OpId> = HashSet::new();
+        let mut ex_vns: HashSet<VarnodeId> = HashSet::default();
+        let mut dropped: HashSet<OpId> = HashSet::default();
         dropped.insert(begin_op);
         dropped.insert(end_op);
         let mut past_end = false;
@@ -882,8 +882,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // BFS from `lp` without entering `normal_reached`, forcing any
         // `if (ex != 0) raise(ex) else cont` branch to its `raise` arm and
         // marking `raise(ex)` calls as CIL `rethrow`.
-        let mut blocks: HashSet<i32> = HashSet::new();
-        let mut rethrows: HashSet<OpId> = HashSet::new();
+        let mut blocks: HashSet<i32> = HashSet::default();
+        let mut rethrows: HashSet<OpId> = HashSet::default();
         let mut forced_edges: Vec<(i32, i32)> = Vec::new();
         let mut q = VecDeque::new();
         q.push_back(lp);

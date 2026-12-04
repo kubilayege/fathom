@@ -32,7 +32,7 @@ pub(super) fn compute_eh_order(
     let slot_rank = |slot: RegionSlot, size: usize| -> (usize, usize, u8) {
         (size, slot.0, u8::from(slot.1.is_some()))
     };
-    let mut slot_parent: HashMap<RegionSlot, Option<RegionSlot>> = HashMap::new();
+    let mut slot_parent: HashMap<RegionSlot, Option<RegionSlot>> = HashMap::default();
     for &(slot, ref bs) in all_slots {
         let my_rank = slot_rank(slot, bs.len());
         let parent = all_slots
@@ -45,8 +45,8 @@ pub(super) fn compute_eh_order(
         slot_parent.insert(slot, parent);
     }
 
-    let mut enclosing: HashMap<i32, Vec<RegionSlot>> = HashMap::new();
-    let mut direct_owner: HashMap<i32, Option<RegionSlot>> = HashMap::new();
+    let mut enclosing: HashMap<i32, Vec<RegionSlot>> = HashMap::default();
+    let mut direct_owner: HashMap<i32, Option<RegionSlot>> = HashMap::default();
     for &b in live_blocks {
         let mut inner: Option<(RegionSlot, (usize, usize, u8))> = None;
         for &(slot, ref bs) in all_slots {
@@ -70,8 +70,8 @@ pub(super) fn compute_eh_order(
     }
 
     let mut order: Vec<i32> = Vec::with_capacity(live_blocks.len());
-    let mut boundary_before: HashMap<usize, Vec<RegionSlot>> = HashMap::new();
-    let mut boundary_after: HashMap<usize, Vec<RegionSlot>> = HashMap::new();
+    let mut boundary_before: HashMap<usize, Vec<RegionSlot>> = HashMap::default();
+    let mut boundary_after: HashMap<usize, Vec<RegionSlot>> = HashMap::default();
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     enum TreeItem {
@@ -113,12 +113,12 @@ pub(super) fn compute_eh_order(
             .collect();
         child_slots.sort_by_key(|&(ri, arm)| (ri, arm.map_or(0, |a| a + 1)));
 
-        let mut grouped_regions: HashMap<usize, Vec<RegionSlot>> = HashMap::new();
+        let mut grouped_regions: HashMap<usize, Vec<RegionSlot>> = HashMap::default();
         for &cs in &child_slots {
             grouped_regions.entry(cs.0).or_default().push(cs);
         }
         let mut items: Vec<TreeItem> = own.iter().map(|&b| TreeItem::Block(b)).collect();
-        let mut seen_r = HashSet::new();
+        let mut seen_r = HashSet::default();
         for &cs in &child_slots {
             if seen_r.insert(cs.0) {
                 if grouped_regions[&cs.0].len() > 1 {
@@ -131,7 +131,7 @@ pub(super) fn compute_eh_order(
         let slot_blocks = |s: RegionSlot| -> &HashSet<i32> {
             &all_slots.iter().find(|(sl, _)| *sl == s).unwrap().1
         };
-        let mut block_to_item: HashMap<i32, usize> = HashMap::new();
+        let mut block_to_item: HashMap<i32, usize> = HashMap::default();
         let mut item_blocks: Vec<Vec<i32>> = Vec::with_capacity(items.len());
         for (idx, &it) in items.iter().enumerate() {
             let mut bs = Vec::new();

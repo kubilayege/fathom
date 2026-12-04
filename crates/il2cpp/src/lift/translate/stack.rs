@@ -708,7 +708,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.constructed.insert(object);
         self.written_uninits.insert(object);
         let mut current = receiver;
-        let mut seen_keys = HashSet::new();
+        let mut seen_keys = HashSet::default();
         if let Some(k) = self.key(object) {
             seen_keys.insert(k);
         }
@@ -956,7 +956,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     pub(super) fn same_stack_origin(&self, v: VarnodeId) -> Option<u64> {
         let size = self.f.vn(v).get_size();
         let mut work = vec![v];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut origin: Option<u64> = None;
         while let Some(cur) = work.pop() {
             if !seen.insert(cur) {
@@ -1000,7 +1000,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     ) -> R<()> {
         let empty_ops: Vec<OpId> = Vec::new();
         let emitted: HashSet<i32> = order.iter().copied().collect();
-        let mut active_blocks: HashSet<BlockId> = HashSet::new();
+        let mut active_blocks: HashSet<BlockId> = HashSet::default();
         for &b in order {
             if let Some(&bid) = by_index.get(&b) {
                 active_blocks.insert(bid);
@@ -1020,7 +1020,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
         let has_live_scalar_read = |this: &Self, out: VarnodeId| -> bool {
             let mut work = vec![out];
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             while let Some(v) = work.pop() {
                 if !seen.insert(v) {
                     continue;
@@ -1160,7 +1160,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let Some(entries) = self.edge_stack_stores.get(&(src, dst)).cloned() else {
             return Ok(());
         };
-        let mut emitted_slots: HashSet<u64> = HashSet::new();
+        let mut emitted_slots: HashSet<u64> = HashSet::default();
         for &(out, val) in &entries {
             if let Some((start, ty)) = self.struct_slot_for_vn(out) {
                 if !emitted_slots.insert(start) {

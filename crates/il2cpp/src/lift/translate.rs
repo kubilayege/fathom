@@ -28,6 +28,7 @@ use super::runtime::{Helper, MathFn, Runtime, Usage};
 use crate::assemblies::{Emitter, throw_null};
 use crate::metadata::NONE;
 use crate::registration::{Ty, TypeUse, kind};
+use fathom_cil::det::{HashMap, HashSet};
 use fathom_cil::sig::TypeSig;
 use fathom_cil::write::{self, Body};
 use fathom_cil::{TableId, Token};
@@ -37,7 +38,6 @@ use ghidra_decompiler::funcdata::Funcdata;
 use ghidra_decompiler::op::{OpId, PcodeOp};
 use ghidra_decompiler::opcodes::OpCode;
 use ghidra_decompiler::varnode::VarnodeId;
-use std::collections::{HashMap, HashSet};
 
 type R<T> = Result<T, String>;
 
@@ -804,57 +804,57 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             sig,
             layout,
             asm: Asm::default(),
-            labels: HashMap::new(),
+            labels: HashMap::default(),
             locals: Vec::new(),
-            local_types: HashMap::new(),
-            local_of: HashMap::new(),
-            arg_of_high: HashMap::new(),
-            arg_of_input: HashMap::new(),
-            sem_memo: HashMap::new(),
-            sem_overrides: HashMap::new(),
+            local_types: HashMap::default(),
+            local_of: HashMap::default(),
+            arg_of_high: HashMap::default(),
+            arg_of_input: HashMap::default(),
+            sem_memo: HashMap::default(),
+            sem_overrides: HashMap::default(),
             pending: Vec::new(),
             inlined: Vec::new(),
-            taken: HashSet::new(),
+            taken: HashSet::default(),
             op_start: 0,
             pushes: 0,
-            ty_memo: HashMap::new(),
-            in_progress: HashSet::new(),
-            ty_progress: HashSet::new(),
-            members: HashMap::new(),
-            needed: HashSet::new(),
-            snaps: HashMap::new(),
+            ty_memo: HashMap::default(),
+            in_progress: HashSet::default(),
+            ty_progress: HashSet::default(),
+            members: HashMap::default(),
+            needed: HashSet::default(),
+            snaps: HashMap::default(),
             fixed_calls,
-            wide_temps: HashMap::new(),
-            wide_structs: HashMap::new(),
+            wide_temps: HashMap::default(),
+            wide_structs: HashMap::default(),
             struct_slots: Default::default(),
             contested_ranges: Vec::new(),
-            op_struct_slots: HashMap::new(),
-            vn_struct_slots: HashMap::new(),
-            contested_spills: HashSet::new(),
-            struct_slot_locals: HashMap::new(),
+            op_struct_slots: HashMap::default(),
+            vn_struct_slots: HashMap::default(),
+            contested_spills: HashSet::default(),
+            struct_slot_locals: HashMap::default(),
             result_local: None,
-            zeroings: HashMap::new(),
-            struct_writes: HashMap::new(),
-            coalesced_dead: HashSet::new(),
-            packed_merge_stores: HashMap::new(),
-            dead_args: HashSet::new(),
-            block_guard: HashMap::new(),
+            zeroings: HashMap::default(),
+            struct_writes: HashMap::default(),
+            coalesced_dead: HashSet::default(),
+            packed_merge_stores: HashMap::default(),
+            dead_args: HashSet::default(),
+            block_guard: HashMap::default(),
             current: None,
-            castclass: HashSet::new(),
-            tests: HashMap::new(),
+            castclass: HashSet::default(),
+            tests: HashMap::default(),
             null_checked: Vec::new(),
-            receivers: HashMap::new(),
-            fake_boxes: HashMap::new(),
-            stack_types: HashMap::new(),
-            classes: HashMap::new(),
-            inductions: HashMap::new(),
-            int_inductions: HashMap::new(),
-            int_induction_step_vns: HashSet::new(),
-            int_induction_keep_value: HashSet::new(),
-            block_end_counter_steps: HashMap::new(),
-            induction_start: HashMap::new(),
-            induction_step: HashMap::new(),
-            counters: HashMap::new(),
+            receivers: HashMap::default(),
+            fake_boxes: HashMap::default(),
+            stack_types: HashMap::default(),
+            classes: HashMap::default(),
+            inductions: HashMap::default(),
+            int_inductions: HashMap::default(),
+            int_induction_step_vns: HashSet::default(),
+            int_induction_keep_value: HashSet::default(),
+            block_end_counter_steps: HashMap::default(),
+            induction_start: HashMap::default(),
+            induction_step: HashMap::default(),
+            counters: HashMap::default(),
             templates,
             ext_templates,
             calls,
@@ -863,32 +863,32 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             class_rgctx,
             owner,
             method,
-            plans: HashMap::new(),
-            base_plans: HashMap::new(),
-            dropped: HashSet::new(),
-            constructed: HashSet::new(),
-            written_uninits: HashSet::new(),
+            plans: HashMap::default(),
+            base_plans: HashMap::default(),
+            dropped: HashSet::default(),
+            constructed: HashSet::default(),
+            written_uninits: HashSet::default(),
             eh_sites,
             eh: None,
-            copy_alias: HashMap::new(),
-            inline_skip: HashSet::new(),
-            deferred_ops: HashSet::new(),
-            edge_place_loads: HashMap::new(),
-            edge_stack_stores: HashMap::new(),
-            coalesced_edge_stack_stores: HashSet::new(),
-            place_addr_share: HashMap::new(),
-            place_addr_locals: HashMap::new(),
-            deferred_vn: HashMap::new(),
-            deferred_emitted: HashSet::new(),
+            copy_alias: HashMap::default(),
+            inline_skip: HashSet::default(),
+            deferred_ops: HashSet::default(),
+            edge_place_loads: HashMap::default(),
+            edge_stack_stores: HashMap::default(),
+            coalesced_edge_stack_stores: HashSet::default(),
+            place_addr_share: HashMap::default(),
+            place_addr_locals: HashMap::default(),
+            deferred_vn: HashMap::default(),
+            deferred_emitted: HashSet::default(),
             inline_targets: Vec::new(),
-            addr_snaps: HashMap::new(),
-            addr_snap_ops: HashMap::new(),
-            addr_snap_vns: HashSet::new(),
-            callee_overrides: HashMap::new(),
-            synthetic_calls: HashMap::new(),
-            ext_calls: HashMap::new(),
+            addr_snaps: HashMap::default(),
+            addr_snap_ops: HashMap::default(),
+            addr_snap_vns: HashSet::default(),
+            callee_overrides: HashMap::default(),
+            synthetic_calls: HashMap::default(),
+            ext_calls: HashMap::default(),
             fill_stack: Vec::new(),
-            float_cmp_nan: HashMap::new(),
+            float_cmp_nan: HashMap::default(),
             call_proto_req,
         }
     }
@@ -904,7 +904,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// that share a register, which would give one local several types.
     fn build_classes(&mut self) {
         let f = self.f;
-        let mut index: HashMap<VarnodeId, usize> = HashMap::new();
+        let mut index: HashMap<VarnodeId, usize> = HashMap::default();
         let mut parent: Vec<usize> = Vec::new();
         fn find(parent: &mut [usize], mut x: usize) -> usize {
             while parent[x] != x {
@@ -920,7 +920,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             })
         };
         let mut unions: Vec<(VarnodeId, VarnodeId)> = Vec::new();
-        let mut slots: HashMap<(u64, i32), VarnodeId> = HashMap::new();
+        let mut slots: HashMap<(u64, i32), VarnodeId> = HashMap::default();
         let mut all = Vec::new();
         let mut o = f.begin_op_alive();
         while let Some(op_id) = o {

@@ -3,6 +3,7 @@
 
 use crate::Result;
 use crate::image::EhSite;
+use fathom_cil::det::HashMap;
 use ghidra_decompiler::address::Address;
 use ghidra_decompiler::architecture::Architecture;
 use ghidra_decompiler::database::{Database, SymbolId};
@@ -13,7 +14,7 @@ use ghidra_decompiler::op::{OpId, PcodeOp};
 use ghidra_decompiler::opcodes::OpCode;
 use ghidra_decompiler::program::Program;
 use ghidra_decompiler::types::{TypeId, TypeMetatype};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// Sentinel unmapped RAM address loaded as the opaque condition of synthetic
 /// exception-dispatch `Cbranch` edges injected after throwing calls.
@@ -49,7 +50,7 @@ pub struct Proto {
 pub type CallRegisters = HashMap<OpId, Vec<String>>;
 
 fn call_registers(f: &Funcdata, arch: &Architecture) -> CallRegisters {
-    let mut out = CallRegisters::new();
+    let mut out = CallRegisters::default();
     for i in 0..f.num_calls() {
         let spec = f.call_spec(f.get_call_specs(i));
         // The inputs are built from the used trials, in trial order; the
@@ -84,7 +85,7 @@ pub struct Session {
     /// Callee addresses known never to throw a C++ exception (e.g. `__cxa_end_catch`
     /// in IL2CPP, where caught objects are POD `Il2CppExceptionWrapper` with a
     /// trivial destructor).
-    no_throw: std::collections::HashSet<u64>,
+    no_throw: fathom_cil::det::HashSet<u64>,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -100,10 +101,10 @@ impl Session {
         architecture.readonlypropagate = true;
         Ok(Self {
             program,
-            defined: HashMap::new(),
-            types: HashMap::new(),
-            call_protos: HashMap::new(),
-            no_throw: std::collections::HashSet::new(),
+            defined: HashMap::default(),
+            types: HashMap::default(),
+            call_protos: HashMap::default(),
+            no_throw: fathom_cil::det::HashSet::default(),
         })
     }
 
@@ -252,7 +253,7 @@ impl Session {
     }
 
     /// The calls in `function` with a fixed prototype.
-    pub fn fixed_calls(&self, function: u64) -> std::collections::HashSet<u64> {
+    pub fn fixed_calls(&self, function: u64) -> fathom_cil::det::HashSet<u64> {
         self.call_protos
             .get(&function)
             .map(|l| l.iter().map(|(c, _)| *c).collect())
@@ -450,7 +451,7 @@ fn follow_flow_with_eh(
     address: u64,
     length: u64,
     eh_sites: &[EhSite],
-    no_throw: &std::collections::HashSet<u64>,
+    no_throw: &fathom_cil::det::HashSet<u64>,
     architecture: &mut Architecture,
 ) -> ghidra_decompiler::error::Result<bool> {
     let space = first

@@ -5,6 +5,7 @@
 //! nothing changes. The second builds the graph once, with block parameters of
 //! those final types, so no value is ever retyped after it is used.
 
+use crate::det::HashMap;
 use crate::error::{Error, Result, bail};
 use crate::ir::*;
 use crate::opcodes::{Instruction, Operand};
@@ -12,7 +13,7 @@ use crate::sig::{self, MethodSig, Primitive, TypeKind, TypeSig};
 use crate::tables::*;
 use crate::universe::{ModuleId, TypeDefId, Universe};
 use crate::{Assembly, ClauseKind, Relations};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// Imports method bodies of one module. Built with [`Importer::in_universe`],
 /// it resolves types defined in other assemblies to learn whether they are
@@ -391,7 +392,8 @@ impl<'m, 'a> Importer<'m, 'a> {
         let context = self.method_context(rid, &row, body.local_signature)?;
         let code_size = body.code.len() as u32;
 
-        let mut index_of = HashMap::with_capacity(instructions.len());
+        let mut index_of =
+            HashMap::with_capacity_and_hasher(instructions.len(), Default::default());
         for (index, instruction) in instructions.iter().enumerate() {
             index_of.insert(instruction.offset, index);
         }

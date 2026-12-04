@@ -23,9 +23,9 @@
 //! handlers.
 
 use fathom_cil::Token;
+use fathom_cil::det::{HashMap, HashSet};
 use fathom_cil::ir::*;
 use fathom_cil::sig::TypeSig;
-use std::collections::{HashMap, HashSet};
 
 /// A field of the state machine.
 pub struct Field {
@@ -72,8 +72,8 @@ pub fn rewrite(
     strip_fault(&mut f);
     return_flags(&mut f);
     // Roles of the fields; hoisted locals get new locals.
-    let mut roles: HashMap<u32, Role> = HashMap::new();
-    let mut hoisted: HashSet<u16> = HashSet::new();
+    let mut roles: HashMap<u32, Role> = HashMap::default();
+    let mut hoisted: HashSet<u16> = HashSet::default();
     for field in setup.fields {
         let role = if field.name == "<>1__state" {
             Role::State
@@ -128,7 +128,7 @@ pub fn rewrite(
             }
         }
     }
-    let mut resume: HashMap<i64, BlockId> = HashMap::new();
+    let mut resume: HashMap<i64, BlockId> = HashMap::default();
     for &state in &states {
         let target = dispatch(&f, state, &|t| role_of(t) == Some(Role::State))
             .ok_or("dispatch on the state that could not be followed")?;
@@ -212,7 +212,7 @@ pub fn rewrite(
     let machine = state_machine_values(&mut f);
     redefine(&mut f);
     let state_machine = |value: ValueId| machine.contains(&value);
-    let mut removed: HashSet<ValueId> = HashSet::new();
+    let mut removed: HashSet<ValueId> = HashSet::default();
     for b in 0..f.blocks.len() {
         let mut insts = std::mem::take(&mut f.blocks[b].insts);
         let mut kept = Vec::with_capacity(insts.len());
@@ -742,7 +742,7 @@ fn return_state_tests(f: &mut Function, is_state: &dyn Fn(Token) -> bool) {
 /// `p` go where `t` goes. A local `t` reads that `p` sets to a constant
 /// reads as that constant.
 fn inline_tail(f: &mut Function, p: usize, t: usize) {
-    let mut renamed: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut renamed: HashMap<ValueId, ValueId> = HashMap::default();
     let copied = f.blocks[t].insts.clone();
     for inst in copied {
         let mut inst = inst;
@@ -805,8 +805,8 @@ fn rebuild_finally(
     // The state inside each try, and the state its finally method goes
     // back to: -1 outside any try, or the enclosing try's state.
     let state_of = |n: u32| -(n as i64) - 2;
-    let mut parent: HashMap<u32, i64> = HashMap::new();
-    let mut try_of: HashMap<i64, u32> = HashMap::new();
+    let mut parent: HashMap<u32, i64> = HashMap::default();
+    let mut try_of: HashMap<i64, u32> = HashMap::default();
     for (n, body) in bodies {
         if !body.regions.is_empty() {
             return Err("finally method with try blocks".into());
@@ -836,7 +836,7 @@ fn rebuild_finally(
     // The state each block runs in, from the entry and the stores.
     let count = f.blocks.len();
     let block_at = |f: &Function, offset: u32| f.blocks.iter().position(|b| b.il_start == offset);
-    let mut handlers: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut handlers: HashMap<usize, Vec<usize>> = HashMap::default();
     for region in &f.regions {
         if region.kind != RegionKind::Try {
             continue;
@@ -1011,7 +1011,7 @@ fn rebuild_finally(
             continue;
         }
         // Values stay in their part: these are statement boundaries.
-        let mut defined: HashSet<ValueId> = HashSet::new();
+        let mut defined: HashSet<ValueId> = HashSet::default();
         for (index, (_, part, _)) in parts.iter().enumerate() {
             let own: HashSet<ValueId> = part.iter().filter_map(|i| i.result).collect();
             if part
@@ -1073,8 +1073,8 @@ fn rebuild_finally(
     };
     let mut order: Vec<u32> = bodies.iter().map(|(n, _)| *n).collect();
     order.sort_by_key(|n| (depth(state_of(*n)), *n));
-    let mut try_region: HashMap<u32, RegionId> = HashMap::new();
-    let mut handler_region: HashMap<u32, RegionId> = HashMap::new();
+    let mut try_region: HashMap<u32, RegionId> = HashMap::default();
+    let mut handler_region: HashMap<u32, RegionId> = HashMap::default();
     let synthetic_from = f.regions.len();
     for &n in &order {
         let enclosing = match parent[&n] {
@@ -1299,7 +1299,7 @@ pub(crate) fn remove_unread(f: &mut Function) {
         })
         .collect();
     for _ in 0..4 {
-        let mut used: HashSet<ValueId> = HashSet::new();
+        let mut used: HashSet<ValueId> = HashSet::default();
         for block in &f.blocks {
             used.extend(block.insts.iter().flat_map(|i| i.args.iter().copied()));
             used.extend(block.terminator.operands());
@@ -1366,7 +1366,7 @@ pub(crate) fn remove_dead_clears(f: &mut Function, hoisted: &HashSet<u16>) {
         ValueDef::Param { .. } => None,
     };
     // `ldloca x; initobj`: a write of x.
-    let mut initialized: HashMap<ValueId, u16> = HashMap::new();
+    let mut initialized: HashMap<ValueId, u16> = HashMap::default();
     for block in &f.blocks {
         for inst in &block.insts {
             if let Op::InitObj(_) = inst.op
@@ -1418,8 +1418,8 @@ pub(crate) fn remove_dead_clears(f: &mut Function, hoisted: &HashSet<u16>) {
         })
         .collect();
     let count = f.blocks.len();
-    let mut uses: Vec<HashSet<u16>> = vec![HashSet::new(); count];
-    let mut defs: Vec<HashSet<u16>> = vec![HashSet::new(); count];
+    let mut uses: Vec<HashSet<u16>> = vec![HashSet::default(); count];
+    let mut defs: Vec<HashSet<u16>> = vec![HashSet::default(); count];
     for (b, block) in f.blocks.iter().enumerate() {
         for inst in &block.insts {
             match inst.op {
@@ -1444,7 +1444,7 @@ pub(crate) fn remove_dead_clears(f: &mut Function, hoisted: &HashSet<u16>) {
     loop {
         let mut changed = false;
         for b in (0..count).rev() {
-            let mut live: HashSet<u16> = HashSet::new();
+            let mut live: HashSet<u16> = HashSet::default();
             for &s in &successors[b] {
                 live.extend(live_in[s].iter().copied());
             }
@@ -1465,11 +1465,11 @@ pub(crate) fn remove_dead_clears(f: &mut Function, hoisted: &HashSet<u16>) {
         if in_handler[b] {
             continue;
         }
-        let mut live: HashSet<u16> = HashSet::new();
+        let mut live: HashSet<u16> = HashSet::default();
         for &s in &successors[b] {
             live.extend(live_in[s].iter().copied());
         }
-        let mut dead: HashSet<usize> = HashSet::new();
+        let mut dead: HashSet<usize> = HashSet::default();
         let insts = &f.blocks[b].insts;
         for i in (0..insts.len()).rev() {
             let inst = &insts[i];
@@ -1568,7 +1568,7 @@ pub(crate) fn remove_regions(f: &mut Function, removed: &[usize]) {
 /// the block parameters that only ever carry it, which go: a receiver the
 /// compiler pushed before a branch and stored through after it.
 pub(crate) fn state_machine_values(f: &mut Function) -> HashSet<ValueId> {
-    let mut machine: HashSet<ValueId> = HashSet::new();
+    let mut machine: HashSet<ValueId> = HashSet::default();
     for block in &f.blocks {
         for inst in &block.insts {
             if matches!(inst.op, Op::LdArg(0))
@@ -1579,7 +1579,7 @@ pub(crate) fn state_machine_values(f: &mut Function) -> HashSet<ValueId> {
         }
     }
     // Parameters every incoming edge gives the state machine.
-    let mut params: HashSet<(usize, usize)> = HashSet::new();
+    let mut params: HashSet<(usize, usize)> = HashSet::default();
     loop {
         let mut changed = false;
         for (b, block) in f.blocks.iter().enumerate() {
@@ -1612,7 +1612,7 @@ pub(crate) fn state_machine_values(f: &mut Function) -> HashSet<ValueId> {
         return machine;
     }
     // Drop them from the blocks and from the edges into them.
-    let mut by_block: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut by_block: HashMap<usize, Vec<usize>> = HashMap::default();
     for (b, i) in params {
         by_block.entry(b).or_default().push(i);
     }
@@ -1673,9 +1673,9 @@ pub(crate) fn forward_this(f: &mut Function) {
         matches!(f.value(value).def, ValueDef::Inst { block, index }
             if matches!(f.block(block).insts[index as usize].op, Op::LdArg(0)))
     };
-    let mut stores: HashMap<u16, usize> = HashMap::new();
-    let mut from_this: HashSet<u16> = HashSet::new();
-    let mut addressed: HashSet<u16> = HashSet::new();
+    let mut stores: HashMap<u16, usize> = HashMap::default();
+    let mut from_this: HashSet<u16> = HashSet::default();
+    let mut addressed: HashSet<u16> = HashSet::default();
     for block in &f.blocks {
         for inst in &block.insts {
             match inst.op {
@@ -1716,7 +1716,7 @@ pub(crate) fn forward_this(f: &mut Function) {
 /// Removes loads and constants nothing uses (what fed the dispatch).
 pub(crate) fn prune(f: &mut Function) {
     loop {
-        let mut used: HashSet<ValueId> = HashSet::new();
+        let mut used: HashSet<ValueId> = HashSet::default();
         for block in &f.blocks {
             for inst in &block.insts {
                 used.extend(inst.args.iter().copied());
@@ -1786,8 +1786,8 @@ fn dispatch_walk(
 ) -> Option<BlockId> {
     let stop_at_try = resuming.is_none();
     let mut block = BlockId(0);
-    let mut values: HashMap<ValueId, i64> = HashMap::new();
-    let mut locals: HashMap<u16, i64> = HashMap::new();
+    let mut values: HashMap<ValueId, i64> = HashMap::default();
+    let mut locals: HashMap<u16, i64> = HashMap::default();
     for _ in 0..64 {
         let b = f.block(block);
         // The dispatch only reads fields and locals and compares; the

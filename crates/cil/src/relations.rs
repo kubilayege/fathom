@@ -1,9 +1,9 @@
 //! Member lists and the lookups that tie rows of one table to rows of another.
 
+use crate::det::HashMap;
 use crate::error::{Result, bail};
 use crate::metadata::Metadata;
 use crate::tables::*;
-use std::collections::HashMap;
 
 impl Metadata<'_> {
     /// Rows `first..=last` of `target`, resolved through `pointer` when that

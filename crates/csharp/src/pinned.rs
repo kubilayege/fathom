@@ -14,10 +14,11 @@
 //! ends), which only delays when the GC may move it.
 
 use fathom_cil::Token;
+use fathom_cil::det::{HashMap, HashSet};
 use fathom_cil::import::is_pinned;
 use fathom_cil::ir::*;
 use fathom_cil::sig::TypeSig;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 
 /// The function with its pinned locals unpinned and their regions added.
 pub struct Pins {
@@ -258,7 +259,7 @@ fn dominated(
         )
     };
     // Stack values computed in the region, or passed along from one.
-    let mut made_inside: HashSet<ValueId> = HashSet::new();
+    let mut made_inside: HashSet<ValueId> = HashSet::default();
     for &b in &inside {
         made_inside.extend(
             function.blocks[b as usize]
@@ -568,7 +569,7 @@ pub fn add_regions(
         let slot = &mut out.locals[local as usize];
         slot.sig = slot.sig.as_ref().map(unpin);
     }
-    let mut targets = HashMap::new();
+    let mut targets = HashMap::default();
     for Found {
         target,
         entry,

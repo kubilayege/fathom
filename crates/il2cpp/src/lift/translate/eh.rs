@@ -132,7 +132,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// its `try` region.
     pub(super) fn eh_cond_sources(&self, root: VarnodeId) -> Option<Vec<i32>> {
         let mut sources = Vec::new();
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         let mut found_leaf = false;
         let mut work = vec![(root, 0usize)];
         while let Some((v, depth)) = work.pop() {
@@ -375,10 +375,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         HashSet<OpId>,
         HashMap<i32, OpId>,
     )> {
-        let mut eh_edges = HashMap::new();
-        let mut eh_seed_lps = HashMap::new();
-        let mut eh_cbranch_ops = HashSet::new();
-        let mut lp_begin_ops = HashMap::new();
+        let mut eh_edges = HashMap::default();
+        let mut eh_seed_lps = HashMap::default();
+        let mut eh_cbranch_ops = HashSet::default();
+        let mut lp_begin_ops = HashMap::default();
         let empty = Vec::new();
         for &b in blocks {
             let idx = self.block_index(b);
@@ -462,7 +462,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     ) -> R<EhPlan> {
         // 1. Compute normal-flow reachability from `entry` (ignoring EH edges,
         //    which were already forced to their normal successor in `successors`).
-        let mut normal_reached: HashSet<i32> = HashSet::new();
+        let mut normal_reached: HashSet<i32> = HashSet::default();
         let mut stack = vec![entry];
         while let Some(b) = stack.pop() {
             if normal_reached.insert(b) {
@@ -488,13 +488,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
         // 3. Parse every landing pad into Catches, Finally, or duplicated Finally.
         let mut parsed_regions: Vec<(i32, HashSet<i32>, HandlerKind)> = Vec::new();
-        let mut lp_dispatch_blocks: HashMap<i32, HashSet<i32>> = HashMap::new();
-        let mut excluded_blocks: HashSet<i32> = HashSet::new();
-        let mut endfinally_ops: HashSet<OpId> = HashSet::new();
-        let mut active_ex_highs: HashSet<u32> = HashSet::new();
-        let mut finally_reloads: HashMap<i32, Vec<(VarnodeId, VarnodeId)>> = HashMap::new();
-        let mut pre_dropped_ops: HashSet<OpId> = HashSet::new();
-        let mut pre_rethrow_calls: HashSet<OpId> = HashSet::new();
+        let mut lp_dispatch_blocks: HashMap<i32, HashSet<i32>> = HashMap::default();
+        let mut excluded_blocks: HashSet<i32> = HashSet::default();
+        let mut endfinally_ops: HashSet<OpId> = HashSet::default();
+        let mut active_ex_highs: HashSet<u32> = HashSet::default();
+        let mut finally_reloads: HashMap<i32, Vec<(VarnodeId, VarnodeId)>> = HashMap::default();
+        let mut pre_dropped_ops: HashSet<OpId> = HashSet::default();
+        let mut pre_rethrow_calls: HashSet<OpId> = HashSet::default();
         let mut raw_catch_entries: Vec<(usize, usize, i32, HashSet<VarnodeId>)> = Vec::new();
         let mut dup_finally_blocks: Vec<HashSet<i32>> = Vec::new();
 
@@ -513,12 +513,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     catch_arms.push(CatchArm {
                         catch_ty,
                         entry: arm_entry,
-                        blocks: HashSet::new(),
+                        blocks: HashSet::default(),
                         wrapper_vns: wrapper_vns.clone(),
                         ex_local: None,
                     });
                 }
-                parsed_regions.push((lp, HashSet::new(), HandlerKind::Catches(catch_arms)));
+                parsed_regions.push((lp, HashSet::default(), HandlerKind::Catches(catch_arms)));
             } else if let Some((fin, excl, ef_ops, reloads)) =
                 self.parse_finally_lp(lp, &wrapper_vns, by_block, by_index, successors)?
             {
@@ -532,7 +532,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         .or_default()
                         .extend(reloads);
                 }
-                parsed_regions.push((lp, HashSet::new(), HandlerKind::Finally(fin)));
+                parsed_regions.push((lp, HashSet::default(), HandlerKind::Finally(fin)));
             } else if let Some((arm, drop_ops, rethrows, forced_edges)) = self
                 .parse_duplicated_finally_lp(
                     lp,
@@ -543,14 +543,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     &normal_reached,
                 )?
             {
-                lp_dispatch_blocks.insert(lp, HashSet::from([lp]));
+                lp_dispatch_blocks.insert(lp, HashSet::from_iter([lp]));
                 pre_dropped_ops.extend(drop_ops);
                 pre_rethrow_calls.extend(rethrows);
                 for (src, dst) in forced_edges {
                     successors.insert(src, vec![dst]);
                 }
                 dup_finally_blocks.push(arm.blocks.clone());
-                parsed_regions.push((lp, HashSet::new(), HandlerKind::Catches(vec![arm])));
+                parsed_regions.push((lp, HashSet::default(), HandlerKind::Catches(vec![arm])));
             } else {
                 eh_fail!("step14");
             }
@@ -558,8 +558,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
         // 4. Compute exclusive blocks for each catch arm.
         let mut next_synth: i32 = -1;
-        let mut synth_blocks: HashSet<i32> = HashSet::new();
-        let mut synth_rethrows: HashSet<i32> = HashSet::new();
+        let mut synth_blocks: HashSet<i32> = HashSet::default();
+        let mut synth_rethrows: HashSet<i32> = HashSet::default();
 
         // Clone shared pure-`Raise` tail blocks across multiple clang-duplicated
         // `finally` (`DupFin`) handlers so each handler has a disjoint `rethrow`
@@ -579,7 +579,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     _ => None,
                 })
                 .collect();
-            let mut df_counts: HashMap<i32, usize> = HashMap::new();
+            let mut df_counts: HashMap<i32, usize> = HashMap::default();
             for bs in &dup_finally_blocks {
                 for &b in bs {
                     *df_counts.entry(b).or_default() += 1;
@@ -669,10 +669,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 successors.insert(synth, vec![arm_entry]);
                 synth_blocks.insert(synth);
                 tail_merged_arm[idx] = Some(synth);
-                reach_from_arm.push(HashSet::from([synth]));
+                reach_from_arm.push(HashSet::from_iter([synth]));
                 continue;
             }
-            let mut r = HashSet::new();
+            let mut r = HashSet::default();
             let mut q = VecDeque::new();
             q.push_back(arm_entry);
             while let Some(b) = q.pop_front() {
@@ -690,7 +690,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         // Blocks reachable from multiple distinct catch arms belong outside both
         // arms (shared post-catch tail / epilogue).
-        let mut arm_block_counts: HashMap<i32, usize> = HashMap::new();
+        let mut arm_block_counts: HashMap<i32, usize> = HashMap::default();
         for set in &reach_from_arm {
             for &b in set {
                 *arm_block_counts.entry(b).or_default() += 1;
@@ -700,7 +700,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if let Some(synth) = tail_merged_arm[i] {
                 if let HandlerKind::Catches(arms) = &mut parsed_regions[ridx].2 {
                     arms[aidx].entry = synth;
-                    arms[aidx].blocks = HashSet::from([synth]);
+                    arms[aidx].blocks = HashSet::from_iter([synth]);
                 }
                 continue;
             }
@@ -800,7 +800,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 HandlerKind::Catches(_) => handler_blocks.clone(),
             };
             // Forward reachability from seeds without crossing `stop_set` or `excluded`.
-            let mut fwd: HashSet<i32> = HashSet::new();
+            let mut fwd: HashSet<i32> = HashSet::default();
             let mut q: VecDeque<i32> = seeds.iter().copied().collect();
             while let Some(b) = q.pop_front() {
                 if stop_set.contains(&b)
@@ -817,13 +817,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             // Backward reachability to seeds (and to `finally.entry` for finally)
             // within `fwd`: captures internal control-flow blocks inside `try`
             // (loops, if/else without calls).
-            let mut rev_preds: HashMap<i32, Vec<i32>> = HashMap::new();
+            let mut rev_preds: HashMap<i32, Vec<i32>> = HashMap::default();
             for &b in &fwd {
                 for &s in successors.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
                     rev_preds.entry(s).or_default().push(b);
                 }
             }
-            let mut bwd: HashSet<i32> = HashSet::new();
+            let mut bwd: HashSet<i32> = HashSet::default();
             let mut bq: VecDeque<i32> = seeds.iter().copied().collect();
             if let HandlerKind::Finally(fin) = handler {
                 for &p in rev_preds.get(&fin.entry).map(Vec::as_slice).unwrap_or(&[]) {
@@ -991,7 +991,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             // Check external predecessors of `cand`.
             let mut ext_preds: Vec<i32> = Vec::new();
-            let mut entries_into_cand: HashSet<i32> = HashSet::new();
+            let mut entries_into_cand: HashSet<i32> = HashSet::default();
             for &b in &live_blocks {
                 if cand.contains(&b) || fin.blocks.contains(&b) {
                     continue;
@@ -1060,7 +1060,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 all_handlers.extend(region_handler_blocks(r));
             }
             let (rpo, rpo_idx, idom) = compute_dominators(entry, &live_blocks, successors);
-            let mut preds: HashMap<i32, Vec<i32>> = HashMap::new();
+            let mut preds: HashMap<i32, Vec<i32>> = HashMap::default();
             for &b in &rpo {
                 if all_handlers.contains(&b) {
                     continue;
@@ -1093,7 +1093,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 };
                 // Collect every block on paths from `lca` to `entries` not yet
                 // in `r.try_blocks`.
-                let mut bridge: HashSet<i32> = HashSet::new();
+                let mut bridge: HashSet<i32> = HashSet::default();
                 let mut q: VecDeque<i32> = entries.iter().copied().collect();
                 let mut ok = true;
                 while let Some(cur) = q.pop_front() {
@@ -1257,8 +1257,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // an `endfinally`, not a jump) or from outside a region enclosing this
         // one (the jump would enter that region mid-way), or when an entry
         // already belongs to another dispatcher.
-        let mut entry_dispatch: HashMap<i32, (Vec<i32>, Option<u16>)> = HashMap::new();
-        let mut entry_of: HashMap<i32, (i32, usize)> = HashMap::new();
+        let mut entry_dispatch: HashMap<i32, (Vec<i32>, Option<u16>)> = HashMap::default();
+        let mut entry_of: HashMap<i32, (i32, usize)> = HashMap::default();
         {
             let finally_blocks: HashSet<i32> = regions
                 .iter()
@@ -1398,7 +1398,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
 
         // Validate finally entry & build `finally_redirects`.
-        let mut finally_redirects: HashMap<(i32, i32), i32> = HashMap::new();
+        let mut finally_redirects: HashMap<(i32, i32), i32> = HashMap::default();
         for r in &regions {
             if let HandlerKind::Finally(fin) = &r.handler {
                 // Every normal-flow predecessor of `fin.entry` must be inside
@@ -1419,7 +1419,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             // outside all of them (ECMA-335 forbids `leave` into
                             // a handler block).
                             let mut target = fin.continuation;
-                            let mut seen = HashSet::new();
+                            let mut seen = HashSet::default();
                             while seen.insert(target) {
                                 let next = regions.iter().find_map(|r2| match &r2.handler {
                                     HandlerKind::Finally(f2)
@@ -1483,9 +1483,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         // Validate every `try` region has a single entry block (ECMA-335 CIL
         // forbids branching into the middle of a `try` region from outside).
-        let mut try_entries: HashMap<usize, i32> = HashMap::new();
+        let mut try_entries: HashMap<usize, i32> = HashMap::default();
         for (ri, r) in regions.iter().enumerate() {
-            let mut entries: HashSet<i32> = HashSet::new();
+            let mut entries: HashSet<i32> = HashSet::default();
             if r.try_blocks.contains(&entry) {
                 entries.insert(entry);
             }
@@ -1538,10 +1538,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // 8. Scan emitted ops for `__cxa_end_catch`, `Load(wrapper)` in catch
         //    handlers, `__activeExceptions` bookkeeping, and `rethrow` calls.
         let mut dropped_ops: HashSet<OpId> = pre_dropped_ops;
-        let mut catch_ex_loads: HashMap<VarnodeId, (usize, usize)> = HashMap::new();
+        let mut catch_ex_loads: HashMap<VarnodeId, (usize, usize)> = HashMap::default();
         let mut rethrow_calls: HashSet<OpId> = pre_rethrow_calls;
-        let mut active_ex_array_bases: HashSet<u64> = HashSet::new();
-        let mut active_ex_count_slots: HashSet<u64> = HashSet::new();
+        let mut active_ex_array_bases: HashSet<u64> = HashSet::default();
+        let mut active_ex_count_slots: HashSet<u64> = HashSet::default();
         let empty = Vec::new();
 
         for (ri, r) in regions.iter().enumerate() {
@@ -1825,7 +1825,7 @@ fn region_entries(
     successors: &HashMap<i32, Vec<i32>>,
     try_blocks: &HashSet<i32>,
 ) -> HashSet<i32> {
-    let mut entries = HashSet::new();
+    let mut entries = HashSet::default();
     if try_blocks.contains(&entry) {
         entries.insert(entry);
     }
@@ -1848,7 +1848,7 @@ pub(super) fn compute_dominators(
     successors: &HashMap<i32, Vec<i32>>,
 ) -> (Vec<i32>, HashMap<i32, usize>, HashMap<i32, i32>) {
     // Iterative DFS postorder from `entry`.
-    let mut visited = HashSet::new();
+    let mut visited = HashSet::default();
     let mut postorder = Vec::new();
     let mut stack: Vec<(i32, usize)> = Vec::new();
     if live_blocks.contains(&entry) {
@@ -1870,7 +1870,7 @@ pub(super) fn compute_dominators(
     postorder.reverse();
     let rpo = postorder;
     let rpo_idx: HashMap<i32, usize> = rpo.iter().enumerate().map(|(i, &b)| (b, i)).collect();
-    let mut preds: HashMap<i32, Vec<i32>> = HashMap::new();
+    let mut preds: HashMap<i32, Vec<i32>> = HashMap::default();
     for &b in &rpo {
         for &s in successors.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
             if rpo_idx.contains_key(&s) {
@@ -1878,7 +1878,7 @@ pub(super) fn compute_dominators(
             }
         }
     }
-    let mut idom: HashMap<i32, i32> = HashMap::new();
+    let mut idom: HashMap<i32, i32> = HashMap::default();
     if let Some(&root) = rpo.first() {
         idom.insert(root, root);
     }

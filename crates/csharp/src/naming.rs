@@ -9,7 +9,7 @@
 //! `i`, `j`, `k` and caught exceptions `ex`. Names are unique in the whole
 //! method, lambdas included, so no scope can hide another.
 
-use std::collections::{HashMap, HashSet};
+use fathom_cil::det::{HashMap, HashSet};
 
 const KEYWORDS: &[&str] = &[
     "abstract",
@@ -322,8 +322,8 @@ pub fn name_variables(texts: &[&str], reserved: &HashSet<String>) -> Vec<String>
         return texts.iter().map(|t| t.to_string()).collect();
     }
     let mut counters = 0usize;
-    let mut names: HashMap<String, String> = HashMap::new();
-    let mut used: HashMap<String, usize> = HashMap::new();
+    let mut names: HashMap<String, String> = HashMap::default();
+    let mut used: HashMap<String, usize> = HashMap::default();
     for (_, variable) in &variables {
         // Its declaration: the first mention right after a type.
         let mut base = None;
@@ -414,7 +414,7 @@ mod tests {
     #[test]
     fn names_from_values_and_types() {
         let text = "int l0 = 0;\nglobal::System.Collections.Generic.List<int> l1 = new global::System.Collections.Generic.List<int>();\nfor (int l2 = 0; l2 < 3; l2++)\n{\n    l1.Add(l2 + l0);\n}\nstring l3 = l1.Count.ToString();\nint v4 = x.GetLength(0);\ntry { } catch (global::System.Exception e1) { throw e1; }";
-        let out = name_variables(&[text], &HashSet::from(["x".to_string()]));
+        let out = name_variables(&[text], &HashSet::from_iter(["x".to_string()]));
         assert_eq!(
             out[0],
             "int num = 0;\nglobal::System.Collections.Generic.List<int> list = new global::System.Collections.Generic.List<int>();\nfor (int i = 0; i < 3; i++)\n{\n    list.Add(i + num);\n}\nstring text = list.Count.ToString();\nint length = x.GetLength(0);\ntry { } catch (global::System.Exception ex) { throw ex; }"
@@ -424,7 +424,7 @@ mod tests {
     #[test]
     fn names_are_unique() {
         let text = "int l0 = 1;\nint l1 = 2;\nint num = 3;";
-        let out = name_variables(&[text], &HashSet::new());
+        let out = name_variables(&[text], &HashSet::default());
         assert_eq!(out[0], "int num2 = 1;\nint num3 = 2;\nint num = 3;");
     }
 }

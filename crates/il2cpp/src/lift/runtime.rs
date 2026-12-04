@@ -12,8 +12,9 @@ use super::arch::{Arch, Arm64};
 use crate::image::Image;
 use crate::metadata::{Metadata, NONE};
 use crate::registration::{Registration, Ty, kind};
+use fathom_cil::det::{HashMap, HashSet};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Helper {
@@ -365,7 +366,7 @@ impl<'a> Runtime<'a> {
         metadata: &'a Metadata<'a>,
         registration: &'a Registration<'a>,
     ) -> Self {
-        let mut methods: HashMap<u64, Vec<u32>> = HashMap::new();
+        let mut methods: HashMap<u64, Vec<u32>> = HashMap::default();
         let mut owner_image = vec![NONE; metadata.type_count() as usize];
         for i in 0..metadata.image_count() {
             if let Some(info) = metadata.image(i) {
@@ -389,8 +390,8 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
-        let mut specs: HashMap<u64, Vec<u32>> = HashMap::new();
-        let mut shared_bodies = HashMap::new();
+        let mut specs: HashMap<u64, Vec<u32>> = HashMap::default();
+        let mut shared_bodies = HashMap::default();
         let reference = |t: &Ty| {
             matches!(
                 t,
@@ -416,13 +417,13 @@ impl<'a> Runtime<'a> {
                 })
             })
             .collect();
-        let mut fully_shared = HashSet::new();
-        let mut fully_shared_specs = HashMap::new();
-        let mut fully_shared_bodies: HashMap<u32, u64> = HashMap::new();
-        let mut class_method_code = HashMap::new();
-        let mut instance_code = HashMap::new();
-        let mut generic_class_method_rep: HashMap<u32, (Vec<Ty>, u64)> = HashMap::new();
-        let mut rep_non_shared: HashSet<u32> = HashSet::new();
+        let mut fully_shared = HashSet::default();
+        let mut fully_shared_specs = HashMap::default();
+        let mut fully_shared_bodies: HashMap<u32, u64> = HashMap::default();
+        let mut class_method_code = HashMap::default();
+        let mut instance_code = HashMap::default();
+        let mut generic_class_method_rep: HashMap<u32, (Vec<Ty>, u64)> = HashMap::default();
+        let mut rep_non_shared: HashSet<u32> = HashSet::default();
         for (spec, address) in registration.generic_method_bodies() {
             specs.entry(address).or_default().push(spec);
             if let Some(s) = registration.method_spec(spec)
@@ -470,7 +471,7 @@ impl<'a> Runtime<'a> {
             }
         }
         let mut starts: BTreeSet<u64> = methods.keys().chain(specs.keys()).copied().collect();
-        let mut internals = HashMap::new();
+        let mut internals = HashMap::default();
         let exports: &[(&str, Helper)] = &[
             ("il2cpp_object_new", Helper::ObjectNew),
             ("il2cpp_value_box", Helper::Box),
@@ -496,7 +497,7 @@ impl<'a> Runtime<'a> {
                 internals.insert(address, *helper);
             }
         }
-        let mut plt_helpers = HashMap::new();
+        let mut plt_helpers = HashMap::default();
         for (name, address) in image.plt_symbols() {
             starts.insert(address);
             if let Some(math) = MathFn::from_symbol(name) {
@@ -527,18 +528,18 @@ impl<'a> Runtime<'a> {
             fully_shared_specs,
             fully_shared_bodies,
             starts: starts.into_iter().collect(),
-            internals: HashMap::new(),
-            helpers: RefCell::new(HashMap::new()),
+            internals: HashMap::default(),
+            helpers: RefCell::new(HashMap::default()),
             assignable: None,
             raise: None,
             write_barrier: None,
             cas8: None,
             defaults: None,
-            noreturn: RefCell::new(HashMap::new()),
+            noreturn: RefCell::new(HashMap::default()),
             terminate_role: std::cell::OnceCell::new(),
-            library: RefCell::new(HashMap::new()),
+            library: RefCell::new(HashMap::default()),
             inline_index: std::cell::OnceCell::new(),
-            inline_cache: RefCell::new(HashMap::new()),
+            inline_cache: RefCell::new(HashMap::default()),
         };
         // The internal function each export wraps.
         let mut resolved = plt_helpers;

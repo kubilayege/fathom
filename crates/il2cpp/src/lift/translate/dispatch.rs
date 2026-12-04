@@ -21,7 +21,7 @@ impl Translator<'_, '_, '_, '_> {
         blocks: &[BlockId],
         by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
     ) -> R<HashMap<i32, i32>> {
-        let mut forced = HashMap::new();
+        let mut forced = HashMap::default();
         for (&b, ops) in by_block {
             for &o in ops {
                 let op = self.op(o);
@@ -114,7 +114,7 @@ impl Translator<'_, '_, '_, '_> {
                     };
                     let branch = self.op(last);
                     if branch.code() == OpCode::Cbranch
-                        && self.class_data(branch.get_in(1), &mut HashSet::new())
+                        && self.class_data(branch.get_in(1), &mut HashSet::default())
                     {
                         forced.insert(index, b);
                     }

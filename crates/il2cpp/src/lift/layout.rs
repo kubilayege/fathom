@@ -15,8 +15,8 @@
 
 use crate::metadata::Metadata;
 use crate::registration::{Registration, Ty, kind};
+use fathom_cil::det::HashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 const NONE: u32 = u32::MAX;
@@ -82,7 +82,7 @@ fn align_to(n: u32, align: u32) -> u32 {
 
 impl<'a> Layouts<'a> {
     pub fn new(metadata: &'a Metadata<'a>, registration: &'a Registration<'a>) -> Self {
-        let mut primitives = HashMap::new();
+        let mut primitives = HashMap::default();
         for t in 0..metadata.type_count() {
             if let Some(d) = metadata.type_def(t)
                 && let Ty::Primitive(k) = registration.ty(d.byval_type)
@@ -93,7 +93,7 @@ impl<'a> Layouts<'a> {
         Self {
             metadata,
             registration,
-            cache: RefCell::new(HashMap::new()),
+            cache: RefCell::new(HashMap::default()),
             primitives,
         }
     }

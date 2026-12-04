@@ -247,7 +247,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             fail!("expected value type for FloatStruct ext arg");
         };
         let td = self.rt.metadata.type_def(def).ok_or("type def")?;
-        let mut field_by_off: HashMap<i64, u32> = HashMap::new();
+        let mut field_by_off: HashMap<i64, u32> = HashMap::default();
         for fi in 0..u32::from(td.field_count) {
             let f = self.rt.metadata.field(td.field_start + fi).ok_or("field")?;
             let tu = self.rt.registration.type_use(f.type_index);
@@ -743,7 +743,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         if self.space(rv) == "join" && self.f.vn(rv).get_size() == (want as i32) * 4 {
-            let mut by_reg: HashMap<usize, VarnodeId> = HashMap::new();
+            let mut by_reg: HashMap<usize, VarnodeId> = HashMap::default();
             for &bo in block_ops {
                 if bo == call_op {
                     break;
@@ -787,7 +787,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let total = (want as u64) * 4;
         let call_addr = self.op(call_op).get_addr().get_offset();
         let mut by_off: BTreeMap<u64, RawLane> = BTreeMap::new();
-        let mut ind_ops: HashSet<OpId> = HashSet::new();
+        let mut ind_ops: HashSet<OpId> = HashSet::default();
         let mut candidate_prep_ops: Vec<OpId> = Vec::new();
 
         for &bo in block_ops {
@@ -1032,7 +1032,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let _ = by_index;
 
         // Build current live CFG edges.
-        let mut live_succs: HashMap<i32, Vec<i32>> = HashMap::new();
+        let mut live_succs: HashMap<i32, Vec<i32>> = HashMap::default();
         for &b in blocks {
             let idx = self.block_index(b);
             let succs: Vec<i32> = if let Some(&k) = forced.get(&idx) {
@@ -1049,7 +1049,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // Compute currently reachable blocks from entry so we never request templates
         // for dead init/unreachable code, and build `live_preds` strictly from
         // reachable predecessors (excluding dead forced-off ClassInit/MetadataInit arms).
-        let mut reached: HashSet<i32> = HashSet::new();
+        let mut reached: HashSet<i32> = HashSet::default();
         if let Some(&entry_b) = blocks.first() {
             let mut stack = vec![self.block_index(entry_b)];
             while let Some(b) = stack.pop() {
@@ -1060,7 +1060,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
-        let mut live_preds: HashMap<i32, Vec<i32>> = HashMap::new();
+        let mut live_preds: HashMap<i32, Vec<i32>> = HashMap::default();
         for (&src, ss) in &live_succs {
             if !reached.contains(&src) {
                 continue;
@@ -1621,7 +1621,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         //       UniTask+Awaiter[.get_IsCompleted/.GetResult],
         //       UniTask<T>+Awaiter[.get_IsCompleted/.GetResult])
         // ------------------------------------------------------------------
-        let mut bypassed_blocks: HashSet<i32> = HashSet::new();
+        let mut bypassed_blocks: HashSet<i32> = HashSet::default();
         let mut candidate_load_drops: Vec<OpId> = Vec::new();
         for &b in blocks {
             let ci_blk = self.block_index(b);
@@ -1782,7 +1782,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
 
                 let ci_succs = live_succs.get(&ci_blk).cloned().unwrap_or_default();
-                let no_ignored = HashSet::new();
+                let no_ignored = HashSet::default();
                 let ci_ends_in_return = by_block
                     .get(&ci_blk)
                     .and_then(|ops| ops.last())
@@ -2098,7 +2098,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             let null_end = *null_chain.last().unwrap();
                             let null_end_succs =
                                 live_succs.get(&null_end).cloned().unwrap_or_default();
-                            let mut null_ignored: HashSet<OpId> = HashSet::new();
+                            let mut null_ignored: HashSet<OpId> = HashSet::default();
                             null_ignored.insert(ns_op_id);
                             null_ignored.extend(null_wb_calls.iter().copied());
                             let target_join =

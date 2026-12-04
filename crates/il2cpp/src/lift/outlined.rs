@@ -22,12 +22,12 @@
 //! layouts) makes no signature, failing closed.
 
 use super::runtime::{Helper, Runtime};
+use fathom_cil::det::{HashMap, HashSet};
 use ghidra_decompiler::funcdata::Funcdata;
 use ghidra_decompiler::op::{OpId, PcodeOp};
 use ghidra_decompiler::opcodes::OpCode;
 use ghidra_decompiler::varnode::VarnodeId;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 fn h<T: Hash>(t: T) -> u64 {
@@ -397,9 +397,9 @@ pub fn signature(f: &Funcdata, rt: &Runtime) -> Option<Vec<u64>> {
     let mut signer = Signer {
         f,
         rt,
-        pos: HashMap::new(),
-        memo: HashMap::new(),
-        active: HashSet::new(),
+        pos: HashMap::default(),
+        memo: HashMap::default(),
+        active: HashSet::default(),
     };
 
     // Successors of each block in raw order, and for a two-way branch

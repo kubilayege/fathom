@@ -1,7 +1,7 @@
 //! Forward-goto elimination passes: try/catch tail pulling, compact return
 //! duplication, and consecutive `if`-guard combination (`&&`/`||` and `if`/`else`).
 
-use std::collections::{HashMap, HashSet};
+use fathom_cil::det::{HashMap, HashSet};
 
 use super::{
     Stmt, and_operand, collect_labels, collect_targets, ends_in_jump, has_loop_jump,
@@ -35,7 +35,7 @@ pub(super) fn pull_try_catch_tail(stmts: &mut Vec<Stmt>) {
                 .map(|(i, _)| i)
                 .collect();
             if fallthrough.len() == 1 {
-                let mut body_targets = HashSet::new();
+                let mut body_targets = HashSet::default();
                 collect_targets(body, &mut body_targets);
                 if let Some(rel) = stmts[index + 1..]
                     .iter()
@@ -45,7 +45,7 @@ pub(super) fn pull_try_catch_tail(stmts: &mut Vec<Stmt>) {
                 {
                     let label_pos = index + 1 + rel;
                     let tail = &stmts[index + 1..label_pos];
-                    let mut tail_labels = HashSet::new();
+                    let mut tail_labels = HashSet::default();
                     collect_labels(tail, &mut tail_labels);
                     if let Stmt::Label(label) = &stmts[label_pos]
                         && tail_labels.is_empty()
@@ -395,7 +395,7 @@ pub(super) fn duplicate_small_returns(stmts: &mut Vec<Stmt>) {
         }
     }
 
-    let mut targets = HashMap::new();
+    let mut targets = HashMap::default();
     collect(stmts, 0, 0, &mut targets);
     if !targets.is_empty() {
         rewrite(stmts, false, 0, 0, &targets);
@@ -524,7 +524,7 @@ fn count_target_refs(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
 /// - Into `if (c1 || c2) { J; }` when two adjacent guards share any single
 ///   jump statement `J` (`goto L`, `break`, `continue`, or a simple `return`).
 pub(super) fn combine_if_gotos(stmts: &mut Vec<Stmt>) {
-    let mut ref_counts = HashMap::new();
+    let mut ref_counts = HashMap::default();
     count_target_refs(stmts, &mut ref_counts);
     combine_if_gotos_in(stmts, &[], &ref_counts);
 }
@@ -577,7 +577,7 @@ fn combine_if_gotos_in(
                 && ref_counts.get(&target).copied() == Some(chain_len)
             {
                 let a_slice = &stmts[chain_end..else_pos];
-                let mut a_labels = HashSet::new();
+                let mut a_labels = HashSet::default();
                 collect_labels(a_slice, &mut a_labels);
                 if a_labels.is_empty()
                     && !contains_local_decl(a_slice)
@@ -601,7 +601,7 @@ fn combine_if_gotos_in(
                             && end_pos > b_start
                         {
                             let b_slice = &stmts[b_start..end_pos];
-                            let mut b_labels = HashSet::new();
+                            let mut b_labels = HashSet::default();
                             collect_labels(b_slice, &mut b_labels);
                             if b_labels.is_empty() && !contains_local_decl(b_slice) {
                                 let cond = stmts[index..chain_end]
@@ -637,7 +637,7 @@ fn combine_if_gotos_in(
                 && end_pos > chain_end
             {
                 let a_slice = &stmts[chain_end..end_pos];
-                let mut a_labels = HashSet::new();
+                let mut a_labels = HashSet::default();
                 collect_labels(a_slice, &mut a_labels);
                 if a_labels.is_empty() && !contains_local_decl(a_slice) {
                     let cond = stmts[index..chain_end]

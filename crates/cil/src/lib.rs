@@ -53,3 +53,15 @@ impl<'a> Assembly<'a> {
         MethodBody::parse(self.pe.at_rva(rva)?)
     }
 }
+
+/// `HashMap` and `HashSet` with a fixed hasher. std's are seeded anew in
+/// every process, so the order they iterate in, and with it anything
+/// written from such an iteration, could differ between two runs on the
+/// same input; with these it cannot.
+pub mod det {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::BuildHasherDefault;
+
+    pub type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<DefaultHasher>>;
+    pub type HashSet<T> = std::collections::HashSet<T, BuildHasherDefault<DefaultHasher>>;
+}

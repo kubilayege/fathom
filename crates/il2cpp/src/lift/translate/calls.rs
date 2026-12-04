@@ -448,7 +448,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         }
                     }
                 }
-                let distinct: std::collections::HashSet<u32> =
+                let distinct: fathom_cil::det::HashSet<u32> =
                     fits.iter().map(|(m, _)| *m).collect();
                 match (distinct.len(), fits.into_iter().next()) {
                     (1, Some(fit)) if candidates.len() + specs.len() == 1 || specs.is_empty() => {
@@ -1271,7 +1271,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .flatten();
             if let Some(ctor) = matching_ctor {
                 let skip = usize::from(!callee.is_static);
-                let mut filled: HashMap<usize, u16> = HashMap::new();
+                let mut filled: HashMap<usize, u16> = HashMap::default();
                 for (k, &arg) in args.iter().enumerate().skip(skip) {
                     if let Some(t) = param_types[k].clone()
                         && !by_ref[k]
@@ -1335,7 +1335,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             && let Sem::Uninit(_) = self.sem(args[0])?
         {
             // Structs put together field by field first, as below.
-            let mut filled: HashMap<usize, u16> = HashMap::new();
+            let mut filled: HashMap<usize, u16> = HashMap::default();
             for (k, &arg) in args.iter().enumerate().skip(1) {
                 if let Some(t) = param_types[k].clone()
                     && !by_ref[k]
@@ -1381,7 +1381,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let declared = self.call_params(op)?.map(|(_, t)| t).unwrap_or_default();
         // Structs put together field by field, before any argument is
         // pushed (as the code computes them before the call).
-        let mut filled: HashMap<usize, u16> = HashMap::new();
+        let mut filled: HashMap<usize, u16> = HashMap::default();
         for (k, &arg) in args.iter().enumerate() {
             if let Some(t) = param_types[k].clone()
                 && !by_ref[k]

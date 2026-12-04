@@ -8,11 +8,11 @@
 //! signature, and matches the member of that name whose signature is equal
 //! once every type token is resolved.
 
+use crate::det::HashMap;
 use crate::error::{Error, Result, bail};
 use crate::sig::{self, MethodSig, SigKind, TypeSig};
 use crate::tables::*;
 use crate::{Assembly, Relations};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// The bytes of one file, owned by the caller so the universe can borrow them.
@@ -102,8 +102,8 @@ impl<'a> Module<'a> {
             (metadata.strings.get(row.name.0)?, [0; 4])
         };
         let bytes = |index: StringIndex| metadata.strings.bytes(index.0).map(<[u8]>::to_vec);
-        let mut top_level = HashMap::new();
-        let mut nested = HashMap::new();
+        let mut top_level = HashMap::default();
+        let mut nested = HashMap::default();
         for rid in 1..=tables.row_count(TableId::TypeDef) {
             let Ok(row) = TypeDefRow::read(tables, rid) else {
                 continue;
@@ -116,7 +116,7 @@ impl<'a> Module<'a> {
                 None => top_level.entry((namespace, name)).or_insert(rid),
             };
         }
-        let mut exported = HashMap::new();
+        let mut exported = HashMap::default();
         for rid in 1..=tables.row_count(TableId::ExportedType) {
             let Ok(row) = ExportedTypeRow::read(tables, rid) else {
                 continue;
@@ -178,7 +178,7 @@ impl<'a> Universe<'a> {
             .iter()
             .filter_map(|file| Module::new(file).ok())
             .collect();
-        let mut by_name: HashMap<String, ModuleId> = HashMap::new();
+        let mut by_name: HashMap<String, ModuleId> = HashMap::default();
         for (index, module) in modules.iter().enumerate() {
             let id = ModuleId(index as u32);
             by_name

@@ -19,9 +19,9 @@ use crate::iterators::{
     remove_dead_clears, remove_regions,
 };
 use fathom_cil::Token;
+use fathom_cil::det::{HashMap, HashSet};
 use fathom_cil::ir::*;
 use fathom_cil::sig::TypeSig;
-use std::collections::{HashMap, HashSet};
 
 pub use crate::iterators::Field;
 
@@ -70,8 +70,8 @@ pub fn rewrite(
 ) -> Result<Function, String> {
     let mut f = move_next.clone();
     fuse_chains(&mut f);
-    let mut roles: HashMap<u32, Role> = HashMap::new();
-    let mut hoisted: HashSet<u16> = HashSet::new();
+    let mut roles: HashMap<u32, Role> = HashMap::default();
+    let mut hoisted: HashSet<u16> = HashSet::default();
     for field in setup.fields {
         let role = match field.name.as_str() {
             "<>1__state" => Role::State,
@@ -124,8 +124,8 @@ pub fn rewrite(
     // Awaits: `a = e.GetAwaiter(); if (!a.IsCompleted) { suspend }` then
     // `a.GetResult()`. UniTask's awaits are inlined in IL2CPP code:
     // `a = new UniTask.Awaiter(in t); if (t.Status == 0) { suspend }`.
-    let mut suspended_states: HashSet<i64> = HashSet::new();
-    let mut suspensions: HashSet<usize> = HashSet::new();
+    let mut suspended_states: HashSet<i64> = HashSet::default();
+    let mut suspensions: HashSet<usize> = HashSet::default();
     for b in 0..f.blocks.len() {
         let Terminator::Branch {
             condition,
@@ -455,7 +455,7 @@ pub fn rewrite(
     }
 
     // `SetResult(x)` ends the method with `return x`.
-    let mut results: HashSet<usize> = HashSet::new();
+    let mut results: HashSet<usize> = HashSet::default();
     for b in 0..f.blocks.len() {
         let Some(at) = f.blocks[b].insts.iter().position(
             |i| matches!(i.op, Op::Call { method, .. } if name_of(method) == "SetResult"),
@@ -558,7 +558,7 @@ pub fn rewrite(
     let machine = crate::iterators::state_machine_values(&mut f);
     redefine(&mut f);
     let state_machine = |value: ValueId| machine.contains(&value);
-    let mut removed: HashSet<ValueId> = HashSet::new();
+    let mut removed: HashSet<ValueId> = HashSet::default();
     let live = reachable(&f);
     for (b, &is_live) in live.iter().enumerate() {
         if !is_live {
@@ -1072,7 +1072,7 @@ fn state_machine_arg(f: &Function, value: Option<ValueId>) -> bool {
 
 /// The integers values always are: constants and arithmetic on them.
 fn constants(f: &Function) -> HashMap<ValueId, i64> {
-    let mut known: HashMap<ValueId, i64> = HashMap::new();
+    let mut known: HashMap<ValueId, i64> = HashMap::default();
     for block in &f.blocks {
         for inst in &block.insts {
             let Some(result) = inst.result else { continue };

@@ -10,8 +10,8 @@
 //! as the strings.
 
 use fathom_cil::Token;
+use fathom_cil::det::{HashMap, HashSet};
 use fathom_cil::ir::*;
-use std::collections::{HashMap, HashSet};
 
 /// What a call does to the switched string.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -49,8 +49,8 @@ pub fn recover(
         return None;
     }
     let mut out = f.clone();
-    let mut labels = HashMap::new();
-    let mut taken: HashSet<usize> = HashSet::new();
+    let mut labels = HashMap::default();
+    let mut taken: HashSet<usize> = HashSet::default();
     for head in 0..f.blocks.len() {
         if taken.contains(&head) {
             continue;
@@ -144,7 +144,7 @@ fn find(
         .iter()
         .rposition(|i| !pure(i))
         .map_or(0, |i| i + 1);
-    let mut temps: HashSet<u16> = HashSet::new();
+    let mut temps: HashSet<u16> = HashSet::default();
     let mut dispatches = false;
     let mut note = |inst: &Inst, temps: &mut HashSet<u16>| {
         if let Op::StLoc(n) = inst.op {
@@ -204,7 +204,7 @@ fn find(
     };
 
     let mut cases: Vec<(String, BlockId)> = Vec::new();
-    let mut exits: HashSet<BlockId> = HashSet::new();
+    let mut exits: HashSet<BlockId> = HashSet::default();
     let mut region: Vec<usize> = Vec::new();
     let mut work: Vec<(usize, BlockId)> = Vec::new();
     let mut null_target = None;
@@ -243,7 +243,7 @@ fn find(
             return None;
         }
     }
-    let mut seen: HashSet<usize> = HashSet::from([head]);
+    let mut seen: HashSet<usize> = HashSet::from_iter([head]);
     while let Some((_, target)) = work.pop() {
         let t = target.0 as usize;
         if seen.contains(&t) {

@@ -14,7 +14,8 @@
 //! read as what they were set to; a field a parameter is copied into reads
 //! as the parameter.
 
-use std::collections::{BTreeMap, HashSet};
+use fathom_cil::det::HashSet;
+use std::collections::BTreeMap;
 
 /// The fields of closure classes, with their C# types, by class.
 pub type Fields = BTreeMap<String, BTreeMap<String, String>>;
@@ -140,7 +141,7 @@ fn is_path(text: &str) -> bool {
 
 /// The non-member identifiers of `text`.
 pub fn names(text: &str) -> HashSet<String> {
-    let mut all = HashSet::new();
+    let mut all = HashSet::default();
     crate::lambda::identifiers(text, |_, word| {
         all.insert(word.to_string());
     });
@@ -223,7 +224,7 @@ fn inline_one(
     // The fields set right after the instance is made, from links and
     // parameters, read as those.
     let mut substitutes: BTreeMap<String, String> = BTreeMap::new();
-    let mut dropped = HashSet::new();
+    let mut dropped = HashSet::default();
     let all_names = names(text);
     let counts = |name: &str| {
         let mut n = 0;
@@ -408,7 +409,7 @@ mod tests {
         let text = "    C l0 = new C();\n    l0.x = 1;\n    f = () => l0.x + 1;\n    l0.x = 2;";
         let all = fields("C", &[("x", "int")]);
         assert_eq!(
-            inline(text, &all, &[], &HashSet::new(), false),
+            inline(text, &all, &[], &HashSet::default(), false),
             "    int x = default;\n    x = 1;\n    f = () => x + 1;\n    x = 2;"
         );
     }
@@ -418,7 +419,13 @@ mod tests {
         let text = "    C v0 = new C();\n    v0.____4__this = this;\n    v0.scale = scale;\n    return () => v0.____4__this.count * v0.scale;";
         let all = fields("C", &[("____4__this", "P"), ("scale", "int")]);
         assert_eq!(
-            inline(text, &all, &["scale".to_string()], &HashSet::new(), false),
+            inline(
+                text,
+                &all,
+                &["scale".to_string()],
+                &HashSet::default(),
+                false
+            ),
             "    return () => this.count * scale;"
         );
     }
@@ -427,14 +434,14 @@ mod tests {
     fn struct_closures_do_not_substitute_this() {
         let text = "    C v0 = new C();\n    v0.____4__this = this.____4__this;\n    return () => v0.____4__this.Run();";
         let all = fields("C", &[("____4__this", "P")]);
-        assert_eq!(inline(text, &all, &[], &HashSet::new(), true), text);
+        assert_eq!(inline(text, &all, &[], &HashSet::default(), true), text);
     }
 
     #[test]
     fn other_uses_keep_the_closure() {
         let text = "    C l0 = new C();\n    l0.x = 1;\n    M(l0);";
         let all = fields("C", &[("x", "int")]);
-        assert_eq!(inline(text, &all, &[], &HashSet::new(), false), text);
+        assert_eq!(inline(text, &all, &[], &HashSet::default(), false), text);
     }
 
     #[test]
@@ -454,7 +461,7 @@ mod tests {
         let text = "    int x = 3;\n    C l0 = new C();\n    l0.x = x;\n    f = () => l0.x;";
         let all = fields("C", &[("x", "int")]);
         assert_eq!(
-            inline(text, &all, &[], &HashSet::new(), false),
+            inline(text, &all, &[], &HashSet::default(), false),
             "    int x = 3;\n    int x_2 = default;\n    x_2 = x;\n    f = () => x_2;"
         );
     }

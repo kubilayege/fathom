@@ -238,7 +238,7 @@ impl Translator<'_, '_, '_, '_> {
         order: &[i32],
         by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
     ) {
-        let mut seen: HashSet<(u64, Ty)> = HashSet::new();
+        let mut seen: HashSet<(u64, Ty)> = HashSet::default();
         let mut slots: Vec<(u64, Ty)> = Vec::new();
         for (&s, t) in &self.struct_slots {
             if seen.insert((s, t.clone())) {
@@ -880,7 +880,7 @@ impl Translator<'_, '_, '_, '_> {
         cur_b: i32,
         preds: &HashMap<i32, Vec<i32>>,
     ) -> Option<HashSet<i32>> {
-        let mut intermediate: HashSet<i32> = HashSet::new();
+        let mut intermediate: HashSet<i32> = HashSet::default();
         let mut work: Vec<i32> = Vec::new();
         let cur_preds = preds.get(&cur_b)?;
         if cur_preds.is_empty() {
@@ -1046,7 +1046,7 @@ impl Translator<'_, '_, '_, '_> {
                 }
             }
             // Verify each cross-block load dominates `cur_b` with no clobber on any path.
-            let mut cross_earliest: HashMap<i32, usize> = HashMap::new();
+            let mut cross_earliest: HashMap<i32, usize> = HashMap::default();
             for &(_, loc) in &src_places {
                 if let Some((lb, lpos)) = loc
                     && lb != cur_b
@@ -1195,7 +1195,7 @@ impl Translator<'_, '_, '_, '_> {
         };
 
         let in_order: HashSet<i32> = order.iter().copied().collect();
-        let mut op_loc: HashMap<OpId, (i32, usize)> = HashMap::new();
+        let mut op_loc: HashMap<OpId, (i32, usize)> = HashMap::default();
         for &b in order {
             if let Some(ops) = by_block.get(&b) {
                 for (i, &o) in ops.iter().enumerate() {
@@ -1468,7 +1468,7 @@ impl Translator<'_, '_, '_, '_> {
                                 leaves,
                                 ops: Vec::new(),
                                 covered: vec![false; size as usize],
-                                read_highs: HashSet::new(),
+                                read_highs: HashSet::default(),
                                 read_stack_ranges: Vec::new(),
                                 target_stack_range,
                                 pending: None,

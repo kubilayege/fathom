@@ -1097,7 +1097,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         {
             let mut leaves: Vec<VarnodeId> = Vec::new();
             let mut work = vec![rv];
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             while let Some(cur) = work.pop() {
                 let r = self.root(cur);
                 if !seen.insert(r) {

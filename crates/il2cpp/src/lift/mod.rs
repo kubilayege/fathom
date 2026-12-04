@@ -20,11 +20,12 @@ use crate::assemblies::Emitter;
 use crate::image::Image;
 use crate::metadata::Metadata;
 use crate::registration::{Registration, Ty, TypeUse, kind};
+use fathom_cil::det::{HashMap, HashSet};
 use fathom_cil::write::Body;
 use ghidra::{Proto, Session, Slot};
 use layout::Layouts;
 use runtime::{Helper, MathFn, Runtime};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use translate::{ClassLayout, Param, Signature, Translator};
 
 /// The longest code (in bytes) whose body is lifted, unless
@@ -209,19 +210,19 @@ impl<'a> Lifter<'a> {
         Ok(Self {
             session: Session::new(patched)?,
             runtime,
-            defined: HashSet::new(),
+            defined: HashSet::default(),
             layout: ClassLayout {
                 static_fields,
                 vtable,
             },
             stats: Stats::default(),
-            templates: HashMap::new(),
-            ext_templates: HashMap::new(),
-            shared: HashSet::new(),
-            known_failures: HashMap::new(),
-            outlined_sigs: HashMap::new(),
+            templates: HashMap::default(),
+            ext_templates: HashMap::default(),
+            shared: HashSet::default(),
+            known_failures: HashMap::default(),
+            outlined_sigs: HashMap::default(),
             outlined_busy: false,
-            outlined_tried: HashSet::new(),
+            outlined_tried: HashSet::default(),
         })
     }
 

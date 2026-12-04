@@ -10,7 +10,7 @@
 //! initializers, or refuses when they do something C# cannot put there.
 
 use crate::structure::Stmt;
-use std::collections::{HashMap, HashSet};
+use fathom_cil::det::{HashMap, HashSet};
 
 /// Starts the line standing for the base or chained constructor call; the
 /// rest is `base(...)` or `this(...)`.
@@ -499,10 +499,10 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
     // Objects and arrays being filled after their creation, by name: they
     // become object, collection and array initializers.
     let mut renames = 0;
-    let mut renamed_locals: HashSet<String> = HashSet::new();
-    let mut members: HashMap<String, Vec<String>> = HashMap::new();
-    let mut adds: HashMap<String, Vec<String>> = HashMap::new();
-    let mut elements: HashMap<String, Vec<String>> = HashMap::new();
+    let mut renamed_locals: HashSet<String> = HashSet::default();
+    let mut members: HashMap<String, Vec<String>> = HashMap::default();
+    let mut adds: HashMap<String, Vec<String>> = HashMap::default();
+    let mut elements: HashMap<String, Vec<String>> = HashMap::default();
     let bound = |values: &[(String, String)], name: &str| -> Option<usize> {
         values.iter().rposition(|(n, _)| n == name)
     };
@@ -519,7 +519,7 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
     };
     let is_this = |values: &[(String, String)], name: &str| resolve(values, name) == "this";
     let mut struct_closure: Vec<(String, String)> = Vec::new();
-    let mut field_refs: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    let mut field_refs: HashMap<String, (String, Vec<String>)> = HashMap::default();
     let mut all_ref_aliases: Vec<String> = Vec::new();
     let mut struct_fields: Vec<(String, StructFieldInit)> = Vec::new();
     for item in flow.items {
@@ -1978,7 +1978,7 @@ mod tests {
             Stmt::Line("v2.z = 3.0f;".into()),
             Stmt::Line(format!("{MARKER}base();")),
         ];
-        let locals = HashMap::new();
+        let locals = HashMap::default();
         let names = Names {
             args: &[],
             locals: &locals,
@@ -2002,7 +2002,7 @@ mod tests {
             Stmt::Line("v2.Value = 7;".into()),
             Stmt::Line(format!("{MARKER}base();")),
         ];
-        let locals = HashMap::new();
+        let locals = HashMap::default();
         let names = Names {
             args: &[],
             locals: &locals,
@@ -2026,7 +2026,7 @@ mod tests {
             Stmt::Line("this._other = v2;".into()),
             Stmt::Line(format!("{MARKER}base();")),
         ];
-        let locals = HashMap::new();
+        let locals = HashMap::default();
         let names = Names {
             args: &[],
             locals: &locals,
@@ -2044,7 +2044,8 @@ mod tests {
             Stmt::Line("this._items = l0;".into()),
             Stmt::Line(format!("{MARKER}base();")),
         ];
-        let locals = HashMap::from([("l0".into(), "int[]".into()), ("l1".into(), "int".into())]);
+        let locals =
+            HashMap::from_iter([("l0".into(), "int[]".into()), ("l1".into(), "int".into())]);
         let names = Names {
             args: &[],
             locals: &locals,
@@ -2069,7 +2070,7 @@ mod tests {
             Stmt::Line("this._seq = l0;".into()),
             Stmt::Line(format!("{MARKER}base();")),
         ];
-        let locals = HashMap::from([
+        let locals = HashMap::from_iter([
             (
                 "l0".into(),
                 "global::System.Collections.Generic.List<int>".into(),

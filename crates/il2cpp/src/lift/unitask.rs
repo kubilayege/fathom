@@ -347,7 +347,7 @@ impl<'a> Lifter<'a> {
 
     /// The `UniTask` methods whose bodies this build proves, by method.
     pub fn unitask_facts(&mut self) -> HashMap<u32, Proven> {
-        let mut proven = HashMap::new();
+        let mut proven = HashMap::default();
         for pair in self.unitask_pairs() {
             let found = self.prove_get_awaiter(pair);
             if std::env::var_os("FATHOM_UNITASK_DEBUG").is_some() {

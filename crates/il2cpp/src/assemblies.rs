@@ -8,10 +8,10 @@
 use crate::Result;
 use crate::metadata::{Metadata, NONE, TypeDef};
 use crate::registration::{Registration, Ty, TypeUse, kind};
+use fathom_cil::det::HashMap;
 use fathom_cil::sig::{ArrayShape, MethodSig, Primitive, TypeKind, TypeSig, header};
 use fathom_cil::write::{self, Body, Builder};
 use fathom_cil::{TableId, Token};
-use std::collections::HashMap;
 
 /// Where each definition went: image index and row number.
 pub struct Layout {
@@ -43,8 +43,8 @@ impl Layout {
             enclosing: vec![NONE; type_count],
             method_owner: vec![NONE; metadata.method_count() as usize],
             image_types: Vec::new(),
-            primitives: HashMap::new(),
-            by_name: HashMap::new(),
+            primitives: HashMap::default(),
+            by_name: HashMap::default(),
         };
         for t in 0..type_count as u32 {
             let def = metadata.type_def(t).ok_or("Truncated type table")?;
@@ -153,12 +153,12 @@ pub struct Emitter<'a> {
     named_refs: HashMap<(String, String), Token>,
     /// Field rows (by rid) lifted code inlined from elsewhere uses, to be
     /// written `internal` instead of `private`.
-    pub widen_fields: std::collections::HashSet<u32>,
+    pub widen_fields: fathom_cil::det::HashSet<u32>,
     /// The same for method rows.
-    pub widen_methods: std::collections::HashSet<u32>,
+    pub widen_methods: fathom_cil::det::HashSet<u32>,
     /// Read-only field rows lifted code writes outside a constructor, to
     /// be written without `initonly`.
-    pub writable_fields: std::collections::HashSet<u32>,
+    pub writable_fields: fathom_cil::det::HashSet<u32>,
 }
 
 impl<'a> Emitter<'a> {
@@ -174,16 +174,16 @@ impl<'a> Emitter<'a> {
             layout,
             image,
             builder: Builder::new(),
-            assembly_refs: HashMap::new(),
-            type_refs: HashMap::new(),
-            type_specs: HashMap::new(),
-            member_refs: HashMap::new(),
-            method_specs: HashMap::new(),
+            assembly_refs: HashMap::default(),
+            type_refs: HashMap::default(),
+            type_specs: HashMap::default(),
+            member_refs: HashMap::default(),
+            method_specs: HashMap::default(),
             module_ref: None,
-            named_refs: HashMap::new(),
-            widen_fields: std::collections::HashSet::new(),
-            writable_fields: std::collections::HashSet::new(),
-            widen_methods: std::collections::HashSet::new(),
+            named_refs: HashMap::default(),
+            widen_fields: fathom_cil::det::HashSet::default(),
+            writable_fields: fathom_cil::det::HashSet::default(),
+            widen_methods: fathom_cil::det::HashSet::default(),
         }
     }
 
@@ -658,7 +658,7 @@ pub fn write(
         ],
     );
 
-    let mut owners: HashMap<u32, Token> = HashMap::new();
+    let mut owners: HashMap<u32, Token> = HashMap::default();
     owners.insert(assembly.token, Token::new(TableId::Assembly, 1));
     let types = &layout.image_types[image as usize];
     let first = |t: u32| -> (u32, u32) {
@@ -958,7 +958,7 @@ fn properties_and_events(
     let valid = |relative: u32| relative != NONE && relative < count;
     let mut properties = Vec::new();
     let mut events = Vec::new();
-    let mut claimed = std::collections::HashSet::new();
+    let mut claimed = fathom_cil::det::HashSet::default();
     for p in 0..u32::from(def.property_count) {
         let property = e
             .metadata
@@ -1077,14 +1077,14 @@ fn properties_and_events(
 fn stripped_members(
     e: &Emitter,
     def: &TypeDef,
-    claimed: &std::collections::HashSet<u32>,
+    claimed: &fathom_cil::det::HashSet<u32>,
     properties: &mut Vec<Member>,
     events: &mut Vec<Member>,
 ) {
     const SPECIAL_NAME: u16 = 0x800;
     const VIRTUAL: u16 = 0x40;
     const NEW_SLOT: u16 = 0x100;
-    let mut taken: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut taken: fathom_cil::det::HashSet<&str> = fathom_cil::det::HashSet::default();
     for f in 0..u32::from(def.field_count) {
         if let Some(field) = e.metadata.field(def.field_start + f) {
             taken.insert(field.name);
@@ -1107,7 +1107,7 @@ fn stripped_members(
     for member in properties.iter().chain(events.iter()) {
         taken.insert(member.name.as_str());
     }
-    let taken: std::collections::HashSet<String> = taken.into_iter().map(str::to_string).collect();
+    let taken: fathom_cil::det::HashSet<String> = taken.into_iter().map(str::to_string).collect();
     for relative in 0..u32::from(def.method_count) {
         if claimed.contains(&relative) {
             continue;
@@ -1188,7 +1188,7 @@ fn stripped_members(
 /// have no vtable) from the `Namespace.Interface.Method` name the compiler
 /// gives an explicit implementation.
 fn explicit_implementations(e: &mut Emitter, t: u32, def: &TypeDef, type_token: Token) {
-    let mut done = std::collections::HashSet::new();
+    let mut done = fathom_cil::det::HashSet::default();
     vtable_implementations(e, t, def, type_token, &mut done);
     for m in 0..u32::from(def.method_count) {
         let body = def.method_start + m;
@@ -1343,7 +1343,7 @@ fn vtable_implementations(
     t: u32,
     def: &TypeDef,
     type_token: Token,
-    done: &mut std::collections::HashSet<u32>,
+    done: &mut fathom_cil::det::HashSet<u32>,
 ) {
     for i in 0..u32::from(def.interface_offsets_count) {
         let Some((interface, offset)) =

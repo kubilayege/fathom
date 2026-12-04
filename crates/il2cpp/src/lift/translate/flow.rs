@@ -144,7 +144,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     ) -> R<Option<bool>> {
         // When the block's trailing Cbranch is already forced, comparisons
         // feeding only that Cbranch are part of the dropped init check.
-        let mut cond_ops: HashSet<OpId> = HashSet::new();
+        let mut cond_ops: HashSet<OpId> = HashSet::default();
         if forced_next.is_some()
             && let Some(&last) = ops.last()
             && self.op(last).code() == OpCode::Cbranch
@@ -327,7 +327,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// the MethodInfo's place without reading it.
     pub(super) fn only_method_info(&self, v: VarnodeId) -> bool {
         let mut work = vec![v];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(x) = work.pop() {
             if !seen.insert(x) {
                 continue;
@@ -497,7 +497,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             blocks.iter().map(|&b| (self.block_index(b), b)).collect();
         let all_blocks: Vec<i32> = blocks.iter().map(|&b| self.block_index(b)).collect();
         // Record unique-predecessor Cbranch guards for `.rodata` switch tables.
-        let mut pred_counts: HashMap<BlockId, usize> = HashMap::new();
+        let mut pred_counts: HashMap<BlockId, usize> = HashMap::default();
         for &b in &blocks {
             let fb = f.block(b);
             for i in 0..fb.size_out() {
@@ -529,7 +529,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         // Successors after dropping implied checks.
-        let mut successors: HashMap<i32, Vec<i32>> = HashMap::new();
+        let mut successors: HashMap<i32, Vec<i32>> = HashMap::default();
         let eh_detected = if !self.eh_sites.is_empty() {
             Some(self.detect_eh_edges(&blocks, &by_block, &by_index)?)
         } else {
@@ -573,7 +573,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.sem_memo.clear();
         self.ty_memo.clear();
         self.find_inductions(&merges, false)?;
-        let mut transferred_eh_seeds: HashMap<i32, i32> = HashMap::new();
+        let mut transferred_eh_seeds: HashMap<i32, i32> = HashMap::default();
         for &b in &blocks {
             let index = self.block_index(b);
             let fb = f.block(b);
@@ -1095,7 +1095,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             eh_detected.as_ref().map(|(_, seeds, _, _)| seeds),
             &mut transferred_eh_seeds,
         )?;
-        let mut branch_overrides: HashMap<i32, Vec<i32>> = HashMap::new();
+        let mut branch_overrides: HashMap<i32, Vec<i32>> = HashMap::default();
         self.recover_inlined_externals(
             &blocks,
             &by_block,
@@ -1146,7 +1146,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.ty_memo.clear();
                 ord
             } else {
-                let mut reached = HashSet::new();
+                let mut reached = HashSet::default();
                 let mut work = vec![entry];
                 while let Some(b) = work.pop() {
                     if reached.insert(b) {
@@ -1178,7 +1178,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.find_struct_writes(&order, &by_block)?;
         self.coalesce_edge_struct_loads(&order, &by_block, &by_index, &successors)?;
         if !self.struct_writes.is_empty() {
-            let mut cw_used: HashSet<VarnodeId> = HashSet::new();
+            let mut cw_used: HashSet<VarnodeId> = HashSet::default();
             for cw in self.struct_writes.values().flatten() {
                 let mut tmp = Vec::new();
                 self.coalesced_write_inputs(cw, &mut tmp);
@@ -1436,8 +1436,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.plan_inlines(&order, &by_block, &successors, &forced)?;
         self.plan_packed_merge_stores(&order, &by_block)?;
         // Pre-allocate region boundary labels when EH is active.
-        let mut slot_start_labels: HashMap<eh::RegionSlot, usize> = HashMap::new();
-        let mut slot_end_labels: HashMap<eh::RegionSlot, usize> = HashMap::new();
+        let mut slot_start_labels: HashMap<eh::RegionSlot, usize> = HashMap::default();
+        let mut slot_end_labels: HashMap<eh::RegionSlot, usize> = HashMap::default();
         if let Some(ref eh) = self.eh {
             for slots in eh.boundary_before.values() {
                 for &s in slots {

@@ -579,7 +579,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // Record struct slots from struct_source candidates: whole-struct
         // writes, or partial writes whose pieces cover multiple offsets (not
         // a single scalar field extracted into its own scalar local).
-        let mut by_start: HashMap<(u64, Ty), (HashSet<u64>, Vec<OpId>)> = HashMap::new();
+        let mut by_start: HashMap<(u64, Ty), (HashSet<u64>, Vec<OpId>)> = HashMap::default();
         for &(op_id, start, slot, width, ref ty) in &from_sources {
             if slot == start && width == self.size_of(ty) {
                 add_event(self, op_id, start, ty.clone(), true, Vec::new());
@@ -718,15 +718,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     .iter()
                     .all(|&(_, es, ref et, _, _)| t.slots_compatible(start, ty, es, et))
             };
-            let mut propagated: HashSet<(u64, Ty, bool)> = HashSet::new();
+            let mut propagated: HashSet<(u64, Ty, bool)> = HashSet::default();
             for _ in 0..4 {
                 let mut changed = false;
                 // Forward: uncontested typed source stack slot -> completely untyped destination stack slot.
                 let mut fwd: HashMap<(i32, u64, u64, Ty), (Vec<(i64, i64)>, Vec<OpId>)> =
-                    HashMap::new();
+                    HashMap::default();
                 // Backward: uncontested typed destination stack slot -> completely untyped source stack slot.
                 let mut bwd: HashMap<(i32, u64, u64, Ty), (Vec<(i64, i64)>, Vec<OpId>)> =
-                    HashMap::new();
+                    HashMap::default();
                 for &(b, o, dst_off, src_off, width) in &stack_copies {
                     if let Some((src_start, ty)) = self.slot_in_map(&self.struct_slots, src_off) {
                         let rel = src_off.wrapping_sub(src_start) as i64;
@@ -956,7 +956,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 unique.push((*slot, ty.clone()));
             }
         }
-        let mut contested_idx: HashSet<usize> = HashSet::new();
+        let mut contested_idx: HashSet<usize> = HashSet::default();
         for i in 0..unique.len() {
             for j in (i + 1)..unique.len() {
                 if !self.slots_compatible(unique[i].0, &unique[i].1, unique[j].0, &unique[j].1) {
@@ -1024,7 +1024,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
 
         // Group events by op and map each Call/Callind's Indirect group to it.
-        let mut events_by_op: HashMap<OpId, Vec<(u64, Ty, bool, Vec<VarnodeId>)>> = HashMap::new();
+        let mut events_by_op: HashMap<OpId, Vec<(u64, Ty, bool, Vec<VarnodeId>)>> =
+            HashMap::default();
         for (op, slot, ty, is_write, built_vns) in events {
             events_by_op.entry(*op).or_default().push((
                 *slot,
@@ -1033,8 +1034,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 built_vns.clone(),
             ));
         }
-        let mut indirect_owner: HashMap<OpId, OpId> = HashMap::new();
-        let mut call_indirects: HashMap<OpId, Vec<OpId>> = HashMap::new();
+        let mut indirect_owner: HashMap<OpId, OpId> = HashMap::default();
+        let mut call_indirects: HashMap<OpId, Vec<OpId>> = HashMap::default();
         for &b in order {
             let Some(ops) = by_block.get(&b) else {
                 continue;
@@ -1084,7 +1085,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // call's `Indirect`s, stepping across pass-through `Indirect`s and
         // `Multiequal`s) back to their initializing stack writes.
         // `None` means multiple incompatible lifetimes claimed the same op.
-        let mut backward_tags: HashMap<OpId, Option<(u64, Ty)>> = HashMap::new();
+        let mut backward_tags: HashMap<OpId, Option<(u64, Ty)>> = HashMap::default();
         let mut claim_backward = |op_id: OpId, slot: u64, ty: &Ty| match backward_tags.get(&op_id) {
             None => {
                 backward_tags.insert(op_id, Some((slot, ty.clone())));
@@ -1108,7 +1109,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
         // Precompute which stack varnodes are directly referenced by `built_vns`
         // of any event, so we never re-tag a varnode used by an incompatible event.
-        let mut built_vn_events: HashMap<VarnodeId, Vec<(u64, Ty)>> = HashMap::new();
+        let mut built_vn_events: HashMap<VarnodeId, Vec<(u64, Ty)>> = HashMap::default();
         for (_, slot, ty, _, built_vns) in events {
             for &bv in built_vns {
                 built_vn_events
@@ -1135,7 +1136,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             })
         };
         let vn_feeds_conflict = |v: VarnodeId, slot: u64, ty: &Ty| -> bool {
-            let mut seen: HashSet<VarnodeId> = HashSet::new();
+            let mut seen: HashSet<VarnodeId> = HashSet::default();
             let mut work = vec![v];
             while let Some(cur) = work.pop() {
                 if !seen.insert(cur) {
@@ -1210,7 +1211,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                 }
             }
-            let mut visited: HashSet<VarnodeId> = HashSet::new();
+            let mut visited: HashSet<VarnodeId> = HashSet::default();
             while let Some(v) = work.pop() {
                 if !vn_overlaps(v, s, e) || !visited.insert(v) {
                     continue;
@@ -1273,7 +1274,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // - Add all unambiguous SSA backward setup triggers.
         // - For a consuming event (`!is_write`), also scan backward in the same
         //   block over contiguous pre-call stack setup writes into `[s, e)`.
-        let mut triggers: HashMap<OpId, Vec<(u64, Ty)>> = HashMap::new();
+        let mut triggers: HashMap<OpId, Vec<(u64, Ty)>> = HashMap::default();
         for (op_id, tag) in backward_tags {
             if let Some((slot, ty)) = tag {
                 triggers.entry(op_id).or_default().push((slot, ty));
@@ -1426,7 +1427,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         };
 
         // Forward dataflow to a fixed point across `order`.
-        let mut block_in: HashMap<i32, std::collections::BTreeMap<u64, Ty>> = HashMap::new();
+        let mut block_in: HashMap<i32, std::collections::BTreeMap<u64, Ty>> = HashMap::default();
         if let Some(&entry) = order.first() {
             block_in.insert(entry, self.struct_slots.clone());
         }
@@ -1519,7 +1520,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         for v in untyped_contested {
             let va = self.f.vn(v).get_offset() as i64;
             let vb = va.wrapping_add(i64::from(self.f.vn(v).get_size()));
-            let mut seen: HashSet<VarnodeId> = HashSet::new();
+            let mut seen: HashSet<VarnodeId> = HashSet::default();
             let mut work = vec![v];
             let mut has_direct_read = false;
             let mut unsafe_use = false;
@@ -1809,7 +1810,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
                 // Gather Indirect ops immediately attached to `o` on stack slots
                 // `[slot, slot + 0x10 + ...]`.
-                let mut ind_by_off: HashMap<u64, (OpId, VarnodeId)> = HashMap::new();
+                let mut ind_by_off: HashMap<u64, (OpId, VarnodeId)> = HashMap::default();
                 for &io in ops[..pos].iter().rev() {
                     let iop = self.op(io);
                     if iop.code() != OpCode::Indirect || iop.get_addr().get_offset() != call_addr {
@@ -2015,7 +2016,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         return Ok(false);
                     }
                     let stop_blk = def_loc.map(|(dblk, _, _)| dblk);
-                    let mut visited: HashSet<i32> = HashSet::new();
+                    let mut visited: HashSet<i32> = HashSet::default();
                     let mut work: Vec<i32> = preds
                         .get(&call_blk)
                         .map(Vec::as_slice)
@@ -2093,7 +2094,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         let mut leaves = Vec::new();
         let mut work = vec![rv];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(cur) = work.pop() {
             let r = self.root(cur);
             if !seen.insert(r) {
@@ -2245,7 +2246,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 }
                                 let entry = order.first().copied().unwrap_or(0);
                                 let (_, _, idom) = eh::compute_dominators(entry, &live, &dom_succs);
-                                let mut preds: HashMap<i32, Vec<i32>> = HashMap::new();
+                                let mut preds: HashMap<i32, Vec<i32>> = HashMap::default();
                                 for (&src, dsts) in &dom_succs {
                                     if !live.contains(&src) {
                                         continue;

@@ -94,7 +94,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// helpers that ignore register inputs.
     fn is_dead_clobber_use(&self, out: VarnodeId, ignore_ops: &HashSet<OpId>) -> bool {
         let mut work = vec![out];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(v) = work.pop() {
             if !seen.insert(v) {
                 continue;
@@ -264,8 +264,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     ) -> R<()> {
         let empty = Vec::new();
         let build_edges = |f: &Funcdata, forced: &HashMap<i32, i32>| {
-            let mut live_succs: HashMap<i32, Vec<i32>> = HashMap::new();
-            let mut live_preds: HashMap<i32, Vec<i32>> = HashMap::new();
+            let mut live_succs: HashMap<i32, Vec<i32>> = HashMap::default();
+            let mut live_preds: HashMap<i32, Vec<i32>> = HashMap::default();
             for &b in blocks {
                 let idx = f.block(b).get_index();
                 let succs: Vec<i32> = if let Some(&k) = forced.get(&idx) {
@@ -729,7 +729,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 };
 
                 // Check no non-ram value computed in the dropped diamond escapes.
-                let mut diamond_ops: HashSet<OpId> = HashSet::new();
+                let mut diamond_ops: HashSet<OpId> = HashSet::default();
                 diamond_ops.extend(ref_ops.iter().copied());
                 diamond_ops.extend(clear_ops.iter().copied());
                 if val_exit.is_some() {
@@ -767,7 +767,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     continue;
                 }
 
-                let mut drop_set: HashSet<OpId> = HashSet::new();
+                let mut drop_set: HashSet<OpId> = HashSet::default();
                 drop_set.insert(ver_load_op);
                 drop_set.insert(ver_add_op);
                 drop_set.insert(check_call);
@@ -1369,7 +1369,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 } else {
                     (ver_store_op, size_zero_op)
                 };
-                let mut drop_set: HashSet<OpId> = HashSet::new();
+                let mut drop_set: HashSet<OpId> = HashSet::default();
                 drop_set.insert(ver_load_op);
                 drop_set.insert(ver_add_op);
                 drop_set.insert(drop_store);
@@ -1596,7 +1596,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             else {
                                 continue;
                             };
-                            let mut seen_b: HashSet<i32> = HashSet::new();
+                            let mut seen_b: HashSet<i32> = HashSet::default();
                             let mut work_b: Vec<i32> =
                                 live_preds.get(&idx).cloned().unwrap_or_default();
                             let mut reached_vl = false;
@@ -1694,7 +1694,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     } else {
                         (ver_store_op, size_zero_op)
                     };
-                    let mut drop_set: HashSet<OpId> = HashSet::new();
+                    let mut drop_set: HashSet<OpId> = HashSet::default();
                     drop_set.insert(ver_load_op);
                     drop_set.insert(ver_add_op);
                     drop_set.insert(drop_store);

@@ -12,12 +12,12 @@
 use crate::names::{Generics, TypeNamer, ident, string_literal};
 use crate::structure::{self, Analysis, Graph, Stmt};
 use fathom_cil::Token;
+use fathom_cil::det::{HashMap, HashSet};
 use fathom_cil::ir::*;
 use fathom_cil::sig::{self, MethodSig, Primitive, TypeKind, TypeSig, header};
 use fathom_cil::tables::*;
 use fathom_cil::universe::{MemberDef, MemberTarget, MethodDefId, ModuleId, TypeDefId};
 use fathom_cil::{TableId, Universe};
-use std::collections::{HashMap, HashSet};
 
 /// Why a body could not be written.
 pub type Unsupported = String;
@@ -491,7 +491,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         cx: &'c MethodContext,
         function: &'c Function,
     ) -> Result<Translated, Unsupported> {
-        let plain = BodyWriter::new(universe, cx, function, HashMap::new());
+        let plain = BodyWriter::new(universe, cx, function, HashMap::default());
         let pins_string = |token: Token| {
             plain.method_ref(token).is_ok_and(|(name, _, _, _, owner)| {
                 name == "GetPinnableReference"
@@ -506,7 +506,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let switched = crate::strings::recover(function, &classify, &literal);
         let (function, string_cases) = match &switched {
             Some((f, cases)) => (f, cases.clone()),
-            None => (function, HashMap::new()),
+            None => (function, HashMap::default()),
         };
         let direct = crate::returns::direct(function);
         let function = direct.as_ref().unwrap_or(function);
@@ -517,7 +517,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     .run();
             }
             None if uncached.is_some() || direct.is_some() || switched.is_some() => {
-                BodyWriter::new(universe, cx, function, HashMap::new())
+                BodyWriter::new(universe, cx, function, HashMap::default())
             }
             None => plain,
         };
@@ -575,7 +575,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         pinned_targets: HashMap<RegionId, crate::pinned::Target>,
     ) -> Self {
         let mut uses = vec![0u32; function.values.len()];
-        let mut edge_uses = HashSet::new();
+        let mut edge_uses = HashSet::default();
         for block in &function.blocks {
             for inst in &block.insts {
                 for arg in &inst.args {
@@ -592,8 +592,8 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 }
             }
         }
-        let mut written_args = HashSet::new();
-        let mut written_locals = HashSet::new();
+        let mut written_args = HashSet::default();
+        let mut written_locals = HashSet::default();
         for inst in function.blocks.iter().flat_map(|b| &b.insts) {
             match inst.op {
                 Op::StArg(n) | Op::LdArgA(n) => {
@@ -621,29 +621,29 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             function,
             uses,
             edge_uses,
-            temps: HashMap::new(),
+            temps: HashMap::default(),
             pending: Vec::new(),
             lines: Vec::new(),
             indent: 1,
             counter: 0,
             initializer: None,
-            callees: HashMap::new(),
-            end_labels: HashMap::new(),
+            callees: HashMap::default(),
+            end_labels: HashMap::default(),
             stable_args,
             stable_locals,
-            deferrable: HashSet::new(),
+            deferrable: HashSet::default(),
             initializers: Vec::new(),
             current: 0,
-            consumer: HashMap::new(),
+            consumer: HashMap::default(),
             object_field_address: false,
-            unsigned_to_float: HashMap::new(),
+            unsigned_to_float: HashMap::default(),
             goto_regions: 0,
             filter_functions: Vec::new(),
-            local_loads: HashMap::new(),
-            local_writes: HashMap::new(),
-            default_locals: HashMap::new(),
+            local_loads: HashMap::default(),
+            local_writes: HashMap::default(),
+            default_locals: HashMap::default(),
             pinned_targets,
-            string_cases: HashMap::new(),
+            string_cases: HashMap::default(),
             field_initializers: Vec::new(),
             closure_fields: Default::default(),
             fields_read_parameters: false,
@@ -781,7 +781,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             self.lift_initializer(&mut stmts)?;
         }
         self.declare_closures_in_place(&mut stmts)?;
-        let mut local_types = HashMap::new();
+        let mut local_types = HashMap::default();
         for (index, local) in self.function.locals.iter().enumerate() {
             if let Some(sig) = &local.sig {
                 local_types.insert(format!("l{index}"), self.ty(sig)?);
@@ -858,7 +858,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         {
             return false;
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut work = vec![value];
         while let Some(v) = work.pop() {
             if !seen.insert(v) {
@@ -995,7 +995,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
     /// Moves the constructor's prologue into its initializer and field
     /// initializers.
     fn lift_initializer(&mut self, stmts: &mut Vec<Stmt>) -> Result<(), Unsupported> {
-        let mut locals = HashMap::new();
+        let mut locals = HashMap::default();
         for (index, local) in self.function.locals.iter().enumerate() {
             if let Some(sig) = &local.sig
                 && !matches!(unmodified(sig), TypeSig::ByRef(_))
@@ -1248,7 +1248,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 default,
             } => {
                 let mut sections: Vec<(String, Vec<Stmt>)> = Vec::new();
-                let mut by_target: HashMap<BlockId, usize> = HashMap::new();
+                let mut by_target: HashMap<BlockId, usize> = HashMap::default();
                 for (label, (assigns, target)) in labels.into_iter().zip(cases) {
                     // Cases going to the same code share its section.
                     if assigns.is_empty()

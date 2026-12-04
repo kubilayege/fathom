@@ -33,10 +33,9 @@ pub fn write_assemblies(library: &[u8], metadata: &[u8]) -> Result<Vec<Written>>
 ///
 /// Most of the time goes to analysing bodies that turn out not to lift. So
 /// first worker threads, each with a decompiler of its own, find out in
-/// parallel which bodies lift (taking methods as they come, so long ones
-/// do not hold up a share); then the bodies that do are lifted again in
-/// order, as the assemblies are written, and the others are not analysed
-/// again.
+/// parallel which bodies lift (dealt round-robin, long ones first); then
+/// the bodies that do are lifted again in order, as the assemblies are
+/// written, and the others are not analysed again.
 pub fn write_assemblies_lifted(
     library: &[u8],
     metadata: &[u8],
@@ -93,6 +92,30 @@ pub fn write_assemblies_lifted(
 /// Code this long (in bytes) takes long enough to analyse to start first.
 const BIG: u64 = 4096;
 
+/// The methods `thread` of `threads` screens, of `sizes` (method, code
+/// size, in order): longest first, each to the thread with the least work
+/// so far (code size plus a fixed cost per method), ties to the lowest
+/// thread. The same on every run for the same thread count.
+fn share(sizes: &[(u32, u64)], threads: usize, thread: usize) -> fathom_cil::det::HashSet<u32> {
+    let cost = |size: u64| size + 256;
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&k| std::cmp::Reverse(sizes[k].1));
+    let mut load = vec![0u64; threads.max(1)];
+    let mut mine = fathom_cil::det::HashSet::default();
+    for k in order {
+        let (least, _) = load
+            .iter()
+            .enumerate()
+            .min_by_key(|&(t, &l)| (l, t))
+            .expect("one thread");
+        load[least] += cost(sizes[k].1);
+        if least == thread {
+            mine.insert(sizes[k].0);
+        }
+    }
+    mine
+}
+
 /// The methods of images `chosen` whose bodies do not lift, with why,
 /// found by as many threads as the machine runs at once.
 fn screen(
@@ -103,33 +126,38 @@ fn screen(
     layout: &Layout,
     chosen: &[u32],
 ) -> Result<Vec<(u32, String)>> {
-    use std::sync::atomic::{AtomicBool, Ordering};
     if chosen.is_empty() {
         return Ok(Vec::new());
     }
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    // Taken by the first thread to reach it.
-    let claimed: Vec<AtomicBool> = (0..metadata.method_count())
-        .map(|_| AtomicBool::new(false))
-        .collect();
+    // What a thread's decompiler learnt from the bodies it analysed before
+    // (a prototype of shared code, say) can decide whether a body lifts: so
+    // each thread gets a fixed share, and the bodies found not to lift are
+    // the same on every run (on the same machine). The shares are dealt by
+    // how long the bodies take to analyse, roughly: longest first, each to
+    // the thread with the least so far.
     let results: Vec<Result<Vec<(u32, String)>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                let claimed = &claimed;
+            .map(|thread| {
                 scope.spawn(move || -> Result<Vec<(u32, String)>> {
                     let started = std::time::Instant::now();
                     let mut lifter = lift::Lifter::new(library, image, metadata, registration)?;
                     let ready = started.elapsed();
+                    let mut sizes: Vec<(u32, u64)> = Vec::new();
+                    for &i in chosen {
+                        assemblies::write(metadata, registration, layout, i, &mut |_, m| {
+                            sizes.push((m, lifter.code_size(i, m)));
+                            None
+                        })?;
+                    }
+                    let mine = share(&sizes, threads, thread);
                     let mut failed = Vec::new();
                     let mut count = 0;
                     // Long bodies first, so none starts when the rest are done.
                     for big in [true, false] {
                         for &i in chosen {
                             assemblies::write(metadata, registration, layout, i, &mut |e, m| {
-                                if (lifter.code_size(i, m) >= BIG) == big
-                                    && let Some(c) = claimed.get(m as usize)
-                                    && !c.swap(true, Ordering::Relaxed)
-                                {
+                                if (lifter.code_size(i, m) >= BIG) == big && mine.contains(&m) {
                                     count += 1;
                                     let at = std::time::Instant::now();
                                     let result = lifter.screen(e, m);

@@ -3,11 +3,12 @@
 use crate::body::{BodyWriter, MethodContext};
 use crate::names::{Generics, TypeNamer, ident, split_arity};
 use fathom_cil::Token;
+use fathom_cil::det::{HashMap, HashSet};
 use fathom_cil::sig::{self, MethodSig, Primitive, TypeKind, TypeSig};
 use fathom_cil::tables::*;
 use fathom_cil::universe::{MemberDef, MemberTarget, MethodDefId, ModuleId, TypeDefId};
 use fathom_cil::{Importer, TableId, Universe};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 /// Counts for one translated module.
 #[derive(Clone, Debug, Default)]
@@ -46,7 +47,7 @@ fn string(universe: &Universe, module: ModuleId, index: StringIndex) -> String {
 /// Names of a type's events and properties, which a field or method may not reuse.
 fn member_names(universe: &Universe, module: ModuleId, type_rid: u32) -> HashSet<String> {
     let metadata = universe.module(module).metadata();
-    let mut names = HashSet::new();
+    let mut names = HashSet::default();
     for event in metadata.type_events(type_rid).unwrap_or_default() {
         if let Ok(row) = EventRow::read(&metadata.tables, event) {
             names.insert(string(universe, module, row.name));
@@ -503,7 +504,7 @@ fn is_lambda_name(raw: &str) -> bool {
 fn without_unused(out: Vec<String>, generated: &[Generated]) -> Vec<String> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '@';
     let wanted: HashSet<&str> = generated.iter().map(|g| g.name.as_str()).collect();
-    let mut mentions: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut mentions: HashMap<&str, Vec<usize>> = HashMap::default();
     for (index, line) in out.iter().enumerate() {
         for word in line.split(|c: char| !is_word(c)) {
             if wanted.contains(word) {
@@ -563,7 +564,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
     pub fn new(universe: &'u Universe<'a>, module: ModuleId) -> Self {
         let loaded = universe.module(module);
         let accessors = loaded.relations.method_semantics.keys().copied().collect();
-        let mut nested: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut nested: HashMap<u32, Vec<u32>> = HashMap::default();
         for (&inner, &outer) in &loaded.relations.enclosing_type {
             nested.entry(outer).or_default().push(inner);
         }
@@ -581,13 +582,13 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             nested,
             uses_runtime: false,
             uses_pin_target: false,
-            ctor_bodies: HashMap::new(),
+            ctor_bodies: HashMap::default(),
             primary: None,
             last_async: false,
             safe_type: false,
             auto_properties: Vec::new(),
             collapsed: Vec::new(),
-            field_initializers: HashMap::new(),
+            field_initializers: HashMap::default(),
             closure_fields: Default::default(),
             generated: Vec::new(),
             fallbacks: None,
@@ -1330,7 +1331,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         let readonly_struct = value_type && modifiers.iter().any(|m| m == "readonly");
         let members_start = self.out.len();
         let saved_autos = std::mem::take(&mut self.auto_properties);
-        let mut field_lines: HashMap<String, usize> = HashMap::new();
+        let mut field_lines: HashMap<String, usize> = HashMap::default();
         for field in metadata.type_fields(rid).unwrap_or_default() {
             self.write_field(field, &generics, explicit, readonly_struct);
             if let Some(last) = self.out.len().checked_sub(1) {
@@ -1821,8 +1822,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         };
         let modes = param_modes(self.universe, id, &signature);
         let metadata = self.universe.module(self.module).metadata();
-        let mut names: HashMap<u16, (String, u16)> = HashMap::new();
-        let mut param_rids: HashMap<u16, u32> = HashMap::new();
+        let mut names: HashMap<u16, (String, u16)> = HashMap::default();
+        let mut param_rids: HashMap<u16, u32> = HashMap::default();
         for param in metadata.method_params(rid).unwrap_or_default() {
             if let Ok(param_row) = ParamRow::read(&metadata.tables, param) {
                 names.insert(
@@ -1862,7 +1863,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             arg_modes.push("");
         }
         let mut params = Vec::new();
-        let mut used = HashSet::new();
+        let mut used = HashSet::default();
         // From here on every parameter has a default (or is a params
         // array), so the defaults can be written as `= value`.
         let extension = self.has_attribute(
@@ -2116,7 +2117,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     &translated.text,
                     &self.closure_fields,
                     &params,
-                    &HashSet::new(),
+                    &HashSet::default(),
                     in_struct,
                 ));
                 translated.initializer = translated
@@ -2559,7 +2560,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 })
             })
             .collect();
-        let mut argument_fields = HashMap::new();
+        let mut argument_fields = HashMap::default();
         for inst in kickoff.blocks.iter().flat_map(|b| &b.insts) {
             let Op::StFld(token) = inst.op else { continue };
             let Some(argument) = kickoff_argument(kickoff, inst.args[1]) else {
@@ -2721,7 +2722,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             })
             .collect();
         // The state machine, also through a local it is kept in.
-        let mut machine_values = HashSet::from([created]);
+        let mut machine_values = HashSet::from_iter([created]);
         let insts: Vec<&fathom_cil::ir::Inst> =
             kickoff.blocks.iter().flat_map(|b| &b.insts).collect();
         let kept: Vec<u16> = insts
@@ -2740,7 +2741,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             }
         }
         // The arguments the method copies into the state machine.
-        let mut argument_fields = HashMap::new();
+        let mut argument_fields = HashMap::default();
         for inst in kickoff.blocks.iter().flat_map(|b| &b.insts) {
             let Op::StFld(token) = inst.op else { continue };
             if !machine_values.contains(&inst.args[0]) {
@@ -3044,7 +3045,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             }
         }
         let mut text = text;
-        let mut done: HashSet<u32> = HashSet::new();
+        let mut done: HashSet<u32> = HashSet::default();
         let mut taken: HashSet<String> = crate::closures::names(&text);
         loop {
             let mut progress = false;
