@@ -1931,10 +1931,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             OpCode::IntMult if size == 16 => self
                 .wide_product(v)
                 .map(|(signed, _, _)| Ty::Primitive(if signed { kind::I8 } else { kind::U8 })),
+            // The low eight bytes of a reference returned with another
+            // register (Ghidra's `x0:x1` for an indirect call): the reference.
+            OpCode::Subpiece if self.reference_part(op)?.is_some() => self.reference_part(op)?,
             OpCode::IntZext | OpCode::IntSext | OpCode::Subpiece => Some(int_ty(size)),
             _ if size <= 8 => Some(int_ty(size)),
             _ => None,
         })
+    }
+
+    /// The reference type of `op`'s value when it is the low eight bytes
+    /// of a reference-typed value wider than one register.
+    pub(super) fn reference_part(&mut self, op: &PcodeOp) -> R<Option<Ty>> {
+        if op.code() != OpCode::Subpiece
+            || self.constant(op.get_in(1)) != Some(0)
+            || op.get_out().is_none_or(|v| self.f.vn(v).get_size() != 8)
+            || self.f.vn(op.get_in(0)).get_size() <= 8
+        {
+            return Ok(None);
+        }
+        Ok(self.ty(op.get_in(0))?.filter(is_ref))
     }
 
     /// The type a variable's uses want: what it is returned as, passed

@@ -11,6 +11,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let Some(v) = op.get_out() else {
             fail!("{:?} without an output", op.code())
         };
+        // The reference a wider value's low bytes are (`x0:x1`).
+        if self.reference_part(op)?.is_some() {
+            self.load(op.get_in(0), None)?;
+            return self.store(v);
+        }
         // 128-bit integers: only the high half of a full 64x64 product
         // (`smulh` / `umulh`, as in division by a constant) has a CIL form.
         if !matches!(op.code(), OpCode::Subpiece | OpCode::Piece | OpCode::Copy)
