@@ -46,6 +46,14 @@ $FATHOM_CORPUS/<group>/<package>/in/
   6. Writes `$FIDELITY_WORK/{fidelity.json,summary.txt,diffs/*.diff}` and
      re-checks `fidelity-triage.json`, flagging any triaged methods whose
      status or lifted body changed.
+- `bugshapes.py` — corpus-wide lint over every game's lifted
+  `Assembly-CSharp.cs` for known miscompile shapes: (a) a zeroed field
+  place used as a call receiver before reassignment, (b) a `default` local
+  used as a call receiver before assignment, (c) a Boolean flowing into an
+  enum. Calls on fieldless receivers (`UniTaskVoid`) are counted separately
+  as benign. Run it at every checkpoint; the counts must not increase.
+  `uv run tools/corpus/bugshapes.py` (or `python3` with `tree_sitter` and
+  `tree_sitter_c_sharp` importable; `--json OUT` for a full report).
 - `fidelity-triage.json` — seeded random sample of `differs` methods triaged as
   `equivalent`, `wrong`, or `unclear` with one-line reasons, root-cause groups,
   and normalized lifted body hashes.

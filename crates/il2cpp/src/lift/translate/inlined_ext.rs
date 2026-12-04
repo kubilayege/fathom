@@ -82,6 +82,23 @@ fn invert_f32_scale(c_bits: u32, k_bits: u32) -> Option<u32> {
     }
 }
 
+/// Where a matched template lane reads its receiver bytes: a `Load` op, or
+/// an SSA version of a Ghidra-promoted `stack` varnode.
+#[derive(Clone, Copy)]
+enum LaneSrc {
+    Load(OpId),
+    Stack(VarnodeId),
+}
+
+impl LaneSrc {
+    fn load(self) -> Option<OpId> {
+        match self {
+            LaneSrc::Load(o) => Some(o),
+            LaneSrc::Stack(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RawLane {
     Vn(VarnodeId),
@@ -116,11 +133,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// into `(place, optional_load_op_id)`, supporting both explicit `Load(ptr)` ops and
     /// Ghidra-promoted `stack`-space varnodes (e.g. `UniTask.Awaiter` stack locals,
     /// including masked sub-word reads like `IntAnd(stack[-0x58], 0xffff)` for `short token`).
-    fn place_of_field_vn(
-        &mut self,
-        v: VarnodeId,
-        allow_mask: bool,
-    ) -> Option<(Place, Option<OpId>)> {
+    fn place_of_field_vn(&mut self, v: VarnodeId, allow_mask: bool) -> Option<(Place, LaneSrc)> {
         let mut cur = self.peel_copy_cast(v);
         if allow_mask {
             for _ in 0..4 {
@@ -152,7 +165,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             && self.op(load_id).code() == OpCode::Load
             && let Ok(Some(p)) = self.place_of(self.op(load_id).get_in(1))
         {
-            return Some((p, Some(load_id)));
+            return Some((p, LaneSrc::Load(load_id)));
         }
         if self.space(cur) == "stack" {
             let off = self.f.vn(cur).get_offset();
@@ -161,7 +174,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 offset: 0,
                 index: None,
             }) {
-                return Some((p, None));
+                return Some((p, LaneSrc::Stack(cur)));
             }
         }
         if let Some(sp_id) = self.f.vn(cur).get_def()
@@ -176,7 +189,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     offset: 0,
                     index: None,
                 }) {
-                    return Some((p, None));
+                    return Some((p, LaneSrc::Stack(inner)));
                 }
             }
         }
@@ -362,6 +375,244 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Whether the bytes lane source `src` read still hold the same value at
+    /// the anchor (the final `Cbranch` of `head`), where the rewritten call
+    /// reads `whole`.
+    ///
+    /// A read before the anchor must be in `head` or in a block dominating
+    /// `head`, with no op on any path from the read to the anchor that may
+    /// overwrite them. A read after the anchor must sit in `after` (a
+    /// single-entry chain that starts at a successor of `head`), with no such
+    /// op before it in the chain.
+    ///
+    /// A `Load` lane checks all of `whole` with `op_may_clobber_place`. A
+    /// `stack` lane is an SSA version and checks its own bytes (each lane the
+    /// template reads is checked, so together they cover what the call
+    /// reads): no real write may define them again, no `Store` may alias
+    /// them, and no call may receive a stack pointer that reaches them, so
+    /// the lane's version is the one that reaches the anchor. `Multiequal`s
+    /// in the lane's own block run in parallel with a `Multiequal` lane and
+    /// are skipped.
+    #[allow(clippy::too_many_arguments)]
+    fn lane_unclobbered_to_anchor(
+        &mut self,
+        whole: &Place,
+        src: LaneSrc,
+        head: i32,
+        after: &[i32],
+        by_block: &BTreeMap<i32, Vec<OpId>>,
+        preds: &HashMap<i32, Vec<i32>>,
+    ) -> R<bool> {
+        let (read_op, stack_range) = match src {
+            LaneSrc::Load(o) => (o, None),
+            LaneSrc::Stack(v) => {
+                let Some(d) = self.f.vn(v).get_def() else {
+                    return Ok(false);
+                };
+                let s = self.f.vn(v).get_offset() as i64;
+                (
+                    d,
+                    Some((s, s.wrapping_add(i64::from(self.f.vn(v).get_size())))),
+                )
+            }
+        };
+        let read_is_phi = self.op(read_op).code() == OpCode::Multiequal;
+        let Some(rp) = self.op(read_op).get_parent() else {
+            return Ok(false);
+        };
+        let rb = self.block_index(rp);
+        let empty = Vec::new();
+        let pos_in = |b: i32| {
+            by_block
+                .get(&b)
+                .and_then(|ops| ops.iter().position(|&o| o == read_op))
+        };
+        let head_ops = by_block.get(&head).unwrap_or(&empty);
+        let Some(&anchor) = head_ops.last() else {
+            return Ok(false);
+        };
+        let anchor_pos = head_ops.len() - 1;
+
+        // Read after the anchor, inside the chain `after`.
+        if let Some(ci) = after.iter().position(|&b| b == rb) {
+            let Some(pos) = pos_in(rb) else {
+                return Ok(false);
+            };
+            for (k, &b) in after[..=ci].iter().enumerate() {
+                let ops = by_block.get(&b).unwrap_or(&empty);
+                let end = if k == ci { pos } else { ops.len() };
+                for &mo in &ops[..end] {
+                    if self.lane_op_clobbers(mo, whole, stack_range, true)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            return Ok(true);
+        }
+
+        // Read before the anchor.
+        let Some(pos) = pos_in(rb) else {
+            return Ok(false);
+        };
+        let mut span: Vec<OpId> = Vec::new();
+        let rops = by_block.get(&rb).unwrap_or(&empty);
+        // Ghidra lists a call's `Indirect` annotations before the call, but
+        // they hold the state after it: a lane read through one already
+        // includes that call's effect.
+        let read_is_indirect = self.op(read_op).code() == OpCode::Indirect;
+        let read_addr = self.op(read_op).get_addr().get_offset();
+        let same_block_tail: Vec<OpId> = rops[pos + 1..]
+            .iter()
+            .copied()
+            .filter(|&o| {
+                let op = self.op(o);
+                !(read_is_phi && op.code() == OpCode::Multiequal)
+                    && !(read_is_indirect
+                        && matches!(op.code(), OpCode::Call | OpCode::Callind | OpCode::Indirect)
+                        && op.get_addr().get_offset() == read_addr)
+            })
+            .collect();
+        if rb == head {
+            if pos >= anchor_pos {
+                return Ok(false);
+            }
+            span.extend(same_block_tail.into_iter().filter(|&o| o != anchor));
+        } else {
+            let Some(mid) = Self::blocks_between(rb, head, preds) else {
+                return Ok(false);
+            };
+            span.extend(same_block_tail);
+            for b in mid {
+                span.extend_from_slice(by_block.get(&b).unwrap_or(&empty));
+            }
+            span.extend_from_slice(&head_ops[..anchor_pos]);
+        }
+        for mo in span {
+            if mo != anchor && self.lane_op_clobbers(mo, whole, stack_range, false)? {
+                if std::env::var_os("FATHOM_LIFT_DEBUG").is_some() {
+                    eprintln!(
+                        "lane clobber: read {:#x} b{rb} stack={} by {:?} @{:#x} in b{:?}",
+                        self.op(read_op).get_addr().get_offset(),
+                        stack_range.is_some(),
+                        self.op(mo).code(),
+                        self.op(mo).get_addr().get_offset(),
+                        self.op(mo).get_parent().map(|p| self.block_index(p))
+                    );
+                }
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether `mo` may change the bytes a lane read: all of `whole` for a
+    /// `Load` lane, or the stack bytes `stack_range` for a `stack` lane.
+    /// After the anchor, the dispatch and runtime-init helpers that
+    /// `arm_clean` admits write no managed memory.
+    fn lane_op_clobbers(
+        &mut self,
+        mo: OpId,
+        whole: &Place,
+        stack_range: Option<(i64, i64)>,
+        after_anchor: bool,
+    ) -> R<bool> {
+        if self.dropped.contains(&mo) {
+            return Ok(false);
+        }
+        let op = self.op(mo);
+        if after_anchor && op.code() == OpCode::Call {
+            let tgt = self.target(op);
+            let h = self.rt.helper(tgt);
+            if self.is_pure_runtime_init_call(op) || h == Some(Helper::InterfaceInvokeSlowPath) {
+                return Ok(false);
+            }
+        }
+        let Some((ls, le)) = stack_range else {
+            return self.op_may_clobber_place(mo, whole);
+        };
+        let code = op.code();
+        if let Some(out) = op.get_out()
+            && self.space(out) == "stack"
+        {
+            let s = self.f.vn(out).get_offset() as i64;
+            let e = s.wrapping_add(i64::from(self.f.vn(out).get_size()));
+            if s < le && ls < e {
+                // Every path from the lane's definition to the anchor runs
+                // only through the span, so the lane's bytes change only by
+                // a real write here. SSA plumbing (merges, self-views of the
+                // same bytes, a call's may-modify annotation, whose call is
+                // checked below) carries the same bytes.
+                let passthrough = code == OpCode::Multiequal
+                    || self.is_stack_self_view(op)
+                    || (code == OpCode::Indirect && !self.folded_stack_store(op));
+                return Ok(!passthrough);
+            }
+        }
+        match code {
+            OpCode::Store => {
+                let saved = self.current;
+                self.current = Some(mo);
+                let wsize = i64::from(self.f.vn(op.get_in(2)).get_size());
+                let sa = self.addr_of(op.get_in(1));
+                self.current = saved;
+                Ok(match sa.ok().flatten() {
+                    Some(Addr {
+                        base: Base::Stack(slot),
+                        offset,
+                        index: None,
+                    }) => {
+                        let s = slot.wrapping_add(offset as u64) as i64;
+                        s < le && ls < s.wrapping_add(wsize)
+                    }
+                    Some(Addr {
+                        base: Base::Object(_) | Base::Statics(_),
+                        ..
+                    }) => false,
+                    _ => true,
+                })
+            }
+            OpCode::Call | OpCode::Callind | OpCode::Callother => {
+                // Managed code reaches a stack local only through a pointer
+                // to it (`ref`/`out`/`in`, or a struct `this`), which covers
+                // the bytes from that pointer up. Any stack pointer argument
+                // starting below the lane's end may reach the lane.
+                if code == OpCode::Call && self.upkeep(op)?.is_some() {
+                    return Ok(false);
+                }
+                let saved = self.current;
+                self.current = Some(mo);
+                let mut hit = false;
+                for i in 1..op.num_input() {
+                    let v = op.get_in(i);
+                    if self.f.vn(v).is_constant() || self.f.vn(v).get_size() != 8 {
+                        continue;
+                    }
+                    match self.addr_of(v) {
+                        Ok(Some(Addr {
+                            base: Base::Stack(slot),
+                            offset,
+                            ..
+                        })) => {
+                            let s = slot.wrapping_add(offset as u64) as i64;
+                            if s < le {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+                self.current = saved;
+                Ok(hit)
+            }
+            _ => Ok(false),
+        }
     }
 
     fn is_pure_return_except(
@@ -1417,9 +1668,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 // Require `object` to come from a private field of an external value type
                 // (either `Load(ptr)` or a Ghidra-promoted `stack`-space struct field).
                 let obj_root = self.peel_copy_cast(object);
-                let Some((obj_place, load_id_opt)) = self.place_of_field_vn(obj_root, false) else {
+                let Some((obj_place, obj_src)) = self.place_of_field_vn(obj_root, false) else {
                     continue;
                 };
+                let load_id_opt = obj_src.load();
                 let ancestors = self.external_struct_ancestors(&obj_place);
                 if ancestors.is_empty() {
                     continue;
@@ -1573,9 +1825,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
                         // Match extra private fields loaded from the same `recv_place`.
                         let mut extra_drop: Vec<OpId> = Vec::new();
+                        let mut lane_srcs: Vec<LaneSrc> = vec![obj_src];
                         let mut args_ok = true;
                         for (k, efpath) in extra_field_paths.iter().enumerate() {
-                            let Some((ap, ad_opt)) =
+                            let Some((ap, ad_src)) =
                                 self.place_of_field_vn(ci_op.get_in(2 + k as i32), true)
                             else {
                                 args_ok = false;
@@ -1593,11 +1846,32 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 args_ok = false;
                                 break;
                             }
-                            if let Some(ad) = ad_opt {
-                                extra_drop.push(ad);
-                            }
+                            extra_drop.extend(ad_src.load());
+                            lane_srcs.push(ad_src);
                         }
                         if !args_ok {
+                            continue;
+                        }
+                        // The rewritten call reads `recv_place` at the anchor `cb_op`.
+                        // Native code read the lanes earlier, so `recv_place` must
+                        // hold the same bytes from every lane read to the anchor
+                        // (e.g. not `awaiter = this.<>u__1; this.<>u__1 = default;`
+                        // followed by a dispatch on the saved registers).
+                        let mut lanes_ok = true;
+                        for &src in &lane_srcs {
+                            if !self.lane_unclobbered_to_anchor(
+                                recv_place,
+                                src,
+                                head,
+                                &arm_chain,
+                                by_block,
+                                &live_preds,
+                            )? {
+                                lanes_ok = false;
+                                break;
+                            }
+                        }
+                        if !lanes_ok {
                             continue;
                         }
                         let mut param_vns: Vec<VarnodeId> = Vec::with_capacity(*extra_param_count);
@@ -2220,6 +2494,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             let Some(null_load_id) = null_load else {
                                 continue;
                             };
+                            // `null_out` runs right after the anchor (its sole
+                            // predecessor is `head`): `recv_place` must be unchanged
+                            // up to this read too.
+                            if !self.lane_unclobbered_to_anchor(
+                                recv_place,
+                                LaneSrc::Load(null_load_id),
+                                head,
+                                &[null_out],
+                                by_block,
+                                &live_preds,
+                            )? {
+                                continue;
+                            }
                             let Some(null_load_out) = self.op(null_load_id).get_out() else {
                                 continue;
                             };

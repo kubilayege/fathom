@@ -469,7 +469,7 @@ impl Translator<'_, '_, '_, '_> {
         }
     }
 
-    fn place_stack_range(&self, p: &Place) -> Option<(i64, i64)> {
+    pub(super) fn place_stack_range(&self, p: &Place) -> Option<(i64, i64)> {
         let mut chain: Vec<(&Ty, u32)> = Vec::new();
         let mut leaf_ty: Option<&Ty> = None;
         let mut cur = p;
@@ -761,7 +761,7 @@ impl Translator<'_, '_, '_, '_> {
     /// `(store_addr, store_size)`. Returns `false` only when the two are
     /// provably disjoint (distinct memory regions, or non-overlapping fields
     /// of the exact same object).
-    fn place_may_alias_store(
+    pub(super) fn place_may_alias_store(
         &mut self,
         p: &Place,
         store_addr: Option<&Addr>,
@@ -831,7 +831,7 @@ impl Translator<'_, '_, '_, '_> {
     /// Whether an op `mo` may overwrite `whole` (treating calls other than GC
     /// write barriers as clobbering, and checking alias for `Store` and stack
     /// writes).
-    fn op_may_clobber_place(&mut self, mo: OpId, whole: &Place) -> R<bool> {
+    pub(super) fn op_may_clobber_place(&mut self, mo: OpId, whole: &Place) -> R<bool> {
         if self.dropped.contains(&mo) || self.zeroings.contains_key(&mo) {
             return Ok(false);
         }
@@ -870,11 +870,50 @@ impl Translator<'_, '_, '_, '_> {
         Ok(false)
     }
 
+    /// The blocks strictly between `def_b` and `cur_b`: every block on a CFG
+    /// path that reaches `cur_b` without passing through `def_b`. Returns
+    /// `None` when such a path reaches the entry (so `def_b` does not
+    /// dominate `cur_b`), when `cur_b` has no predecessors, or when the set
+    /// grows past 32 blocks.
+    pub(super) fn blocks_between(
+        def_b: i32,
+        cur_b: i32,
+        preds: &HashMap<i32, Vec<i32>>,
+    ) -> Option<HashSet<i32>> {
+        let mut intermediate: HashSet<i32> = HashSet::new();
+        let mut work: Vec<i32> = Vec::new();
+        let cur_preds = preds.get(&cur_b)?;
+        if cur_preds.is_empty() {
+            return None;
+        }
+        for &p in cur_preds {
+            if p != def_b && intermediate.insert(p) {
+                work.push(p);
+            }
+        }
+        while let Some(b) = work.pop() {
+            if intermediate.len() > 32 {
+                return None;
+            }
+            let ps = preds.get(&b)?;
+            if ps.is_empty() {
+                // Reached entry without passing through `def_b`: does not dominate.
+                return None;
+            }
+            for &p in ps {
+                if p != def_b && intermediate.insert(p) {
+                    work.push(p);
+                }
+            }
+        }
+        Some(intermediate)
+    }
+
     /// Checks that a load at `(def_b, load_pos)` dominates `cur_b` and that no
     /// aliasing store, stack write, or call lies on any CFG path from
     /// `(def_b, load_pos)` to `cur_b`'s run.
     #[allow(clippy::too_many_arguments)]
-    fn cross_block_load_unclobbered(
+    pub(super) fn cross_block_load_unclobbered(
         &mut self,
         whole: &Place,
         def_b: i32,
@@ -885,36 +924,9 @@ impl Translator<'_, '_, '_, '_> {
         by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
         preds: &HashMap<i32, Vec<i32>>,
     ) -> R<bool> {
-        let mut intermediate: HashSet<i32> = HashSet::new();
-        let mut work: Vec<i32> = Vec::new();
-        let Some(cur_preds) = preds.get(&cur_b) else {
+        let Some(intermediate) = Self::blocks_between(def_b, cur_b, preds) else {
             return Ok(false);
         };
-        if cur_preds.is_empty() {
-            return Ok(false);
-        }
-        for &p in cur_preds {
-            if p != def_b && intermediate.insert(p) {
-                work.push(p);
-            }
-        }
-        while let Some(b) = work.pop() {
-            if intermediate.len() > 32 {
-                return Ok(false);
-            }
-            let Some(ps) = preds.get(&b) else {
-                return Ok(false);
-            };
-            if ps.is_empty() {
-                // Reached entry without passing through `def_b`: does not dominate.
-                return Ok(false);
-            }
-            for &p in ps {
-                if p != def_b && intermediate.insert(p) {
-                    work.push(p);
-                }
-            }
-        }
         // Check ops after `load_pos` in `def_b`.
         if let Some(ops) = by_block.get(&def_b) {
             for &mo in &ops[load_pos + 1..] {
