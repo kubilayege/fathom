@@ -385,6 +385,33 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
     }
 
+    /// The base library method computing libm's `name` with `arity`
+    /// arguments, and whether a float goes through it as a double. A
+    /// double function is `System.Math.<name>`, and so is a float one that
+    /// is correctly rounded (square root, floor, ceiling, truncation),
+    /// whose double result rounds to the float one. Any other float
+    /// function is `System.MathF.<name>`: it is not the double one rounded
+    /// (`atan2f` and `(float)atan2` differ in the last bit for some
+    /// inputs).
+    fn math_method(&self, name: &str, single: bool, arity: usize) -> R<(u32, bool)> {
+        let exact = matches!(name, "Sqrt" | "Floor" | "Ceiling" | "Truncate");
+        if single && !exact {
+            let float = Ty::Primitive(kind::R4);
+            return match self.rt.library_method("MathF", name, &vec![float; arity]) {
+                Some(m) => Ok((m, false)),
+                None => fail!(
+                    "System.MathF.{name} is not in the metadata, and (float)Math.{name} may differ from it"
+                ),
+            };
+        }
+        let double = Ty::Primitive(kind::R8);
+        let m = self
+            .rt
+            .library_method("Math", name, &vec![double; arity])
+            .ok_or_else(|| format!("System.Math.{name} is not in the metadata"))?;
+        Ok((m, single))
+    }
+
     pub(super) fn libm_call(&mut self, op: &PcodeOp, math: MathFn) -> R<()> {
         let double = Ty::Primitive(kind::R8);
         match math {
@@ -423,17 +450,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     fail!("{name} with too few arguments");
                 }
                 let ty = Ty::Primitive(if single { kind::R4 } else { kind::R8 });
-                let m = self
-                    .rt
-                    .library_method("Math", name, std::slice::from_ref(&double))
-                    .ok_or(name)?;
+                let (m, widen) = self.math_method(name, single, 1)?;
                 self.load(op.get_in(1), Some(&ty))?;
-                if single {
+                if widen {
                     self.asm.unary(0x6c);
                 }
                 let token = self.method_token(m, None);
                 self.asm.call(token, false, 1, true);
-                if single {
+                if widen {
                     self.asm.unary(0x6b);
                 }
                 match op.get_out() {
@@ -446,21 +470,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     fail!("{name} with too few arguments");
                 }
                 let ty = Ty::Primitive(if single { kind::R4 } else { kind::R8 });
-                let m = self
-                    .rt
-                    .library_method("Math", name, &[double.clone(), double])
-                    .ok_or(name)?;
+                let (m, widen) = self.math_method(name, single, 2)?;
                 self.load(op.get_in(1), Some(&ty))?;
-                if single {
+                if widen {
                     self.asm.unary(0x6c);
                 }
                 self.load(op.get_in(2), Some(&ty))?;
-                if single {
+                if widen {
                     self.asm.unary(0x6c);
                 }
                 let token = self.method_token(m, None);
                 self.asm.call(token, false, 2, true);
-                if single {
+                if widen {
                     self.asm.unary(0x6b);
                 }
                 match op.get_out() {
@@ -521,26 +542,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     fail!("sincos with too few arguments");
                 }
                 let ty = Ty::Primitive(if single { kind::R4 } else { kind::R8 });
-                let sin = self
-                    .rt
-                    .library_method("Math", "Sin", std::slice::from_ref(&double))
-                    .ok_or("Math.Sin")?;
-                let cos = self
-                    .rt
-                    .library_method("Math", "Cos", std::slice::from_ref(&double))
-                    .ok_or("Math.Cos")?;
+                let (sin, widen) = self.math_method("Sin", single, 1)?;
+                let (cos, _) = self.math_method("Cos", single, 1)?;
                 let tx = self.temp(&ty);
                 self.load(op.get_in(1), Some(&ty))?;
                 self.asm.stloc(tx);
                 for (slot, m) in [(2, sin), (3, cos)] {
                     self.store_out_place(op.get_in(slot), &ty, |t| {
                         t.asm.ldloc(tx);
-                        if single {
+                        if widen {
                             t.asm.unary(0x6c);
                         }
                         let token = t.method_token(m, None);
                         t.asm.call(token, false, 1, true);
-                        if single {
+                        if widen {
                             t.asm.unary(0x6b);
                         }
                         Ok(())
