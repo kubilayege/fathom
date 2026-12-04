@@ -78,6 +78,9 @@ pub(super) struct EhPlan {
     pub finally_reloads: HashMap<i32, Vec<(VarnodeId, VarnodeId)>>,
     /// `Call` ops inside a `catch` handler that rethrow the active exception.
     pub rethrow_calls: HashSet<OpId>,
+    /// Synthetic 0-op blocks that emit a single CIL `rethrow` (cloned from a
+    /// shared `Raise` tail across multiple clang-duplicated `finally` handlers).
+    pub synth_rethrows: HashSet<i32>,
     /// Tree-ordered block emission sequence ensuring every region is contiguous.
     pub order: Vec<i32>,
     /// Region boundaries placed immediately before `order[pos]`.
@@ -547,6 +550,103 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // 4. Compute exclusive blocks for each catch arm.
         let mut next_synth: i32 = -1;
         let mut synth_blocks: HashSet<i32> = HashSet::new();
+        let mut synth_rethrows: HashSet<i32> = HashSet::new();
+
+        // Clone shared pure-`Raise` tail blocks across multiple clang-duplicated
+        // `finally` (`DupFin`) handlers so each handler has a disjoint `rethrow`
+        // block (ECMA-335 requires sibling handlers to be disjoint).
+        {
+            let empty = Vec::new();
+            let dup_fin_entries: HashSet<i32> = parsed_regions
+                .iter()
+                .filter_map(|(lp, _, handler)| match handler {
+                    HandlerKind::Catches(arms)
+                        if arms.len() == 1
+                            && arms[0].entry == *lp
+                            && arms[0].catch_ty == Ty::Primitive(kind::OBJECT) =>
+                    {
+                        Some(*lp)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let mut df_counts: HashMap<i32, usize> = HashMap::new();
+            for bs in &dup_finally_blocks {
+                for &b in bs {
+                    *df_counts.entry(b).or_default() += 1;
+                }
+            }
+            let shared_rethrows: HashSet<i32> = df_counts
+                .into_iter()
+                .filter(|&(b, c)| {
+                    if c < 2
+                        || dup_fin_entries.contains(&b)
+                        || !successors.get(&b).is_none_or(Vec::is_empty)
+                    {
+                        return false;
+                    }
+                    let ops = by_block.get(&b).unwrap_or(&empty);
+                    let mut has_rethrow = false;
+                    for &o in ops {
+                        if pre_rethrow_calls.contains(&o) {
+                            has_rethrow = true;
+                            continue;
+                        }
+                        if matches!(
+                            self.op(o).code(),
+                            OpCode::Call | OpCode::Callind | OpCode::Callother | OpCode::Store
+                        ) {
+                            return false;
+                        }
+                    }
+                    has_rethrow
+                })
+                .map(|(b, _)| b)
+                .collect();
+            if !shared_rethrows.is_empty() {
+                dup_finally_blocks.clear();
+                for (lp, _, handler) in &mut parsed_regions {
+                    if let HandlerKind::Catches(arms) = handler
+                        && arms.len() == 1
+                        && arms[0].entry == *lp
+                        && arms[0].catch_ty == Ty::Primitive(kind::OBJECT)
+                    {
+                        let arm = &mut arms[0];
+                        let to_clone: Vec<i32> = arm
+                            .blocks
+                            .iter()
+                            .copied()
+                            .filter(|b| shared_rethrows.contains(b))
+                            .collect();
+                        for old_b in to_clone {
+                            let synth = next_synth;
+                            next_synth -= 1;
+                            arm.blocks.remove(&old_b);
+                            arm.blocks.insert(synth);
+                            synth_blocks.insert(synth);
+                            synth_rethrows.insert(synth);
+                            successors.insert(synth, Vec::new());
+                            for &pred in &arm.blocks {
+                                if let Some(ss) = successors.get_mut(&pred) {
+                                    for s in ss.iter_mut() {
+                                        if *s == old_b {
+                                            *s = synth;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        dup_finally_blocks.push(arm.blocks.clone());
+                    }
+                }
+                for old_b in shared_rethrows {
+                    let still_referenced = successors.values().any(|ss| ss.contains(&old_b));
+                    if !still_referenced {
+                        excluded_blocks.insert(old_b);
+                    }
+                }
+            }
+        }
         let mut reach_from_arm: Vec<HashSet<i32>> = Vec::with_capacity(raw_catch_entries.len());
         let mut tail_merged_arm: Vec<Option<i32>> = vec![None; raw_catch_entries.len()];
         for (idx, &(_, _, arm_entry, _)) in raw_catch_entries.iter().enumerate() {
@@ -734,11 +834,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         };
 
         // Initial `try_blocks` computation from each region's own seeds.
+        // An outer region whose entire body is an inner `try/catch` may have no
+        // direct live seeds yet and receive its seeds via `nested_edges` below.
         for (lp, try_blocks, handler) in &mut parsed_regions {
-            let Some(seeds) = try_seeds.get(lp) else {
-                eh_fail!("step17");
-            };
-            *try_blocks = compute_try_blocks(seeds, handler)?;
+            if let Some(seeds) = try_seeds.get(lp)
+                && !seeds.is_empty()
+            {
+                *try_blocks = compute_try_blocks(seeds, handler)?;
+            }
         }
 
         // Propagate inner regions' `try_blocks ∪ handler_blocks` into enclosing
@@ -764,6 +867,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         inner_all.extend(fin.blocks.iter().copied());
                     }
                 }
+                if inner_all.is_empty() {
+                    continue;
+                }
                 let outer_h: HashSet<i32> = match &parsed_regions[outer_idx].2 {
                     HandlerKind::Catches(arms) => {
                         arms.iter().flat_map(|a| a.blocks.iter().copied()).collect()
@@ -776,7 +882,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let seeds = try_seeds.entry(outer_lp).or_default();
                 let before = seeds.len();
                 seeds.extend(inner_all);
-                if seeds.len() > before {
+                if seeds.len() > before || parsed_regions[outer_idx].1.is_empty() {
                     let updated = compute_try_blocks(seeds, &parsed_regions[outer_idx].2)?;
                     parsed_regions[outer_idx].1 = updated;
                     changed = true;
@@ -784,6 +890,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             if !changed {
                 break;
+            }
+        }
+
+        for (_, try_blocks, _) in &parsed_regions {
+            if try_blocks.is_empty() {
+                eh_fail!("step17");
             }
         }
 
@@ -1139,7 +1251,40 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             if s != fin.entry || !r.try_blocks.contains(&b) {
                                 eh_fail!("step26");
                             }
-                            finally_redirects.insert((b, fin.entry), fin.continuation);
+                            // For nested `try/finally` (e.g. stacked `using`),
+                            // an inner `finally`'s continuation may be the entry
+                            // of an enclosing `finally`. Chase through enclosing
+                            // `finally` handlers so `leave` targets the block
+                            // outside all of them (ECMA-335 forbids `leave` into
+                            // a handler block).
+                            let mut target = fin.continuation;
+                            let mut seen = HashSet::new();
+                            while seen.insert(target) {
+                                let next = regions.iter().find_map(|r2| match &r2.handler {
+                                    HandlerKind::Finally(f2)
+                                        if f2.entry == target && r2.try_blocks.contains(&b) =>
+                                    {
+                                        Some(f2.continuation)
+                                    }
+                                    _ => None,
+                                });
+                                match next {
+                                    Some(n) => target = n,
+                                    None => break,
+                                }
+                            }
+                            let enters_handler = regions.iter().any(|r2| match &r2.handler {
+                                HandlerKind::Finally(f2) => {
+                                    f2.blocks.contains(&target) && !f2.blocks.contains(&b)
+                                }
+                                HandlerKind::Catches(arms) => arms
+                                    .iter()
+                                    .any(|a| a.blocks.contains(&target) && !a.blocks.contains(&b)),
+                            });
+                            if enters_handler {
+                                eh_fail!("step26");
+                            }
+                            finally_redirects.insert((b, fin.entry), target);
                         }
                     }
                 }
@@ -1355,6 +1500,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             catch_ex_loads,
             finally_reloads,
             rethrow_calls,
+            synth_rethrows,
             order,
             boundary_before,
             boundary_after,

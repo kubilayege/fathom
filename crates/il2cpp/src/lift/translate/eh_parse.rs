@@ -561,7 +561,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 work.push(o);
                             }
                         }
-                        OpCode::Copy | OpCode::Cast | OpCode::Multiequal => {
+                        OpCode::Copy
+                        | OpCode::Cast
+                        | OpCode::Multiequal
+                        | OpCode::Subpiece
+                        | OpCode::Piece
+                        | OpCode::IntLeft
+                        | OpCode::IntRight => {
                             if let Some(o) = uop.get_out() {
                                 work.push(o);
                             }

@@ -527,6 +527,9 @@ impl<'a> Lifter<'a> {
             if self.runtime.is_noreturn(target) {
                 self.session.set_no_return(target)?;
             }
+            if self.runtime.helper(target) == Some(Helper::CxaEndCatch) {
+                self.session.set_no_throw(target);
+            }
         }
         Ok(())
     }

@@ -1410,7 +1410,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             let ops = by_block.get(&b).unwrap_or(&empty).clone();
             let mut ended = false;
-            for &o in &ops {
+            if self
+                .eh
+                .as_ref()
+                .is_some_and(|eh| eh.synth_rethrows.contains(&b))
+            {
+                self.asm.rethrow();
+                ended = true;
+            }
+            for &o in if ended { &empty } else { &ops } {
                 let start = self.asm.position();
                 self.op_start = start;
                 let result = self.emit(o, b, &successors, forced.contains_key(&b));

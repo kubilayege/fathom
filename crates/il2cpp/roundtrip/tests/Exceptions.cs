@@ -336,6 +336,73 @@ public static class Program
         }
     }
 
+    // 12. 3-level nested using (stacked try/finally with return value):
+    //     exercises nested finally continuation chasing so leave exits all
+    //     enclosing finally handlers cleanly.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int StackedUsings(int mode)
+    {
+        using (var r1 = new TrackedResource("u1"))
+        {
+            using (var r2 = new TrackedResource("u2"))
+            {
+                using (var r3 = new TrackedResource("u3"))
+                {
+                    return r1.Use(mode) + r2.Use(mode + 1) + r3.Use(mode + 2);
+                }
+            }
+        }
+    }
+
+    // 13. Sequential struct-enumerator foreach loops whose duplicated
+    //     finally cleanup handlers share a single Raise tail (`DupFin`
+    //     synth_rethrows).
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int TwoRangeForeaches(int countA, int countB, int throwOn)
+    {
+        int sum = 0;
+        foreach (int x in new TrackedRange("t1", countA))
+        {
+            if (x == throwOn)
+            {
+                throw new InvalidOperationException("a:" + x);
+            }
+            sum += x;
+        }
+        foreach (int y in new TrackedRange("t2", countB))
+        {
+            if (y == throwOn)
+            {
+                throw new InvalidOperationException("b:" + y);
+            }
+            sum += y * 10;
+        }
+        return sum;
+    }
+
+    // 14. Empty inner catch inside outer try/catch (where the only call inside
+    //     the inner catch is `__cxa_end_catch`, testing `nested_edges` before
+    //     `step17`).
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static string EmptyInnerCatch(int kind)
+    {
+        try
+        {
+            try
+            {
+                return "ok:" + MaybeThrow(kind);
+            }
+            catch (InvalidOperationException)
+            {
+            }
+            return "swallowed";
+        }
+        catch (Exception ex)
+        {
+            return "outer:" + ex.GetType().Name + ":" + ex.Message;
+        }
+    }
+
     public static void Main()
     {
         Console.WriteLine("swallow0=" + SwallowFallback(0));
@@ -382,5 +449,16 @@ public static class Program
         Console.WriteLine("nest1=" + NestedTryCatch(1, 0));
         Console.WriteLine("nest2=" + NestedTryCatch(1, 2));
         Console.WriteLine("nest3=" + NestedTryCatch(2, 0));
+
+        Console.WriteLine("stack0=" + StackedUsings(1));
+        RunProtected("stack-1", () => StackedUsings(-1));
+
+        Console.WriteLine("two0=" + TwoRangeForeaches(4, 3, 99));
+        RunProtected("two1", () => TwoRangeForeaches(4, 3, 2));
+        RunProtected("two2", () => TwoRangeForeaches(2, 4, 3));
+
+        Console.WriteLine("empty0=" + EmptyInnerCatch(0));
+        Console.WriteLine("empty1=" + EmptyInnerCatch(1));
+        Console.WriteLine("empty2=" + EmptyInnerCatch(2));
     }
 }

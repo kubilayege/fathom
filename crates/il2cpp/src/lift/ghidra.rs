@@ -81,6 +81,10 @@ pub struct Session {
     types: HashMap<Slot, TypeId>,
     /// Prototypes for indirect calls, by function and call address.
     call_protos: HashMap<u64, Vec<(u64, Proto)>>,
+    /// Callee addresses known never to throw a C++ exception (e.g. `__cxa_end_catch`
+    /// in IL2CPP, where caught objects are POD `Il2CppExceptionWrapper` with a
+    /// trivial destructor).
+    no_throw: std::collections::HashSet<u64>,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -99,6 +103,7 @@ impl Session {
             defined: HashMap::new(),
             types: HashMap::new(),
             call_protos: HashMap::new(),
+            no_throw: std::collections::HashSet::new(),
         })
     }
 
@@ -241,6 +246,12 @@ impl Session {
             .map_err(err)
     }
 
+    /// Marks the function at `address` as never throwing a C++ exception
+    /// (suppresses synthetic `.eh_frame` exception edges on direct calls to it).
+    pub fn set_no_throw(&mut self, address: u64) {
+        self.no_throw.insert(address);
+    }
+
     /// Analyses the function at `address` (defined first), whose code runs
     /// for `length` bytes and whose branches at `tail_calls` leave it, and
     /// hands the result to `read`. When `eh_sites` is non-empty, landing pads
@@ -287,6 +298,7 @@ impl Session {
             .map(|&a| Address::new(space.clone(), a))
             .collect();
         let original_flow = architecture.flowoptions;
+        let no_throw = &self.no_throw;
         architecture.flowoptions |= ghidra_decompiler::flow::ERROR_OUTOFBOUNDS;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             architecture.with_function(symbol, |function, architecture| {
@@ -327,6 +339,7 @@ impl Session {
                             address,
                             length,
                             eh_sites,
+                            no_throw,
                             architecture,
                         )?;
                     }
@@ -353,6 +366,7 @@ impl Session {
                             address,
                             length,
                             eh_sites,
+                            no_throw,
                             architecture,
                         )?;
                         analysis = architecture.with_current_action(|action, architecture| {
@@ -411,6 +425,7 @@ fn follow_flow_with_eh(
     address: u64,
     length: u64,
     eh_sites: &[EhSite],
+    no_throw: &std::collections::HashSet<u64>,
     architecture: &mut Architecture,
 ) -> ghidra_decompiler::error::Result<bool> {
     let space = first
@@ -530,13 +545,26 @@ fn follow_flow_with_eh(
         let next = function.obank.next_in_list(op, PcodeOp::INSERT_LIST);
         let pcop = function.op(op);
         if matches!(pcop.code(), OpCode::Call | OpCode::Callind) {
-            let call_addr = pcop.get_addr().clone();
-            let va = call_addr.get_offset();
-            if let Some(site) = eh_sites
-                .iter()
-                .find(|s| s.action > 0 && va >= s.start && va < s.end)
-            {
-                edges.push((op, call_addr, site.landing_pad));
+            let is_nothrow = pcop.code() == OpCode::Call && pcop.num_input() > 0 && {
+                let v = function.vn(pcop.get_in(0));
+                let target_va = if v.get_space().is_some_and(|s| s.get_name() == "fspec") {
+                    let id =
+                        ghidra_decompiler::fspec::FuncCallSpecs::get_fspec_from_const(v.get_addr());
+                    function.call_spec(id).get_entry_address().get_offset()
+                } else {
+                    v.get_offset()
+                };
+                no_throw.contains(&target_va)
+            };
+            if !is_nothrow {
+                let call_addr = pcop.get_addr().clone();
+                let va = call_addr.get_offset();
+                if let Some(site) = eh_sites
+                    .iter()
+                    .find(|s| s.action > 0 && va >= s.start && va < s.end)
+                {
+                    edges.push((op, call_addr, site.landing_pad));
+                }
             }
         }
         cur = next;
