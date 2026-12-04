@@ -22,7 +22,7 @@ namespace Consumer
 
     public unsafe class Uses : Square<Uses>
     {
-        public global::Fixture.Kind Role = ((global::Fixture.Kind)2);
+        public global::Fixture.Kind Role = global::Fixture.Kind.Drone;
         public global::Fixture.Overlay Layout;
 
         public int Promote(global::Fixture.Kind extra)

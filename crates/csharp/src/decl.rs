@@ -140,7 +140,10 @@ pub fn constant_literal(kind: u8, blob: &[u8]) -> Option<String> {
                 "false".into()
             }
         }
-        0x03 => format!("'\\u{:04x}'", le(2)?),
+        0x03 => {
+            let unit = le(2)? as u16;
+            crate::names::char_literal(unit).unwrap_or_else(|| format!("'\\u{unit:04x}'"))
+        }
         0x04 => format!("(sbyte)({})", le(1)? as u8 as i8),
         0x05 => format!("(byte){}", le(1)?),
         0x06 => format!("(short)({})", le(2)? as u16 as i16),
@@ -201,6 +204,89 @@ pub fn constant_literal(kind: u8, blob: &[u8]) -> Option<String> {
         0x12 => "null".into(),
         _ => return None,
     })
+}
+
+/// An integer constant of element type `kind` stored as `blob`.
+pub fn constant_integer(kind: u8, blob: &[u8]) -> Option<i128> {
+    let le = |n: usize| -> Option<u64> {
+        let bytes = blob.get(..n)?;
+        let mut value = 0u64;
+        for (i, b) in bytes.iter().enumerate() {
+            value |= u64::from(*b) << (8 * i);
+        }
+        Some(value)
+    };
+    Some(match kind {
+        0x02 | 0x05 => le(1)?.into(),
+        0x03 | 0x07 => le(2)?.into(),
+        0x04 => (le(1)? as u8 as i8).into(),
+        0x06 => (le(2)? as u16 as i16).into(),
+        0x08 => (le(4)? as u32 as i32).into(),
+        0x09 => le(4)?.into(),
+        0x0a => (le(8)? as i64).into(),
+        0x0b => le(8)?.into(),
+        _ => return None,
+    })
+}
+
+/// The members of enum `id` that make up `value`: the first member of
+/// that value, or for a `[Flags]` enum, members with disjoint bits that
+/// together are the value (ascending). `None` when no such members exist.
+pub fn enum_members(universe: &Universe, id: TypeDefId, value: i128) -> Option<Vec<String>> {
+    let module = universe.module(id.module);
+    let metadata = module.metadata();
+    let mut members: Vec<(i128, String)> = Vec::new();
+    for field in metadata.type_fields(id.rid).ok()? {
+        let Ok(row) = FieldRow::read(&metadata.tables, field) else {
+            continue;
+        };
+        // Static literal fields: the members.
+        if row.flags & 0x50 != 0x50 {
+            continue;
+        }
+        let Some(&constant) = module
+            .relations
+            .constant
+            .get(&Token::new(TableId::Field, field))
+        else {
+            continue;
+        };
+        let Ok(constant) = ConstantRow::read(&metadata.tables, constant) else {
+            continue;
+        };
+        let blob = metadata.blobs.get(constant.value.0).unwrap_or_default();
+        if let Some(member) = constant_integer(constant.kind, blob) {
+            members.push((member, field_name(universe, id.module, field)));
+        }
+    }
+    if let Some((_, name)) = members.iter().find(|(member, _)| *member == value) {
+        return Some(vec![name.clone()]);
+    }
+    let flags = has_attribute_in(
+        universe,
+        id.module,
+        Token::new(TableId::TypeDef, id.rid),
+        "System",
+        "FlagsAttribute",
+    );
+    if !flags || value <= 0 {
+        return None;
+    }
+    let mut sorted: Vec<&(i128, String)> = members.iter().filter(|(m, _)| *m > 0).collect();
+    sorted.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut rest = value;
+    let mut parts = Vec::new();
+    for (member, name) in sorted {
+        if rest & member == *member {
+            parts.push((*member, name.clone()));
+            rest &= !member;
+        }
+    }
+    if rest != 0 || parts.len() < 2 {
+        return None;
+    }
+    parts.sort();
+    Some(parts.into_iter().map(|(_, name)| name).collect())
 }
 
 /// Whether `parent` carries a custom attribute of type `namespace.name`.

@@ -340,6 +340,21 @@ impl TypeNamer<'_, '_> {
     }
 }
 
+/// A C# character literal for a printable ASCII character or one with a
+/// simple escape (`'{'`, `'\n'`); `None` for any other code unit.
+pub fn char_literal(unit: u16) -> Option<String> {
+    Some(match unit {
+        0x27 => "'\\''".into(),
+        0x5c => "'\\\\'".into(),
+        0x0a => "'\\n'".into(),
+        0x0d => "'\\r'".into(),
+        0x09 => "'\\t'".into(),
+        0x00 => "'\\0'".into(),
+        0x20..=0x7e => format!("'{}'", unit as u8 as char),
+        _ => return None,
+    })
+}
+
 /// A C# string literal for UTF-16 code units.
 pub fn string_literal(units: &[u16]) -> String {
     let mut out = String::from("\"");
@@ -368,6 +383,15 @@ mod tests {
         assert_eq!(ident("9lives"), "__9lives");
         assert_eq!(split_arity("Dictionary`2"), ("Dictionary", 2));
         assert_eq!(split_arity("Plain"), ("Plain", 0));
+    }
+
+    #[test]
+    fn char_literals() {
+        assert_eq!(char_literal(b'{' as u16).as_deref(), Some("'{'"));
+        assert_eq!(char_literal(b'\'' as u16).as_deref(), Some("'\\''"));
+        assert_eq!(char_literal(b'\\' as u16).as_deref(), Some("'\\\\'"));
+        assert_eq!(char_literal(10).as_deref(), Some("'\\n'"));
+        assert_eq!(char_literal(0xe9), None);
     }
 
     #[test]

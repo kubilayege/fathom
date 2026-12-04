@@ -125,6 +125,17 @@ fn paren(text: &str) -> String {
     }
 }
 
+/// The value of an integer literal (`5`, `(-5)`, `5L`, `5u`), if `text`
+/// is one.
+fn integer_literal(text: &str) -> Option<i128> {
+    let text = structure::strip_parens(text);
+    let digits = text.trim_end_matches(['L', 'U', 'u', 'l']);
+    if digits.is_empty() || digits.starts_with('+') {
+        return None;
+    }
+    digits.parse::<i128>().ok()
+}
+
 /// The negation of a bool expression: the operand of a `!`, a comparison
 /// of an operand cast to object (reference equality, whose `==` and `!=`
 /// negate each other) flipped, or `!` and the expression.
@@ -207,6 +218,11 @@ fn typed_literal(ty: &str, number: i128) -> Option<String> {
     };
     if !(low..=high).contains(&number) {
         return None;
+    }
+    if ty == "char"
+        && let Some(literal) = crate::names::char_literal(number as u16)
+    {
+        return Some(literal);
     }
     let text = match ty {
         "int" => format!("{number}"),
@@ -2420,12 +2436,26 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         if numeric(target) && matches!(from, TypeSig::Var(_) | TypeSig::MVar(_)) {
             return Ok(format!("({target_text})(object)({})", expr.text));
         }
+        // An integer constant as an enum: the member of that value.
+        if self.enum_underlying(target).is_some()
+            && !matches!(from, TypeSig::Primitive(Primitive::R4 | Primitive::R8))
+            && let Some(value) = integer_literal(&expr.text)
+            && let Some(member) = self.enum_member_text(target, value, true)
+        {
+            return Ok(member);
+        }
         if numeric(target) && numeric(from) {
             // IL conversions never check overflow unless they say so. One
             // that cannot overflow needs no unchecked.
             let text = format!("({target_text})({})", expr.text);
             if self.never_overflows(from, target) {
-                return Ok(format!("({text})"));
+                // A literal still prints as one of the type.
+                let typed = self.unchecked(text.clone());
+                return Ok(if typed.starts_with("unchecked(") {
+                    format!("({text})")
+                } else {
+                    typed
+                });
             }
             return Ok(self.unchecked(text));
         }
@@ -2468,6 +2498,58 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             return Ok(expr.text.clone());
         }
         Ok(text)
+    }
+
+    /// The constant `value` of enum `sig` as its members: `E.A`, or for a
+    /// `[Flags]` enum `(E.A | E.B)`. With `wrap`, `value` is first taken
+    /// modulo the enum's underlying type, as an IL conversion does; without,
+    /// it must be in its range.
+    fn enum_member_text(&self, sig: &TypeSig, value: i128, wrap: bool) -> Option<String> {
+        let TypeSig::Type(_, token) = unmodified(sig) else {
+            return None;
+        };
+        let id = self
+            .universe
+            .resolve_type_token(self.cx.universe_module, *token)
+            .ok()?;
+        let underlying = self.enum_underlying(sig)?;
+        let (bits, signed) = match underlying {
+            Primitive::I1 => (8, true),
+            Primitive::U1 => (8, false),
+            Primitive::I2 => (16, true),
+            Primitive::U2 | Primitive::Char => (16, false),
+            Primitive::I4 => (32, true),
+            Primitive::U4 => (32, false),
+            Primitive::I8 => (64, true),
+            Primitive::U8 => (64, false),
+            _ => return None,
+        };
+        let (low, high) = if signed {
+            (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+        } else {
+            (0, (1i128 << bits) - 1)
+        };
+        let value = if wrap {
+            let modulus = 1i128 << bits;
+            let unsigned = value.rem_euclid(modulus);
+            if signed && unsigned > high {
+                unsigned - modulus
+            } else {
+                unsigned
+            }
+        } else if (low..=high).contains(&value) {
+            value
+        } else {
+            return None;
+        };
+        let members = crate::decl::enum_members(self.universe, id, value)?;
+        let ty = self.ty(sig).ok()?;
+        let parts: Vec<String> = members.iter().map(|m| format!("{ty}.{m}")).collect();
+        Some(if parts.len() == 1 {
+            parts[0].clone()
+        } else {
+            format!("({})", parts.join(" | "))
+        })
     }
 
     /// Whether converting a `from` to a `target` (numeric types or enums)
@@ -3217,7 +3299,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         Ok(match constant {
             Constant::I4(value) => Expr::new(
                 if value == i32::MIN {
-                    "(-2147483647 - 1)".into()
+                    "int.MinValue".into()
                 } else if value < 0 {
                     format!("({value})")
                 } else {
@@ -3227,7 +3309,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             ),
             Constant::I8(value) => Expr::new(
                 if value == i64::MIN {
-                    "(-9223372036854775807L - 1L)".into()
+                    "long.MinValue".into()
                 } else if value < 0 {
                     format!("({value}L)")
                 } else {
@@ -4235,6 +4317,44 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     return Ok(format!("({} != {})", paren(&left.text), paren(&right.text)));
                 }
                 _ => {}
+            }
+        }
+        // An enum compared for equality with one of its members' values:
+        // the member, which the enum's `==` compares the same.
+        if matches!(condition, Condition::Eq | Condition::NeUn) {
+            for (e, other) in [(left, right), (right, left)] {
+                if e.byref
+                    || other
+                        .ty
+                        .as_ref()
+                        .is_some_and(|t| self.enum_underlying(t).is_some())
+                {
+                    continue;
+                }
+                let Some(ty) = e.ty.as_ref().filter(|t| self.enum_underlying(t).is_some()) else {
+                    continue;
+                };
+                let Some(value) = integer_literal(&other.text) else {
+                    continue;
+                };
+                let Some(member) = self.enum_member_text(ty, value, false) else {
+                    continue;
+                };
+                let operator = if condition == Condition::Eq {
+                    "=="
+                } else {
+                    "!="
+                };
+                let text = if is_postfix(&e.text) || structure::wrapped(&e.text) {
+                    e.text.clone()
+                } else {
+                    format!("({})", e.text)
+                };
+                return Ok(if std::ptr::eq(e, left) {
+                    format!("({text} {operator} {member})")
+                } else {
+                    format!("({member} {operator} {text})")
+                });
             }
         }
         let kind = if left_kind == StackKind::F || right_kind == StackKind::F {
@@ -5457,16 +5577,17 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 Primitive::Bool => (if bits != 0 { "true" } else { "false" }).to_string(),
                 Primitive::I1 => format!("{}", bits as u8 as i8),
                 Primitive::U1 => format!("{}", bits as u8),
-                Primitive::Char => format!("'\\u{:04x}'", bits as u16),
+                Primitive::Char => crate::names::char_literal(bits as u16)
+                    .unwrap_or_else(|| format!("'\\u{:04x}'", bits as u16)),
                 Primitive::I2 => format!("{}", bits as u16 as i16),
                 Primitive::U2 => format!("{}", bits as u16),
                 Primitive::I4 => match bits as u32 as i32 {
-                    i32::MIN => "(-2147483647 - 1)".to_string(),
+                    i32::MIN => "int.MinValue".to_string(),
                     v => format!("{v}"),
                 },
                 Primitive::U4 => format!("{}u", bits as u32),
                 Primitive::I8 => match bits as i64 {
-                    i64::MIN => "(-9223372036854775807L - 1L)".to_string(),
+                    i64::MIN => "long.MinValue".to_string(),
                     v => format!("{v}L"),
                 },
                 Primitive::U8 => format!("{bits}UL"),
@@ -5749,6 +5870,30 @@ fn float_literal(value: f64, nan: bool, single: bool, bits: u64) -> String {
                 bits as i64
             )
         };
+    }
+    // The bounds C# names.
+    let named = if single {
+        let v = value as f32;
+        [
+            (f32::MAX, "MaxValue"),
+            (f32::MIN, "MinValue"),
+            (f32::from_bits(1), "Epsilon"),
+        ]
+        .into_iter()
+        .find(|(bound, _)| bound.to_bits() == v.to_bits())
+        .map(|(_, n)| n)
+    } else {
+        [
+            (f64::MAX, "MaxValue"),
+            (f64::MIN, "MinValue"),
+            (f64::from_bits(1), "Epsilon"),
+        ]
+        .into_iter()
+        .find(|(bound, _)| bound.to_bits() == value.to_bits())
+        .map(|(_, n)| n)
+    };
+    if let Some(bound) = named {
+        return format!("{name}.{bound}");
     }
     if value.is_infinite() {
         return format!(
