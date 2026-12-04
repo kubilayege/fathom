@@ -386,23 +386,30 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// The base library method computing libm's `name` with `arity`
-    /// arguments, and whether a float goes through it as a double. A
-    /// double function is `System.Math.<name>`, and so is a float one that
-    /// is correctly rounded (square root, floor, ceiling, truncation),
-    /// whose double result rounds to the float one. Any other float
-    /// function is `System.MathF.<name>`: it is not the double one rounded
-    /// (`atan2f` and `(float)atan2` differ in the last bit for some
-    /// inputs).
+    /// arguments, and whether a float goes through it as a double.
+    ///
+    /// A double function is `System.Math.<name>`, and so is a float one
+    /// that is correctly rounded (square root, floor, ceiling,
+    /// truncation), whose double result rounds to the float one.
+    ///
+    /// Any other float function (`sinf`, `atan2f`, ...) is not the double
+    /// one rounded: the two differ in the last bit for some inputs. Where
+    /// the metadata has `System.MathF.<name>`, that is what the code
+    /// called. Where it does not, the source cannot have called it
+    /// (IL2CPP keeps the metadata of every method the IL calls, even one
+    /// it inlines), so it called `Math.<name>` on a widened float (as
+    /// `UnityEngine.Mathf` does) and Clang narrowed that to the float
+    /// function under the build's float flags: `(float)Math.<name>((double)x)`
+    /// is then the C# the native code was compiled from.
     fn math_method(&self, name: &str, single: bool, arity: usize) -> R<(u32, bool)> {
         let exact = matches!(name, "Sqrt" | "Floor" | "Ceiling" | "Truncate");
-        if single && !exact {
-            let float = Ty::Primitive(kind::R4);
-            return match self.rt.library_method("MathF", name, &vec![float; arity]) {
-                Some(m) => Ok((m, false)),
-                None => fail!(
-                    "System.MathF.{name} is not in the metadata, and (float)Math.{name} may differ from it"
-                ),
-            };
+        if single
+            && !exact
+            && let Some(m) =
+                self.rt
+                    .library_method("MathF", name, &vec![Ty::Primitive(kind::R4); arity])
+        {
+            return Ok((m, false));
         }
         let double = Ty::Primitive(kind::R8);
         let m = self
