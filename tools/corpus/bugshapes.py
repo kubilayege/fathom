@@ -16,6 +16,15 @@ Scans `<corpus>/<group>/<pkg>/lift/cs/Assembly-CSharp.cs` for every game in
   (c) bool-to-enum: a Boolean value (bool local, `?:` with 0/1 arms, or
       integer arithmetic over those) flowing into an enum cast, return,
       assignment or initializer.
+  (d) async parameter dropped: an `async` method that never reads one of
+      its parameters but reads a local of the same type declared bare or
+      `default` (the state machine field holding the parameter became a
+      local when re-sugaring lost the kickoff's copy).
+  (e) wide shift of a 32-bit value: `x >> n` or `x << n` with a constant
+      `n >= 32` whose left operand is a cast to, or a local or parameter
+      of, `int`/`uint` (C# masks the count to 5 bits, so it shifts by
+      `n - 32`; native code shifted a 64-bit value), or `(int)(x << n)`
+      with `n >= 32`, which keeps none of the shifted bits.
 
 The forward search handles if/else arms separately and stops at labels,
 loops, switches, exception regions and jumps. Expressions are scanned
@@ -402,6 +411,90 @@ def scan_enums(body, ret, ctx, enums, fields):
 
 # --- driver ------------------------------------------------------------------
 
+# --- shapes (d) and (e) ---------------------------------------------------
+
+def scan_async_params(fn, body, local_types):
+    """(d): parameters an async method never reads, with a same-typed bare
+    or `default` local that it reads instead."""
+    if fn.type != "method_declaration" or not any(
+        c.type == "modifier" and txt(c) == "async" for c in fn.children
+    ):
+        return
+    params = fn.child_by_field_name("parameters")
+    if params is None:
+        return
+    used = {txt(n) for n in walk(body, owned=False) if n.type == "identifier"}
+    defaults = {}
+    for n in walk(body, owned=True):
+        if n.type != "variable_declaration":
+            continue
+        typ = norm(txt(n.child_by_field_name("type")))
+        for d in n.named_children:
+            if d.type != "variable_declarator":
+                continue
+            val = initializer(d)
+            if val is None or is_default(val):
+                defaults.setdefault(typ, []).append((d, txt(d.child_by_field_name("name"))))
+    reads = Counter(txt(n) for n in walk(body, owned=False) if n.type == "identifier")
+    for param in params.named_children:
+        if param.type != "parameter":
+            continue
+        name = txt(param.child_by_field_name("name"))
+        typ = norm(txt(param.child_by_field_name("type")))
+        if not name or name in used:
+            continue
+        for d, local in defaults.get(typ, ()):
+            # The declaration's own name counts once.
+            if reads[local] > 1:
+                yield d, f"{typ} {name} unread; {local} = default read"
+                break
+
+
+def scan_wide_shifts(body, local_types):
+    """(e): shifts by a constant >= 32 of a 32-bit integer, and a 32-bit
+    cast of a left shift by >= 32 (keeps none of the shifted bits)."""
+    narrow = ("int", "uint", "System.Int32", "System.UInt32")
+    for n in walk(body, owned=False):
+        if n.type == "cast_expression" and norm(txt(n.child_by_field_name("type"))) in narrow:
+            inner = unwrap(n.child_by_field_name("value"))
+            if inner is not None and inner.type == "binary_expression" and txt(
+                inner.child_by_field_name("operator")
+            ) == "<<":
+                count = unwrap(inner.child_by_field_name("right"))
+                if count is not None and count.type == "integer_literal":
+                    try:
+                        if int(txt(count).rstrip("uUlL"), 0) >= 32:
+                            yield n
+                    except ValueError:
+                        pass
+            continue
+        if n.type != "binary_expression":
+            continue
+        op = txt(n.child_by_field_name("operator"))
+        if op not in (">>", "<<", ">>>"):
+            continue
+        right = unwrap(n.child_by_field_name("right"))
+        if right is None or right.type != "integer_literal":
+            continue
+        try:
+            count = int(txt(right).rstrip("uUlL"), 0)
+        except ValueError:
+            continue
+        if count < 32:
+            continue
+        left = unwrap(n.child_by_field_name("left"))
+        if left is None:
+            continue
+        if left.type == "cast_expression":
+            typ = norm(txt(left.child_by_field_name("type")))
+        elif left.type == "identifier":
+            typ = local_types.get(txt(left), "")
+        else:
+            continue
+        if typ in narrow:
+            yield n
+
+
 def enclosing_type_and_member(fn):
     names = []
     n = fn
@@ -432,9 +525,9 @@ def scan_file(path, max_examples):
     } | EXTERNAL_ENUMS
     type_fields = {}
     counts = Counter()
-    examples = {"a": [], "b": [], "c": [], "benign": []}
+    examples = {"a": [], "b": [], "c": [], "d": [], "e": [], "benign": []}
     by_type = {"a": Counter(), "b": Counter(), "benign": Counter()}
-    methods = {"a": set(), "b": set(), "c": set()}
+    methods = {"a": set(), "b": set(), "c": set(), "d": set(), "e": set()}
 
     def note(shape, fn, line, text, typ=None):
         counts[shape] += 1
@@ -521,6 +614,11 @@ def scan_file(path, max_examples):
                         key = txt(d.child_by_field_name("name"))
                         receiver(d, n, key, default_type(val) or dtyp, "b", after=d.start_byte)
 
+        for site, text in scan_async_params(fn, body, local_types):
+            note("d", fn, site.start_point.row + 1, text)
+        for site in scan_wide_shifts(body, local_types):
+            note("e", fn, site.start_point.row + 1, txt(site).strip())
+
         ret_node = fn.child_by_field_name("returns") or fn.child_by_field_name("type")
         if fn.type == "accessor_declaration" and any(c.type == "get" for c in fn.children):
             prop = fn.parent.parent
@@ -571,12 +669,14 @@ def main():
         total.update(r["sites"])
         total_m.update(r["methods"])
         s = r["sites"]
-        print(f"{name}: a={s.get('a', 0)} b={s.get('b', 0)} c={s.get('c', 0)} benign={s.get('benign', 0)}")
-        for shape in ("a", "b", "c"):
+        print(f"{name}: a={s.get('a', 0)} b={s.get('b', 0)} c={s.get('c', 0)} "
+              f"d={s.get('d', 0)} e={s.get('e', 0)} benign={s.get('benign', 0)}")
+        for shape in ("a", "b", "c", "d", "e"):
             for ex in r["examples"][shape]:
                 print(f"  ({shape}) {ex['method']}:{ex['line']}  {ex['text']}")
-    print(f"TOTAL sites: a={total['a']} b={total['b']} c={total['c']} benign={total['benign']}"
-          f"  methods: a={total_m['a']} b={total_m['b']} c={total_m['c']}")
+    print(f"TOTAL sites: a={total['a']} b={total['b']} c={total['c']} d={total['d']} "
+          f"e={total['e']} benign={total['benign']}  methods: a={total_m['a']} "
+          f"b={total_m['b']} c={total_m['c']} d={total_m['d']} e={total_m['e']}")
     if args.json:
         args.json.write_text(json.dumps({"total": dict(total), "total_methods": dict(total_m),
                                          "games": report}, indent=2) + "\n")

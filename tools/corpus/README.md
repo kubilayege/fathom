@@ -50,7 +50,9 @@ $FATHOM_CORPUS/<group>/<package>/in/
   `Assembly-CSharp.cs` for known miscompile shapes: (a) a zeroed field
   place used as a call receiver before reassignment, (b) a `default` local
   used as a call receiver before assignment, (c) a Boolean flowing into an
-  enum. Calls on fieldless receivers (`UniTaskVoid`) are counted separately
+  enum, (d) an `async` method that never reads a parameter but reads a
+  same-typed `default` local, (e) a shift by 32 or more of a 32-bit value
+  (or a 32-bit cast of such a left shift). Calls on fieldless receivers (`UniTaskVoid`) are counted separately
   as benign. Run it at every checkpoint; the counts must not increase.
   `uv run tools/corpus/bugshapes.py` (or `python3` with `tree_sitter` and
   `tree_sitter_c_sharp` importable; `--json OUT` for a full report).
