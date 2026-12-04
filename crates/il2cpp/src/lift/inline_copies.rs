@@ -57,22 +57,47 @@ pub struct InlineMatch {
 /// addresses.
 pub struct InlineCopyIndex {
     by_fp: HashMap<Vec<Tok>, Vec<u64>>,
+    /// Canonical addresses by the set of code they call and metadata they
+    /// use (see [`anchors`]), for the Tier-2 semantic match in
+    /// `outlined.rs`.
+    by_anchors: HashMap<u64, Vec<u64>>,
 }
 
 impl InlineCopyIndex {
     /// Builds the index over all canonical `methods` and `specs` addresses.
     pub fn build(rt: &Runtime) -> Self {
         let mut by_fp: HashMap<Vec<Tok>, Vec<u64>> = HashMap::new();
+        let mut by_anchors: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut seen_addr = HashSet::with_capacity(rt.methods.len() + rt.specs.len());
         for &addr in rt.methods.keys().chain(rt.specs.keys()) {
             if !seen_addr.insert(addr) {
                 continue;
             }
             if let Some(fp) = fingerprint(rt, addr) {
+                if let Some(key) = anchors(&fp) {
+                    by_anchors.entry(key).or_default().push(addr);
+                }
                 by_fp.entry(fp).or_default().push(addr);
             }
         }
-        Self { by_fp }
+        for addrs in by_anchors.values_mut() {
+            addrs.sort_unstable();
+        }
+        Self { by_fp, by_anchors }
+    }
+
+    /// Canonical addresses that call the same code and use the same
+    /// metadata as the code at `target`: candidates for a copy that the
+    /// exact fingerprint missed (other registers, scheduling or GOT use).
+    pub fn candidates(&self, rt: &Runtime, target: u64) -> Vec<u64> {
+        if !rt.image.is_code(target) {
+            return Vec::new();
+        }
+        fingerprint(rt, target)
+            .and_then(|fp| anchors(&fp))
+            .and_then(|key| self.by_anchors.get(&key))
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Looks up an unknown call target against indexed canonical functions.
@@ -81,34 +106,68 @@ impl InlineCopyIndex {
             return None;
         }
         let fp = fingerprint(rt, target)?;
-        let canons = self.by_fp.get(&fp)?;
-        let mut out_methods = Vec::new();
-        let mut out_specs = Vec::new();
-        for &c in canons {
-            if let Some(ms) = rt.methods.get(&c) {
-                for &m in ms {
-                    if !out_methods.contains(&m) {
-                        out_methods.push(m);
-                    }
-                }
-            }
-            if let Some(ss) = rt.specs.get(&c) {
-                for &s in ss {
-                    if !out_specs.contains(&s) {
-                        out_specs.push(s);
-                    }
-                }
-            }
-        }
-        if out_methods.is_empty() && out_specs.is_empty() {
-            return None;
-        }
-        Some(InlineMatch {
-            canon: canons[0],
-            methods: out_methods,
-            specs: out_specs,
-        })
+        matched(rt, self.by_fp.get(&fp)?)
     }
+}
+
+/// The methods and method instances registered at `canons`.
+pub fn matched(rt: &Runtime, canons: &[u64]) -> Option<InlineMatch> {
+    let mut out_methods = Vec::new();
+    let mut out_specs = Vec::new();
+    for &c in canons {
+        if let Some(ms) = rt.methods.get(&c) {
+            for &m in ms {
+                if !out_methods.contains(&m) {
+                    out_methods.push(m);
+                }
+            }
+        }
+        if let Some(ss) = rt.specs.get(&c) {
+            for &s in ss {
+                if !out_specs.contains(&s) {
+                    out_specs.push(s);
+                }
+            }
+        }
+    }
+    if out_methods.is_empty() && out_specs.is_empty() {
+        return None;
+    }
+    Some(InlineMatch {
+        canon: canons[0],
+        methods: out_methods,
+        specs: out_specs,
+    })
+}
+
+/// A key for the set of call targets and metadata usages in a fingerprint,
+/// independent of order, registers and how often each occurs. `None` when
+/// the code calls nothing or uses no metadata (too little to go on).
+fn anchors(fp: &[Tok]) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut calls: Vec<u64> = Vec::new();
+    let mut usages: Vec<u64> = Vec::new();
+    for t in fp {
+        match *t {
+            Tok::Call(a) | Tok::TailCall(a) => calls.push(a),
+            Tok::Usage(_, u) => {
+                let mut s = std::collections::hash_map::DefaultHasher::new();
+                u.hash(&mut s);
+                usages.push(s.finish());
+            }
+            _ => {}
+        }
+    }
+    if calls.is_empty() || usages.is_empty() {
+        return None;
+    }
+    calls.sort_unstable();
+    calls.dedup();
+    usages.sort_unstable();
+    usages.dedup();
+    let mut s = std::collections::hash_map::DefaultHasher::new();
+    (calls, usages).hash(&mut s);
+    Some(s.finish())
 }
 
 fn next_start_after(starts: &[u64], addr: u64) -> Option<u64> {
@@ -128,6 +187,12 @@ fn sign_extend(val: u64, bits: u32) -> i64 {
 /// `ret`. Falls back to tracking internal branch targets until an
 /// unconditional exit (`ret`, `br`, tail `b`, or noreturn `bl` past
 /// `max_target`).
+/// The end of the function at `start` (an outlined copy), when it can be
+/// told and holds at most `MAX_INSNS` instructions.
+pub fn code_end(rt: &Runtime, start: u64) -> Option<u64> {
+    exact_func_end(rt, start)
+}
+
 fn exact_func_end(rt: &Runtime, start: u64) -> Option<u64> {
     let image = rt.image;
     let max_cap = start + (MAX_INSNS as u64) * 4;
@@ -398,6 +463,42 @@ fn fingerprint(rt: &Runtime, start: u64) -> Option<Vec<Tok>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anchors_ignore_registers_order_and_repeats() {
+        let u1 = Usage::Class(7);
+        let u2 = Usage::Method(9);
+        let copy = [
+            Tok::Usage(0, u1),
+            Tok::Call(0x100),
+            Tok::Raw(0xaa0103f3),
+            Tok::Usage(8, u2),
+            Tok::Call(0x100),
+            Tok::TailCall(0x200),
+        ];
+        let canonical = [
+            Tok::Usage(22, u2),
+            Tok::Raw(0xaa0003f4),
+            Tok::Call(0x100),
+            Tok::Usage(10, u1),
+            Tok::TailCall(0x200),
+        ];
+        assert_eq!(anchors(&copy), anchors(&canonical));
+        assert!(anchors(&copy).is_some());
+        // Another callee or another usage is another key.
+        let other_call = [
+            Tok::Usage(0, u1),
+            Tok::Usage(8, u2),
+            Tok::Call(0x104),
+            Tok::TailCall(0x200),
+        ];
+        assert_ne!(anchors(&copy), anchors(&other_call));
+        let other_usage = [Tok::Usage(0, u1), Tok::Call(0x100), Tok::TailCall(0x200)];
+        assert_ne!(anchors(&copy), anchors(&other_usage));
+        // Too little to go on.
+        assert_eq!(anchors(&[Tok::Call(0x100)]), None);
+        assert_eq!(anchors(&[Tok::Usage(0, u1)]), None);
+    }
 
     #[test]
     fn sign_extend_handles_aarch64_branch_immediates() {

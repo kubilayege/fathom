@@ -218,6 +218,31 @@ impl Session {
         Ok(symbol)
     }
 
+    /// A copy of the prototype of the function at `address` (defined).
+    pub fn proto_snapshot(&mut self, address: u64) -> Result<FuncProto> {
+        let symbol = *self.defined.get(&address).ok_or("function not defined")?;
+        self.program
+            .architecture()
+            .with_function(symbol, |function, _| {
+                let mut saved = FuncProto::new();
+                saved.copy(function.get_func_proto())?;
+                Ok(saved)
+            })
+            .map_err(err)
+    }
+
+    /// Puts back a prototype taken by `proto_snapshot`.
+    pub fn proto_restore(&mut self, address: u64, saved: &FuncProto) -> Result<()> {
+        let symbol = *self.defined.get(&address).ok_or("function not defined")?;
+        self.program
+            .architecture()
+            .with_function(symbol, |function, _| {
+                function.get_func_proto_mut().copy(saved)?;
+                Ok(())
+            })
+            .map_err(err)
+    }
+
     /// Fixes the prototype of the indirect call at `callpoint` in the
     /// function at `function` (a virtual call whose method is known).
     pub fn call_proto(&mut self, function: u64, callpoint: u64, proto: &Proto) {

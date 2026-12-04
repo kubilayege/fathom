@@ -1,6 +1,6 @@
 //! Prints Ghidra's p-code for managed methods of an IL2CPP build.
 //!
-//!   pcode LIBIL2CPP.so GLOBAL-METADATA.dat Type.Method
+//!   pcode LIBIL2CPP.so GLOBAL-METADATA.dat Type.Method [0xADDR]
 
 use fathom_il2cpp::lift::ghidra::{Proto, Session, Slot};
 use fathom_il2cpp::registration::{Registration, Ty, kind};
@@ -57,6 +57,12 @@ fn main() {
                 let Some(address) = registration.method_pointer(im.name, method.token) else {
                     continue;
                 };
+                // An optional `0xADDR` argument analyses that code (an
+                // outlined copy) with this method's prototype instead.
+                let address = args
+                    .get(3)
+                    .and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok())
+                    .unwrap_or(address);
                 let mut params = Vec::new();
                 if method.flags & 0x10 == 0 {
                     params.push(Slot::Pointer);

@@ -97,6 +97,16 @@ metadata says how:
   such argument is its type's default.
 - A base class's constructor inlined into a derived one leaves a call of
   the grandparent's; the same templates turn it back into `base(...)`.
+- A call to code no method is registered at may be a copy of a method that
+  Clang outlined into the caller's translation unit. When the copy's
+  instructions match a registered body, it calls that method. A copy that
+  was register-allocated or scheduled differently, or that reaches its
+  metadata by `adrp + add` instead of the GOT, is checked against the
+  registered bodies that call the same code and use the same metadata.
+  Both are analysed under the method's prototype and reduced to their
+  ordered side effects per block, in a layout-independent block order,
+  with every operand as an expression tree. The copy calls the method only
+  when the two are the same (`outlined.rs`).
 - Private members that inlined code reaches from another class of the same
   assembly are widened to `internal` (or `protected internal`). Nothing runs
   differently. A private field of another assembly is read through the

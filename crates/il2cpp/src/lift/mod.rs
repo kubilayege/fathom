@@ -11,6 +11,7 @@ pub mod ghidra;
 pub mod il;
 pub mod inline_copies;
 pub mod layout;
+pub mod outlined;
 pub mod runtime;
 pub mod translate;
 
@@ -69,6 +70,12 @@ pub struct Lifter<'a> {
     shared: HashSet<u64>,
     /// Methods already known not to lift, with why.
     known_failures: HashMap<u32, String>,
+    /// Semantic signatures of canonical code (Tier-2 outlined copies).
+    outlined_sigs: HashMap<u64, Option<Vec<u64>>>,
+    /// Whether a Tier-2 match is being made (no nested ones).
+    outlined_busy: bool,
+    /// Code a Tier-2 match was tried for.
+    outlined_tried: HashSet<u64>,
 }
 
 /// The number a retry request's field starts with (debugging appends
@@ -205,6 +212,9 @@ impl<'a> Lifter<'a> {
             ext_templates: HashMap::new(),
             shared: HashSet::new(),
             known_failures: HashMap::new(),
+            outlined_sigs: HashMap::new(),
+            outlined_busy: false,
+            outlined_tried: HashSet::new(),
         })
     }
 
@@ -354,7 +364,10 @@ impl<'a> Lifter<'a> {
                 && !self.runtime.specs.contains_key(&target)
                 && self.runtime.helper(target).is_none()
             {
-                self.runtime.inline_copy(target)
+                match self.runtime.inline_copy(target) {
+                    Some(m) => Some(m),
+                    None => self.outlined_copy(target),
+                }
             } else {
                 None
             };
@@ -536,6 +549,134 @@ impl<'a> Lifter<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The prototype code at a canonical address is defined with, as
+    /// `define_callees` gives it (`None` when there is no single one).
+    fn canonical_proto(&self, found: &inline_copies::InlineMatch) -> Option<Proto> {
+        if self.runtime.fully_shared.contains(&found.canon) {
+            return None;
+        }
+        let proto = match found.methods.first() {
+            Some(&m) => self.proto(m)?,
+            None => {
+                let protos: HashSet<Option<Proto>> =
+                    found.specs.iter().map(|&s| self.spec_proto(s)).collect();
+                if protos.len() != 1 {
+                    return None;
+                }
+                protos.into_iter().next().flatten()?
+            }
+        };
+        let known = proto
+            .params
+            .iter()
+            .chain([&proto.ret])
+            .all(|s| !matches!(s, Slot::Struct(..)) || slot_size(s).is_some());
+        known.then_some(proto)
+    }
+
+    /// The semantic signature of the code at `address`, which runs for
+    /// `length` bytes, analysed with `proto`.
+    fn outlined_signature(&mut self, address: u64, length: u64, proto: &Proto) -> Option<Vec<u64>> {
+        if length == 0 || length > 2048 {
+            return None;
+        }
+        let (targets, tails) =
+            self.runtime
+                .arch
+                .calls(self.runtime.image, address, address + length);
+        self.define_callees(targets).ok()?;
+        self.session
+            .define(address, &format!("f_{address:x}"), Some(proto))
+            .ok()?;
+        let runtime = &self.runtime;
+        self.session
+            .analyze(address, length, &tails, &[], |f, _, _| {
+                outlined::signature(f, runtime)
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// Tier-2 match of unregistered code at `target` (an outlined copy the
+    /// instruction fingerprint missed): a canonical method calling the same
+    /// code and using the same metadata whose p-code has the same semantic
+    /// signature under the same prototype (see `outlined.rs`). When nothing
+    /// matches, `target` keeps the prototype it had.
+    fn outlined_copy(&mut self, target: u64) -> Option<inline_copies::InlineMatch> {
+        if self.outlined_busy || !self.outlined_tried.insert(target) {
+            return None;
+        }
+        let candidates = self.runtime.inline_candidates(target);
+        if candidates.is_empty() || candidates.len() > 4 {
+            return None;
+        }
+        self.outlined_busy = true;
+        let started = std::time::Instant::now();
+        let found = self.outlined_match(target, &candidates);
+        self.outlined_busy = false;
+        let entry = self.stats.analyses.entry("outlined copies").or_default();
+        entry.0 += 1;
+        entry.1 += started.elapsed();
+        if let Some(m) = &found {
+            self.runtime.set_inline_copy(target, m.clone());
+        }
+        found
+    }
+
+    fn outlined_match(
+        &mut self,
+        target: u64,
+        candidates: &[u64],
+    ) -> Option<inline_copies::InlineMatch> {
+        let length = inline_copies::code_end(&self.runtime, target)? - target;
+        self.session
+            .define(target, &format!("f_{target:x}"), None)
+            .ok()?;
+        let saved = self.session.proto_snapshot(target).ok()?;
+        let mut found = None;
+        for &canon in candidates {
+            let Some(m) = inline_copies::matched(&self.runtime, &[canon]) else {
+                continue;
+            };
+            let Some(proto) = self.canonical_proto(&m) else {
+                continue;
+            };
+            let canonical = match self.outlined_sigs.get(&canon) {
+                Some(sig) => sig.clone(),
+                None => {
+                    // Canonical code is defined with this same prototype
+                    // wherever it is called or lifted.
+                    let length = self.runtime.extent(canon);
+                    let sig = self.outlined_signature(canon, length, &proto);
+                    self.outlined_sigs.insert(canon, sig.clone());
+                    sig
+                }
+            };
+            let Some(canonical) = canonical else {
+                continue;
+            };
+            let copy = self.outlined_signature(target, length, &proto);
+            if std::env::var_os("FATHOM_LIFT_DEBUG").is_some() {
+                eprintln!(
+                    "  outlined copy {target:#x} vs {canon:#x}: {}",
+                    if copy.as_ref() == Some(&canonical) {
+                        "same"
+                    } else {
+                        "differs"
+                    }
+                );
+            }
+            if copy == Some(canonical) {
+                found = Some(m);
+                break;
+            }
+        }
+        if found.is_none() {
+            let _ = self.session.proto_restore(target, &saved);
+        }
+        found
     }
 
     fn try_body(&mut self, e: &mut Emitter, method: u32) -> Result<Body, String> {
@@ -1021,6 +1162,22 @@ impl<'a> Lifter<'a> {
 
     /// The lifted body of `method`, or None (and the reason counted).
     pub fn body(&mut self, e: &mut Emitter, method: u32) -> Option<Body> {
+        // FATHOM_LIFT_ONLY=Method,Type.Method,number lifts only those
+        // methods (for looking at one method of a large assembly).
+        if let Ok(only) = std::env::var("FATHOM_LIFT_ONLY") {
+            let metadata = self.runtime.metadata;
+            let name = metadata.method(method).map_or("?", |m| m.name);
+            let owner = metadata
+                .type_def(e.layout.method_owner[method as usize])
+                .map_or("?", |d| d.name);
+            let wanted = only
+                .split(',')
+                .any(|n| n == name || n == method.to_string() || n == format!("{owner}.{name}"));
+            if !wanted {
+                self.stats.failed += 1;
+                return None;
+            }
+        }
         let result = match self.known_failures.remove(&method) {
             Some(reason) => Err(reason),
             None => self.try_body(e, method),

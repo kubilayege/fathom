@@ -606,6 +606,20 @@ impl<'a> Runtime<'a> {
         found
     }
 
+    /// Canonical code that calls the same code and uses the same metadata
+    /// as the unregistered code at `target` (Tier-2 candidates, see
+    /// `outlined.rs`).
+    pub fn inline_candidates(&self, target: u64) -> Vec<u64> {
+        self.inline_index
+            .get_or_init(|| super::inline_copies::InlineCopyIndex::build(self))
+            .candidates(self, target)
+    }
+
+    /// Records a Tier-2 match of the code at `target`.
+    pub fn set_inline_copy(&self, target: u64, found: super::inline_copies::InlineMatch) {
+        self.inline_cache.borrow_mut().insert(target, Some(found));
+    }
+
     fn effective_fully_shared_spec(
         &self,
         target: u64,
