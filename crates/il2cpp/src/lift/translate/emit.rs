@@ -336,6 +336,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             OpCode::Piece
                 if out.is_some_and(|v| self.space(v) == "stack")
                     && self.emit_stack_piece(out.unwrap(), op)? => {}
+            OpCode::IntLeft
+                if out.is_some_and(|v| self.space(v) == "stack")
+                    && self.emit_stack_shifted(out.unwrap(), op)? => {}
+            OpCode::IntAnd
+                if out.is_some_and(|v| self.space(v) == "stack")
+                    && self.emit_stack_mask(out.unwrap(), op)? => {}
+            OpCode::Copy
+                if out.is_some_and(|v| self.space(v) == "stack")
+                    && self.f.vn(op.get_in(0)).is_constant()
+                    && self.emit_stack_zero(out.unwrap(), op)? => {}
             OpCode::Copy | OpCode::Cast => {
                 let v = out.unwrap();
                 let src = self.resolve_alias(op.get_in(0));

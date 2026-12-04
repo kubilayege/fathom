@@ -592,6 +592,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             Holder::Local(l) => self.local_types.get(&l).cloned(),
         };
+        let declared_local = match holder {
+            Holder::Local(_) => declared.clone().filter(
+                |t| matches!(t, Ty::Primitive(k) if (kind::BOOLEAN..=kind::U8).contains(k)),
+            ),
+            Holder::Arg(_) => None,
+        };
         if self.ty(v)? == Some(Ty::Primitive(kind::VOID)) {
             fail!("the result of a call that returns nothing used as a value");
         }
@@ -612,6 +618,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             if (number(&d) && self.is_struct(&t)) || (self.is_struct(&d) && number(&t)) {
                 fail!("one variable for a struct and a number");
+            }
+        }
+        // A stack value wider than the integer local it is kept in, whose
+        // upper bytes are another local: `stloc` keeps the low bytes and
+        // the other local never gets its part. Ghidra writes two adjacent
+        // `int` locals as one 8-byte value (`IntLeft(IntZext(hi), 32)` puts
+        // `hi` in the upper local); `emit_stack_piece` and
+        // `emit_stack_shifted` split the shapes they understand before this.
+        if let Holder::Local(_) = holder
+            && self.space(v) == "stack"
+            && let Some(lt) = declared_local
+        {
+            let at = self.f.vn(v).get_offset();
+            let narrow = self.size_of(&lt).max(1) as u64;
+            let wide = u64::from(self.f.vn(v).get_size() as u32);
+            if wide > narrow
+                && self
+                    .stack_types
+                    .keys()
+                    .any(|&k| k.wrapping_sub(at) >= narrow && k.wrapping_sub(at) < wide)
+            {
+                fail!("a wide stack value stored into a narrower local");
             }
         }
         Ok(holder)

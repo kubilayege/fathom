@@ -128,6 +128,38 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             OpCode::IntOr | OpCode::BoolOr => binary(self, 0x60)?,
             OpCode::IntXor | OpCode::BoolXor => binary(self, 0x61)?,
             OpCode::IntLeft | OpCode::IntRight | OpCode::IntSright => {
+                let count = self.constant(op.get_in(1));
+                // `slot >> 32` of an 8-byte stack slot holding two `int`
+                // locals reads the upper one.
+                if op.code() == OpCode::IntRight
+                    && count == Some(32)
+                    && self.space(op.get_in(0)) == "stack"
+                    && self.f.vn(op.get_in(0)).get_size() == 8
+                    && let Some(hi) = self
+                        .stack_types
+                        .get(&self.f.vn(op.get_in(0)).get_offset().wrapping_add(4))
+                        .cloned()
+                    && matches!(hi, Ty::Primitive(kind::I4 | kind::U4))
+                {
+                    let at = self.f.vn(op.get_in(0)).get_offset().wrapping_add(4);
+                    let local = self.stack_local(at, Some(&hi))?;
+                    self.asm.ldloc(local);
+                    self.asm.unary(0x6e); // conv.u8
+                    return self.store(v);
+                }
+                // A shift by 32 or more needs a 64-bit value: CIL (and C#)
+                // shift a 32-bit one by the count's low 5 bits.
+                if count.is_some_and(|c| c >= 32) {
+                    let wide = match self.ty(op.get_in(0))? {
+                        Some(t) => self.size_of(&t) >= 8,
+                        None => self.f.vn(op.get_in(0)).get_size() >= 8,
+                    };
+                    let held_narrow = matches!(self.holder_of(op.get_in(0)), Ok(Holder::Local(l))
+                        if self.local_types.get(&l).is_some_and(|t| self.size_of(t) < 8));
+                    if !wide || held_narrow {
+                        fail!("a shift by 32 or more of a 32-bit value");
+                    }
+                }
                 self.load(op.get_in(0), None)?;
                 self.load(op.get_in(1), Some(&Ty::Primitive(kind::I4)))?;
                 if self.f.vn(op.get_in(1)).get_size() == 8 {

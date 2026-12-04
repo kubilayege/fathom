@@ -680,8 +680,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Returns `Ok(true)` if handled cleanly.
     pub(super) fn emit_stack_piece(&mut self, out: VarnodeId, op: &PcodeOp) -> R<bool> {
         let start = self.f.vn(out).get_offset();
-        let total = u64::from(self.f.vn(out).get_size() as u32);
-        let mut pieces: Vec<(u64, i32, VarnodeId)> = Vec::new();
+        let mut pieces: Vec<(u64, i32, Option<Lane>)> = Vec::new();
         let mut stack = vec![(start, op)];
         while let Some((base, pop)) = stack.pop() {
             let high = pop.get_in(0);
@@ -695,10 +694,164 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 {
                     stack.push((off, dop));
                 } else {
-                    pieces.push((off, sz, vn));
+                    pieces.push((off, sz, Some(Lane::Value(vn))));
                 }
             }
         }
+        self.emit_stack_lanes(out, pieces)
+    }
+
+    /// Handles `IntLeft(IntZext(hi), 8 * k)` written to a stack varnode: the
+    /// same bytes as `Piece(hi, 0:k)`, how Ghidra writes the upper of two
+    /// adjacent `int` locals (Gift Sort `InitProgressLoss` keeps
+    /// `Progress` in the upper half of an 8-byte slot and passes its
+    /// address to `Int32.ToString`).
+    pub(super) fn emit_stack_shifted(&mut self, out: VarnodeId, op: &PcodeOp) -> R<bool> {
+        let total = self.f.vn(out).get_size();
+        let Some(shift) = self.constant(op.get_in(1)) else {
+            return Ok(false);
+        };
+        let Some(ext) = self.def(op.get_in(0)) else {
+            return Ok(false);
+        };
+        if ext.code() != OpCode::IntZext || shift % 8 != 0 {
+            return Ok(false);
+        }
+        let hi = ext.get_in(0);
+        let low_size = (shift / 8) as i32;
+        let hi_size = self.f.vn(hi).get_size();
+        if low_size <= 0 || low_size + hi_size != total {
+            return Ok(false);
+        }
+        let start = self.f.vn(out).get_offset();
+        let pieces = vec![
+            (start, low_size, None),
+            (
+                start.wrapping_add(low_size as u64),
+                hi_size,
+                Some(Lane::Value(hi)),
+            ),
+        ];
+        self.emit_stack_lanes(out, pieces)
+    }
+
+    /// Handles a constant written to a stack varnode that covers several
+    /// scalar stack locals (Clang zeroes, or sets, two adjacent `int`
+    /// locals with one 8-byte store): each local gets its bytes.
+    pub(super) fn emit_stack_zero(&mut self, out: VarnodeId, op: &PcodeOp) -> R<bool> {
+        let Some(value) = self.constant(op.get_in(0)) else {
+            return Ok(false);
+        };
+        let start = self.f.vn(out).get_offset();
+        let total = u64::from(self.f.vn(out).get_size() as u32);
+        let mut lanes: Vec<(u64, i64)> = self
+            .stack_types
+            .iter()
+            .filter(|&(&k, _)| k.wrapping_sub(start) < total)
+            .map(|(&k, t)| (k, self.size_of(t)))
+            .collect();
+        lanes.sort_unstable();
+        if lanes.len() < 2 {
+            return Ok(false);
+        }
+        if lanes
+            .iter()
+            .any(|&(k, sz)| sz <= 0 || k.wrapping_sub(start) + sz as u64 > total)
+        {
+            return Ok(false);
+        }
+        // Bytes outside every local must be zero (padding).
+        let mut covered = 0u64;
+        let mut pieces = Vec::new();
+        for (k, sz) in lanes {
+            let rel = k.wrapping_sub(start);
+            if rel >= 8 || sz > 8 {
+                return Ok(false);
+            }
+            let bits = sz as u64 * 8;
+            let mask = if bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << bits) - 1
+            };
+            covered |= mask << (rel * 8);
+            let lane = (value >> (rel * 8)) & mask;
+            pieces.push((k, sz as i32, (lane != 0).then_some(Lane::Const(lane))));
+        }
+        if value & !covered != 0 {
+            return Ok(false);
+        }
+        self.emit_stack_lanes(out, pieces)
+    }
+
+    /// Handles `slot & mask` written back to the same stack varnode, where
+    /// the mask keeps or clears whole scalar locals (Clang clears the upper
+    /// of two adjacent `int` locals with `and x, #0xffffffff`): each cleared
+    /// local gets zero, each kept one stays.
+    pub(super) fn emit_stack_mask(&mut self, out: VarnodeId, op: &PcodeOp) -> R<bool> {
+        let start = self.f.vn(out).get_offset();
+        let total = u64::from(self.f.vn(out).get_size() as u32);
+        let (value, mask) = match (self.constant(op.get_in(0)), self.constant(op.get_in(1))) {
+            (None, Some(m)) => (op.get_in(0), m),
+            (Some(m), None) => (op.get_in(1), m),
+            _ => return Ok(false),
+        };
+        let v = self.f.vn(value);
+        if self.space(value) != "stack"
+            || v.get_offset() != start
+            || u64::from(v.get_size() as u32) != total
+        {
+            return Ok(false);
+        }
+        let mut lanes: Vec<(u64, i64)> = self
+            .stack_types
+            .iter()
+            .filter(|&(&k, _)| k.wrapping_sub(start) < total)
+            .map(|(&k, t)| (k, self.size_of(t)))
+            .collect();
+        lanes.sort_unstable();
+        let mut pieces = Vec::new();
+        let mut covered = 0u64;
+        for (k, sz) in lanes {
+            let rel = k.wrapping_sub(start);
+            if sz <= 0 || rel + sz as u64 > total || rel >= 8 {
+                return Ok(false);
+            }
+            let bits = (sz as u64 * 8).min(64);
+            let lane = if bits == 64 {
+                mask
+            } else {
+                (mask >> (rel * 8)) & ((1u64 << bits) - 1)
+            };
+            let full = if bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << bits) - 1
+            };
+            if lane == 0 {
+                pieces.push((k, sz as i32, None));
+            } else if lane != full {
+                return Ok(false);
+            }
+            covered |= full << (rel * 8);
+        }
+        // Bytes outside every local must be cleared (padding) or kept.
+        if pieces.is_empty() || (mask & !covered) != 0 && (mask | covered) != u64::MAX {
+            return Ok(false);
+        }
+        self.emit_stack_lanes(out, pieces)
+    }
+
+    /// Writes the byte lanes `pieces` (`None` is zero) of stack varnode
+    /// `out` to the scalar stack locals they cover. Returns `Ok(false)`
+    /// when a lane covers no scalar local exactly.
+    fn emit_stack_lanes(
+        &mut self,
+        out: VarnodeId,
+        pieces: Vec<(u64, i32, Option<Lane>)>,
+    ) -> R<bool> {
+        let start = self.f.vn(out).get_offset();
+        let total = u64::from(self.f.vn(out).get_size() as u32);
         // Check that every non-self-copy piece matches a typed scalar stack slot
         // (or is a constant 0 writing padding between scalar slots).
         let is_self_copy = |t: &Self, off: u64, sz: i32, vn: VarnodeId| -> bool {
@@ -719,21 +872,25 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             false
         };
-        let mut writes: Vec<(u64, Ty, VarnodeId)> = Vec::new();
+        let mut writes: Vec<(u64, Ty, Option<Lane>)> = Vec::new();
         for (off, sz, vn) in pieces {
-            if is_self_copy(self, off, sz, vn) {
+            if let Some(Lane::Value(vn)) = vn
+                && is_self_copy(self, off, sz, vn)
+            {
                 continue;
             }
             if let Some(ty) = self.stack_types.get(&off).cloned()
                 && self.size_of(&ty) == i64::from(sz)
             {
                 writes.push((off, ty, vn));
-            } else if self.is_zero(vn)
-                && !self.stack_types.iter().any(|(&k, t)| {
-                    let ks = self.size_of(t) as u64;
-                    off < k.wrapping_add(ks) && k < off.wrapping_add(sz as u64)
-                })
-            {
+            } else if match vn {
+                None => true,
+                Some(Lane::Value(vn)) => self.is_zero(vn),
+                Some(Lane::Const(_)) => false,
+            } && !self.stack_types.iter().any(|(&k, t)| {
+                let ks = self.size_of(t) as u64;
+                off < k.wrapping_add(ks) && k < off.wrapping_add(sz as u64)
+            }) {
                 // Zeroing padding bytes next to a narrow scalar local.
                 continue;
             } else {
@@ -748,9 +905,29 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if !has_slot {
             return Ok(false);
         }
+        for (_, ty, vn) in &writes {
+            // A constant lane is only written to an integer local.
+            if !matches!(vn, Some(Lane::Value(_)))
+                && !matches!(ty, Ty::Primitive(k) if (kind::BOOLEAN..=kind::U8).contains(k))
+            {
+                return Ok(false);
+            }
+        }
         for (off, ty, vn) in writes {
             let local = self.stack_local(off, Some(&ty))?;
-            self.load(vn, Some(&ty))?;
+            let c = match vn {
+                Some(Lane::Value(vn)) => {
+                    self.load(vn, Some(&ty))?;
+                    None
+                }
+                Some(Lane::Const(c)) => Some(c),
+                None => Some(0),
+            };
+            match c {
+                Some(c) if self.size_of(&ty) == 8 => self.asm.ldc_i8(c as i64),
+                Some(c) => self.asm.ldc_i4(c as u32 as i32),
+                None => {}
+            }
             self.asm.stloc(local);
         }
         Ok(true)
@@ -1005,4 +1182,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.emit_trampolines(&trampolines)?;
         Ok(())
     }
+}
+
+/// One lane of a packed stack write: a value, or a constant.
+#[derive(Clone, Copy)]
+pub(super) enum Lane {
+    Value(VarnodeId),
+    Const(u64),
 }
