@@ -829,6 +829,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Ty::SzArray(element) => {
                         if addr.offset == 0x18 && addr.index.is_none() {
                             Some(Place::Length(*o))
+                        } else if addr.offset < 0x20
+                            && let Some((i @ Index::Value(_), scale)) = addr.index
+                            && scale == self.element_size(element)
+                            && (0x20 - addr.offset) % scale == 0
+                        {
+                            // Clang folds the array header into the index
+                            // (`v` counting from `0x20 / size`, say):
+                            // `arr + offset + v * size` is element
+                            // `v - (0x20 - offset) / size`.
+                            Some(Place::Element {
+                                array: *o,
+                                index: Some(i),
+                                constant: (addr.offset - 0x20) / scale,
+                                element: (**element).clone(),
+                            })
                         } else if addr.offset >= 0x20 {
                             let size = self.element_size(element);
                             let (index, scale) = match addr.index {

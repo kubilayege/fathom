@@ -674,10 +674,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             Some(Index::Counter(h)) => {
                 let counter = self.counter(h);
                 self.asm.ldloc(counter);
-                if constant != 0 {
-                    self.asm.ldc_i4(constant as i32);
-                    self.asm.binary(0x58);
-                }
+                self.add_index_constant(constant);
             }
             Some(Index::Value(i)) => {
                 if let Some(&l) = self.current.and_then(|o| self.addr_snaps.get(&(o, i))) {
@@ -695,14 +692,27 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         self.asm.unary(0x69);
                     }
                 }
-                if constant != 0 {
-                    self.asm.ldc_i4(constant as i32);
-                    self.asm.binary(0x58);
-                }
+                self.add_index_constant(constant);
             }
             None => self.asm.ldc_i4(constant as i32),
         }
         Ok(())
+    }
+
+    /// Adds a constant to the index on the stack; a negative one (a header
+    /// Clang folded into the index) as a subtraction.
+    fn add_index_constant(&mut self, constant: i64) {
+        match constant {
+            0 => {}
+            c if c < 0 => {
+                self.asm.ldc_i4(c.unsigned_abs() as i32);
+                self.asm.binary(0x59);
+            }
+            c => {
+                self.asm.ldc_i4(c as i32);
+                self.asm.binary(0x58);
+            }
+        }
     }
 
     /// Pushes a branch condition as 0 or 1.

@@ -396,6 +396,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             fail!("bytes past the width of the value they come from");
                         }
                     }
+                    // Bytes past the width of the variable the value itself
+                    // is kept in (a stack slot's upper bytes kept in place
+                    // included): the variable does not have them.
+                    if shift >= 4
+                        && self
+                            .key(a)
+                            .and_then(|h| self.local_of.get(&h))
+                            .and_then(|l| self.local_types.get(l))
+                            .filter(|t| !self.is_struct(t) && !is_ref(t))
+                            .is_some_and(|t| (shift as i64) * 8 >= self.size_of(t))
+                    {
+                        fail!("bytes past the width of the variable the value is kept in");
+                    }
                     self.load(a, None)?;
                     if shift != 0 {
                         self.asm.ldc_i4((shift * 8) as i32);
