@@ -422,7 +422,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
             Place::Length(array) => {
-                self.load_addr_vn(array, None)?;
+                let want = self.ty(array)?;
+                self.load_addr_vn(array, want.as_ref())?;
                 self.asm.ldlen();
                 self.asm.unary(0x69); // conv.i4
             }
@@ -1781,6 +1782,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let mut addr_inputs: Vec<VarnodeId> = Vec::new();
                 if let Some((_, receiver)) = self.synthetic_calls.get(&o_use) {
                     addr_inputs.push(*receiver);
+                } else if let Some(ec) = self.ext_calls.get(&o_use) {
+                    self.ext_call_inputs(ec, &mut addr_inputs);
                 } else if let Some(cw_opt) = self.struct_writes.get(&o_use) {
                     if cw_opt.is_some() && op.code() == OpCode::Store && op.num_input() >= 2 {
                         addr_inputs.push(op.get_in(1));

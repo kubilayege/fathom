@@ -1038,6 +1038,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             eh_detected.as_ref().map(|(_, seeds, _, _)| seeds),
             &mut transferred_eh_seeds,
         )?;
+        self.recover_inlined_externals(
+            &blocks,
+            &by_block,
+            &by_index,
+            &mut forced,
+            eh_detected.as_ref().map(|(_, seeds, _, _)| seeds),
+            &mut transferred_eh_seeds,
+        )?;
         self.sem_memo.clear();
         self.ty_memo.clear();
         for &b in &blocks {
@@ -1171,6 +1179,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 if let Some((_, receiver)) = self.synthetic_calls.get(&o) {
                     work.push(*receiver);
+                    continue;
+                }
+                if let Some(ec) = self.ext_calls.get(&o) {
+                    self.ext_call_inputs(ec, &mut work);
                     continue;
                 }
                 if let Some(cw) = self.struct_writes.get(&o) {

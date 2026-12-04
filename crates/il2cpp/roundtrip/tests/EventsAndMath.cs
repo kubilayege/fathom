@@ -110,6 +110,37 @@ public static class Program
             + Math.Round(b) + " " + Math.Round(c) + " " + Math.Round(d);
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int ClampInt(int v, int lo, int hi)
+    {
+        return Math.Clamp(v, lo, hi);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static long ClampLong(long v, long lo, long hi)
+    {
+        return Math.Clamp(v, lo, hi);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static float ClampFloat(float v, float lo, float hi)
+    {
+        return Math.Clamp(v, lo, hi);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string ClampInvalidInt(int v, int lo, int hi)
+    {
+        try
+        {
+            return Math.Clamp(v, lo, hi).ToString();
+        }
+        catch (ArgumentException)
+        {
+            return "argex";
+        }
+    }
+
     public static void Main()
     {
         var e = new Emitter();
@@ -137,5 +168,10 @@ public static class Program
         Console.WriteLine(TrigPairF(1.1f));
         Console.WriteLine(PowAndAtan(2.0, 1.0));
         Console.WriteLine(Rounding(2.3, 2.5, 3.5, -2.5));
+
+        Console.WriteLine(ClampInt(-5, 1, 10) + " " + ClampInt(5, 1, 10) + " " + ClampInt(25, 1, 10));
+        Console.WriteLine(ClampLong(-100L, 0L, 50L) + " " + ClampLong(25L, 0L, 50L) + " " + ClampLong(99L, 0L, 50L));
+        Console.WriteLine(ClampFloat(-1.5f, 0.0f, 1.0f) + " " + ClampFloat(0.5f, 0.0f, 1.0f) + " " + ClampFloat(2.5f, 0.0f, 1.0f));
+        Console.WriteLine(ClampInvalidInt(5, 10, 1));
     }
 }

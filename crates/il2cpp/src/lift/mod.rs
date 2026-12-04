@@ -6,6 +6,7 @@ pub mod abi;
 pub mod arch;
 pub mod ctors;
 pub mod dump;
+pub mod ext_templates;
 pub mod ghidra;
 pub mod il;
 pub mod inline_copies;
@@ -62,6 +63,8 @@ pub struct Lifter<'a> {
     pub stats: Stats,
     /// Constructor templates for inlined constructors, by method.
     templates: HashMap<u32, Option<ctors::Template>>,
+    /// External method templates for inlined external APIs, by declaring TypeDef.
+    ext_templates: HashMap<u32, Vec<ext_templates::ExtTemplate>>,
     /// Shared generic code given the prototype of a method it is.
     shared: HashSet<u64>,
     /// Methods already known not to lift, with why.
@@ -199,6 +202,7 @@ impl<'a> Lifter<'a> {
             },
             stats: Stats::default(),
             templates: HashMap::new(),
+            ext_templates: HashMap::new(),
             shared: HashSet::new(),
             known_failures: HashMap::new(),
         })
@@ -600,6 +604,7 @@ impl<'a> Lifter<'a> {
             let runtime = &self.runtime;
             let layout = self.layout;
             let templates = &self.templates;
+            let ext_templates = &self.ext_templates;
             let shared = &self.shared;
             // FATHOM_LIFT_DUMP=Method, Type.Method or the method's number
             // prints the p-code.
@@ -626,6 +631,7 @@ impl<'a> Lifter<'a> {
                             &sig,
                             layout,
                             templates,
+                            ext_templates,
                             owner,
                             method,
                             calls,
@@ -640,6 +646,7 @@ impl<'a> Lifter<'a> {
                     })?;
             let kind = match &result {
                 Err(r) if r.starts_with("NEEDCTOR:") => "asked for constructor templates",
+                Err(r) if r.starts_with("NEEDEXT:") => "asked for external method templates",
                 Err(r) if r.starts_with("NEEDCALLPROTO:") || r.starts_with("NEEDCALLSPEC:") => {
                     "asked for a virtual call's prototype"
                 }
@@ -664,6 +671,11 @@ impl<'a> Lifter<'a> {
                         .parse()
                         .map_err(|_| "class index")?;
                     self.constructor_templates(class)?;
+                }
+                Err(reason) if reason.starts_with("NEEDEXT:") => {
+                    let class: u32 =
+                        leading_number(&reason["NEEDEXT:".len()..]).ok_or("ext class index")?;
+                    self.load_ext_templates(class)?;
                 }
                 Err(reason) if reason.starts_with("NEEDCALLPROTO:") => {
                     let mut parts = reason["NEEDCALLPROTO:".len()..].split(':');
@@ -798,6 +810,85 @@ impl<'a> Lifter<'a> {
         entry.0 += 1;
         entry.1 += started.elapsed();
         template
+    }
+
+    /// Reads accessible methods of external type `class` into normalized
+    /// templates (`ExtTemplate`), cached once per type across the run.
+    fn load_ext_templates(&mut self, class: u32) -> Result<(), String> {
+        if self.ext_templates.contains_key(&class) {
+            return Ok(());
+        }
+        // Pre-insert an empty entry so recursive or repeated requests settle.
+        self.ext_templates.insert(class, Vec::new());
+        let metadata = self.runtime.metadata;
+        let Some(def) = metadata.type_def(class) else {
+            return Ok(());
+        };
+        let mut extracted = Vec::new();
+        for method in def.method_start..def.method_start + u32::from(def.method_count) {
+            let Some(m) = metadata.method(method) else {
+                continue;
+            };
+            // Only extract public non-abstract non-constructor methods.
+            if (m.flags & 7) != 6
+                || (m.flags & 0x400) != 0
+                || m.name == ".ctor"
+                || m.name == ".cctor"
+            {
+                continue;
+            }
+            let Some(&address) = self.runtime.method_addresses.get(&method) else {
+                continue;
+            };
+            let length = self.runtime.extent(address);
+            if length == 0 || length > 2048 {
+                continue;
+            }
+            let Some(proto) = self.proto(method) else {
+                continue;
+            };
+            if proto
+                .params
+                .iter()
+                .chain([&proto.ret])
+                .any(|s| matches!(s, Slot::Struct(..)) && slot_size(s).is_none())
+            {
+                continue;
+            }
+            let (targets, tails) = self.runtime.calls(address);
+            if self.define_callees(targets).is_err() {
+                continue;
+            }
+            if self
+                .session
+                .define(address, &format!("m{method}"), Some(&proto))
+                .is_err()
+            {
+                continue;
+            }
+            self.defined.insert(address);
+            let runtime = &self.runtime;
+            let started = std::time::Instant::now();
+            let tmpl = self
+                .session
+                .analyze(address, length, &tails, &[], |f, arch, _| {
+                    ext_templates::extract(f, arch, runtime, class, method)
+                })
+                .ok()
+                .flatten();
+            let entry = self
+                .stats
+                .analyses
+                .entry("external method templates")
+                .or_default();
+            entry.0 += 1;
+            entry.1 += started.elapsed();
+            if let Some(t) = tmpl {
+                extracted.push(t);
+            }
+        }
+        self.ext_templates.insert(class, extracted);
+        Ok(())
     }
 
     /// The native address of `method`'s body, if any.

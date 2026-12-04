@@ -35,6 +35,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.asm.call(token, true, 1, false);
             return Ok(false);
         }
+        if let Some(ec) = self.ext_calls.get(&o).cloned() {
+            return self.emit_ext_call(&ec);
+        }
         if let Some(cw) = self.struct_writes.get(&o).cloned() {
             if let Some(w) = cw {
                 self.emit_coalesced_struct_write(w)?;
@@ -602,12 +605,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 return Ok(true);
             }
             OpCode::Return => {
-                let in_eh = self.eh.as_ref().is_some_and(|eh| eh.in_region(block));
-                if in_eh && op.get_halt_type() != 0 {
+                if op.get_halt_type() != 0 {
                     self.asm.ldnull();
                     self.asm.throw();
                     return Ok(true);
                 }
+                let in_eh = self.eh.as_ref().is_some_and(|eh| eh.in_region(block));
                 let ret = self.sig.ret.ty.clone();
                 let has_val = if self.returns_indirect() {
                     let l = self.result_local(&ret);

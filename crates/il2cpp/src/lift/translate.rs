@@ -21,6 +21,7 @@
 use super::abi;
 use super::arch::{Arch, CtorSource, FloatCondInstr, FloatOp, FloatRoundKind};
 use super::ctors::{Source, Template};
+use super::ext_templates::ExtTemplate;
 use super::ghidra::{CallRegisters, Slot};
 use super::il::Asm;
 use super::runtime::{Helper, MathFn, Runtime, Usage};
@@ -58,6 +59,7 @@ mod emit;
 mod flow;
 mod inductions;
 mod inline;
+mod inlined_ext;
 mod list_clear;
 mod merged_places;
 mod parts;
@@ -672,6 +674,8 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     counters: HashMap<u32, u16>,
     /// Constructor templates, by method (None: not one that fits).
     templates: &'x HashMap<u32, Option<Template>>,
+    /// External method templates, by declaring TypeDef.
+    ext_templates: &'x HashMap<u32, Vec<ExtTemplate>>,
     /// The registers each indirect call passes its arguments in.
     calls: &'x CallRegisters,
     /// Shared generic code Ghidra has a prototype for.
@@ -734,6 +738,8 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     /// Synthetic zero-argument void instance calls replacing a rewritten op
     /// (e.g. `List<T>.Clear()` replacing the final `_size = 0` / `_version++` store).
     synthetic_calls: HashMap<OpId, (Callee, VarnodeId)>,
+    /// Rewritten inlined external API calls (`WrapperCall`, `ThrowGuard`, `GuardedIface`).
+    ext_calls: HashMap<OpId, inlined_ext::ExtCall>,
     /// Emitted NaN truth value for each non-deferred float comparison varnode
     /// (`FloatLess`/`FloatLessequal`/`FloatEqual`/`FloatNotequal`), so a later
     /// `Cbranch` whose ARM64 condition disagrees on NaN can re-emit the exact
@@ -776,6 +782,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         sig: &'x Signature,
         layout: ClassLayout,
         templates: &'x HashMap<u32, Option<Template>>,
+        ext_templates: &'x HashMap<u32, Vec<ExtTemplate>>,
         owner: u32,
         method: u32,
         calls: &'x CallRegisters,
@@ -846,6 +853,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             induction_step: HashMap::new(),
             counters: HashMap::new(),
             templates,
+            ext_templates,
             calls,
             shared,
             rgctx,
@@ -874,6 +882,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             addr_snap_vns: HashSet::new(),
             callee_overrides: HashMap::new(),
             synthetic_calls: HashMap::new(),
+            ext_calls: HashMap::new(),
             fill_stack: Vec::new(),
             float_cmp_nan: HashMap::new(),
             call_proto_req,

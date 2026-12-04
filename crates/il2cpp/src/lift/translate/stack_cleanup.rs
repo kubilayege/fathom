@@ -84,6 +84,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     continue;
                 }
+                if let Some(ec) = self.ext_calls.get(&o).cloned() {
+                    let mut args = Vec::new();
+                    self.ext_call_inputs(&ec, &mut args);
+                    for arg in args {
+                        let mut out = Vec::new();
+                        self.collect_stack_addr_ranges(o, arg, None, &mut out)?;
+                        for (a, e) in out {
+                            reads_by_block.entry(b).or_default().push((pos, a, e));
+                        }
+                    }
+                    continue;
+                }
                 let op = self.op(o);
                 match op.code() {
                     OpCode::Load if op.num_input() >= 2 => {
@@ -172,6 +184,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 for (pos, &o) in ops.iter().enumerate() {
                     if self.dropped.contains(&o)
                         || self.synthetic_calls.contains_key(&o)
+                        || self.ext_calls.contains_key(&o)
                         || self.plans.contains_key(&o)
                         || self.base_plans.contains_key(&o)
                     {
@@ -502,6 +515,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     && !self.plans.contains_key(&o)
                     && !self.base_plans.contains_key(&o)
                     && !self.synthetic_calls.contains_key(&o)
+                    && !self.ext_calls.contains_key(&o)
                 {
                     if matches!(op.code(), OpCode::Call | OpCode::Callind | OpCode::Store) {
                         owner_writes.insert(o, Some(Vec::new()));
@@ -521,6 +535,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if let Some(receiver) = self.synthetic_calls.get(&o).map(|(_, r)| *r) {
                     let mut writes = Vec::new();
                     self.collect_stack_addr_ranges(o, receiver, None, &mut writes)?;
+                    escaped_stack_ranges.extend(writes.iter().copied());
+                    owner_writes.insert(o, Some(writes));
+                    continue;
+                }
+                if let Some(ec) = self.ext_calls.get(&o).cloned() {
+                    let mut args = Vec::new();
+                    self.ext_call_inputs(&ec, &mut args);
+                    let mut writes = Vec::new();
+                    for arg in args {
+                        self.collect_stack_addr_ranges(o, arg, None, &mut writes)?;
+                    }
                     escaped_stack_ranges.extend(writes.iter().copied());
                     owner_writes.insert(o, Some(writes));
                     continue;

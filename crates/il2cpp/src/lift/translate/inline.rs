@@ -339,6 +339,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if self.dropped.contains(&o)
                     || self.struct_writes.contains_key(&o)
                     || self.synthetic_calls.contains_key(&o)
+                    || self.ext_calls.contains_key(&o)
                     || self.plans.contains_key(&o)
                     || self.base_plans.contains_key(&o)
                     || self.addr_snap_ops.contains_key(&o)
@@ -538,6 +539,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         .push(o);
                     continue;
                 }
+                if let Some(ec) = self.ext_calls.get(&o) {
+                    let mut tmp = Vec::new();
+                    self.ext_call_inputs(ec, &mut tmp);
+                    for a in tmp {
+                        extra_users
+                            .entry(self.resolve_alias(a))
+                            .or_default()
+                            .push(o);
+                    }
+                    continue;
+                }
                 if let Some((_, args)) = self.plans.get(&o).or(self.base_plans.get(&o)) {
                     let args = args.clone();
                     for a in args {
@@ -640,6 +652,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     || self.inline_skip.contains(&def)
                     || self.struct_writes.contains_key(&def)
                     || self.synthetic_calls.contains_key(&def)
+                    || self.ext_calls.contains_key(&def)
                     || self.plans.contains_key(&def)
                     || self.base_plans.contains_key(&def)
                     || self.addr_snap_ops.contains_key(&def)
@@ -858,6 +871,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         if self.struct_writes.contains_key(&o)
             || self.synthetic_calls.contains_key(&o)
+            || self.ext_calls.contains_key(&o)
             || self.plans.contains_key(&o)
             || self.base_plans.contains_key(&o)
         {
@@ -1133,6 +1147,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if eff == Effect::SideEffect
             && (self.struct_writes.contains_key(&user)
                 || self.synthetic_calls.contains_key(&user)
+                || self.ext_calls.contains_key(&user)
                 || self.plans.contains_key(&user)
                 || self.base_plans.contains_key(&user))
         {
@@ -1351,6 +1366,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     || self.base_plans.contains_key(&u)
                     || self.struct_writes.contains_key(&u)
                     || self.synthetic_calls.contains_key(&u)
+                    || self.ext_calls.contains_key(&u)
                 {
                     0
                 } else if uop.code() == OpCode::Callind {
