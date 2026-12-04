@@ -403,6 +403,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.asm.ldtoken(token);
                 return Ok(());
             }
+            // A type handle (`typeof(T)` hands it to
+            // `Type.GetTypeFromHandle`): a `RuntimeTypeHandle` holds the
+            // type's `Il2CppType*`, which the usage is, so `ldtoken` of the
+            // type.
+            Sem::Usage(Usage::Type(type_index))
+                if want.is_some_and(|w| {
+                    matches!(w, Ty::Def { def, value_type: true }
+                    if self.rt.metadata.type_def(*def).is_some_and(|d| {
+                        d.namespace == "System" && d.name == "RuntimeTypeHandle"
+                    }))
+                }) =>
+            {
+                let used = self.rt.registration.type_use(type_index);
+                if used.by_ref {
+                    fail!("a handle of a by-reference type");
+                }
+                let token = self.e.type_def_or_ref(&used.ty);
+                self.asm.ldtoken(token);
+                return Ok(());
+            }
             Sem::Usage(Usage::String(index)) => {
                 let text = self
                     .rt
