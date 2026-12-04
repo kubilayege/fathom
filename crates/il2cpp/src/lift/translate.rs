@@ -1115,7 +1115,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         } else {
             let name = self.register(v).ok_or("an input that is not a register")?;
-            param_of_register(self.rt.arch, self.sig, &name)?
+            match param_of_register(self.rt.arch, self.sig, &name) {
+                Ok(found) => found,
+                // A float register no parameter is in: first fix the
+                // prototypes of indirect calls, whose struct results
+                // Ghidra may have cut short.
+                Err(e) if self.rt.arch.is_float_register(&name) => {
+                    self.request_unfixed_call_proto()?;
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
         };
 
         self.arg_of_input.insert(v, found);

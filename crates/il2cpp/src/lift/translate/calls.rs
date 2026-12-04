@@ -1600,71 +1600,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(v)
     }
 
-    pub(super) fn call_indirect(&mut self, op: &PcodeOp) -> R<()> {
-        let current = self.current.ok_or("no current op")?;
-        if let Some((d, invoke, dty, args)) = self.delegate_invoke(current)? {
-            let m = self.rt.metadata.method(invoke).ok_or("method")?;
-            let class = match &dty {
-                Ty::GenericInst { args, .. } => args.clone(),
-                _ => Vec::new(),
-            };
-            let ret = subst(&self.rt.registration.ty(m.return_type), &class, &[]);
-            if self.is_struct(&ret) && self.passes(&ret) == abi::Pass::None {
-                fail!("a delegate that returns a struct of unknown layout");
-            }
-            let callpoint = op.get_addr().get_offset();
-            let fixed = self.fixed_calls.contains(&callpoint);
-            let hidden = fixed && self.passes(&ret) == abi::Pass::Indirect;
-            self.load(d, Some(&dty))?;
-            for (p, &arg) in args.iter().enumerate() {
-                let param = self
-                    .rt
-                    .metadata
-                    .parameter(m.parameter_start + p as u32)
-                    .ok_or("parameter")?;
-                let ty = subst(&self.rt.registration.ty(param.type_index), &class, &[]);
-                let by_ref = self.rt.registration.type_use(param.type_index).by_ref;
-                if by_ref {
-                    self.load(arg, Some(&Ty::Ptr(Box::new(ty.clone()))))?;
-                    continue;
-                }
-                if self.is_struct(&ty) {
-                    if self.passes(&ty) == abi::Pass::Indirect {
-                        self.struct_at(arg, &ty)?;
-                    } else if self.passes(&ty) == abi::Pass::None {
-                        fail!("a delegate invoked with a struct of unknown layout");
-                    } else {
-                        self.build_struct(arg, &ty)?;
-                    }
-                    continue;
-                }
-                self.load(arg, Some(&ty))?;
-            }
-            let parent = match &dty {
-                Ty::GenericInst { .. } => Some(self.e.type_def_or_ref(&dty)),
-                _ => None,
-            };
-            let token = self.e.method_ref(invoke, parent);
-            let returns = ret != Ty::Primitive(kind::VOID);
-            self.asm.call(token, true, args.len() as i32 + 1, returns);
-            if hidden {
-                let place = match self.addr_of(op.get_in(1))? {
-                    Some(a) => self.place_at_any(a)?,
-                    None => None,
-                }
-                .and_then(|p| self.place_of_type(p, &ret))
-                .ok_or("where a struct result goes")?;
-                return self.store_struct(&place, &ret);
-            }
-            if returns {
-                match op.get_out() {
-                    Some(v) if self.is_needed(v) => self.store(v)?,
-                    _ => self.asm.pop(),
-                }
-            }
-            return Ok(());
-        }
-        let (m, class_args, method_args, ret_ty, spec_id, is_rgctx_fn) =
+    /// The method an indirect call (not a delegate's) calls: the method,
+    /// its class and method type arguments, its return type, the
+    /// `MethodSpec` when generic virtual, and whether through an RGCTX.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn indirect_target(
+        &mut self,
+        op: &PcodeOp,
+    ) -> R<(u32, Vec<Ty>, Vec<Ty>, Ty, Option<u32>, bool)> {
+        Ok(
             if let Some((overridden, _)) = self.callee_overrides.get(&op_key(op)).cloned() {
                 let (class, generic) = overridden
                     .spec
@@ -1740,7 +1684,113 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     _ => fail!("an indirect call not through a vtable"),
                 }
+            },
+        )
+    }
+
+    /// Asks for the prototype of the first indirect call whose prototype is
+    /// not fixed yet: until then Ghidra guesses its registers, so a struct
+    /// it returns in `s0`-`s3`, or float registers it guesses it takes,
+    /// read as coming from the method's entry.
+    pub(super) fn request_unfixed_call_proto(&mut self) -> R<()> {
+        let mut callinds: Vec<OpId> = Vec::new();
+        let mut id = self.f.begin_op_alive();
+        while let Some(o) = id {
+            if self.op(o).code() == OpCode::Callind {
+                callinds.push(o);
+            }
+            id = self.f.obank.next_in_list(o, PcodeOp::INSERT_LIST);
+        }
+        callinds.sort_by_key(|&o| self.op(o).get_addr().get_offset());
+        for o in callinds {
+            let op = self.op(o);
+            let callpoint = op.get_addr().get_offset();
+            if self.fixed_calls.contains(&callpoint)
+                || self.delegate_invoke(o).ok().flatten().is_some()
+            {
+                continue;
+            }
+            let saved = self.current.replace(o);
+            let target = self.indirect_target(op);
+            self.current = saved;
+            let Ok((m, class_args, method_args, _, spec_id, _)) = target else {
+                continue;
             };
+            if let Some(spec) = spec_id {
+                fail!("NEEDCALLSPEC:{callpoint}:{spec}");
+            }
+            *self.call_proto_req = Some((callpoint, m, class_args, method_args));
+            fail!("NEEDCALLPROTO:{callpoint}:{m}");
+        }
+        Ok(())
+    }
+
+    pub(super) fn call_indirect(&mut self, op: &PcodeOp) -> R<()> {
+        let current = self.current.ok_or("no current op")?;
+        if let Some((d, invoke, dty, args)) = self.delegate_invoke(current)? {
+            let m = self.rt.metadata.method(invoke).ok_or("method")?;
+            let class = match &dty {
+                Ty::GenericInst { args, .. } => args.clone(),
+                _ => Vec::new(),
+            };
+            let ret = subst(&self.rt.registration.ty(m.return_type), &class, &[]);
+            if self.is_struct(&ret) && self.passes(&ret) == abi::Pass::None {
+                fail!("a delegate that returns a struct of unknown layout");
+            }
+            let callpoint = op.get_addr().get_offset();
+            let fixed = self.fixed_calls.contains(&callpoint);
+            let hidden = fixed && self.passes(&ret) == abi::Pass::Indirect;
+            self.load(d, Some(&dty))?;
+            for (p, &arg) in args.iter().enumerate() {
+                let param = self
+                    .rt
+                    .metadata
+                    .parameter(m.parameter_start + p as u32)
+                    .ok_or("parameter")?;
+                let ty = subst(&self.rt.registration.ty(param.type_index), &class, &[]);
+                let by_ref = self.rt.registration.type_use(param.type_index).by_ref;
+                if by_ref {
+                    self.load(arg, Some(&Ty::Ptr(Box::new(ty.clone()))))?;
+                    continue;
+                }
+                if self.is_struct(&ty) {
+                    if self.passes(&ty) == abi::Pass::Indirect {
+                        self.struct_at(arg, &ty)?;
+                    } else if self.passes(&ty) == abi::Pass::None {
+                        fail!("a delegate invoked with a struct of unknown layout");
+                    } else {
+                        self.build_struct(arg, &ty)?;
+                    }
+                    continue;
+                }
+                self.load(arg, Some(&ty))?;
+            }
+            let parent = match &dty {
+                Ty::GenericInst { .. } => Some(self.e.type_def_or_ref(&dty)),
+                _ => None,
+            };
+            let token = self.e.method_ref(invoke, parent);
+            let returns = ret != Ty::Primitive(kind::VOID);
+            self.asm.call(token, true, args.len() as i32 + 1, returns);
+            if hidden {
+                let place = match self.addr_of(op.get_in(1))? {
+                    Some(a) => self.place_at_any(a)?,
+                    None => None,
+                }
+                .and_then(|p| self.place_of_type(p, &ret))
+                .ok_or("where a struct result goes")?;
+                return self.store_struct(&place, &ret);
+            }
+            if returns {
+                match op.get_out() {
+                    Some(v) if self.is_needed(v) => self.store(v)?,
+                    _ => self.asm.pop(),
+                }
+            }
+            return Ok(());
+        }
+        let (m, class_args, method_args, ret_ty, spec_id, is_rgctx_fn) =
+            self.indirect_target(op)?;
         let method = self.rt.metadata.method(m).ok_or("method")?;
         let is_static = method.flags & 0x10 != 0;
         let declared = self.call_params(op)?.map(|(_, t)| t).unwrap_or_default();
