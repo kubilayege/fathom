@@ -40,6 +40,13 @@ pub struct Setup<'a> {
     /// The type declaring a method token: its full name and generic
     /// arguments.
     pub method_owner: &'a dyn Fn(Token) -> Option<(String, Vec<TypeSig>)>,
+    /// Whether the build proves that `t.GetAwaiter()` is `new Awaiter(in t)`
+    /// for this UniTask awaiter constructor (see
+    /// [`crate::decl`]'s `get_awaiter_is_ctor`).
+    pub get_awaiter_is_ctor: &'a dyn Fn(Token) -> bool,
+    /// Whether the build proves that the awaiter's `IsCompleted` is
+    /// `task.Status != Pending` for this UniTask `get_Status`.
+    pub is_completed_is_status: &'a dyn Fn(Token) -> bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -129,7 +136,14 @@ pub fn rewrite(
         let [tested] = operands.as_slice() else {
             continue;
         };
-        let Some(guard) = guard_of(&f, b, *tested, &name_of, setup.method_owner) else {
+        let Some(guard) = guard_of(
+            &f,
+            b,
+            *tested,
+            &name_of,
+            setup.method_owner,
+            setup.is_completed_is_status,
+        ) else {
             continue;
         };
         let (resume, suspend) = match (condition, guard.true_when_completed) {
@@ -254,7 +268,8 @@ pub fn rewrite(
         let mut dropped: Vec<usize> = guard.compare.into_iter().collect();
         // The awaitable: the call's argument, or the local whose address
         // a struct awaitable's GetAwaiter takes.
-        // `new UniTask.Awaiter(in t)` is `t.GetAwaiter()` inlined.
+        // `new UniTask.Awaiter(in t)` is `t.GetAwaiter()` inlined, where the
+        // build proves `GetAwaiter` is that.
         let unitask_awaiter = get_kind == CallKind::NewObj
             && name_of(get_method) == ".ctor"
             && get.args.len() == 1
@@ -264,7 +279,8 @@ pub fn rewrite(
                     "Cysharp.Threading.Tasks.UniTask.Awaiter"
                         | "Cysharp.Threading.Tasks.UniTask`1.Awaiter"
                 )
-            });
+            })
+            && (setup.get_awaiter_is_ctor)(get_method);
         let awaitable = match guard.task {
             None if unitask_awaiter => get.args[0],
             None => {
@@ -736,6 +752,7 @@ fn guard_of(
     tested: ValueId,
     name_of: &dyn Fn(Token) -> String,
     method_owner: &dyn Fn(Token) -> Option<(String, Vec<TypeSig>)>,
+    is_completed_is_status: &dyn Fn(Token) -> bool,
 ) -> Option<Guard> {
     let (at, op) = op_in(f, b, tested)?;
     if uses(f, tested) != 1 {
@@ -778,10 +795,13 @@ fn guard_of(
         }),
         ("get_Status", _) => {
             let owner = method_owner(method)?;
+            // `Status == Pending` stands for `!awaiter.IsCompleted` only
+            // where the build proves it does.
             if !matches!(
                 owner.0.as_str(),
                 "Cysharp.Threading.Tasks.UniTask" | "Cysharp.Threading.Tasks.UniTask`1"
-            ) {
+            ) || !is_completed_is_status(method)
+            {
                 return None;
             }
             Some(Guard {

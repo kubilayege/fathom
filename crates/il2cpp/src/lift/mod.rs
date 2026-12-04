@@ -14,6 +14,7 @@ pub mod layout;
 pub mod outlined;
 pub mod runtime;
 pub mod translate;
+mod unitask;
 
 use crate::assemblies::Emitter;
 use crate::image::Image;

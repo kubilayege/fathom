@@ -2272,6 +2272,133 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         )
     }
 
+    /// The method a method token of `module` stands for.
+    fn method_def_in(&self, module: ModuleId, token: Token) -> Option<MethodDefId> {
+        match token.table_id()? {
+            TableId::MethodDef => Some(MethodDefId {
+                module,
+                rid: token.rid(),
+            }),
+            TableId::MemberRef => match self.universe.resolve_member_ref(module, token.rid()) {
+                Ok(MemberTarget::Member(MemberDef::Method(method))) => Some(method),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The field a field token of `module` stands for, as (module, row).
+    fn field_def_in(&self, module: ModuleId, token: Token) -> Option<(ModuleId, u32)> {
+        match token.table_id()? {
+            TableId::Field => Some((module, token.rid())),
+            TableId::MemberRef => match self.universe.resolve_member_ref(module, token.rid()) {
+                Ok(MemberTarget::Member(MemberDef::Field(field))) => {
+                    Some((field.module, field.rid))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The IL of a method, and the type declaring it.
+    fn il_of(&self, method: MethodDefId) -> Option<(&'a [u8], u32)> {
+        let module = self.universe.module(method.module);
+        let row = MethodDefRow::read(&module.metadata().tables, method.rid).ok()?;
+        if row.rva == 0 {
+            return None;
+        }
+        let body = module.assembly.method_body(row.rva).ok()?;
+        let owner = *module.relations.method_owner.get(&method.rid)?;
+        Some((body.code, owner))
+    }
+
+    /// The method of type `owner` (in `module`) called `name`.
+    fn method_named(&self, module: ModuleId, owner: u32, name: &str) -> Option<MethodDefId> {
+        let m = self.universe.module(module);
+        let metadata = m.metadata();
+        let mut found = metadata
+            .type_methods(owner)
+            .ok()?
+            .into_iter()
+            .filter(|&rid| {
+                MethodDefRow::read(&metadata.tables, rid)
+                    .ok()
+                    .and_then(|r| metadata.strings.get(r.name.0).ok())
+                    .as_deref()
+                    == Some(name)
+            });
+        let (rid, None) = (found.next()?, found.next()) else {
+            return None;
+        };
+        Some(MethodDefId { module, rid })
+    }
+
+    /// Whether `t.GetAwaiter()` is `new Awaiter(in t)` for the UniTask
+    /// awaiter constructor `ctor` (a method token of this module): the
+    /// awaitable's own `GetAwaiter` is exactly `ldarg.0; newobj ctor; ret`.
+    /// (The IL2CPP lifter writes that body where the build's code proves
+    /// it; a compiled UniTask has it too.)
+    fn get_awaiter_is_ctor(&self, ctor: Token) -> bool {
+        let check = || -> Option<bool> {
+            let ctor = self.method_def_in(self.module, ctor)?;
+            let module = self.universe.module(ctor.module);
+            let awaiter = *module.relations.method_owner.get(&ctor.rid)?;
+            let task = *module.relations.enclosing_type.get(&awaiter)?;
+            let get = self.method_named(ctor.module, task, "GetAwaiter")?;
+            let (code, _) = self.il_of(get)?;
+            let [Simple::LdArg(0), Simple::NewObj(made), Simple::Ret] = simple_il(code)?[..] else {
+                return Some(false);
+            };
+            Some(self.method_def_in(ctor.module, made) == Some(ctor))
+        };
+        check().unwrap_or(false)
+    }
+
+    /// Whether `awaiter.IsCompleted` is `awaiter.task.Status != 0` for the
+    /// UniTask `get_Status` token `status` of this module: the awaiter's
+    /// `get_IsCompleted` is exactly `ldarg.0; ldflda task; call get_Status;
+    /// ldc.i4.0; cgt.un; ret`, `task` being the awaiter's own field.
+    fn is_completed_is_status(&self, status: Token) -> bool {
+        let check = || -> Option<bool> {
+            let status = self.method_def_in(self.module, status)?;
+            let module = self.universe.module(status.module);
+            let task = *module.relations.method_owner.get(&status.rid)?;
+            let awaiter = module
+                .relations
+                .enclosing_type
+                .iter()
+                .filter(|&(_, &outer)| outer == task)
+                .map(|(&inner, _)| inner)
+                .find(|&inner| {
+                    TypeDefRow::read(&module.metadata().tables, inner)
+                        .ok()
+                        .and_then(|r| module.metadata().strings.get(r.name.0).ok())
+                        .as_deref()
+                        == Some("Awaiter")
+                })?;
+            let get = self.method_named(status.module, awaiter, "get_IsCompleted")?;
+            let (code, _) = self.il_of(get)?;
+            let [
+                Simple::LdArg(0),
+                Simple::LdFldA(field),
+                Simple::Call(called),
+                Simple::LdcI4(0),
+                Simple::CgtUn,
+                Simple::Ret,
+            ] = simple_il(code)?[..]
+            else {
+                return Some(false);
+            };
+            let field = self.field_def_in(status.module, field)?;
+            let called = self.method_def_in(status.module, called);
+            let own_field = field.0 == status.module
+                && module.relations.field_owner.get(&field.1) == Some(&awaiter);
+            Some(own_field && called == Some(status))
+        };
+        check().unwrap_or(false)
+    }
+
     /// The type declaring a method token: its full name (`Namespace.Outer.Inner`,
     /// generic arity marks kept) and the generic arguments it is
     /// instantiated with.
@@ -2427,6 +2554,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         let method_name = |t: Token| self.method_token_info(t).map(|(n, _)| n);
         let returns_value = |t: Token| self.method_token_info(t).map(|(_, v)| v);
         let method_owner = |t: Token| self.method_owner(t);
+        let get_awaiter_is_ctor = |t: Token| self.get_awaiter_is_ctor(t);
+        let is_completed_is_status = |t: Token| self.is_completed_is_status(t);
         let setup = crate::asyncs::Setup {
             fields: &fields,
             argument_fields,
@@ -2435,6 +2564,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             method_name: &method_name,
             returns_value: &returns_value,
             method_owner: &method_owner,
+            get_awaiter_is_ctor: &get_awaiter_is_ctor,
+            is_completed_is_status: &is_completed_is_status,
         };
         self.dump_machine(&name, &function);
         let mut rewritten = match crate::asyncs::rewrite(&function, &setup, &|t| self.field_row(t))
@@ -4321,4 +4452,78 @@ fn kickoff_sets_only(
             "<>1__state" | "<>t__builder" | "<>4__this" | "<>2__current" | "<>l__initialThreadId"
         ) || (matches!(inst.op, Op::StFld(_)) && arguments.contains_key(&rid))
     })
+}
+
+/// The few IL instructions [`ModuleWriter`]'s proven-body checks read.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Simple {
+    LdArg(u16),
+    LdcI4(i32),
+    NewObj(Token),
+    LdFldA(Token),
+    Call(Token),
+    CgtUn,
+    Ret,
+}
+
+/// `code` as [`Simple`] instructions, short and long forms alike; `None`
+/// at any other instruction.
+fn simple_il(code: &[u8]) -> Option<Vec<Simple>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    let u16_at = |k: usize| Some(u16::from_le_bytes(code.get(k..k + 2)?.try_into().ok()?));
+    let u32_at = |k: usize| Some(u32::from_le_bytes(code.get(k..k + 4)?.try_into().ok()?));
+    while at < code.len() {
+        let (inst, len) = match code[at] {
+            op @ 0x02..=0x05 => (Simple::LdArg(u16::from(op - 0x02)), 1),
+            0x0e => (Simple::LdArg(u16::from(*code.get(at + 1)?)), 2),
+            op @ 0x15..=0x1e => (Simple::LdcI4(i32::from(op) - 0x16), 1),
+            0x1f => (Simple::LdcI4(i32::from(*code.get(at + 1)? as i8)), 2),
+            0x20 => (Simple::LdcI4(u32_at(at + 1)? as i32), 5),
+            0x28 => (Simple::Call(Token(u32_at(at + 1)?)), 5),
+            0x73 => (Simple::NewObj(Token(u32_at(at + 1)?)), 5),
+            0x7c => (Simple::LdFldA(Token(u32_at(at + 1)?)), 5),
+            0x2a => (Simple::Ret, 1),
+            0xfe => match *code.get(at + 1)? {
+                0x03 => (Simple::CgtUn, 2),
+                0x09 => (Simple::LdArg(u16_at(at + 2)?), 4),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        out.push(inst);
+        at += len;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod simple_il_tests {
+    use super::*;
+
+    #[test]
+    fn short_and_long_forms_decode_alike() {
+        // ldarg 0; newobj 0x0600023c; ret
+        let long = [0xfe, 0x09, 0x00, 0x00, 0x73, 0x3c, 0x02, 0x00, 0x06, 0x2a];
+        // ldarg.0; newobj 0x0600023c; ret
+        let short = [0x02, 0x73, 0x3c, 0x02, 0x00, 0x06, 0x2a];
+        let want = vec![
+            Simple::LdArg(0),
+            Simple::NewObj(Token(0x0600_023c)),
+            Simple::Ret,
+        ];
+        assert_eq!(simple_il(&long), Some(want.clone()));
+        assert_eq!(simple_il(&short), Some(want));
+        // ldc.i4.0 / ldc.i4.s 0 / ldc.i4 0; cgt.un
+        for zero in [&[0x16][..], &[0x1f, 0x00], &[0x20, 0, 0, 0, 0]] {
+            let mut code = zero.to_vec();
+            code.extend([0xfe, 0x03]);
+            assert_eq!(
+                simple_il(&code),
+                Some(vec![Simple::LdcI4(0), Simple::CgtUn])
+            );
+        }
+        // Anything else (here `nop`) is not read.
+        assert_eq!(simple_il(&[0x00]), None);
+    }
 }

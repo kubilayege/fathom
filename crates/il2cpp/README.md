@@ -24,7 +24,12 @@ per assembly with `fathom_cil::write`:
   does not keep
 - public keys, so references by key token resolve
 
-Method bodies are `throw null` unless they are lifted (below).
+Method bodies are `throw null` unless they are lifted (below). The one
+exception: when this build's code proves them, Cysharp UniTask's
+`GetAwaiter()` (as `new Awaiter(in this)`) and `Awaiter.IsCompleted` (as
+`task.Status != Pending`), for `UniTask` and `UniTask<T>`, get those bodies.
+The C# writer re-sugars an inlined UniTask await into `await` only when they
+are there (`lift/unitask.rs`).
 
 ```sh
 cargo run --release -p fathom-il2cpp --example il2cs -- \

@@ -67,6 +67,9 @@ pub fn write_assemblies_lifted(
     for (method, reason) in failures {
         lifter.known_failure(method, reason);
     }
+    // What this build proves of UniTask, for the C# writer (written as
+    // those methods' bodies in the otherwise body-less UniTask assembly).
+    let proven = lifter.unitask_facts();
     let mut written = Vec::new();
     for i in 0..metadata.image_count() {
         let lifted = chosen.contains(&i);
@@ -76,7 +79,11 @@ pub fn write_assemblies_lifted(
             &layout,
             i,
             &mut |e, m| {
-                if lifted { lifter.body(e, m) } else { None }
+                if lifted {
+                    lifter.body(e, m)
+                } else {
+                    proven.get(&m).and_then(|p| lifter.proven_body(e, p))
+                }
             },
         )?);
     }

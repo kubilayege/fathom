@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// Code that pushes one value.
+type Push<T> = Box<dyn Fn(&mut T)>;
+
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     pub(super) fn arithmetic(&mut self, op: &PcodeOp) -> R<()> {
         let Some(v) = op.get_out() else {
@@ -980,7 +983,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         };
         let long = Ty::Primitive(if signed { kind::I8 } else { kind::U8 });
         let shr = if signed { 0x63 } else { 0x64 };
-        let halves = |t: &mut Self, v: VarnodeId| -> R<[Box<dyn Fn(&mut Self)>; 2]> {
+        let halves = |t: &mut Self, v: VarnodeId| -> R<[Push<Self>; 2]> {
             if let Some(c) = t.constant(v) {
                 let hi = if signed {
                     ((c as i64) >> 32) as u64
