@@ -339,7 +339,7 @@ guesses.
 Android IL2CPP player with Unity, lifts them back, and compares what the
 recompiled C# prints with the original.
 
-Status on December 2, 2026:
+Status on December 4, 2026:
 
 - **`Basics.cs`**, **`Objects.cs`** (type tests, casts, `out` parameters),
   **`Delegates.cs`**, **`Generics.cs`** (generic methods lifted from shared
@@ -391,22 +391,54 @@ Status on December 2, 2026:
   (inlined `List<T>.Add` and `List<T>.Clear` recovery across reference types,
   primitives, 12-byte mixed structs, and 24-byte indirect structs, including
   escaping `Count` reads and tail-return clears, plus `foreach` over `List<T>`,
-  `Dictionary<K, V>`, and `HashSet<T>` with `Dispose()`):
-  the recompiled programs print the same as the originals.
-- **`Assembly-CSharp` of five version-31 games:** the lifted C# compiles
-  with Roslyn against Unity 6000.0's reference assemblies with no errors.
+  `Dictionary<K, V>`, and `HashSet<T>` with `Dispose()`) and
+  **`AsyncTasks.cs`**, **`AwaitInTry.cs`**, **`AsyncParams.cs`** (async
+  methods, awaits inside `try`, parameters carried across awaits),
+  **`Coroutines.cs`** (iterators), **`PackedLanes.cs`**, **`VirtualHfa.cs`**,
+  **`Division.cs`** (`smulh` division by constants), **`TypeOf.cs`**,
+  **`ArrayLoops.cs`**, **`CastOrder.cs`**, **`NullCheckOrder.cs`** (casts,
+  null and bounds checks that fail before later side effects),
+  **`InterfaceResultArgs.cs`** and **`TryBounds.cs`** (a `try` covering only
+  its call-site ranges): all 38 recompiled programs print the same as the
+  originals.
+- **`Assembly-CSharp` of ten games** (five version 31, five version 39;
+  `tools/corpus` lifts and checks them): the lifted C# compiles with Roslyn
+  against Unity 6000.0's reference assemblies. The one exception is 2
+  CS1615 errors in Pile Pop: the game's own (newer) UnityEngine marks
+  `Vector3.SmoothDamp`'s first two parameters `in`, and the 6000.0
+  reference assemblies the check compiles against do not.
 
-  | Game | Methods lifted | Of |
-  | --- | ---: | ---: |
-  | Bee Colony | 4,384 | 5,007 |
-  | Gift Sort | 8,089 | 8,940 |
-  | Color Grass | 13,507 | 16,143 |
-  | Cat Block Jam | 30,335 | 32,536 |
-  | Tap Arrow | 212 | 237 |
+  | Game | Version | Methods lifted | Of |
+  | --- | ---: | ---: | ---: |
+  | Bee Colony | 31 | 4,550 | 5,007 |
+  | Gift Sort | 31 | 8,280 | 8,940 |
+  | Color Grass | 31 | 13,780 | 16,143 |
+  | Cat Block Jam | 31 | 31,460 | 32,536 |
+  | Tap Arrow | 31 | 215 | 237 |
+  | Cube Blast | 39 | 5,875 | 6,333 |
+  | Pile Pop | 39 | 3,030 | 4,638 |
+  | Can Knockdown 3 | 39 | 1,761 | 2,836 |
+  | Tidy Up | 39 | 591 | 724 |
+  | Block Order | 39 | 46 | 54 |
+  | **Total** | | **69,588** | **77,448** |
 
-  Most of the rest have inlined base library code (`List<T>.Enumerator`,
-  `Async*MethodBuilder`, say) that uses private fields, structs whose bytes
-  merge or pack across operations, or exception-handling / `try` blocks.
+  That is 89.9% of all methods. 3,559 of the methods that do not lift use
+  metadata usages that PairIP encrypts (Color Grass, Pile Pop, Can
+  Knockdown 3, Tidy Up; see Limits); without them, 94.2% lift. Most of the
+  rest have inlined base library code that uses private fields, structs
+  whose bytes merge or pack across operations, or calls into code shared
+  in ways not modelled yet. Each run writes its top failure reasons to
+  stderr.
+
+  How right the lifted bodies are is measured two ways:
+  - `tools/corpus/fidelity.sh` compares each lifted Bee Colony method with
+    the C# compiled from the game's original source; 100 methods that
+    differ in text are triaged by hand in `tools/corpus/fidelity-triage.json`.
+  - Independent audits judge a uniform random sample of lifted methods from
+    the other games against the native code. Every method an audit found
+    wrong has been fixed at its root cause, with a round-trip test where C#
+    can express the shape; `tools/corpus/bugshapes.py` looks for known
+    wrong shapes in the output.
 
 ## Limits
 
@@ -419,7 +451,8 @@ Status on December 2, 2026:
   `libpairipcore.so`. It encrypts `0xc7b0` bytes of metadata usage variables
   on disk. A `DT_INIT` stub calls PairIP to decrypt them at load time.
   The files do not contain the keys. Methods that need the encrypted usages
-  fail closed.
+  fail closed (`metadata usage encrypted by PairIP`) and are shown as native
+  pseudocode; Fathom does not try to decrypt them.
 - Method bodies are lifted only on request (`FATHOM_LIFT`), and only
   where the lifter models everything the method does.
 - Attributes on generic parameters and return values are not written yet.
