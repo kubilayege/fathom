@@ -727,11 +727,11 @@ impl<'a> Lifter<'a> {
                 },
             },
         };
-        let eh_sites = self
+        let (eh_sites, eh_unwind_only) = self
             .runtime
             .image
             .eh_info(address)
-            .map(|e| e.sites)
+            .map(|e| (e.sites, e.unwind_only))
             .unwrap_or_default();
         // The decompiler's time grows faster than the code: past this, one
         // body can take minutes.
@@ -810,6 +810,7 @@ impl<'a> Lifter<'a> {
                             &eh_sites,
                             &mut call_proto_req,
                         )
+                        .with_unwind_only(&eh_unwind_only)
                         .run()
                     })?;
             let kind = match &result {

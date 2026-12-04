@@ -298,7 +298,10 @@ chains (sparse or 64-bit); and ELF `.eh_frame` / `.gcc_except_table` landing
 pads are analysed alongside normal flow and lowered to ECMA-335 `try`/`catch`
 and `try`/`finally` clauses (`leave`, `endfinally`, `rethrow`, and
 clang-duplicated `finally` cleanup), failing closed whenever an exception
-handler cannot be modelled soundly.
+handler cannot be modelled soundly. A `try` holds only what its call-site
+ranges cover: calls that start its first block before the range stay
+before it, and a call or raiser in it that the ranges list with no handler
+(a call in no range does not throw) fails closed.
 
 Values are written as expressions where the compiled code computes them
 for one later use in the same block: the value stays on the IL stack, as

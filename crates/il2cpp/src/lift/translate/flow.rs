@@ -1492,10 +1492,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         let empty = Vec::new();
         for (pos, &b) in order.iter().enumerate() {
-            if let Some(slots) = self
-                .eh
-                .as_ref()
-                .and_then(|eh| eh.boundary_before.get(&pos).cloned())
+            // A `try` that starts inside its first block: its start labels
+            // go in after the ops before it (`EhPlan::split_entries`).
+            let mut split: Option<(usize, Vec<eh::RegionSlot>)> = None;
+            if let Some(eh) = self.eh.as_ref()
+                && let Some(&k) = eh.split_entries.get(&b)
+            {
+                let slots = eh.boundary_before.get(&pos).cloned().unwrap_or_default();
+                if slots.is_empty() || slots.iter().any(|&(_, arm)| arm.is_some()) {
+                    fail!("exception handling not supported");
+                }
+                split = Some((k, slots));
+            }
+            if split.is_none()
+                && let Some(slots) = self
+                    .eh
+                    .as_ref()
+                    .and_then(|eh| eh.boundary_before.get(&pos).cloned())
             {
                 // Place outermost start labels first; emit catch entry prelude
                 // right after the catch handler's start label (before `b`'s own
@@ -1545,7 +1558,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if !ended && self.emit_entry_dispatch(b)? {
                 ended = true;
             }
-            for &o in if ended { &empty } else { &ops } {
+            for (i, &o) in if ended { &empty } else { &ops }.iter().enumerate() {
+                if let Some((k, slots)) = &split
+                    && i == *k
+                {
+                    // What comes before the `try` is done there.
+                    if ops[..i].iter().any(|d| {
+                        self.deferred_ops.contains(d) && !self.deferred_emitted.contains(d)
+                    }) {
+                        fail!("exception handling not supported");
+                    }
+                    self.spill();
+                    for &slot in slots.iter().rev() {
+                        self.asm.place(slot_start_labels[&slot]);
+                    }
+                }
                 let start = self.asm.position();
                 self.op_start = start;
                 let result = self.emit(o, b, &successors, forced.contains_key(&b));

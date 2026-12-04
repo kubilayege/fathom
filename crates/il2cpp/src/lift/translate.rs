@@ -718,6 +718,8 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     written_uninits: HashSet<VarnodeId>,
     /// ELF `.eh_frame` call sites for this method (empty when no EH handlers).
     eh_sites: &'x [crate::image::EhSite],
+    /// Call-site ranges with no landing pad ([`crate::image::EhInfo::unwind_only`]).
+    eh_unwind_only: &'x [(u64, u64)],
     /// Validated exception handling plan when `eh_sites` is non-empty.
     eh: Option<eh::EhPlan>,
     /// SSA copy-propagation map: copied varnode -> canonical source varnode.
@@ -790,6 +792,12 @@ fn is_ref(ty: &Ty) -> bool {
 }
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
+    /// The call-site ranges with no landing pad of the method.
+    pub fn with_unwind_only(mut self, ranges: &'x [(u64, u64)]) -> Self {
+        self.eh_unwind_only = ranges;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         f: &'x Funcdata,
@@ -888,6 +896,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             constructed: HashSet::default(),
             written_uninits: HashSet::default(),
             eh_sites,
+            eh_unwind_only: &[],
             eh: None,
             copy_alias: HashMap::default(),
             inline_skip: HashSet::default(),

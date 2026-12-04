@@ -99,6 +99,9 @@ pub(super) struct EhPlan {
     /// A jump into the entry from outside the region sets the local and
     /// branches (or `leave`s) to the dispatcher instead.
     pub entry_of: HashMap<i32, (i32, usize)>,
+    /// First blocks of `try` regions that start with code no handler's
+    /// call-site range covers: the index of the op the `try` starts at.
+    pub split_entries: HashMap<i32, usize>,
 }
 
 impl EhPlan {
@@ -1797,6 +1800,35 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
 
+        // A `try` holds only what a handler's call-site range covers: a call
+        // the ranges leave out (Ghidra merged the block across the range's
+        // start), or a check whose raiser they leave out, throws past the
+        // handler natively but into it here.
+        // Its first block may start with such calls when nothing in the
+        // `try` comes back to it: they go before the `try`, which starts
+        // where the range does.
+        let mut split_entries: HashMap<i32, usize> = HashMap::default();
+        for r in &regions {
+            for &b in &r.try_blocks {
+                match self.unprotected_throw(b, by_block, by_index, &dropped_ops)? {
+                    None => {}
+                    Some(Some(at))
+                        if successors.iter().all(|(src, dsts)| {
+                            !dsts.contains(&b) || !r.try_blocks.contains(src)
+                        }) && !entry_of.contains_key(&b)
+                            && split_entries.get(&b).is_none_or(|&k| k == at) =>
+                    {
+                        split_entries.insert(b, at);
+                    }
+                    Some(_) => {
+                        eh_fail!(format!(
+                            "a throw no call-site range covers in try block {b}"
+                        ));
+                    }
+                }
+            }
+        }
+
         let _ = eh_cbranch_ops;
         Ok(EhPlan {
             regions,
@@ -1815,7 +1847,121 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             ret_trampoline: None,
             entry_dispatch,
             entry_of,
+            split_entries,
         })
+    }
+}
+
+impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
+    /// The start of the call-site range with a handler an address is in.
+    fn handling_site(&self, at: u64) -> Option<u64> {
+        self.eh_sites
+            .iter()
+            .find(|s| s.action > 0 && s.start <= at && at < s.end)
+            .map(|s| s.start)
+    }
+
+    /// Whether a call at an address may throw past every handler: its
+    /// range has no landing pad, or one that only cleans up. (A call in no
+    /// range is one the compiler knows does not throw.)
+    fn unhandled_at(&self, at: u64) -> bool {
+        self.eh_unwind_only.iter().any(|&(s, e)| s <= at && at < e)
+            || self
+                .eh_sites
+                .iter()
+                .any(|s| s.action == 0 && s.start <= at && at < s.end)
+    }
+
+    /// What in block `b` may throw at an address no handler's call-site
+    /// range covers (a call, or a raiser its check branches to): `None`
+    /// when nothing does; `Some(Some(k))` when only calls before op `k`
+    /// do, op `k` being the first in the range of the first covered call.
+    fn unprotected_throw(
+        &mut self,
+        b: i32,
+        by_block: &BTreeMap<i32, Vec<OpId>>,
+        by_index: &HashMap<i32, BlockId>,
+        eh_dropped: &HashSet<OpId>,
+    ) -> R<Option<Option<usize>>> {
+        let empty = Vec::new();
+        let ops = by_block.get(&b).unwrap_or(&empty);
+        let mut unhandled: Vec<usize> = Vec::new();
+        let mut first_handled: Option<(usize, u64)> = None;
+        for (i, &o) in ops.iter().enumerate() {
+            if eh_dropped.contains(&o) {
+                continue;
+            }
+            let op = self.op(o);
+            if !matches!(op.code(), OpCode::Call | OpCode::Callind) {
+                continue;
+            }
+            if op.code() == OpCode::Call
+                && matches!(
+                    self.rt.helper(self.target(op)),
+                    Some(
+                        Helper::ClassInit
+                            | Helper::ClassInitReturn
+                            | Helper::MetadataInit
+                            | Helper::MetadataInitInline
+                            | Helper::MethodRgctxInit
+                            | Helper::WriteBarrier
+                            | Helper::IsInst
+                            | Helper::CxaBeginCatch
+                            | Helper::CxaEndCatch
+                    )
+                )
+            {
+                continue;
+            }
+            let at = op.get_addr().get_offset();
+            match self.handling_site(at) {
+                Some(start) => {
+                    if first_handled.is_none() {
+                        first_handled = Some((i, start));
+                    }
+                }
+                None if self.unhandled_at(at) => unhandled.push(i),
+                None => {}
+            }
+        }
+        // A check whose failure arm calls a raiser.
+        let mut raise_unhandled = false;
+        if let Some(&block) = by_index.get(&b) {
+            let fb = self.f.block(block);
+            if fb.size_out() == 2 {
+                for i in 0..2 {
+                    let target = self.block_index(fb.get_out(i));
+                    for &o in by_block.get(&target).unwrap_or(&empty) {
+                        let op = self.op(o);
+                        if op.code() == OpCode::Call
+                            && matches!(
+                                self.rt.helper(self.target(op)),
+                                Some(Helper::RaiseNamed(_))
+                            )
+                            && self.handling_site(op.get_addr().get_offset()).is_none()
+                            && self.unhandled_at(op.get_addr().get_offset())
+                        {
+                            raise_unhandled = true;
+                        }
+                    }
+                }
+            }
+        }
+        if unhandled.is_empty() && !raise_unhandled {
+            return Ok(None);
+        }
+        if raise_unhandled {
+            return Ok(Some(None));
+        }
+        let Some((first, start)) = first_handled else {
+            return Ok(Some(None));
+        };
+        let k = ops
+            .iter()
+            .position(|&o| self.op(o).get_addr().get_offset() >= start)
+            .unwrap_or(first)
+            .min(first);
+        Ok(Some(unhandled.iter().all(|&i| i < k).then_some(k)))
     }
 }
 

@@ -53,6 +53,10 @@ pub struct EhInfo {
     pub pc_begin: u64,
     pub pc_end: u64,
     pub sites: Vec<EhSite>,
+    /// Call-site ranges with no landing pad: calls there may throw, and
+    /// nothing in the function catches it. (A call in no range does not
+    /// throw.)
+    pub unwind_only: Vec<(u64, u64)>,
 }
 
 pub struct Image<'a> {
@@ -752,6 +756,7 @@ impl<'a> Image<'a> {
             return None;
         }
         let mut sites = Vec::new();
+        let mut unwind_only = Vec::new();
         if lsda_enc != 0xff && aug.first() == Some(&b'z') {
             let (alen, next) = self.read_uleb(fp)?;
             fp = next;
@@ -825,7 +830,10 @@ impl<'a> Image<'a> {
                     };
                     let (cs_act, n4) = self.read_uleb(n3)?;
                     lp = n4;
-                    if cs_lp != 0 {
+                    if cs_lp == 0 {
+                        let start = pc_begin.wrapping_add(cs_s);
+                        unwind_only.push((start, start.wrapping_add(cs_l)));
+                    } else {
                         sites.push(EhSite {
                             start: pc_begin.wrapping_add(cs_s),
                             end: pc_begin.wrapping_add(cs_s).wrapping_add(cs_l),
@@ -841,6 +849,7 @@ impl<'a> Image<'a> {
             pc_begin,
             pc_end,
             sites,
+            unwind_only,
         })
     }
 
@@ -1056,7 +1065,7 @@ mod tests {
         buf[0x81] = 0xff; // ttype omitted
         buf[0x82] = 0x01; // call-site encoding = uleb128
         buf[0x83] = 8; // call-site table length = 8 bytes
-        // Site 1: start=+0x00, len=+0x10, lp=0 (skipped), action=0
+        // Site 1: start=+0x00, len=+0x10, lp=0 (unwind only), action=0
         buf[0x84..0x88].copy_from_slice(&[0x00, 0x10, 0x00, 0x00]);
         // Site 2: start=+0x10, len=+0x20, lp=+0x60, action=1
         buf[0x88..0x8c].copy_from_slice(&[0x10, 0x20, 0x60, 0x01]);
@@ -1075,6 +1084,7 @@ mod tests {
                     action: 1,
                     catch_all: false,
                 }],
+                unwind_only: vec![(0x1200, 0x1210)],
             })
         );
         assert_eq!(img.eh_info(0x1280), None);
