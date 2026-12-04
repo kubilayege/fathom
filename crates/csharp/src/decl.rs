@@ -445,6 +445,14 @@ pub struct ModuleWriter<'u, 'a> {
     /// and the bodies this writer cannot translate go between fallback
     /// marker lines.
     fallbacks: Option<HashSet<u32>>,
+    /// The type (row) whose body the next line is in, 0 outside any type
+    /// and namespace, or `NAMESPACE_SCOPE` and an index into
+    /// `namespace_scopes` in a namespace's block. A type's attributes and
+    /// declaration line are in the scope around it, as C# resolves them.
+    scope: u32,
+    namespace_scopes: Vec<String>,
+    /// The scope of each line of `out`.
+    scopes: Vec<u32>,
 }
 
 /// A property whose accessors the compiler generated around a backing
@@ -500,8 +508,8 @@ fn is_lambda_name(raw: &str) -> bool {
     raw.starts_with('<') && (raw.contains(">b__") || raw.contains(">g__"))
 }
 
-/// The output lines without the generated members nothing refers to.
-fn without_unused(out: Vec<String>, generated: &[Generated]) -> Vec<String> {
+/// Which output lines declare generated members nothing refers to.
+fn unused_lines(out: &[String], generated: &[Generated]) -> Vec<bool> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '@';
     let wanted: HashSet<&str> = generated.iter().map(|g| g.name.as_str()).collect();
     let mut mentions: HashMap<&str, Vec<usize>> = HashMap::default();
@@ -549,11 +557,7 @@ fn without_unused(out: Vec<String>, generated: &[Generated]) -> Vec<String> {
             break;
         }
     }
-    out.into_iter()
-        .zip(removed)
-        .filter(|(_, removed)| !removed)
-        .map(|(line, _)| line)
-        .collect()
+    removed
 }
 
 /// A body's text, its constructor initializer, its field initializers and
@@ -592,6 +596,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             closure_fields: Default::default(),
             generated: Vec::new(),
             fallbacks: None,
+            scope: 0,
+            scopes: Vec::new(),
+            namespace_scopes: Vec::new(),
         }
     }
 
@@ -632,6 +639,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
 
     fn line(&mut self, text: impl AsRef<str>) {
         let text = text.as_ref();
+        self.scopes.push(self.scope);
         if text.is_empty() {
             self.out.push(String::new());
         } else {
@@ -701,11 +709,14 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 self.line(format!("namespace {name}"));
                 self.line("{");
                 self.indent += 1;
+                self.scope = crate::usings::NAMESPACE_SCOPE | self.namespace_scopes.len() as u32;
+                self.namespace_scopes.push(namespace.clone());
             }
             for rid in types {
                 self.write_type(rid);
             }
             if scoped {
+                self.scope = 0;
                 self.indent -= 1;
                 self.line("}");
             }
@@ -796,8 +807,22 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             }
         }
         let stats = self.stats.clone();
-        let out = without_unused(std::mem::take(&mut self.out), &self.generated);
-        let out: Vec<String> = out.into_iter().filter(|l| l != REMOVED_LINE).collect();
+        let out = std::mem::take(&mut self.out);
+        let unused = unused_lines(&out, &self.generated);
+        let (out, scopes): (Vec<String>, Vec<u32>) = out
+            .into_iter()
+            .zip(std::mem::take(&mut self.scopes))
+            .zip(unused)
+            .filter(|((line, _), unused)| !unused && line != REMOVED_LINE)
+            .map(|(kept, _)| kept)
+            .unzip();
+        let out = crate::usings::shorten(
+            self.universe,
+            self.module,
+            out,
+            &scopes,
+            &self.namespace_scopes,
+        );
         (out.join("\n") + "\n", stats)
     }
 
@@ -1035,6 +1060,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
     }
 
     fn write_type_lines(&mut self, rid: u32) {
+        let parent_scope = self.scope;
         self.stats.types += 1;
         let Ok(row) = TypeDefRow::read(self.tables(), rid) else {
             return;
@@ -1123,6 +1149,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             self.line(format!("{visibility} enum {name} : {underlying_text}"));
             self.line("{");
             self.indent += 1;
+            self.scope = rid;
             for field in self
                 .universe
                 .module(self.module)
@@ -1145,6 +1172,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     constant_as(&underlying_text, &value)
                 ));
             }
+            self.scope = parent_scope;
             self.indent -= 1;
             self.line("}");
             return;
@@ -1326,6 +1354,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         }
         self.line("{");
         self.indent += 1;
+        self.scope = rid;
 
         let metadata = self.universe.module(self.module).metadata();
         let readonly_struct = value_type && modifiers.iter().any(|m| m == "readonly");
@@ -1390,6 +1419,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             &ctor_spans,
             &nested_spans,
         );
+        self.scope = parent_scope;
         self.indent -= 1;
         self.line("}");
     }

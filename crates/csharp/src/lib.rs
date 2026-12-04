@@ -21,6 +21,7 @@ pub mod statements;
 pub mod strings;
 pub mod structure;
 pub mod tidy;
+pub mod usings;
 
 pub use decl::Stats;
 

@@ -1,0 +1,1118 @@
+//! Short type names and `using` directives.
+//!
+//! The writer spells every type `global::Namespace.Type`, which nothing in
+//! scope can rebind, and the passes that read its output match those
+//! spellings. This last pass shortens a name only where C# binds the shorter
+//! name to the same type or member, by the lookup rules of the C# spec
+//! (simple names, §12.8.4; namespace and type names, §7.6):
+//!
+//! - `Type`, with `using Namespace;` at the top of the file, when no local,
+//!   parameter, member of an enclosing type or its bases, type parameter,
+//!   type or namespace of an enclosing namespace, or type of another imported
+//!   namespace has that name;
+//! - else `Namespace.Type`, when the namespace's first part binds to the
+//!   global namespace's;
+//! - `Member` for `Type.Member`, a static member or nested type of an
+//!   enclosing type, when nothing nearer has that name and every member of
+//!   that name is static;
+//! - `T?` for `System.Nullable<T>`.
+//!
+//! Anything the check is unsure of (a base type that does not resolve, a
+//! name both a namespace and a type use) keeps the longer spelling.
+
+use crate::decl::{field_name, method_name};
+use crate::names::{ident, split_arity};
+use fathom_cil::det::{HashMap, HashSet};
+use fathom_cil::tables::*;
+use fathom_cil::universe::{ModuleId, TypeDefId};
+use fathom_cil::{TableId, Token, Universe};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+/// The public top-level types of netstandard 2.1 and Unity 6000.0's engine
+/// assemblies (`examples/typenames.rs`), by namespace.
+const FRAMEWORK_TYPES: &str = include_str!("framework_types.txt");
+
+/// The bit of a line's scope that marks a namespace's block (see `shorten`).
+pub const NAMESPACE_SCOPE: u32 = 0x8000_0000;
+
+/// The line a method that does not lift keeps; tools look for it verbatim.
+const STUB: &str = "throw (global::System.Exception)(null);";
+
+/// What a name stands for among a type's members.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    /// Static members only (fields, methods, properties).
+    Static,
+    /// A nested type.
+    Nested,
+    /// Instance members, type parameters, events, or a mix.
+    Other,
+}
+
+/// The names member lookup finds in a type: its members and those of its
+/// base types, and its type parameters.
+#[derive(Default)]
+struct Level {
+    names: HashMap<String, Kind>,
+    /// A base type did not resolve: any name may be a member.
+    unknown: bool,
+}
+
+impl Level {
+    fn add(&mut self, name: String, kind: Kind) {
+        self.names
+            .entry(name)
+            .and_modify(|k| {
+                if *k != kind {
+                    *k = Kind::Other;
+                }
+            })
+            .or_insert(kind);
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.unknown || self.names.contains_key(name)
+    }
+}
+
+/// Where a line is: its namespace, its enclosing types (innermost first)
+/// and the names its type declares as locals, parameters or labels.
+struct Scope {
+    namespace: Vec<String>,
+    chain: Vec<TypeDefId>,
+    bare: HashSet<String>,
+}
+
+/// How a short name binds to its type.
+enum Binding {
+    /// Through the enclosing namespaces.
+    Walk,
+    /// Through a `using` directive for this namespace.
+    Import(String),
+}
+
+struct Shortener<'u, 'a> {
+    universe: &'u Universe<'a>,
+    /// (namespace, name, arity) of every top-level type, as written.
+    types: HashSet<(String, String, usize)>,
+    /// (namespace, name) of every top-level type, any arity.
+    any_arity: HashSet<(String, String)>,
+    /// (name, arity) to the namespaces with such a type.
+    by_name: HashMap<(String, usize), BTreeSet<String>>,
+    /// Every namespace, as written, with its enclosing ones.
+    namespaces: HashSet<String>,
+    /// Namespaces `using` directives may import.
+    imports: BTreeSet<String>,
+    /// Namespaces a short name needs imported.
+    used: RefCell<BTreeSet<String>>,
+    levels: RefCell<HashMap<TypeDefId, Rc<Level>>>,
+    nested: RefCell<HashMap<ModuleId, Rc<HashMap<u32, Vec<u32>>>>>,
+}
+
+fn written_namespace(raw: &str) -> Vec<String> {
+    raw.split('.')
+        .filter(|part| !part.is_empty())
+        .map(ident)
+        .collect()
+}
+
+fn is_ident_start(c: char) -> bool {
+    c == '_' || c == '@' || c.is_alphabetic()
+}
+
+fn is_ident_char(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
+}
+
+/// The end of the string or character literal starting at `at`.
+fn literal_end(bytes: &[u8], at: usize) -> usize {
+    let quote = bytes[at];
+    let mut i = at + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b if b == quote => return i + 1,
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// The identifier starting at `at`, if one does.
+fn ident_at(line: &str, at: usize) -> Option<&str> {
+    let rest = &line[at..];
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if !is_ident_start(first) {
+        return None;
+    }
+    let end = chars
+        .find(|&(_, c)| !is_ident_char(c))
+        .map_or(rest.len(), |(i, _)| i);
+    Some(&rest[..end])
+}
+
+/// The words of `line` outside literals and comments, with what precedes
+/// each (the last non-space character before it, or `None` at the start).
+fn words(line: &str) -> Vec<(usize, &str)> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            i = literal_end(bytes, i);
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            break;
+        }
+        let c = line[i..].chars().next().unwrap_or(' ');
+        if is_ident_start(c) || c.is_numeric() {
+            let rest = &line[i..];
+            let len = rest
+                .char_indices()
+                .skip(1)
+                .find(|&(_, c)| !is_ident_char(c))
+                .map_or(rest.len(), |(at, _)| at);
+            if !c.is_numeric() {
+                out.push((i, &rest[..len]));
+            }
+            i += len;
+            continue;
+        }
+        i += c.len_utf8();
+    }
+    out
+}
+
+const MODIFIERS: &[&str] = &[
+    "public",
+    "private",
+    "protected",
+    "internal",
+    "static",
+    "unsafe",
+    "extern",
+];
+
+/// The identifiers of `lines` (a type's members) that may name a local, a
+/// parameter, a label, a type parameter or an unqualified member: words not
+/// after `.` or `::`, leaving out type names after `class`, `struct`,
+/// `interface`, `enum`, the names of constructor and finalizer declarations
+/// of `own`, and on the lines that declare members (the least indented),
+/// the type's own `members` outside parentheses.
+fn bare_names<'l>(
+    lines: impl Iterator<Item = &'l str> + Clone,
+    own: &str,
+    members: &HashSet<String>,
+) -> HashSet<String> {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let member_indent = lines
+        .clone()
+        .filter(|line| !line.trim().is_empty())
+        .map(indent)
+        .min()
+        .unwrap_or(0);
+    let mut bare = HashSet::default();
+    for line in lines {
+        let found = words(line);
+        let declares = indent(line) == member_indent;
+        // Parentheses open before each word, counted as the words go.
+        let (mut depth, mut counted) = (0usize, 0usize);
+        for (index, &(at, word)) in found.iter().enumerate() {
+            if declares {
+                depth = paren_depth(&line[counted..at], depth);
+                counted = at;
+            }
+            let before = line[..at].trim_end();
+            if before.ends_with('.') || before.ends_with("::") {
+                continue;
+            }
+            if declares && members.contains(word) && depth == 0 {
+                continue;
+            }
+            let previous = index
+                .checked_sub(1)
+                .map(|p| found[p])
+                .filter(|&(p_at, p_word)| line[p_at + p_word.len()..at].trim().is_empty());
+            let previous_word = previous.map(|(_, w)| w);
+            if matches!(
+                previous_word,
+                Some("class" | "struct" | "interface" | "enum" | "record")
+            ) {
+                continue;
+            }
+            if word == own
+                && line[at + word.len()..].trim_start().starts_with('(')
+                && (before.is_empty()
+                    || before.ends_with('~')
+                    || previous_word.is_some_and(|w| MODIFIERS.contains(&w)))
+            {
+                continue;
+            }
+            bare.insert(word.to_string());
+        }
+    }
+    bare
+}
+
+/// How many parentheses are open at the end of `text`, outside literals,
+/// with `depth` open before it.
+fn paren_depth(text: &str, mut depth: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                i = literal_end(bytes, i);
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    depth
+}
+
+/// Byte offsets of the attribute names in `line`: right after the `[` of
+/// an attribute section, its `target:` or a `,` between its attributes.
+fn attribute_names(line: &str) -> HashSet<usize> {
+    let bytes = line.as_bytes();
+    let mut names = HashSet::default();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            i = literal_end(bytes, i);
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            break;
+        }
+        let before = line[..i].trim_end();
+        if b == b'[' && (before.is_empty() || before.ends_with('(') || before.ends_with(',')) {
+            // An attribute section: names follow `[`, `target:` and `,` at
+            // its own depth.
+            let mut depth = 0usize;
+            let mut j = i + 1;
+            let mut expect_name = true;
+            while j < bytes.len() {
+                let c = bytes[j];
+                match c {
+                    b'"' | b'\'' => {
+                        j = literal_end(bytes, j);
+                        expect_name = false;
+                        continue;
+                    }
+                    b' ' => {}
+                    b'(' | b'[' | b'{' => {
+                        depth += 1;
+                        expect_name = false;
+                    }
+                    b')' | b'}' => {
+                        depth = depth.saturating_sub(1);
+                    }
+                    b']' => {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    b',' if depth == 0 => expect_name = true,
+                    b':' if depth == 0 && bytes.get(j + 1) != Some(&b':') => expect_name = true,
+                    _ => {
+                        if expect_name && depth == 0 {
+                            let word_end = line[j..]
+                                .char_indices()
+                                .find(|&(_, c)| !is_ident_char(c))
+                                .map_or(line.len(), |(at, _)| j + at);
+                            let after = &line[word_end..];
+                            // A target (`field:`) is followed by one `:`.
+                            if !(after.starts_with(':') && !after.starts_with("::")) {
+                                names.insert(j);
+                                expect_name = false;
+                            }
+                            j = word_end.max(j + 1);
+                            continue;
+                        }
+                    }
+                }
+                j += 1;
+            }
+            i = j + 1;
+            continue;
+        }
+        i += line[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    names
+}
+
+/// The `<...>` starting at `at` (which holds `<`): its end (after `>`) and
+/// how many type arguments it has.
+fn type_arguments(line: &str, at: usize) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut depth = 0usize;
+    let mut parens = 0usize;
+    let mut count = 1;
+    for (i, &b) in bytes.iter().enumerate().skip(at) {
+        match b {
+            b'<' => depth += 1,
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((i + 1, count));
+                }
+            }
+            b'(' => parens += 1,
+            b')' => parens = parens.checked_sub(1)?,
+            b',' if depth == 1 && parens == 0 => count += 1,
+            b';' | b'{' | b'}' | b'=' | b'"' | b'\'' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+impl<'u, 'a> Shortener<'u, 'a> {
+    fn new(universe: &'u Universe<'a>) -> Self {
+        let mut this = Self {
+            universe,
+            types: HashSet::default(),
+            any_arity: HashSet::default(),
+            by_name: HashMap::default(),
+            namespaces: HashSet::default(),
+            imports: BTreeSet::new(),
+            used: RefCell::new(BTreeSet::new()),
+            levels: RefCell::new(HashMap::default()),
+            nested: RefCell::new(HashMap::default()),
+        };
+        // IL2CPP strips the types a game does not use from its metadata,
+        // and the code compiles against the full assemblies: their types
+        // count too.
+        for line in FRAMEWORK_TYPES.lines() {
+            let (namespace, names) = line.split_once('\t').unwrap_or(("", line));
+            for name in names.split(' ').filter(|name| !name.is_empty()) {
+                this.add_type(namespace, name);
+            }
+        }
+        for (_, module) in universe.modules() {
+            let metadata = module.metadata();
+            let tables = &metadata.tables;
+            let text = |index: StringIndex| {
+                String::from_utf8_lossy(metadata.strings.bytes(index.0).unwrap_or_default())
+                    .into_owned()
+            };
+            for rid in 1..=tables.row_count(TableId::TypeDef) {
+                if module.relations.enclosing_type.contains_key(&rid) {
+                    continue;
+                }
+                if let Ok(row) = TypeDefRow::read(tables, rid) {
+                    this.add_type(&text(row.namespace), &text(row.name));
+                }
+            }
+            for rid in 1..=tables.row_count(TableId::ExportedType) {
+                if let Ok(row) = ExportedTypeRow::read(tables, rid)
+                    && row.implementation.table_id() != Some(TableId::ExportedType)
+                {
+                    this.add_type(&text(row.namespace), &text(row.name));
+                }
+            }
+        }
+        this
+    }
+
+    fn add_type(&mut self, namespace: &str, name: &str) {
+        let parts = written_namespace(namespace);
+        let (name, arity) = split_arity(name);
+        let name = ident(name);
+        let namespace = parts.join(".");
+        self.types.insert((namespace.clone(), name.clone(), arity));
+        self.any_arity.insert((namespace.clone(), name.clone()));
+        self.by_name
+            .entry((name, arity))
+            .or_default()
+            .insert(namespace);
+        for end in 1..=parts.len() {
+            self.namespaces.insert(parts[..end].join("."));
+        }
+    }
+
+    fn nested_of(&self, module: ModuleId) -> Rc<HashMap<u32, Vec<u32>>> {
+        self.nested
+            .borrow_mut()
+            .entry(module)
+            .or_insert_with(|| {
+                let mut map: HashMap<u32, Vec<u32>> = HashMap::default();
+                for (&inner, &outer) in &self.universe.module(module).relations.enclosing_type {
+                    map.entry(outer).or_default().push(inner);
+                }
+                Rc::new(map)
+            })
+            .clone()
+    }
+
+    fn level(&self, id: TypeDefId) -> Rc<Level> {
+        if let Some(level) = self.levels.borrow().get(&id) {
+            return level.clone();
+        }
+        let mut level = Level::default();
+        let module = self.universe.module(id.module);
+        for &rid in module
+            .relations
+            .generic_params
+            .get(&Token::new(TableId::TypeDef, id.rid))
+            .map_or(&[][..], Vec::as_slice)
+        {
+            if let Ok(row) = GenericParamRow::read(&module.metadata().tables, rid) {
+                let raw = module
+                    .metadata()
+                    .strings
+                    .get(row.name.0)
+                    .unwrap_or_default();
+                level.add(ident(&raw), Kind::Other);
+            }
+        }
+        let interface = TypeDefRow::read(&module.metadata().tables, id.rid)
+            .is_ok_and(|row| row.flags & 0x20 != 0);
+        // The type and its base classes; an interface's base interfaces
+        // and object's members.
+        let mut pending = vec![id];
+        let mut seen: HashSet<TypeDefId> = HashSet::default();
+        while let Some(current) = pending.pop() {
+            if !seen.insert(current) || seen.len() > 256 {
+                continue;
+            }
+            self.members(current, &mut level);
+            match self.universe.base_type(current) {
+                Ok(Some(base)) => pending.push(base),
+                Ok(None) => {}
+                Err(_) => level.unknown = true,
+            }
+            if interface {
+                let owner = self.universe.module(current.module);
+                for &row_id in owner
+                    .relations
+                    .interface_impls
+                    .get(&current.rid)
+                    .map_or(&[][..], Vec::as_slice)
+                {
+                    let base = InterfaceImplRow::read(&owner.metadata().tables, row_id)
+                        .ok()
+                        .and_then(|row| {
+                            self.universe
+                                .resolve_type_token(current.module, row.interface)
+                                .ok()
+                        });
+                    match base {
+                        Some(base) => pending.push(base),
+                        None => level.unknown = true,
+                    }
+                }
+            }
+        }
+        if interface {
+            for name in [
+                "Equals",
+                "GetHashCode",
+                "GetType",
+                "ToString",
+                "ReferenceEquals",
+                "MemberwiseClone",
+                "Finalize",
+            ] {
+                level.add(name.into(), Kind::Other);
+            }
+        }
+        let level = Rc::new(level);
+        self.levels.borrow_mut().insert(id, level.clone());
+        level
+    }
+
+    /// Adds the members `id` declares to `level`.
+    fn members(&self, id: TypeDefId, level: &mut Level) {
+        let module = self.universe.module(id.module);
+        let metadata = module.metadata();
+        let tables = &metadata.tables;
+        let text = |index: StringIndex| metadata.strings.get(index.0).unwrap_or_default();
+        let kind_of = |flags: u32| {
+            if flags & 0x10 != 0 {
+                Kind::Static
+            } else {
+                Kind::Other
+            }
+        };
+        for field in metadata.type_fields(id.rid).unwrap_or_default() {
+            if let Ok(row) = FieldRow::read(tables, field) {
+                let kind = kind_of(row.flags as u32);
+                level.add(ident(&text(row.name)), kind);
+                level.add(field_name(self.universe, id.module, field), kind);
+            }
+        }
+        for method in metadata.type_methods(id.rid).unwrap_or_default() {
+            if let Ok(row) = MethodDefRow::read(tables, method) {
+                let raw = text(row.name);
+                if raw == ".ctor" || raw == ".cctor" {
+                    continue;
+                }
+                let kind = kind_of(row.flags as u32);
+                level.add(ident(&raw), kind);
+                level.add(method_name(self.universe, id.module, method), kind);
+            }
+        }
+        for property in metadata.type_properties(id.rid).unwrap_or_default() {
+            if let Ok(row) = PropertyRow::read(tables, property) {
+                // The signature's HASTHIS bit says whether it is static.
+                let instance = metadata
+                    .blobs
+                    .get(row.signature.0)
+                    .ok()
+                    .and_then(|blob| blob.first().copied())
+                    .is_none_or(|header| header & 0x20 != 0);
+                let kind = if instance { Kind::Other } else { Kind::Static };
+                level.add(ident(&text(row.name)), kind);
+            }
+        }
+        for event in metadata.type_events(id.rid).unwrap_or_default() {
+            if let Ok(row) = EventRow::read(tables, event) {
+                level.add(ident(&text(row.name)), Kind::Other);
+            }
+        }
+        for &inner in self
+            .nested_of(id.module)
+            .get(&id.rid)
+            .map_or(&[][..], Vec::as_slice)
+        {
+            if let Ok(row) = TypeDefRow::read(tables, inner) {
+                level.add(ident(split_arity(&text(row.name)).0), Kind::Nested);
+            }
+        }
+    }
+
+    /// The written namespace and names (outermost first) of a type.
+    fn path(&self, id: TypeDefId) -> (String, Vec<String>) {
+        let module = self.universe.module(id.module);
+        let tables = &module.metadata().tables;
+        let text = |index: StringIndex| module.metadata().strings.get(index.0).unwrap_or_default();
+        let mut names = Vec::new();
+        let mut rid = id.rid;
+        loop {
+            let Ok(row) = TypeDefRow::read(tables, rid) else {
+                return (String::new(), Vec::new());
+            };
+            names.push(ident(split_arity(&text(row.name)).0));
+            match module.relations.enclosing_type.get(&rid) {
+                Some(&outer) => rid = outer,
+                None => {
+                    names.reverse();
+                    return (written_namespace(&text(row.namespace)).join("."), names);
+                }
+            }
+        }
+    }
+
+    /// Whether `name` is a local, parameter or member name where `scope`
+    /// is, which hides types and namespaces of that name.
+    fn hidden(&self, scope: &Scope, name: &str) -> bool {
+        scope.bare.contains(name) || scope.chain.iter().any(|&t| self.level(t).has(name))
+    }
+
+    /// How `name` with `arity` type arguments binds to the top-level type
+    /// `name` of `target` where `scope` is, if it does.
+    fn bind_type(&self, scope: &Scope, name: &str, arity: usize, target: &str) -> Option<Binding> {
+        if self.hidden(scope, name) {
+            return None;
+        }
+        for depth in (0..=scope.namespace.len()).rev() {
+            let namespace = scope.namespace[..depth].join(".");
+            let child = if namespace.is_empty() {
+                name.to_string()
+            } else {
+                format!("{namespace}.{name}")
+            };
+            if self.namespaces.contains(&child) {
+                return None;
+            }
+            if self
+                .types
+                .contains(&(namespace.clone(), name.to_string(), arity))
+            {
+                return (namespace == target).then_some(Binding::Walk);
+            }
+        }
+        let candidates = self.by_name.get(&(name.to_string(), arity))?;
+        let mut imported = candidates
+            .iter()
+            .filter(|namespace| self.imports.contains(*namespace));
+        match (imported.next(), imported.next()) {
+            (Some(only), None) if only == target => Some(Binding::Import(target.to_string())),
+            _ => None,
+        }
+    }
+
+    /// Whether `name` binds to nothing where `scope` is.
+    fn unbound(&self, scope: &Scope, name: &str) -> bool {
+        if self.hidden(scope, name) {
+            return false;
+        }
+        for depth in (0..=scope.namespace.len()).rev() {
+            let namespace = scope.namespace[..depth].join(".");
+            let child = if namespace.is_empty() {
+                name.to_string()
+            } else {
+                format!("{namespace}.{name}")
+            };
+            if self.namespaces.contains(&child)
+                || self.any_arity.contains(&(namespace, name.to_string()))
+            {
+                return false;
+            }
+        }
+        !self.imports.iter().any(|namespace| {
+            self.any_arity
+                .contains(&(namespace.clone(), name.to_string()))
+        })
+    }
+
+    /// Whether `first` binds to the global namespace's namespace `first`.
+    fn binds_root_namespace(&self, scope: &Scope, first: &str) -> bool {
+        if self.hidden(scope, first) || !self.namespaces.contains(first) {
+            return false;
+        }
+        for depth in (1..=scope.namespace.len()).rev() {
+            let namespace = scope.namespace[..depth].join(".");
+            if self.namespaces.contains(&format!("{namespace}.{first}"))
+                || self.any_arity.contains(&(namespace, first.to_string()))
+            {
+                return false;
+            }
+        }
+        !self.any_arity.contains(&(String::new(), first.to_string()))
+    }
+
+    /// The qualified name starting at `at` (after `global::`): its dotted
+    /// parts, where they end and, if a `<` follows, the type arguments'
+    /// end and count.
+    fn qualified<'l>(line: &'l str, at: usize) -> (Vec<(usize, &'l str)>, usize) {
+        let mut parts = Vec::new();
+        let mut i = at;
+        while let Some(word) = ident_at(line, i) {
+            parts.push((i, word));
+            i += word.len();
+            if line[i..].starts_with('.')
+                && line[i + 1..].chars().next().is_some_and(is_ident_start)
+            {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        (parts, i)
+    }
+
+    /// Where among `parts` the top-level type is: its index, namespace and
+    /// arity.
+    fn split(&self, parts: &[(usize, &str)], arity: usize) -> Option<(usize, String, usize)> {
+        for index in (0..parts.len()).rev() {
+            let namespace: Vec<&str> = parts[..index].iter().map(|&(_, p)| p).collect();
+            let namespace = namespace.join(".");
+            let name = parts[index].1;
+            let arity = if index + 1 == parts.len() { arity } else { 0 };
+            if self
+                .types
+                .contains(&(namespace.clone(), name.to_string(), arity))
+            {
+                // A namespace of the same full name would make it ambiguous.
+                let full = if namespace.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{namespace}.{name}")
+                };
+                if self.namespaces.contains(&full) {
+                    return None;
+                }
+                return Some((index, namespace, arity));
+            }
+        }
+        None
+    }
+
+    /// Rewrites the names in `line` where `scope` is. `attributes` holds
+    /// the offsets of attribute names.
+    fn rewrite(&self, line: &str, scope: &Scope, attributes: &HashSet<usize>) -> String {
+        const GLOBAL: &str = "global::";
+        let bytes = line.as_bytes();
+        let mut out = String::with_capacity(line.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' || b == b'\'' {
+                let end = literal_end(bytes, i);
+                out.push_str(&line[i..end]);
+                i = end;
+                continue;
+            }
+            if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                out.push_str(&line[i..]);
+                break;
+            }
+            let preceded_by_word = line[..i].chars().next_back().is_some_and(is_ident_char);
+            if !line[i..].starts_with(GLOBAL) || preceded_by_word {
+                let c = line[i..].chars().next().unwrap_or(' ');
+                out.push(c);
+                i += c.len_utf8();
+                continue;
+            }
+            let start = i + GLOBAL.len();
+            let (parts, end) = Self::qualified(line, start);
+            if parts.is_empty() {
+                out.push_str(GLOBAL);
+                i = start;
+                continue;
+            }
+            let arguments = if line[end..].starts_with('<') {
+                type_arguments(line, end)
+            } else {
+                None
+            };
+            let arity = arguments.map_or(0, |(_, count)| count);
+            // `[Ns.Header]` names `Ns.HeaderAttribute`.
+            if attributes.contains(&i) && arguments.is_none() && self.split(&parts, 0).is_none() {
+                let short = parts[parts.len() - 1].1;
+                let long = format!("{short}Attribute");
+                let mut long_parts = parts.clone();
+                long_parts.last_mut().unwrap().1 = &long;
+                if let Some((index, namespace, 0)) = self.split(&long_parts, 0)
+                    && index + 1 == parts.len()
+                {
+                    out.push_str(&self.attribute_name(scope, &namespace, short, &long));
+                    i = end;
+                    continue;
+                }
+            }
+            let Some((index, namespace, arity)) = self.split(&parts, arity) else {
+                out.push_str(&line[i..end]);
+                i = end;
+                continue;
+            };
+            let name = parts[index].1;
+            let type_end = parts[index].0 + name.len();
+            // `System.Nullable<T>` is `T?`, except where `?` would read
+            // as something else.
+            if namespace == "System"
+                && name == "Nullable"
+                && index + 1 == parts.len()
+                && let Some((args_end, 1)) = arguments
+                && !line[end + 1..args_end - 1].trim().is_empty()
+                && !line[args_end..].starts_with(['.', '*', '?'])
+                && !line[..i].trim_end().ends_with(" is")
+                && !line[..i].trim_end().ends_with(" as")
+            {
+                let inner = self.rewrite(&line[end + 1..args_end - 1], scope, &HashSet::default());
+                out.push_str(&inner);
+                out.push('?');
+                i = args_end;
+                continue;
+            }
+            // A static member or nested type of an enclosing type.
+            if let Some(skip) = self.enclosing_member(scope, &namespace, &parts[index..]) {
+                i = parts[index + skip].0;
+                continue;
+            }
+            let attribute = attributes.contains(&i);
+            out.push_str(&self.type_name(
+                scope,
+                &namespace,
+                name,
+                arity,
+                attribute,
+                index + 1 == parts.len(),
+            ));
+            i = type_end;
+        }
+        out
+    }
+
+    /// How to write the attribute `short` that names the top-level type
+    /// `namespace.long` (`long` is `short` and `Attribute`).
+    fn attribute_name(&self, scope: &Scope, namespace: &str, short: &str, long: &str) -> String {
+        if self.unbound(scope, short)
+            && let Some(binding) = self.bind_type(scope, long, 0, namespace)
+        {
+            if let Binding::Import(namespace) = binding {
+                self.used.borrow_mut().insert(namespace);
+            }
+            return short.to_string();
+        }
+        let first = namespace.split('.').next().unwrap_or_default();
+        if namespace.is_empty() {
+            format!("global::{short}")
+        } else if self.binds_root_namespace(scope, first) {
+            format!("{namespace}.{short}")
+        } else {
+            format!("global::{namespace}.{short}")
+        }
+    }
+
+    /// How to write the top-level type `namespace.name` where `scope` is.
+    fn type_name(
+        &self,
+        scope: &Scope,
+        namespace: &str,
+        name: &str,
+        arity: usize,
+        attribute: bool,
+        last: bool,
+    ) -> String {
+        let qualified = |prefix: &str| {
+            if namespace.is_empty() {
+                format!("{prefix}{name}")
+            } else {
+                format!("{prefix}{namespace}.{name}")
+            }
+        };
+        // An attribute name `A` also finds `AAttribute`.
+        let attribute_ok = !attribute || (last && self.unbound(scope, &format!("{name}Attribute")));
+        if attribute_ok && let Some(binding) = self.bind_type(scope, name, arity, namespace) {
+            if let Binding::Import(namespace) = binding {
+                self.used.borrow_mut().insert(namespace);
+            }
+            if attribute
+                && let Some(short) = name.strip_suffix("Attribute")
+                && !short.is_empty()
+                && self.unbound(scope, short)
+            {
+                return short.to_string();
+            }
+            return name.to_string();
+        }
+        let first = namespace.split('.').next().unwrap_or_default();
+        if !namespace.is_empty() && self.binds_root_namespace(scope, first) {
+            return qualified("");
+        }
+        qualified("global::")
+    }
+
+    /// For `path` (a top-level type of `namespace`, then nested type and
+    /// member names) naming a static member or nested type of a type
+    /// enclosing `scope`, how many leading parts may go.
+    fn enclosing_member(
+        &self,
+        scope: &Scope,
+        namespace: &str,
+        path: &[(usize, &str)],
+    ) -> Option<usize> {
+        for (depth, &t) in scope.chain.iter().enumerate() {
+            let (t_namespace, t_names) = self.path(t);
+            if t_namespace != namespace
+                || path.len() <= t_names.len()
+                || path[..t_names.len()]
+                    .iter()
+                    .map(|&(_, p)| p)
+                    .ne(t_names.iter().map(String::as_str))
+            {
+                continue;
+            }
+            let member = path[t_names.len()].1;
+            if scope.bare.contains(member)
+                || scope.chain[..depth]
+                    .iter()
+                    .any(|&inner| self.level(inner).has(member))
+            {
+                return None;
+            }
+            let level = self.level(t);
+            return match (level.unknown, level.names.get(member)) {
+                (false, Some(Kind::Static | Kind::Nested)) => Some(t_names.len()),
+                _ => None,
+            };
+        }
+        None
+    }
+}
+
+/// `lines` with short type names where they bind the same, and the `using`
+/// directives they need after the `#pragma` line. `scopes` holds each
+/// line's type row of `module`, 0 outside types and namespaces, or
+/// `NAMESPACE_SCOPE` and an index into `namespaces` (raw names) in a
+/// namespace's block.
+pub fn shorten(
+    universe: &Universe,
+    module: ModuleId,
+    lines: Vec<String>,
+    scopes: &[u32],
+    namespaces: &[String],
+) -> Vec<String> {
+    let mut shortener = Shortener::new(universe);
+    // Namespaces the output names types of may be imported.
+    let mut imports = BTreeSet::new();
+    for line in &lines {
+        let mut from = 0;
+        while let Some(found) = line[from..].find("global::") {
+            let start = from + found + "global::".len();
+            let (parts, end) = Shortener::qualified(line, start);
+            let arity = if line[end..].starts_with('<') {
+                type_arguments(line, end).map_or(0, |(_, count)| count)
+            } else {
+                0
+            };
+            let mut split = shortener.split(&parts, arity);
+            if split.is_none()
+                && let Some(&(at, last)) = parts.last()
+            {
+                // An attribute's name without its `Attribute`.
+                let long = format!("{last}Attribute");
+                let mut long_parts = parts.clone();
+                *long_parts.last_mut().unwrap() = (at, &long);
+                split = shortener.split(&long_parts, arity);
+            }
+            if let Some((_, namespace, _)) = split
+                && !namespace.is_empty()
+            {
+                imports.insert(namespace);
+            }
+            from = end.max(start);
+        }
+    }
+    shortener.imports = imports;
+
+    let mut by_scope: HashMap<u32, Vec<usize>> = HashMap::default();
+    for (index, &scope) in scopes.iter().enumerate() {
+        by_scope.entry(scope).or_default().push(index);
+    }
+    let mut contexts: HashMap<u32, Scope> = HashMap::default();
+    for (&rid, indices) in &by_scope {
+        let (namespace, chain, own) = if rid == 0 {
+            (Vec::new(), Vec::new(), String::new())
+        } else if rid & NAMESPACE_SCOPE != 0 {
+            let raw = namespaces
+                .get((rid & !NAMESPACE_SCOPE) as usize)
+                .map_or("", String::as_str);
+            (written_namespace(raw), Vec::new(), String::new())
+        } else {
+            let id = TypeDefId { module, rid };
+            let (namespace, names) = shortener.path(id);
+            let mut chain = vec![id];
+            let relations = &universe.module(module).relations;
+            let mut current = rid;
+            while let Some(&outer) = relations.enclosing_type.get(&current) {
+                chain.push(TypeDefId { module, rid: outer });
+                current = outer;
+            }
+            (
+                written_namespace(&namespace),
+                chain,
+                names.last().cloned().unwrap_or_default(),
+            )
+        };
+        let members = match chain.first() {
+            Some(&id) => {
+                let mut level = Level::default();
+                shortener.members(id, &mut level);
+                level.names.into_keys().collect()
+            }
+            None => HashSet::default(),
+        };
+        let bare = bare_names(indices.iter().map(|&i| lines[i].as_str()), &own, &members);
+        contexts.insert(
+            rid,
+            Scope {
+                namespace,
+                chain,
+                bare,
+            },
+        );
+    }
+
+    let empty = Scope {
+        namespace: Vec::new(),
+        chain: Vec::new(),
+        bare: HashSet::default(),
+    };
+    let mut out: Vec<String> = lines
+        .iter()
+        .zip(scopes)
+        .map(|(line, scope)| {
+            let trimmed = line.trim_start();
+            if !line.contains("global::") || trimmed == STUB || trimmed.starts_with('#') {
+                return line.clone();
+            }
+            let scope = contexts.get(scope).unwrap_or(&empty);
+            shortener.rewrite(line, scope, &attribute_names(line))
+        })
+        .collect();
+
+    let used = shortener.used.into_inner();
+    if !used.is_empty() {
+        let mut directives: Vec<&String> = used.iter().collect();
+        directives.sort_by_key(|namespace| {
+            let system = *namespace == "System" || namespace.starts_with("System.");
+            (!system, namespace.to_string())
+        });
+        let at = out
+            .iter()
+            .position(|line| line == "#pragma warning disable")
+            .map_or(0, |at| at + 1);
+        let mut block = vec![String::new()];
+        block.extend(
+            directives
+                .into_iter()
+                .map(|namespace| format!("using {namespace};")),
+        );
+        out.splice(at..at, block);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_names_leave_out_qualified_and_declared_names() {
+        let lines = [
+            "public class Foo : global::Ns.Base",
+            "    public Foo(int count) : base()",
+            "    global::Ns.Bar local = this.field.Baz(\"Quoted\");",
+            "public int Count(int field)",
+        ];
+        let members = ["field".to_string(), "Count".to_string()]
+            .into_iter()
+            .collect();
+        let bare = bare_names(lines.into_iter(), "Foo", &members);
+        assert!(bare.contains("count"));
+        assert!(bare.contains("local"));
+        assert!(!bare.contains("Foo"));
+        assert!(!bare.contains("Ns"));
+        assert!(!bare.contains("Bar"));
+        assert!(!bare.contains("Baz"));
+        assert!(!bare.contains("Quoted"));
+        // A member's own name where it is declared is not a local; a
+        // parameter of that name is.
+        assert!(!bare.contains("Count"));
+        assert!(bare.contains("field"));
+    }
+
+    #[test]
+    fn attribute_name_offsets() {
+        let line = "[global::A.B, field: global::C.D(\"x, y\", typeof(global::E.F))]";
+        let names = attribute_names(line);
+        assert!(names.contains(&1));
+        assert!(names.contains(&line.find("global::C").unwrap()));
+        assert!(!names.contains(&line.find("global::E").unwrap()));
+        let parameter = "void M([global::A.B] int x, int[] y)";
+        assert!(attribute_names(parameter).contains(&parameter.find("global::").unwrap()));
+        assert!(attribute_names("x = a[global::A.B.C];").is_empty());
+    }
+
+    #[test]
+    fn type_argument_counts() {
+        assert_eq!(type_arguments("<int, (a, b)>", 0), Some((13, 2)));
+        assert_eq!(type_arguments("<,>", 0), Some((3, 2)));
+        assert_eq!(type_arguments("<A<B, C>>.D", 0), Some((9, 1)));
+    }
+}

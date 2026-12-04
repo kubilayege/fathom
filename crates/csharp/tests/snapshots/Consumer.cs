@@ -1,10 +1,12 @@
 // Decompiled by Fathom.
 #pragma warning disable
 
+using Fixture;
+
 namespace Consumer
 {
 
-    public unsafe class Deeper : global::Fixture.Outer.Middle<int>
+    public unsafe class Deeper : Outer.Middle<int>
     {
         protected global::Fixture.Outer.Middle<int>.Inner Deep = new global::Fixture.Outer.Middle<int>.Inner();
 
@@ -18,7 +20,7 @@ namespace Consumer
         }
     }
 
-    public unsafe class Uses : global::Fixture.Square<global::Consumer.Uses>
+    public unsafe class Uses : Square<Uses>
     {
         public global::Fixture.Kind Role = ((global::Fixture.Kind)2);
         public global::Fixture.Overlay Layout;

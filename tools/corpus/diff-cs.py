@@ -31,6 +31,61 @@ def load_games(path=GAMES_FILE):
     return games
 
 
+QUALIFIED_RE = re.compile(r"(?:global::)?(?:[A-Za-z_@][\w@]*\.)+(?=[A-Za-z_@])")
+DOTTED_RE = re.compile(r"(?<![\w@.])(?:global::)?[A-Za-z_@][\w@]*(?:\.[A-Za-z_@][\w@]*)*")
+NULLABLE_RE = re.compile(r"\bNullable<")
+
+
+def unnullable(text):
+    """`Nullable<T>` as `T?`, nested type arguments included."""
+    while True:
+        m = NULLABLE_RE.search(text)
+        if not m:
+            return text
+        depth, i = 1, m.end()
+        while i < len(text) and depth:
+            depth += {"<": 1, ">": -1}.get(text[i], 0)
+            i += 1
+        if depth:
+            return text
+        text = text[: m.start()] + text[m.end() : i - 1] + "?" + text[i:]
+
+
+def key_text(signature):
+    """A method's signature with types by their last name, so the same
+    method matches across runs that qualify names differently."""
+    return unnullable(QUALIFIED_RE.sub("", signature.replace("global::", "")))
+
+
+def namespaces_of(path):
+    """The namespaces a file declares or imports."""
+    found = set()
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            m = re.match(r"\s*(?:using|namespace)\s+([\w.@]+)\s*;?\s*$", line)
+            if m:
+                parts = m.group(1).split(".")
+                for end in range(1, len(parts) + 1):
+                    found.add(".".join(parts[:end]))
+    return found
+
+
+def body_text(lines, namespaces):
+    """Body lines without `global::` and namespace qualifiers (--normalize)."""
+
+    def unqualify(m):
+        parts = m.group(0).removeprefix("global::").split(".")
+        for end in range(len(parts) - 1, 0, -1):
+            if ".".join(parts[:end]) in namespaces:
+                return ".".join(parts[end:])
+        return ".".join(parts)
+
+    out = []
+    for line in lines:
+        out.append(unnullable(DOTTED_RE.sub(unqualify, line)))
+    return out
+
+
 def is_stub(body_lines):
     stripped = [l.strip() for l in body_lines if l.strip()]
     if not stripped:
@@ -80,7 +135,7 @@ def parse_methods(path):
                 is_container = True
 
             if is_container:
-                label = m_type.group(2) if m_type else stripped
+                label = key_text(m_type.group(2) if m_type else stripped)
                 scope_stack.append((indent, label))
                 i += 2
                 continue
@@ -96,10 +151,10 @@ def parse_methods(path):
                     j += 1
                 body = lines[start:j]
                 scope = ".".join(name for _, name in scope_stack)
-                base_key = (scope, stripped)
+                base_key = (scope, key_text(stripped))
                 k = occ.get(base_key, 0)
                 occ[base_key] = k + 1
-                key = base_key if k == 0 else (scope, f"{stripped}#{k}")
+                key = base_key if k == 0 else (scope, f"{base_key[1]}#{k}")
                 methods[key] = (is_stub(body), body)
                 i = j + 1
                 continue
@@ -120,6 +175,11 @@ def main():
     )
     ap.add_argument("--list", action="store_true", help="List all changed method keys")
     ap.add_argument("--games", nargs="*", help="Subset of games")
+    ap.add_argument(
+        "--normalize",
+        action="store_true",
+        help="Compare bodies without global:: qualifiers",
+    )
     args = ap.parse_args()
 
     prev_dir = args.prev or os.path.join(args.corpus, "prev_cs")
@@ -137,6 +197,7 @@ def main():
             continue
         pm = parse_methods(prev_p)
         cm = parse_methods(curr_p)
+        namespaces = namespaces_of(prev_p) | namespaces_of(curr_p) if args.normalize else set()
 
         changed = []
         newly_lifted = []
@@ -154,7 +215,15 @@ def main():
                 newly_lifted.append(key)
             elif not p_stub and c_stub:
                 regressed.append(key)
-            elif not p_stub and not c_stub and p_body != c_body:
+            elif (
+                not p_stub
+                and not c_stub
+                and p_body != c_body
+                and (
+                    not args.normalize
+                    or body_text(p_body, namespaces) != body_text(c_body, namespaces)
+                )
+            ):
                 changed.append((key, p_body, c_body))
 
         tot_changed += len(changed)

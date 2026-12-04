@@ -1,11 +1,15 @@
 // Decompiled by Fathom.
 #pragma warning disable
 
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
 
 namespace Fixture
 {
 
-    public unsafe sealed class NoteAttribute : global::System.Attribute
+    public unsafe sealed class NoteAttribute : Attribute
     {
         public global::Fixture.Kind Named;
 
@@ -17,7 +21,7 @@ namespace Fixture
         public string Text { get; }
     }
 
-    [global::System.Flags]
+    [Flags]
     public enum Kind : ushort
     {
         None = unchecked((ushort)((ushort)0)),
@@ -30,17 +34,17 @@ namespace Fixture
         where T : struct
     {
 
-        void Scale<U>(U factor) where U : global::System.IComparable<U>;
+        void Scale<U>(U factor) where U : IComparable<U>;
 
         T Area
         {
             get;
         }
 
-        event global::System.EventHandler Changed;
+        event EventHandler Changed;
     }
 
-    [global::System.Runtime.InteropServices.StructLayout(global::System.Runtime.InteropServices.LayoutKind.Explicit, Pack = 4, Size = 16)]
+    [StructLayout(LayoutKind.Explicit, Pack = 4, Size = 16)]
     public unsafe struct Overlay
     {
         [global::System.Runtime.InteropServices.FieldOffset(0)]
@@ -64,8 +68,8 @@ namespace Fixture
         }
     }
 
-    [global::Fixture.Note("square \u00e9\u4e16\ud83d\ude00", -3, typeof(global::System.Collections.Generic.Dictionary<,>), new object[] { (object)1, "two", (object)(global::Fixture.Kind)(ushort)32768 }, Named = (global::Fixture.Kind)(ushort)2)]
-    public class Square<T> : global::Fixture.IShape<double>, global::System.IDisposable
+    [Note("square \u00e9\u4e16\ud83d\ude00", -3, typeof(Dictionary<,>), new object[] { (object)1, "two", (object)(Kind)(ushort)32768 }, Named = (Kind)(ushort)2)]
+    public class Square<T> : IShape<double>, IDisposable
         where T : class, new()
     {
         public const double Pi = unchecked((double)((3.14159d)));
@@ -431,7 +435,7 @@ internal static class __FathomRuntime
     // Keeps field data where a pointer to it stays valid, as data in the image does.
     internal static byte[] Pin(byte[] data)
     {
-        global::System.Runtime.InteropServices.GCHandle.Alloc(data, global::System.Runtime.InteropServices.GCHandleType.Pinned);
+        GCHandle.Alloc(data, GCHandleType.Pinned);
         return data;
     }
 

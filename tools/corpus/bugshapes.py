@@ -81,6 +81,20 @@ BENIGN_RECEIVERS = {
     "System.Runtime.CompilerServices.YieldAwaitable": {"GetAwaiter"},
 }
 
+
+
+def benign_members(typ):
+    """The benign members of a receiver type, written in full or, as the
+    C# writer shortens names with `using` directives, by its last names
+    (`UniTaskVoid`, `SwitchToThreadPoolAwaitable.Awaiter`)."""
+    if typ in BENIGN_RECEIVERS:
+        return BENIGN_RECEIVERS[typ]
+    for full, members in BENIGN_RECEIVERS.items():
+        if full.endswith("." + typ):
+            return members
+    return ()
+
+
 # Common external enums that the lifted assembly does not declare.
 EXTERNAL_ENUMS = {
     "Space", "RuntimePlatform", "Ease", "CycleMode", "UpdateType", "Axis",
@@ -587,7 +601,7 @@ def scan_file(path, max_examples):
             member = use.child_by_field_name("function") if kind == "call" else use if kind == "prop" else None
             name = txt(member.child_by_field_name("name")) if member is not None else ""
             text = f"{norm(txt(origin))} => {txt(use).strip()}"
-            if name in BENIGN_RECEIVERS.get(typ, ()):
+            if name in benign_members(typ):
                 shape = "benign"
             note(shape, fn, use.start_point.row + 1, text, typ)
 
