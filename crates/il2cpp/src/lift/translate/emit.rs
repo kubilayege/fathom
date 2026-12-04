@@ -36,7 +36,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return Ok(false);
         }
         if let Some(ec) = self.ext_calls.get(&o).cloned() {
-            return self.emit_ext_call(&ec);
+            return self.emit_ext_call(&ec, block, successors);
         }
         if let Some(cw) = self.struct_writes.get(&o).cloned() {
             if let Some(w) = cw {

@@ -675,7 +675,8 @@ impl<'a> Lifter<'a> {
                 Err(reason) if reason.starts_with("NEEDEXT:") => {
                     let class: u32 =
                         leading_number(&reason["NEEDEXT:".len()..]).ok_or("ext class index")?;
-                    self.load_ext_templates(class)?;
+                    let (img, _) = e.layout.types[class as usize];
+                    self.load_ext_templates(class, img)?;
                 }
                 Err(reason) if reason.starts_with("NEEDCALLPROTO:") => {
                     let mut parts = reason["NEEDCALLPROTO:".len()..].split(':');
@@ -814,7 +815,7 @@ impl<'a> Lifter<'a> {
 
     /// Reads accessible methods of external type `class` into normalized
     /// templates (`ExtTemplate`), cached once per type across the run.
-    fn load_ext_templates(&mut self, class: u32) -> Result<(), String> {
+    fn load_ext_templates(&mut self, class: u32, image: u32) -> Result<(), String> {
         if self.ext_templates.contains_key(&class) {
             return Ok(());
         }
@@ -823,6 +824,17 @@ impl<'a> Lifter<'a> {
         let metadata = self.runtime.metadata;
         let Some(def) = metadata.type_def(class) else {
             return Ok(());
+        };
+        let class_rgctx = metadata
+            .image(image)
+            .map(|im| self.runtime.registration.rgctx(im.name, def.token))
+            .unwrap_or_default();
+        let generic_count = if def.generic_container == crate::metadata::NONE {
+            0
+        } else {
+            metadata
+                .generic_container(def.generic_container)
+                .map_or(0, |c| c.count as usize)
         };
         let mut extracted = Vec::new();
         for method in def.method_start..def.method_start + u32::from(def.method_count) {
@@ -837,16 +849,57 @@ impl<'a> Lifter<'a> {
             {
                 continue;
             }
-            let Some(&address) = self.runtime.method_addresses.get(&method) else {
-                continue;
-            };
+            // Locate a compiled canonical body for `method`, preferring direct
+            // non-generic bodies, then shared reference-type generic bodies
+            // (`class_method_code` / `shared_bodies`), then a non-fully-shared
+            // generic class instantiation representative.
+            let (address, canonical_owner_ty, proto) =
+                if let Some(&addr) = self.runtime.method_addresses.get(&method) {
+                    let owner_ty = self.runtime.registration.ty(def.byval_type);
+                    let Some(proto) = self.proto(method) else {
+                        continue;
+                    };
+                    (addr, owner_ty, proto)
+                } else if generic_count > 0
+                    && let Some(&addr) = self
+                        .runtime
+                        .class_method_code
+                        .get(&method)
+                        .or_else(|| self.runtime.shared_bodies.get(&method))
+                {
+                    let class_args =
+                        vec![Ty::Primitive(crate::registration::kind::OBJECT); generic_count];
+                    let owner_ty = Ty::GenericInst {
+                        def: class,
+                        value_type: def.is_value_type(),
+                        args: class_args.clone(),
+                    };
+                    let Some(proto) = self.proto_with_args(method, &class_args, &[]) else {
+                        continue;
+                    };
+                    (addr, owner_ty, proto)
+                } else if generic_count > 0
+                    && let Some((class_args, addr)) =
+                        self.runtime.generic_class_method_rep.get(&method).cloned()
+                    && !self.runtime.fully_shared.contains(&addr)
+                    && class_args.len() == generic_count
+                {
+                    let owner_ty = Ty::GenericInst {
+                        def: class,
+                        value_type: def.is_value_type(),
+                        args: class_args.clone(),
+                    };
+                    let Some(proto) = self.proto_with_args(method, &class_args, &[]) else {
+                        continue;
+                    };
+                    (addr, owner_ty, proto)
+                } else {
+                    continue;
+                };
             let length = self.runtime.extent(address);
             if length == 0 || length > 2048 {
                 continue;
             }
-            let Some(proto) = self.proto(method) else {
-                continue;
-            };
             if proto
                 .params
                 .iter()
@@ -868,11 +921,21 @@ impl<'a> Lifter<'a> {
             }
             self.defined.insert(address);
             let runtime = &self.runtime;
+            let static_fields_off = self.layout.static_fields;
             let started = std::time::Instant::now();
             let tmpl = self
                 .session
                 .analyze(address, length, &tails, &[], |f, arch, _| {
-                    ext_templates::extract(f, arch, runtime, class, method)
+                    ext_templates::extract(
+                        f,
+                        arch,
+                        runtime,
+                        class,
+                        &canonical_owner_ty,
+                        method,
+                        &class_rgctx,
+                        static_fields_off,
+                    )
                 })
                 .ok()
                 .flatten();

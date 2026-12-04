@@ -94,6 +94,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             reads_by_block.entry(b).or_default().push((pos, a, e));
                         }
                     }
+                    if let Some((a, e)) = self.ext_call_receiver_stack_range(&ec) {
+                        reads_by_block.entry(b).or_default().push((pos, a, e));
+                    }
                     continue;
                 }
                 let op = self.op(o);
@@ -545,6 +548,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     let mut writes = Vec::new();
                     for arg in args {
                         self.collect_stack_addr_ranges(o, arg, None, &mut writes)?;
+                    }
+                    if let Some(r) = self.ext_call_receiver_stack_range(&ec) {
+                        writes.push(r);
                     }
                     escaped_stack_ranges.extend(writes.iter().copied());
                     owner_writes.insert(o, Some(writes));

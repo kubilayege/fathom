@@ -10,7 +10,8 @@
 //! and match inlined subgraphs in callers strictly on observable effects.
 
 use super::dump::ops_by_block;
-use super::runtime::{Helper, Runtime};
+use super::layout::subst;
+use super::runtime::{Helper, Runtime, Usage};
 use crate::registration::{Ty, kind};
 use ghidra_decompiler::architecture::Architecture;
 use ghidra_decompiler::funcdata::Funcdata;
@@ -61,6 +62,14 @@ pub enum ClampCmpKind {
     Float,
 }
 
+/// Nested struct field path from outermost external value type to leaf field:
+/// each element is `(owner_type_def, field_index_within_owner)`.
+///
+/// Using field indices instead of raw byte offsets makes `GuardedIface` templates
+/// invariant across generic instantiations of any `T` size (e.g. `UniTask<int>`,
+/// `UniTask<object>`, `UniTask<BigStruct>`).
+pub type FieldPath = Vec<(u32, u32)>;
+
 #[derive(Clone, Debug)]
 pub enum ExtBody {
     /// Single-block (or `MetadataInit`/`ClassInit`-guarded) accessible static wrapper
@@ -78,6 +87,31 @@ pub enum ExtBody {
         throw_callee: u32,
         elem_ty: Ty,
         cmp_kind: ClampCmpKind,
+    },
+    /// Guarded interface dispatch on a private object field of a value type:
+    /// `obj = Load(this.<field_path>);`
+    /// `if (obj != null) IfaceCall(obj, (iface_def, slot), [obj, extra_fields..., params...])`
+    /// `else { [optional store of param to this.<null_store>]; [optional return const/field] }`
+    GuardedIface {
+        /// Field path within `this` of the guarded interface reference.
+        field_path: FieldPath,
+        /// Resolved `TypeDef` index of the dispatched interface (MUST match strictly alongside `slot`).
+        iface_def: u32,
+        /// Interface method slot index.
+        slot: i64,
+        /// Extra private fields of `this` loaded and passed to the interface call in order.
+        extra_field_paths: Vec<FieldPath>,
+        /// Number of public method parameters forwarded to the interface call after `extra_field_paths`.
+        extra_param_count: usize,
+        /// Optional side effect on the `obj == null` branch: `(store_field_path, param_idx)`.
+        null_store: Option<(FieldPath, usize)>,
+        /// Whether the interface call's return value is normalized to `bool` via `!= 0`.
+        returns_bool_ne_zero: bool,
+        /// Constant returned on the `obj == null` branch (e.g. `Some(1)` for `get_IsCompleted`).
+        null_ret_const: Option<u64>,
+        /// Field path within `this` loaded and returned on the `obj == null` branch
+        /// (e.g. `UniTask<T>+Awaiter.GetResult()` returning `task.result`).
+        null_ret_field_path: Option<FieldPath>,
     },
 }
 
@@ -915,18 +949,749 @@ fn extract_throw_guard(
     })
 }
 
+/// Resolves a pointer varnode to a byte offset relative to incoming `x0` (`this`), if it is one.
+fn x0_offset(f: &Funcdata, arch: &Architecture, ptr: VarnodeId) -> Option<i64> {
+    let mut cur = ptr;
+    let mut delta: i64 = 0;
+    for _ in 0..10 {
+        let r = root(f, cur);
+        if f.vn(r).is_input() && reg_name(f, arch, r).as_deref() == Some("x0") {
+            return Some(delta);
+        }
+        let def = f.vn(r).get_def()?;
+        let op = f.op(def);
+        match op.code() {
+            OpCode::Copy | OpCode::Cast => cur = op.get_in(0),
+            OpCode::Ptradd => {
+                let c = f.vn(op.get_in(1));
+                let s = f.vn(op.get_in(2));
+                if !c.is_constant() || !s.is_constant() {
+                    return None;
+                }
+                delta =
+                    delta.wrapping_add((c.get_offset() as i64).wrapping_mul(s.get_offset() as i64));
+                cur = op.get_in(0);
+            }
+            OpCode::IntAdd => {
+                let c = f.vn(op.get_in(1));
+                if !c.is_constant() {
+                    return None;
+                }
+                delta = delta.wrapping_add(c.get_offset() as i64);
+                cur = op.get_in(0);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Maps a byte offset within a canonical value type `owner_ty` to its nested
+/// `(owner_def, field_idx)` path. When `want_ty` is `Some(t)` and a field at
+/// `offset` already has type `t`, stops at that field rather than descending
+/// into nested struct fields (handling struct-valued generic parameters `T`).
+fn field_path_at(
+    rt: &Runtime,
+    owner_ty: &Ty,
+    offset: i64,
+    want_ty: Option<&Ty>,
+) -> Option<FieldPath> {
+    let def = rt.layouts.def_of(owner_ty)?;
+    let l = rt.layouts.of(owner_ty)?;
+    for (fi, raw_off, fty) in &l.fields {
+        let start = i64::from(*raw_off) - 0x10;
+        if start == offset && want_ty.is_some_and(|w| w == fty) {
+            return Some(vec![(def, *fi)]);
+        }
+        let is_vt = matches!(
+            fty,
+            Ty::Def {
+                value_type: true,
+                ..
+            } | Ty::GenericInst {
+                value_type: true,
+                ..
+            }
+        );
+        if is_vt {
+            if let Some(fl) = rt.layouts.of(fty) {
+                let sz = i64::from(fl.size);
+                if start <= offset && offset < start + sz {
+                    let mut rest = field_path_at(rt, fty, offset - start, want_ty)?;
+                    let mut path = Vec::with_capacity(1 + rest.len());
+                    path.push((def, *fi));
+                    path.append(&mut rest);
+                    return Some(path);
+                }
+            }
+        } else if start == offset {
+            return Some(vec![(def, *fi)]);
+        }
+    }
+    None
+}
+
+/// Peels `Copy`/`Cast`/`Indirect` and `ClassInitReturn` `Multiequal` guards.
+fn peel_class_init(f: &Funcdata, rt: &Runtime, mut v: VarnodeId) -> VarnodeId {
+    for _ in 0..12 {
+        let r = root(f, v);
+        let Some(def) = f.vn(r).get_def() else {
+            return r;
+        };
+        let op = f.op(def);
+        match op.code() {
+            OpCode::Indirect if !f.vn(op.get_in(0)).is_constant() => v = op.get_in(0),
+            OpCode::Multiequal if op.num_input() >= 2 => {
+                // Keep the non-`ClassInitReturn` branch (since `ClassInitReturn(x)` returns `x`).
+                let mut non_init = Vec::new();
+                for i in 0..op.num_input() {
+                    let inp = root(f, op.get_in(i));
+                    let is_cir = f.vn(inp).get_def().is_some_and(|d| {
+                        let dop = f.op(d);
+                        dop.code() == OpCode::Call
+                            && rt.helper(target_of(f, dop)) == Some(Helper::ClassInitReturn)
+                    });
+                    if !is_cir {
+                        non_init.push(inp);
+                    }
+                }
+                if non_init.len() == 1 {
+                    v = non_init[0];
+                } else {
+                    return r;
+                }
+            }
+            _ => return r,
+        }
+    }
+    root(f, v)
+}
+
+/// Decomposes `ptr` into `(base_vn, byte_offset)` across `IntAdd`/`Ptradd`/`Copy`/`Cast`.
+fn split_ptr_offset(f: &Funcdata, ptr: VarnodeId) -> (VarnodeId, i64) {
+    let mut cur = ptr;
+    let mut delta: i64 = 0;
+    for _ in 0..8 {
+        let r = root(f, cur);
+        let Some(def) = f.vn(r).get_def() else {
+            return (r, delta);
+        };
+        let op = f.op(def);
+        match op.code() {
+            OpCode::IntAdd if f.vn(op.get_in(1)).is_constant() => {
+                delta = delta.wrapping_add(f.vn(op.get_in(1)).get_offset() as i64);
+                cur = op.get_in(0);
+            }
+            OpCode::Ptradd
+                if f.vn(op.get_in(1)).is_constant() && f.vn(op.get_in(2)).is_constant() =>
+            {
+                delta = delta.wrapping_add(
+                    (f.vn(op.get_in(1)).get_offset() as i64)
+                        .wrapping_mul(f.vn(op.get_in(2)).get_offset() as i64),
+                );
+                cur = op.get_in(0);
+            }
+            _ => return (r, delta),
+        }
+    }
+    (root(f, cur), delta)
+}
+
+/// Looks up the class RGCTX table for a given `TypeDef` index across metadata images.
+fn rgctx_for_type_def(rt: &Runtime, type_def: u32) -> Option<Vec<(i32, u32)>> {
+    let td = rt.metadata.type_def(type_def)?;
+    let img = (0..rt.metadata.image_count())
+        .filter_map(|i| rt.metadata.image(i))
+        .find(|im| (im.type_start..im.type_start + im.type_count).contains(&type_def))?;
+    Some(rt.registration.rgctx(img.name, td.token))
+}
+
+/// Resolves an RGCTX entry `(kind, data)` from `Load(rgctx_ptr + idx*8)`, supporting
+/// chained `MethodInfo -> Il2CppClass -> rgctx -> MethodSpec -> Il2CppClass -> rgctx`
+/// lookups used by nested generic structs like `UniTask<T>+Awaiter`.
+fn resolve_rgctx_entry(
+    f: &Funcdata,
+    rt: &Runtime,
+    v: VarnodeId,
+    class_rgctx: &[(i32, u32)],
+    static_fields_off: i64,
+    depth: usize,
+) -> Option<(i32, u32)> {
+    if depth > 3 {
+        return None;
+    }
+    let rv = peel_class_init(f, rt, v);
+    let load_op = f.op(f.vn(rv).get_def()?);
+    if load_op.code() != OpCode::Load {
+        return None;
+    }
+    let (rgctx_base, byte_off) = split_ptr_offset(f, load_op.get_in(1));
+    if byte_off < 0 || byte_off % 8 != 0 {
+        return None;
+    }
+    let idx = (byte_off / 8) as usize;
+    let rgctx_load = f.op(f.vn(peel_class_init(f, rt, rgctx_base)).get_def()?);
+    if rgctx_load.code() != OpCode::Load {
+        return None;
+    }
+    let (klass_vn, klass_off) = split_ptr_offset(f, rgctx_load.get_in(1));
+    if klass_off != static_fields_off + 8 {
+        return None;
+    }
+    let klass_def = f.op(f.vn(peel_class_init(f, rt, klass_vn)).get_def()?);
+    if klass_def.code() != OpCode::Load {
+        return None;
+    }
+    let (mi_vn, mi_off) = split_ptr_offset(f, klass_def.get_in(1));
+    if mi_off != 0x20 {
+        return None;
+    }
+    let mi_root = peel_class_init(f, rt, mi_vn);
+    if f.vn(mi_root).is_input() {
+        return class_rgctx.get(idx).copied();
+    }
+    // Chained RGCTX: `mi_root` itself is a `MethodSpec` loaded from an enclosing RGCTX.
+    let (3, spec_idx) =
+        resolve_rgctx_entry(f, rt, mi_root, class_rgctx, static_fields_off, depth + 1)?
+    else {
+        return None;
+    };
+    let sp = rt.registration.method_spec(spec_idx)?;
+    let owner = rt.metadata.method(sp.method)?.declaring_type;
+    let owner_rgctx = rgctx_for_type_def(rt, owner)?;
+    owner_rgctx.get(idx).copied()
+}
+
+/// Resolves an interface `Il2CppClass*` varnode passed to `InterfaceInvokeSlowPath`
+/// into its metadata `TypeDef` index, handling both direct `Usage::Class` globals
+/// and generic class RGCTX entries.
+fn resolve_iface_def(
+    f: &Funcdata,
+    rt: &Runtime,
+    iface_vn: VarnodeId,
+    class_rgctx: &[(i32, u32)],
+    static_fields_off: i64,
+) -> Option<u32> {
+    let usage_at = |addr: u64| -> Option<Usage> {
+        rt.usage(addr)
+            .or_else(|| rt.image.pointer(addr).and_then(|t| rt.usage(t)))
+    };
+    let rv = peel_class_init(f, rt, iface_vn);
+    if f.vn(rv).get_space().is_some_and(|s| s.get_name() == "ram")
+        && let Some(Usage::Class(t)) = usage_at(f.vn(rv).get_offset())
+    {
+        return match rt.registration.ty(t) {
+            Ty::Def { def, .. } | Ty::GenericInst { def, .. } => Some(def),
+            _ => None,
+        };
+    }
+    let dop = f.op(f.vn(rv).get_def()?);
+    if dop.code() != OpCode::Load {
+        return None;
+    }
+    // Path A: non-generic `Load(ram[usage_addr])` (with optional GOT pointer indirection).
+    let addr_vn = root(f, dop.get_in(1));
+    let usage_addr = if f
+        .vn(addr_vn)
+        .get_space()
+        .is_some_and(|s| s.get_name() == "ram")
+    {
+        Some(f.vn(addr_vn).get_offset())
+    } else if f.vn(addr_vn).is_constant() {
+        Some(f.vn(addr_vn).get_offset())
+    } else {
+        None
+    };
+    if let Some(ua) = usage_addr
+        && let Some(Usage::Class(t)) = usage_at(ua)
+    {
+        return match rt.registration.ty(t) {
+            Ty::Def { def, .. } | Ty::GenericInst { def, .. } => Some(def),
+            _ => None,
+        };
+    }
+    // Path B: generic `class_rgctx` entry `(2, type_index)` -> `Usage::Class(t)`.
+    if let Some((2, t)) = resolve_rgctx_entry(f, rt, rv, class_rgctx, static_fields_off, 0) {
+        return match rt.registration.ty(t) {
+            Ty::Def { def, .. } | Ty::GenericInst { def, .. } => Some(def),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Extracts a `GuardedIface` template from an instance method on a value type.
+fn extract_guarded_iface(
+    f: &Funcdata,
+    arch: &Architecture,
+    rt: &Runtime,
+    owner_def: u32,
+    owner_ty: &Ty,
+    method: u32,
+    class_rgctx: &[(i32, u32)],
+    static_fields_off: i64,
+) -> Option<ExtTemplate> {
+    let m = rt.metadata.method(method)?;
+    if m.flags & 0x10 != 0 || !rt.metadata.type_def(owner_def)?.is_value_type() {
+        return None;
+    }
+    let class_args: &[Ty] = match owner_ty {
+        Ty::GenericInst { args, .. } => args.as_slice(),
+        _ => &[],
+    };
+    let by_block = ops_by_block(f);
+
+    // Build basic-block successor map.
+    let graph = f.block(f.get_basic_blocks());
+    let mut succs: HashMap<i32, Vec<i32>> = HashMap::new();
+    for i in 0..graph.get_size() {
+        let bid = graph.get_block(i);
+        let fb = f.block(bid);
+        let bidx = fb.get_index();
+        let outs: Vec<i32> = (0..fb.size_out())
+            .map(|j| f.block(fb.get_out(j)).get_index())
+            .collect();
+        succs.insert(bidx, outs);
+    }
+
+    // Exactness pre-scan across all blocks:
+    // - exactly 1 interface-invoke slow-path call (either `Helper::InterfaceInvokeSlowPath`
+    //   or an unnamed 3-arg runtime lookup `(obj, iface_klass, const_slot)` matching `dispatch.rs`)
+    // - exactly 1 `Callind`
+    // - 0 other non-init / non-WriteBarrier `Call`s
+    let mut slow_calls = Vec::new();
+    let mut callinds = Vec::new();
+    let mut all_stores: Vec<(i32, OpId)> = Vec::new();
+    for (&b, ops) in &by_block {
+        for &o in ops {
+            let op = f.op(o);
+            match op.code() {
+                OpCode::Call => {
+                    let tgt = target_of(f, op);
+                    let h = rt.helper(tgt);
+                    let is_slow_path = h == Some(Helper::InterfaceInvokeSlowPath)
+                        || (h.is_none()
+                            && !rt.methods.contains_key(&tgt)
+                            && !rt.specs.contains_key(&tgt)
+                            && op.num_input() == 4
+                            && op.get_out().is_some()
+                            && f.vn(root(f, op.get_in(3))).is_constant()
+                            && resolve_iface_def(
+                                f,
+                                rt,
+                                op.get_in(2),
+                                class_rgctx,
+                                static_fields_off,
+                            )
+                            .is_some());
+                    if is_slow_path {
+                        slow_calls.push((b, o));
+                    } else if is_pure_init_call(f, rt, op) || h == Some(Helper::WriteBarrier) {
+                        // Allowed pure init or GC write barrier.
+                    } else {
+                        return None;
+                    }
+                }
+                OpCode::Callind => callinds.push((b, o)),
+                OpCode::Store => all_stores.push((b, o)),
+                OpCode::Branchind => return None,
+                _ => {}
+            }
+        }
+    }
+    if slow_calls.len() != 1 || callinds.len() != 1 {
+        return None;
+    }
+    let (_, slow_op_id) = slow_calls[0];
+    let (ci_blk, ci_op_id) = callinds[0];
+    let slow_op = f.op(slow_op_id);
+    if slow_op.num_input() < 4 {
+        return None;
+    }
+    let obj_vn = root(f, slow_op.get_in(1));
+    let iface_vn = slow_op.get_in(2);
+    let slot_vn = root(f, slow_op.get_in(3));
+    if !f.vn(slot_vn).is_constant() {
+        return None;
+    }
+    let slot = f.vn(slot_vn).get_offset() as i64;
+    let iface_def = resolve_iface_def(f, rt, iface_vn, class_rgctx, static_fields_off)?;
+
+    // Verify `obj_vn = Load(x0 + field_off)` -> `field_path`.
+    let obj_def = f.op(f.vn(obj_vn).get_def()?);
+    if obj_def.code() != OpCode::Load {
+        return None;
+    }
+    let field_off = x0_offset(f, arch, obj_def.get_in(1))?;
+    let field_path = field_path_at(rt, owner_ty, field_off, None)?;
+
+    // Find the unique null-check `Cbranch` testing `obj_vn == 0` / `obj_vn != 0`.
+    let mut null_checks = Vec::new();
+    for (&b, ops) in &by_block {
+        let Some(&last) = ops.last() else { continue };
+        let cb = f.op(last);
+        if cb.code() != OpCode::Cbranch {
+            continue;
+        }
+        let cond = root(f, cb.get_in(1));
+        let Some(cdef) = f.vn(cond).get_def() else {
+            continue;
+        };
+        let cop = f.op(cdef);
+        let is_eq = match cop.code() {
+            OpCode::IntEqual => true,
+            OpCode::IntNotequal => false,
+            _ => continue,
+        };
+        let l = root(f, cop.get_in(0));
+        let r = root(f, cop.get_in(1));
+        let tests_obj = (l == obj_vn && f.vn(r).is_constant() && f.vn(r).get_offset() == 0)
+            || (r == obj_vn && f.vn(l).is_constant() && f.vn(l).get_offset() == 0);
+        if tests_obj {
+            null_checks.push((b, is_eq ^ cb.is_boolean_flip()));
+        }
+    }
+    if null_checks.len() != 1 {
+        return None;
+    }
+    let (head_blk, taken_is_null) = null_checks[0];
+    let head_succs = succs.get(&head_blk)?;
+    if head_succs.len() != 2 {
+        return None;
+    }
+    let (null_blk, nonnull_blk) = if taken_is_null {
+        (head_succs[1], head_succs[0])
+    } else {
+        (head_succs[0], head_succs[1])
+    };
+
+    // Map public method parameters (0-based, excluding `this` in `x0`) to incoming registers.
+    let mut param_tys: Vec<Ty> = Vec::new();
+    let mut reg_to_param: HashMap<String, usize> = HashMap::new();
+    let mut next_x = 1usize; // x0 is `this`
+    let mut next_s = 0usize;
+    for pi in 0..u32::from(m.parameter_count) {
+        let p = rt.metadata.parameter(m.parameter_start + pi)?;
+        let ptu = rt.registration.type_use(p.type_index);
+        if ptu.by_ref {
+            return None;
+        }
+        let pty = subst(&ptu.ty, class_args, &[]);
+        match pty {
+            Ty::Primitive(kind::R4) => {
+                if next_s >= 8 {
+                    return None;
+                }
+                reg_to_param.insert(format!("s{next_s}"), pi as usize);
+                next_s += 1;
+            }
+            Ty::Primitive(kind::R8) => {
+                if next_s >= 8 {
+                    return None;
+                }
+                reg_to_param.insert(format!("d{next_s}"), pi as usize);
+                next_s += 1;
+            }
+            _ => {
+                if next_x >= 8 {
+                    return None;
+                }
+                reg_to_param.insert(format!("x{next_x}"), pi as usize);
+                reg_to_param.insert(format!("w{next_x}"), pi as usize);
+                next_x += 1;
+            }
+        }
+        param_tys.push(pty);
+    }
+    let param_idx_of = |v: VarnodeId| -> Option<usize> {
+        let r = root(f, v);
+        if !f.vn(r).is_input() {
+            return None;
+        }
+        let rn = reg_name(f, arch, r)?;
+        reg_to_param.get(&rn).copied()
+    };
+
+    // Compute blocks reachable from `ci_blk` (to distinguish post-merge `join` from `null_blk`).
+    let mut from_ci: HashSet<i32> = HashSet::new();
+    {
+        let mut st = vec![ci_blk];
+        while let Some(cur) = st.pop() {
+            if from_ci.insert(cur)
+                && let Some(outs) = succs.get(&cur)
+            {
+                st.extend(outs.iter().copied());
+            }
+        }
+    }
+    // Verify `nonnull_blk` reaches `ci_blk` cleanly.
+    {
+        let mut seen = HashSet::new();
+        let mut st = vec![nonnull_blk];
+        let mut reached_ci = false;
+        while let Some(cur) = st.pop() {
+            if cur == ci_blk {
+                reached_ci = true;
+                continue;
+            }
+            if seen.insert(cur)
+                && let Some(outs) = succs.get(&cur)
+            {
+                st.extend(outs.iter().copied());
+            }
+        }
+        if !reached_ci {
+            return None;
+        }
+    }
+
+    // Collect the `null_blk` exclusive branch blocks (stopping if we reach a `from_ci` join block).
+    let mut null_branch_blocks: Vec<i32> = Vec::new();
+    let mut null_join: Option<i32> = None;
+    {
+        let mut cur = null_blk;
+        for _ in 0..6 {
+            if from_ci.contains(&cur) {
+                null_join = Some(cur);
+                break;
+            }
+            if null_branch_blocks.contains(&cur) {
+                return None;
+            }
+            null_branch_blocks.push(cur);
+            let outs = succs.get(&cur).map(Vec::as_slice).unwrap_or(&[]);
+            match outs {
+                [] => break,
+                [next] => cur = *next,
+                _ => return None,
+            }
+        }
+    }
+    let null_set: HashSet<i32> = null_branch_blocks.iter().copied().collect();
+
+    // Every `Store` in the function MUST lie exclusively inside `null_branch_blocks`
+    // and there may be at most 1 store (e.g. `this.ex = exception` or `this.result = result`).
+    if all_stores.len() > 1 {
+        return None;
+    }
+    let mut null_store: Option<(FieldPath, usize)> = None;
+    for &(sb, so) in &all_stores {
+        if !null_set.contains(&sb) {
+            return None;
+        }
+        let sop = f.op(so);
+        let s_off = x0_offset(f, arch, sop.get_in(1))?;
+        let p_idx = param_idx_of(sop.get_in(2))?;
+        let s_path = field_path_at(rt, owner_ty, s_off, param_tys.get(p_idx))?;
+        null_store = Some((s_path, p_idx));
+    }
+
+    // Inspect `Callind` arguments between `obj` (input 1) and trailing `MethodInfo*` (last).
+    let ci_op = f.op(ci_op_id);
+    if ci_op.num_input() < 3 {
+        return None;
+    }
+    if root(f, ci_op.get_in(1)) != obj_vn {
+        return None;
+    }
+    let mut extra_field_paths: Vec<FieldPath> = Vec::new();
+    let mut extra_param_count = 0usize;
+    for idx in 2..ci_op.num_input() - 1 {
+        let av = root(f, ci_op.get_in(idx));
+        if let Some(adef) = f.vn(av).get_def()
+            && f.op(adef).code() == OpCode::Load
+            && let Some(eoff) = x0_offset(f, arch, f.op(adef).get_in(1))
+        {
+            if extra_param_count != 0 {
+                return None;
+            }
+            extra_field_paths.push(field_path_at(rt, owner_ty, eoff, None)?);
+        } else if let Some(p_idx) = param_idx_of(av) {
+            if p_idx != extra_param_count {
+                return None;
+            }
+            extra_param_count += 1;
+        } else {
+            return None;
+        }
+    }
+    if extra_param_count != usize::from(m.parameter_count) {
+        return None;
+    }
+
+    // Classify return behavior.
+    let ret_ty = subst(&rt.registration.ty(m.return_type), class_args, &[]);
+    let mut returns_bool_ne_zero = false;
+    let mut null_ret_const: Option<u64> = None;
+    let mut null_ret_field_path: Option<FieldPath> = None;
+
+    if ret_ty == Ty::Primitive(kind::VOID) {
+        if ci_op
+            .get_out()
+            .is_some_and(|o| !f.vn(o).descend().is_empty())
+        {
+            return None;
+        }
+    } else if ret_ty == Ty::Primitive(kind::BOOLEAN) {
+        if null_store.is_some() {
+            return None;
+        }
+        let ci_out = ci_op.get_out()?;
+        for &o in by_block.get(&ci_blk).map(Vec::as_slice).unwrap_or(&[]) {
+            let op = f.op(o);
+            if op.code() == OpCode::IntNotequal
+                && ((root(f, op.get_in(0)) == ci_out
+                    && f.vn(root(f, op.get_in(1))).is_constant()
+                    && f.vn(root(f, op.get_in(1))).get_offset() == 0)
+                    || (root(f, op.get_in(1)) == ci_out
+                        && f.vn(root(f, op.get_in(0))).is_constant()
+                        && f.vn(root(f, op.get_in(0))).get_offset() == 0))
+            {
+                returns_bool_ne_zero = true;
+            }
+        }
+        if !returns_bool_ne_zero {
+            return None;
+        }
+        // Locate the constant returned on the `null_branch_blocks` path.
+        for &nb in &null_branch_blocks {
+            for &o in by_block.get(&nb).map(Vec::as_slice).unwrap_or(&[]) {
+                let op = f.op(o);
+                if op.code() == OpCode::Copy
+                    && let Some(out) = op.get_out()
+                    && matches!(reg_name(f, arch, out).as_deref(), Some("w0" | "x0"))
+                    && f.vn(op.get_in(0)).is_constant()
+                {
+                    null_ret_const = Some(f.vn(op.get_in(0)).get_offset());
+                } else if op.code() == OpCode::Return
+                    && op.num_input() >= 2
+                    && f.vn(root(f, op.get_in(1))).is_constant()
+                {
+                    null_ret_const = Some(f.vn(root(f, op.get_in(1))).get_offset());
+                }
+            }
+        }
+        if null_ret_const.is_none()
+            && let Some(jb) = null_join
+        {
+            for &o in by_block.get(&jb).map(Vec::as_slice).unwrap_or(&[]) {
+                let op = f.op(o);
+                if op.code() == OpCode::Return && op.num_input() >= 2 {
+                    let rv = root(f, op.get_in(1));
+                    if let Some(d) = f.vn(rv).get_def()
+                        && f.op(d).code() == OpCode::Multiequal
+                    {
+                        let mop = f.op(d);
+                        for i in 0..mop.num_input() {
+                            let inp = root(f, mop.get_in(i));
+                            if f.vn(inp).is_constant() {
+                                null_ret_const = Some(f.vn(inp).get_offset());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        null_ret_const?;
+    } else {
+        // Non-void, non-bool return (e.g. `UniTask<T>+Awaiter.GetResult()`).
+        if null_store.is_some() {
+            return None;
+        }
+        let ci_out = ci_op.get_out()?;
+        // Find the value returned on the `null_branch_blocks` path.
+        let mut null_ret_vn: Option<VarnodeId> = None;
+        if let Some(jb) = null_join {
+            for &o in by_block.get(&jb).map(Vec::as_slice).unwrap_or(&[]) {
+                let op = f.op(o);
+                if op.code() == OpCode::Return && op.num_input() >= 2 {
+                    let rv = root(f, op.get_in(1));
+                    if let Some(d) = f.vn(rv).get_def()
+                        && f.op(d).code() == OpCode::Multiequal
+                    {
+                        let mop = f.op(d);
+                        let mut has_ci = false;
+                        for i in 0..mop.num_input() {
+                            let inp = root(f, mop.get_in(i));
+                            if inp == root(f, ci_out) {
+                                has_ci = true;
+                            } else {
+                                null_ret_vn = Some(inp);
+                            }
+                        }
+                        if !has_ci {
+                            return None;
+                        }
+                    }
+                }
+            }
+        } else {
+            for &nb in &null_branch_blocks {
+                for &o in by_block.get(&nb).map(Vec::as_slice).unwrap_or(&[]) {
+                    let op = f.op(o);
+                    if op.code() == OpCode::Return && op.num_input() >= 2 {
+                        null_ret_vn = Some(root(f, op.get_in(1)));
+                    }
+                }
+            }
+        }
+        let nrv = null_ret_vn?;
+        if f.vn(nrv).is_constant() {
+            null_ret_const = Some(f.vn(nrv).get_offset());
+        } else if let Some(d) = f.vn(nrv).get_def()
+            && f.op(d).code() == OpCode::Load
+            && let Some(roff) = x0_offset(f, arch, f.op(d).get_in(1))
+        {
+            null_ret_field_path = Some(field_path_at(rt, owner_ty, roff, Some(&ret_ty))?);
+        } else {
+            return None;
+        }
+    }
+
+    Some(ExtTemplate {
+        method,
+        body: ExtBody::GuardedIface {
+            field_path,
+            iface_def,
+            slot,
+            extra_field_paths,
+            extra_param_count,
+            null_store,
+            returns_bool_ne_zero,
+            null_ret_const,
+            null_ret_field_path,
+        },
+    })
+}
+
 /// Extracts an `ExtTemplate` from one canonical external method's Ghidra p-code.
+#[allow(clippy::too_many_arguments)]
 pub fn extract(
     f: &Funcdata,
     arch: &Architecture,
     rt: &Runtime,
     owner_def: u32,
+    owner_ty: &Ty,
     method: u32,
+    class_rgctx: &[(i32, u32)],
+    static_fields_off: i64,
 ) -> Option<ExtTemplate> {
     if let Some(t) = extract_wrapper_call(f, arch, rt, owner_def, method) {
         return Some(t);
     }
     if let Some(t) = extract_throw_guard(f, arch, rt, owner_def, method) {
+        return Some(t);
+    }
+    if let Some(t) = extract_guarded_iface(
+        f,
+        arch,
+        rt,
+        owner_def,
+        owner_ty,
+        method,
+        class_rgctx,
+        static_fields_off,
+    ) {
         return Some(t);
     }
     None

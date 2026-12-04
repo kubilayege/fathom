@@ -716,6 +716,9 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     edge_place_loads: HashMap<(i32, i32), Vec<merged_places::EdgePlaceLoad>>,
     /// Folded stack stores carried on `Multiequal` inputs along `(src_block, dst_block)`.
     edge_stack_stores: HashMap<(i32, i32), Vec<(VarnodeId, VarnodeId)>>,
+    /// Edge stack-store `(src, dst, out, val)` entries already materialized inside `src`
+    /// by `coalesce_edge_struct_loads` (so `plan_edge_stack_stores` skips them).
+    coalesced_edge_stack_stores: HashSet<(i32, i32, VarnodeId, VarnodeId)>,
     /// Canonical `PlaceAddr` `Multiequal` owner for chain-shared locals.
     place_addr_share: HashMap<VarnodeId, VarnodeId>,
     /// Allocated IL local for each canonical `PlaceAddr` `Multiequal`.
@@ -872,6 +875,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             deferred_ops: HashSet::new(),
             edge_place_loads: HashMap::new(),
             edge_stack_stores: HashMap::new(),
+            coalesced_edge_stack_stores: HashSet::new(),
             place_addr_share: HashMap::new(),
             place_addr_locals: HashMap::new(),
             deferred_vn: HashMap::new(),

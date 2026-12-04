@@ -905,7 +905,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// If `v` traces solely through `Copy`, `Cast`, `Indirect`, and `Multiequal`
     /// to stack varnodes all at one offset with the same byte size, returns that
     /// stack offset.
-    fn same_stack_origin(&self, v: VarnodeId) -> Option<u64> {
+    pub(super) fn same_stack_origin(&self, v: VarnodeId) -> Option<u64> {
         let size = self.f.vn(v).get_size();
         let mut work = vec![v];
         let mut seen = HashSet::new();
@@ -1057,6 +1057,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         continue;
                     }
                     let val = op.get_in(k);
+                    if self
+                        .coalesced_edge_stack_stores
+                        .contains(&(src, dst, out, val))
+                    {
+                        continue;
+                    }
                     if (self.space(val) == "stack" && self.f.vn(val).get_offset() == out_slot)
                         || self.same_stack_origin(val) == Some(out_slot)
                     {

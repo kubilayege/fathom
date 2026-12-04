@@ -1095,11 +1095,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             eh_detected.as_ref().map(|(_, seeds, _, _)| seeds),
             &mut transferred_eh_seeds,
         )?;
+        let mut branch_overrides: HashMap<i32, Vec<i32>> = HashMap::new();
         self.recover_inlined_externals(
             &blocks,
             &by_block,
             &by_index,
             &mut forced,
+            &mut branch_overrides,
             eh_detected.as_ref().map(|(_, seeds, _, _)| seeds),
             &mut transferred_eh_seeds,
         )?;
@@ -1113,9 +1115,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .collect();
             successors.insert(
                 index,
-                match forced.get(&index) {
-                    Some(&k) => vec![k],
-                    None => outs,
+                if let Some(ov) = branch_overrides.get(&index) {
+                    ov.clone()
+                } else if let Some(&k) = forced.get(&index) {
+                    vec![k]
+                } else {
+                    outs
                 },
             );
         }
@@ -1171,6 +1176,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.propagate_spilled_stack_addrs(&by_block)?;
         self.find_zeroings(&order, &by_block);
         self.find_struct_writes(&order, &by_block)?;
+        self.coalesce_edge_struct_loads(&order, &by_block, &by_index, &successors)?;
         if !self.struct_writes.is_empty() {
             let mut cw_used: HashSet<VarnodeId> = HashSet::new();
             for cw in self.struct_writes.values().flatten() {

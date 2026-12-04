@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::lift::ext_templates::{
-    ClampCmpKind, ExtBody, ExtParamTransform, ExtTemplate, float_struct_lane_count,
+    ClampCmpKind, ExtBody, ExtParamTransform, ExtTemplate, FieldPath, float_struct_lane_count,
 };
 use std::collections::BTreeMap;
 
@@ -31,6 +31,9 @@ pub(super) enum ExtArg {
 #[derive(Clone)]
 pub(super) struct ExtCall {
     pub method: u32,
+    /// Concrete generic owner type (`Ty::GenericInst`) when `method` belongs to
+    /// a generic external value type (e.g. `AsyncUniTaskMethodBuilder<T>`, `UniTask<T>+Awaiter`).
+    pub parent_ty: Option<Ty>,
     pub receiver: Option<Place>,
     pub args: Vec<ExtArg>,
     pub returns: bool,
@@ -41,6 +44,10 @@ pub(super) struct ExtCall {
     /// When true, the rewritten call never returns (e.g. a noreturn `ThrowGuard`
     /// block ending in a halt `Return`); emit `ldnull; throw` and end the block.
     pub noreturn_throw: bool,
+    /// When `Some((true_dst, false_dst))`, `ExtCall` replaces a `Cbranch` by
+    /// emitting the `bool`-returning call and branching directly on its result
+    /// (`brtrue true_dst; br false_dst`), ending the block.
+    pub branch_on_ret: Option<(i32, i32)>,
 }
 
 /// Inverts `c = orig * k` for finite `f32` constants, failing closed unless
@@ -82,6 +89,100 @@ enum RawLane {
 }
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
+    pub(super) fn ext_call_receiver_stack_range(&self, ec: &ExtCall) -> Option<(i64, i64)> {
+        let mut cur = ec.receiver.as_ref()?;
+        loop {
+            match cur {
+                Place::Inner { outer, .. } => cur = outer,
+                Place::Slot { start, ty } => {
+                    let s = *start as i64;
+                    let sz = self.size_of(ty).max(1);
+                    return Some((s, s + sz));
+                }
+                Place::Stack(offset) => {
+                    let s = *offset as i64;
+                    let sz = self
+                        .stack_types
+                        .get(offset)
+                        .map_or(8, |t| self.size_of(t).max(1));
+                    return Some((s, s + sz));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Resolves a varnode representing a loaded private field of an external value type
+    /// into `(place, optional_load_op_id)`, supporting both explicit `Load(ptr)` ops and
+    /// Ghidra-promoted `stack`-space varnodes (e.g. `UniTask.Awaiter` stack locals,
+    /// including masked sub-word reads like `IntAnd(stack[-0x58], 0xffff)` for `short token`).
+    fn place_of_field_vn(
+        &mut self,
+        v: VarnodeId,
+        allow_mask: bool,
+    ) -> Option<(Place, Option<OpId>)> {
+        let mut cur = self.peel_copy_cast(v);
+        if allow_mask {
+            for _ in 0..4 {
+                let Some(d) = self.f.vn(cur).get_def() else {
+                    break;
+                };
+                let op = self.op(d);
+                match op.code() {
+                    OpCode::Copy | OpCode::Cast | OpCode::IntZext | OpCode::IntSext => {
+                        cur = op.get_in(0);
+                    }
+                    OpCode::Subpiece if self.constant(op.get_in(1)) == Some(0) => {
+                        cur = op.get_in(0);
+                    }
+                    OpCode::IntAnd
+                        if matches!(
+                            self.constant(op.get_in(1)),
+                            Some(0xff | 0xffff | 0xffff_ffff)
+                        ) =>
+                    {
+                        cur = op.get_in(0);
+                    }
+                    _ => break,
+                }
+            }
+        }
+        cur = self.peel_copy_cast(cur);
+        if let Some(load_id) = self.f.vn(cur).get_def()
+            && self.op(load_id).code() == OpCode::Load
+            && let Ok(Some(p)) = self.place_of(self.op(load_id).get_in(1))
+        {
+            return Some((p, Some(load_id)));
+        }
+        if self.space(cur) == "stack" {
+            let off = self.f.vn(cur).get_offset();
+            if let Ok(Some(p)) = self.place_at(Addr {
+                base: Base::Stack(off),
+                offset: 0,
+                index: None,
+            }) {
+                return Some((p, None));
+            }
+        }
+        if let Some(sp_id) = self.f.vn(cur).get_def()
+            && self.op(sp_id).code() == OpCode::Subpiece
+            && let Some(sub_off) = self.constant(self.op(sp_id).get_in(1))
+        {
+            let inner = self.peel_copy_cast(self.op(sp_id).get_in(0));
+            if self.space(inner) == "stack" {
+                let off = self.f.vn(inner).get_offset().wrapping_add(sub_off);
+                if let Ok(Some(p)) = self.place_at(Addr {
+                    base: Base::Stack(off),
+                    offset: 0,
+                    index: None,
+                }) {
+                    return Some((p, None));
+                }
+            }
+        }
+        None
+    }
+
     pub(super) fn ext_call_inputs(&self, ec: &ExtCall, work: &mut Vec<VarnodeId>) {
         fn push_place(p: &Place, work: &mut Vec<VarnodeId>) {
             match p {
@@ -166,10 +267,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(local)
     }
 
-    pub(super) fn emit_ext_call(&mut self, ec: &ExtCall) -> R<bool> {
+    pub(super) fn emit_ext_call(
+        &mut self,
+        ec: &ExtCall,
+        block: i32,
+        _successors: &HashMap<i32, Vec<i32>>,
+    ) -> R<bool> {
         let m = self.rt.metadata.method(ec.method).ok_or("ext method")?;
         self.widen_method(ec.method)?;
         self.spill();
+        let class_args: &[Ty] = match &ec.parent_ty {
+            Some(Ty::GenericInst { args, .. }) => args.as_slice(),
+            _ => &[],
+        };
         // Pre-materialize any `FloatStruct` arguments into temp locals so the
         // evaluation stack stays strictly clean while building call arguments.
         let mut prepared_locals: Vec<Option<u16>> = Vec::with_capacity(ec.args.len());
@@ -191,7 +301,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .rt
                 .metadata
                 .parameter(m.parameter_start + idx as u32)
-                .map(|p| self.rt.registration.ty(p.type_index));
+                .map(|p| subst(&self.rt.registration.ty(p.type_index), class_args, &[]));
             if let Some(loc) = prepared_locals[idx] {
                 self.asm.ldloc(loc);
             } else {
@@ -205,8 +315,36 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             argc += 1;
         }
-        let token = self.e.method_ref(ec.method, None);
+        let parent = match &ec.parent_ty {
+            Some(ty @ Ty::GenericInst { .. }) => Some(self.e.type_def_or_ref(ty)),
+            _ => None,
+        };
+        let token = self.e.method_ref(ec.method, parent);
         self.asm.call(token, false, argc, ec.returns);
+        if let Some((true_dst, false_dst)) = ec.branch_on_ret {
+            let ret_is_bool =
+                self.rt.registration.ty(m.return_type) == Ty::Primitive(kind::BOOLEAN);
+            if !ret_is_bool {
+                self.asm.ldc_i4(0);
+                self.asm.compare(1);
+            }
+            if self.block_end_counter_steps.contains_key(&block) {
+                let tmp = self.temp(&Ty::Primitive(kind::BOOLEAN));
+                self.asm.stloc(tmp);
+                self.emit_block_end_counter_steps(block);
+                self.asm.ldloc(tmp);
+            }
+            let mut trampolines = Vec::new();
+            let t = self.branch_label(block, true_dst, &mut trampolines);
+            if ret_is_bool {
+                self.asm.brtrue(t);
+            } else {
+                self.asm.brfalse(t);
+            }
+            self.emit_jump(block, false_dst)?;
+            self.emit_trampolines(&trampolines)?;
+            return Ok(true);
+        }
         if ec.returns {
             match ec.out_vn {
                 Some(v) if self.is_needed(v) => {
@@ -224,6 +362,92 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    fn is_pure_return_except(
+        &mut self,
+        blk: i32,
+        live_succs: &HashMap<i32, Vec<i32>>,
+        by_block: &BTreeMap<i32, Vec<OpId>>,
+        extra_ignored: &HashSet<OpId>,
+    ) -> bool {
+        if !live_succs.get(&blk).is_none_or(Vec::is_empty) {
+            return false;
+        }
+        let Some(ops) = by_block.get(&blk) else {
+            return false;
+        };
+        if !ops.last().is_some_and(|&last| {
+            self.op(last).code() == OpCode::Return && self.op(last).get_halt_type() == 0
+        }) {
+            return false;
+        }
+        for &o in ops {
+            if self.dropped.contains(&o) || extra_ignored.contains(&o) {
+                continue;
+            }
+            match self.op(o).code() {
+                OpCode::Callind | OpCode::Store | OpCode::Branchind => return false,
+                OpCode::Call => {
+                    if !self.is_pure_runtime_init_call(self.op(o)) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn same_return_val(&self, b1: i32, b2: i32, by_block: &BTreeMap<i32, Vec<OpId>>) -> bool {
+        let r1 = by_block.get(&b1).and_then(|ops| ops.last()).copied();
+        let r2 = by_block.get(&b2).and_then(|ops| ops.last()).copied();
+        match (r1, r2) {
+            (Some(o1), Some(o2)) => {
+                let op1 = self.op(o1);
+                let op2 = self.op(o2);
+                if op1.code() != OpCode::Return || op2.code() != OpCode::Return {
+                    return false;
+                }
+                if self.sig.ret.ty == Ty::Primitive(kind::VOID) {
+                    return true;
+                }
+                if op1.num_input() < 2 || op2.num_input() < 2 {
+                    return op1.num_input() == op2.num_input();
+                }
+                self.same_vn(
+                    self.peel_copy_cast(op1.get_in(1)),
+                    self.peel_copy_cast(op2.get_in(1)),
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// Walks up a `Place::Inner` chain returning `(enclosing_place, owner_def, owner_ty, field_path)`
+    /// for every external-assembly value-type ancestor, innermost-first.
+    fn external_struct_ancestors(&self, p: &Place) -> Vec<(Place, u32, Ty, FieldPath)> {
+        let mut out = Vec::new();
+        let mut path_rev: Vec<(u32, u32)> = Vec::new();
+        let mut cur = p;
+        while let Place::Inner {
+            outer,
+            owner,
+            field,
+            owner_ty,
+            ..
+        } = cur
+        {
+            path_rev.push((*owner, *field));
+            let (img, _) = self.e.layout.types[*owner as usize];
+            if img != self.e.image {
+                let mut field_path = path_rev.clone();
+                field_path.reverse();
+                out.push(((**outer).clone(), *owner, owner_ty.clone(), field_path));
+            }
+            cur = outer;
+        }
+        out
     }
 
     /// Decomposes a 4-byte or 8-byte varnode (constant or `Piece`) into ordered 4-byte `RawLane`s.
@@ -542,14 +766,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Runs before `plan_eh` (after `find_dispatches`, `skippable`, `recover_list_adds`,
     /// and `recover_list_clears`) to rewrite inlined external assembly methods into
     /// exact CIL calls to their canonical public API methods.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn recover_inlined_externals(
         &mut self,
         blocks: &[BlockId],
         by_block: &BTreeMap<i32, Vec<OpId>>,
         by_index: &HashMap<i32, BlockId>,
         forced: &mut HashMap<i32, i32>,
+        branch_overrides: &mut HashMap<i32, Vec<i32>>,
         eh_seed_lps: Option<&HashMap<i32, i32>>,
-        _transferred_eh_seeds: &mut HashMap<i32, i32>,
+        transferred_eh_seeds: &mut HashMap<i32, i32>,
     ) -> R<()> {
         let empty = Vec::new();
         let _ = by_index;
@@ -869,12 +1095,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         o,
                         ExtCall {
                             method: tmpl.method,
+                            parent_ty: None,
                             receiver: None,
                             args: ordered_args,
                             returns,
                             out_vn: op.get_out(),
                             store_to_local: false,
                             noreturn_throw: false,
+                            branch_on_ret: None,
                         },
                     );
                     break;
@@ -1123,14 +1351,973 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 throw_call_id,
                 ExtCall {
                     method: public_method,
+                    parent_ty: None,
                     receiver: None,
                     args: vec![ExtArg::Vn(min_vn), ExtArg::Vn(min_vn), ExtArg::Vn(max_vn)],
                     returns: true,
                     out_vn: None,
                     store_to_local: false,
                     noreturn_throw: is_direct_noreturn,
+                    branch_on_ret: None,
                 },
             );
+        }
+
+        // ------------------------------------------------------------------
+        // Pass 3: Memory-backed GuardedIface
+        // (e.g. AsyncUniTaskMethodBuilder[.SetResult/.SetException],
+        //       AsyncUniTaskMethodBuilder<T>[.SetResult/.SetException],
+        //       UniTask+Awaiter[.get_IsCompleted/.GetResult],
+        //       UniTask<T>+Awaiter[.get_IsCompleted/.GetResult])
+        // ------------------------------------------------------------------
+        let mut bypassed_blocks: HashSet<i32> = HashSet::new();
+        let mut candidate_load_drops: Vec<OpId> = Vec::new();
+        for &b in blocks {
+            let ci_blk = self.block_index(b);
+            if !reached.contains(&ci_blk) || bypassed_blocks.contains(&ci_blk) {
+                continue;
+            }
+            let bops = by_block.get(&ci_blk).unwrap_or(&empty);
+            for &ci_op_id in bops {
+                if self.dropped.contains(&ci_op_id)
+                    || self.synthetic_calls.contains_key(&ci_op_id)
+                    || self.ext_calls.contains_key(&ci_op_id)
+                {
+                    continue;
+                }
+                let ci_op = self.op(ci_op_id);
+                if ci_op.code() != OpCode::Callind {
+                    continue;
+                }
+                let Ok(Sem::VSlot {
+                    object,
+                    slot,
+                    method: false,
+                    interface: Some(iface_ref),
+                }) = self.sem(ci_op.get_in(0))
+                else {
+                    continue;
+                };
+                let iface_def = match iface_ref {
+                    InterfaceRef::Type(t) => match self.rt.registration.ty(t) {
+                        Ty::Def { def, .. } | Ty::GenericInst { def, .. } => def,
+                        _ => continue,
+                    },
+                    InterfaceRef::Spec(s) => {
+                        let Some(sp) = self.rt.registration.method_spec(s) else {
+                            continue;
+                        };
+                        let Some(mm) = self.rt.metadata.method(sp.method) else {
+                            continue;
+                        };
+                        mm.declaring_type
+                    }
+                };
+
+                // Require `object` to come from a private field of an external value type
+                // (either `Load(ptr)` or a Ghidra-promoted `stack`-space struct field).
+                let obj_root = self.peel_copy_cast(object);
+                let Some((obj_place, load_id_opt)) = self.place_of_field_vn(obj_root, false) else {
+                    continue;
+                };
+                let ancestors = self.external_struct_ancestors(&obj_place);
+                if ancestors.is_empty() {
+                    continue;
+                }
+                for &(_, owner_def, _, _) in &ancestors {
+                    if !self.ext_templates.contains_key(&owner_def) {
+                        fail!("NEEDEXT:{owner_def}");
+                    }
+                }
+
+                // Walk backward from `ci_blk` along single-predecessor blocks to build
+                // `arm_chain = [nonnull_out, ..., ci_blk]` and locate the 2-successor
+                // dominating null-check block `head` testing `obj_root == 0` / `!= 0`.
+                let mut arm_rev = vec![ci_blk];
+                let mut cur = ci_blk;
+                let mut head_found: Option<(i32, OpId, OpId, i32, i32)> = None;
+                for _ in 0..12 {
+                    let Some(preds) = live_preds.get(&cur) else {
+                        break;
+                    };
+                    if preds.len() != 1 {
+                        break;
+                    }
+                    let p = preds[0];
+                    if arm_rev.contains(&p) || !reached.contains(&p) || bypassed_blocks.contains(&p)
+                    {
+                        break;
+                    }
+                    let p_succs = live_succs.get(&p).map(Vec::as_slice).unwrap_or(&[]);
+                    if p_succs.len() == 2
+                        && !forced.contains_key(&p)
+                        && !branch_overrides.contains_key(&p)
+                        && let Some(&cb_op) = by_block.get(&p).and_then(|ops| ops.last())
+                        && self.op(cb_op).code() == OpCode::Cbranch
+                        && !self.ext_calls.contains_key(&cb_op)
+                    {
+                        let cond_vn = self.peel_copy_cast(self.op(cb_op).get_in(1));
+                        if let Some(cmp_id) = self.f.vn(cond_vn).get_def() {
+                            let cmp_op = self.op(cmp_id);
+                            let is_eq = match cmp_op.code() {
+                                OpCode::IntEqual => Some(true),
+                                OpCode::IntNotequal => Some(false),
+                                _ => None,
+                            };
+                            if let Some(is_eq) = is_eq {
+                                let lhs = self.peel_copy_cast(cmp_op.get_in(0));
+                                let rhs = self.peel_copy_cast(cmp_op.get_in(1));
+                                let tests_obj = (self.same_vn(lhs, obj_root)
+                                    && self.constant(rhs) == Some(0))
+                                    || (self.same_vn(rhs, obj_root)
+                                        && self.constant(lhs) == Some(0));
+                                if tests_obj {
+                                    let taken_is_null = is_eq ^ self.op(cb_op).is_boolean_flip();
+                                    let (null_out, nonnull_out) = if taken_is_null {
+                                        (p_succs[1], p_succs[0])
+                                    } else {
+                                        (p_succs[0], p_succs[1])
+                                    };
+                                    if nonnull_out == cur {
+                                        head_found =
+                                            Some((p, cb_op, cmp_id, null_out, nonnull_out));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if p_succs == [cur] {
+                        arm_rev.push(p);
+                        cur = p;
+                    } else {
+                        break;
+                    }
+                }
+                let Some((head, cb_op, cmp_id, null_out, _nonnull_out)) = head_found else {
+                    continue;
+                };
+                arm_rev.reverse();
+                let arm_chain = arm_rev;
+
+                // Exactness: `arm_chain` must contain NO other observable effects besides `ci_op_id`
+                // and the runtime dispatch/init helpers feeding it.
+                let arm_clean = arm_chain.iter().all(|&ab| {
+                    by_block.get(&ab).unwrap_or(&empty).iter().all(|&ao| {
+                        ao == ci_op_id
+                            || self.dropped.contains(&ao)
+                            || match self.op(ao).code() {
+                                OpCode::Callind | OpCode::Store | OpCode::Branchind => false,
+                                OpCode::Call => {
+                                    let aop = self.op(ao);
+                                    let tgt = self.target(aop);
+                                    let h = self.rt.helper(tgt);
+                                    self.is_pure_runtime_init_call(aop)
+                                        || h == Some(Helper::InterfaceInvokeSlowPath)
+                                        || (h.is_none()
+                                            && !self.rt.methods.contains_key(&tgt)
+                                            && !self.rt.specs.contains_key(&tgt)
+                                            && aop.num_input() == 4
+                                            && aop.get_out().is_some())
+                                }
+                                _ => true,
+                            }
+                    })
+                });
+                if !arm_clean {
+                    continue;
+                }
+
+                let ci_succs = live_succs.get(&ci_blk).cloned().unwrap_or_default();
+                let no_ignored = HashSet::new();
+                let ci_ends_in_return = by_block
+                    .get(&ci_blk)
+                    .and_then(|ops| ops.last())
+                    .is_some_and(|&last| {
+                        self.op(last).code() == OpCode::Return && self.op(last).get_halt_type() == 0
+                    });
+
+                // Match against loaded templates on each external ancestor (outermost first).
+                let mut matched = false;
+                for (recv_place, owner_def, owner_ty, field_path) in ancestors.iter().rev() {
+                    let Some(tmpls) = self.ext_templates.get(owner_def) else {
+                        continue;
+                    };
+                    for tmpl in tmpls {
+                        let ExtBody::GuardedIface {
+                            field_path: t_fpath,
+                            iface_def: t_iface,
+                            slot: t_slot,
+                            extra_field_paths,
+                            extra_param_count,
+                            null_store,
+                            returns_bool_ne_zero,
+                            null_ret_const,
+                            null_ret_field_path,
+                        } = &tmpl.body
+                        else {
+                            continue;
+                        };
+                        if t_fpath != field_path || *t_iface != iface_def || *t_slot != slot {
+                            continue;
+                        }
+                        let ci_extra_count = if ci_op.num_input() >= 3 {
+                            (ci_op.num_input() - 3) as usize
+                        } else {
+                            0
+                        };
+                        if ci_extra_count != extra_field_paths.len() + *extra_param_count {
+                            continue;
+                        }
+
+                        // Match extra private fields loaded from the same `recv_place`.
+                        let mut extra_drop: Vec<OpId> = Vec::new();
+                        let mut args_ok = true;
+                        for (k, efpath) in extra_field_paths.iter().enumerate() {
+                            let Some((ap, ad_opt)) =
+                                self.place_of_field_vn(ci_op.get_in(2 + k as i32), true)
+                            else {
+                                args_ok = false;
+                                break;
+                            };
+                            let matches_field =
+                                self.external_struct_ancestors(&ap)
+                                    .iter()
+                                    .any(|(p, od, _, fp)| {
+                                        *od == *owner_def
+                                            && fp == efpath
+                                            && self.same_place(p, recv_place)
+                                    });
+                            if !matches_field {
+                                args_ok = false;
+                                break;
+                            }
+                            if let Some(ad) = ad_opt {
+                                extra_drop.push(ad);
+                            }
+                        }
+                        if !args_ok {
+                            continue;
+                        }
+                        let mut param_vns: Vec<VarnodeId> = Vec::with_capacity(*extra_param_count);
+                        for k in 0..*extra_param_count {
+                            param_vns.push(ci_op.get_in(2 + (extra_field_paths.len() + k) as i32));
+                        }
+                        let parent_ty =
+                            matches!(owner_ty, Ty::GenericInst { .. }).then(|| owner_ty.clone());
+                        let call_args: Vec<ExtArg> =
+                            param_vns.iter().map(|&v| ExtArg::Vn(v)).collect();
+
+                        // Classify by template return/null-branch kind.
+                        let pm = match self.rt.metadata.method(tmpl.method) {
+                            Some(pm) => pm,
+                            None => continue,
+                        };
+                        let ret_is_void =
+                            self.rt.registration.ty(pm.return_type) == Ty::Primitive(kind::VOID);
+
+                        if ret_is_void && null_store.is_none() {
+                            // Case 1: Void GuardedIface with no null-branch store
+                            // (e.g. AsyncUniTaskMethodBuilder.SetResult, UniTask+Awaiter.GetResult).
+                            if ci_op
+                                .get_out()
+                                .is_some_and(|o| !self.f.vn(o).descend().is_empty())
+                            {
+                                continue;
+                            }
+                            let join = null_out;
+                            let ci_ret_blk = if ci_succs.is_empty() && ci_ends_in_return {
+                                Some(ci_blk)
+                            } else if ci_succs.len() == 1
+                                && self.is_pure_return_except(
+                                    ci_succs[0],
+                                    &live_succs,
+                                    by_block,
+                                    &no_ignored,
+                                )
+                            {
+                                Some(ci_succs[0])
+                            } else {
+                                None
+                            };
+                            let tail_return_match = self.is_pure_return_except(
+                                join,
+                                &live_succs,
+                                by_block,
+                                &no_ignored,
+                            ) && ci_ret_blk
+                                .is_some_and(|rb| self.same_return_val(join, rb, by_block));
+                            if ci_succs != vec![join] && !tail_return_match {
+                                continue;
+                            }
+                            // Guard against live non-ram `Multiequal` values at `join` depending on `arm_chain`.
+                            if ci_succs == vec![join] {
+                                let arm_set: HashSet<i32> = arm_chain.iter().copied().collect();
+                                let has_live_arm_phi =
+                                    by_block.get(&join).unwrap_or(&empty).iter().any(|&jo| {
+                                        let jop = self.op(jo);
+                                        if jop.code() != OpCode::Multiequal {
+                                            return false;
+                                        }
+                                        let Some(jout) = jop.get_out() else {
+                                            return false;
+                                        };
+                                        if self.space(jout) == "ram"
+                                            || self.f.vn(jout).descend().is_empty()
+                                        {
+                                            return false;
+                                        }
+                                        let is_stack_phi = self.space(jout) == "stack";
+                                        (0..jop.num_input()).any(|i| {
+                                            let iv = self.peel_copy_cast(jop.get_in(i));
+                                            self.f.vn(iv).get_def().is_some_and(|d| {
+                                                let dop = self.op(d);
+                                                if is_stack_phi
+                                                    && dop.code() == OpCode::Indirect
+                                                    && !self.folded_stack_store(dop)
+                                                {
+                                                    return false;
+                                                }
+                                                dop.get_parent().is_some_and(|p| {
+                                                    arm_set.contains(&self.block_index(p))
+                                                })
+                                            })
+                                        })
+                                    });
+                                if has_live_arm_phi {
+                                    continue;
+                                }
+                            }
+
+                            self.dropped.insert(cmp_id);
+                            self.dropped.insert(ci_op_id);
+                            candidate_load_drops.extend(load_id_opt);
+                            candidate_load_drops.extend(extra_drop);
+                            forced.insert(head, join);
+                            live_succs.insert(head, vec![join]);
+                            bypassed_blocks.extend(arm_chain.iter().copied());
+                            if let Some(seeds) = eh_seed_lps {
+                                for &ab in &arm_chain {
+                                    if let Some(&lp) = seeds.get(&ab) {
+                                        transferred_eh_seeds.insert(head, lp);
+                                    }
+                                }
+                            }
+                            self.ext_calls.insert(
+                                cb_op,
+                                ExtCall {
+                                    method: tmpl.method,
+                                    parent_ty,
+                                    receiver: Some(recv_place.clone()),
+                                    args: call_args,
+                                    returns: false,
+                                    out_vn: None,
+                                    store_to_local: false,
+                                    noreturn_throw: false,
+                                    branch_on_ret: None,
+                                },
+                            );
+                            matched = true;
+                            break;
+                        } else if ret_is_void && let Some((store_path, p_idx)) = null_store {
+                            // Case 2: Void GuardedIface with null-branch store
+                            // (e.g. AsyncUniTaskMethodBuilder.SetException,
+                            //       AsyncUniTaskMethodBuilder<T>.SetResult / SetException).
+                            if ci_op
+                                .get_out()
+                                .is_some_and(|o| !self.f.vn(o).descend().is_empty())
+                            {
+                                continue;
+                            }
+                            if live_preds.get(&null_out).map(Vec::as_slice) != Some(&[head]) {
+                                continue;
+                            }
+                            let Some(&expected_param) = param_vns.get(*p_idx) else {
+                                continue;
+                            };
+                            // Follow single-pred chain from `null_out`, stopping before a merge with `ci_succs`.
+                            let mut null_chain = vec![null_out];
+                            let mut ncur = null_out;
+                            let mut null_chain_ok = true;
+                            for _ in 0..4 {
+                                let ns = live_succs.get(&ncur).map(Vec::as_slice).unwrap_or(&[]);
+                                if ns.is_empty() {
+                                    break;
+                                }
+                                if ns.len() != 1 {
+                                    null_chain_ok = false;
+                                    break;
+                                }
+                                let nxt = ns[0];
+                                if ci_succs == vec![nxt] {
+                                    break;
+                                }
+                                if null_chain.contains(&nxt)
+                                    || live_preds.get(&nxt).map(Vec::as_slice) != Some(&[ncur])
+                                {
+                                    null_chain_ok = false;
+                                    break;
+                                }
+                                ncur = nxt;
+                                null_chain.push(ncur);
+                            }
+                            if !null_chain_ok {
+                                continue;
+                            }
+                            let mut null_stores: Vec<OpId> = Vec::new();
+                            let mut null_wb_calls: Vec<OpId> = Vec::new();
+                            let mut null_clean = true;
+                            for &nb in &null_chain {
+                                for &no in by_block.get(&nb).unwrap_or(&empty) {
+                                    if self.dropped.contains(&no) {
+                                        continue;
+                                    }
+                                    let nop = self.op(no);
+                                    match nop.code() {
+                                        OpCode::Store => null_stores.push(no),
+                                        OpCode::Call => {
+                                            let h = self.rt.helper(self.target(nop));
+                                            if h == Some(Helper::WriteBarrier) {
+                                                null_wb_calls.push(no);
+                                            } else if !self.is_pure_runtime_init_call(nop) {
+                                                null_clean = false;
+                                                break;
+                                            }
+                                        }
+                                        OpCode::Callind | OpCode::Branchind => {
+                                            null_clean = false;
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if !null_clean {
+                                    break;
+                                }
+                            }
+                            if !null_clean || null_stores.len() != 1 {
+                                continue;
+                            }
+                            let ns_op_id = null_stores[0];
+                            let ns_op = self.op(ns_op_id);
+                            let Ok(Some(ns_place)) = self.place_of(ns_op.get_in(1)) else {
+                                continue;
+                            };
+                            let matches_store_place = self
+                                .external_struct_ancestors(&ns_place)
+                                .iter()
+                                .any(|(p, od, _, fp)| {
+                                    *od == *owner_def
+                                        && fp == store_path
+                                        && self.same_place(p, recv_place)
+                                });
+                            if !matches_store_place {
+                                continue;
+                            }
+                            if !self.same_vn(
+                                self.peel_copy_cast(ns_op.get_in(2)),
+                                self.peel_copy_cast(expected_param),
+                            ) {
+                                continue;
+                            }
+                            let null_end = *null_chain.last().unwrap();
+                            let null_end_succs =
+                                live_succs.get(&null_end).cloned().unwrap_or_default();
+                            let mut null_ignored: HashSet<OpId> = HashSet::new();
+                            null_ignored.insert(ns_op_id);
+                            null_ignored.extend(null_wb_calls.iter().copied());
+                            let target_join =
+                                if null_end_succs.len() == 1 && ci_succs == null_end_succs {
+                                    Some((null_end_succs[0], true))
+                                } else {
+                                    let ci_ret_blk = if ci_succs.is_empty() && ci_ends_in_return {
+                                        Some(ci_blk)
+                                    } else if ci_succs.len() == 1
+                                        && self.is_pure_return_except(
+                                            ci_succs[0],
+                                            &live_succs,
+                                            by_block,
+                                            &no_ignored,
+                                        )
+                                    {
+                                        Some(ci_succs[0])
+                                    } else {
+                                        None
+                                    };
+                                    if self.is_pure_return_except(
+                                        null_end,
+                                        &live_succs,
+                                        by_block,
+                                        &null_ignored,
+                                    ) && ci_ret_blk.is_some_and(|rb| {
+                                        self.same_return_val(null_end, rb, by_block)
+                                    }) {
+                                        Some((null_end, false))
+                                    } else {
+                                        None
+                                    }
+                                };
+                            let Some((join, bypass_null_chain)) = target_join else {
+                                continue;
+                            };
+
+                            self.dropped.insert(cmp_id);
+                            self.dropped.insert(ci_op_id);
+                            self.dropped.insert(ns_op_id);
+                            for wb in null_wb_calls {
+                                self.dropped.insert(wb);
+                            }
+                            candidate_load_drops.extend(load_id_opt);
+                            candidate_load_drops.extend(extra_drop);
+                            forced.insert(head, join);
+                            live_succs.insert(head, vec![join]);
+                            bypassed_blocks.extend(arm_chain.iter().copied());
+                            if bypass_null_chain {
+                                bypassed_blocks.extend(null_chain.iter().copied());
+                            }
+                            if let Some(seeds) = eh_seed_lps {
+                                for &ab in arm_chain.iter().chain(null_chain.iter()) {
+                                    if let Some(&lp) = seeds.get(&ab) {
+                                        transferred_eh_seeds.insert(head, lp);
+                                    }
+                                }
+                            }
+                            self.ext_calls.insert(
+                                cb_op,
+                                ExtCall {
+                                    method: tmpl.method,
+                                    parent_ty,
+                                    receiver: Some(recv_place.clone()),
+                                    args: call_args,
+                                    returns: false,
+                                    out_vn: None,
+                                    store_to_local: false,
+                                    noreturn_throw: false,
+                                    branch_on_ret: None,
+                                },
+                            );
+                            matched = true;
+                            break;
+                        } else if !ret_is_void
+                            && let Some(nc) = *null_ret_const
+                            && (*returns_bool_ne_zero || {
+                                let rty = self.rt.registration.ty(pm.return_type);
+                                matches!(
+                                    rty,
+                                    Ty::Primitive(
+                                        kind::BOOLEAN
+                                            | kind::I1
+                                            | kind::U1
+                                            | kind::I2
+                                            | kind::U2
+                                            | kind::I4
+                                            | kind::U4
+                                    )
+                                ) || self
+                                    .rt
+                                    .layouts
+                                    .def_of(&rty)
+                                    .and_then(|d| self.rt.metadata.type_def(d))
+                                    .is_some_and(|d| d.is_enum())
+                            })
+                        {
+                            // Case 3: bool- or enum/int-returning GuardedIface with constant
+                            // null-branch return (e.g. `UniTask+Awaiter.get_IsCompleted()`,
+                            // `UniTask.get_Status()`, `UniTask<T>.get_Status()`).
+                            let Some(ci_out) = ci_op.get_out() else {
+                                continue;
+                            };
+                            // When `Callind` sits inside a `try` region, Ghidra ends `ci_blk` with
+                            // a forced synthetic EH `Cbranch` into a single-pred pure successor
+                            // `post_ci_blk` holding the `ci_out == 0` / `!= 0` check.
+                            let (post_ci_blk, post_ci_succs, extra_bypass_blk) =
+                                if ci_succs.len() == 1
+                                    && forced.contains_key(&ci_blk)
+                                    && live_preds.get(&ci_succs[0]).map(Vec::as_slice)
+                                        == Some(&[ci_blk])
+                                    && by_block.get(&ci_succs[0]).unwrap_or(&empty).iter().all(
+                                        |&po| {
+                                            self.dropped.contains(&po)
+                                                || match self.op(po).code() {
+                                                    OpCode::Callind
+                                                    | OpCode::Store
+                                                    | OpCode::Branchind => false,
+                                                    OpCode::Call => {
+                                                        self.is_pure_runtime_init_call(self.op(po))
+                                                    }
+                                                    _ => true,
+                                                }
+                                        },
+                                    )
+                                {
+                                    let pb = ci_succs[0];
+                                    (
+                                        pb,
+                                        live_succs.get(&pb).cloned().unwrap_or_default(),
+                                        Some(pb),
+                                    )
+                                } else {
+                                    (ci_blk, ci_succs.clone(), None)
+                                };
+                            // Subcase 3a: Control-flow-folded `if (!awaiter.IsCompleted)` /
+                            // `if (task.Status == 0)`.
+                            if post_ci_succs.len() == 2
+                                && !forced.contains_key(&post_ci_blk)
+                                && let Some(&ci_cb) =
+                                    by_block.get(&post_ci_blk).and_then(|ops| ops.last())
+                                && self.op(ci_cb).code() == OpCode::Cbranch
+                            {
+                                let ccond = self.peel_copy_cast(self.op(ci_cb).get_in(1));
+                                if let Some(ci_cmp_id) = self.f.vn(ccond).get_def() {
+                                    let ccop = self.op(ci_cmp_id);
+                                    let is_eq = match ccop.code() {
+                                        OpCode::IntEqual => Some(true),
+                                        OpCode::IntNotequal => Some(false),
+                                        _ => None,
+                                    };
+                                    if let Some(is_eq) = is_eq {
+                                        let l = self.peel_copy_cast(ccop.get_in(0));
+                                        let r = self.peel_copy_cast(ccop.get_in(1));
+                                        let tests_ci = (self.same_vn(l, ci_out)
+                                            && self.constant(r) == Some(0))
+                                            || (self.same_vn(r, ci_out)
+                                                && self.constant(l) == Some(0));
+                                        let ci_out_sole_use =
+                                            self.f.vn(ci_out).descend().iter().all(|&u| {
+                                                u == ci_cmp_id || self.dropped.contains(&u)
+                                            });
+                                        if tests_ci && ci_out_sole_use {
+                                            let taken_is_zero =
+                                                is_eq ^ self.op(ci_cb).is_boolean_flip();
+                                            let (ci_zero_dst, ci_nonzero_dst) = if taken_is_zero {
+                                                (post_ci_succs[1], post_ci_succs[0])
+                                            } else {
+                                                (post_ci_succs[0], post_ci_succs[1])
+                                            };
+                                            let expected_null_dst =
+                                                if nc != 0 { ci_nonzero_dst } else { ci_zero_dst };
+                                            if null_out == expected_null_dst {
+                                                let (true_dst, false_dst) =
+                                                    (ci_nonzero_dst, ci_zero_dst);
+                                                self.dropped.insert(cmp_id);
+                                                self.dropped.insert(ci_op_id);
+                                                self.dropped.insert(ci_cmp_id);
+                                                candidate_load_drops.extend(load_id_opt);
+                                                candidate_load_drops.extend(extra_drop);
+                                                branch_overrides
+                                                    .insert(head, vec![false_dst, true_dst]);
+                                                live_succs.insert(head, vec![false_dst, true_dst]);
+                                                bypassed_blocks.extend(arm_chain.iter().copied());
+                                                if let Some(pb) = extra_bypass_blk {
+                                                    bypassed_blocks.insert(pb);
+                                                }
+                                                if let Some(seeds) = eh_seed_lps {
+                                                    for &ab in &arm_chain {
+                                                        if let Some(&lp) = seeds.get(&ab) {
+                                                            transferred_eh_seeds.insert(head, lp);
+                                                        }
+                                                    }
+                                                }
+                                                self.ext_calls.insert(
+                                                    cb_op,
+                                                    ExtCall {
+                                                        method: tmpl.method,
+                                                        parent_ty,
+                                                        receiver: Some(recv_place.clone()),
+                                                        args: call_args,
+                                                        returns: true,
+                                                        out_vn: None,
+                                                        store_to_local: false,
+                                                        noreturn_throw: false,
+                                                        branch_on_ret: Some((true_dst, false_dst)),
+                                                    },
+                                                );
+                                                matched = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // Subcase 3b: Value-producing `Multiequal` merge at `join`.
+                            if post_ci_succs.len() == 1 {
+                                let join = post_ci_succs[0];
+                                let (arm_val, ne_drop): (VarnodeId, Option<OpId>) =
+                                    if *returns_bool_ne_zero {
+                                        // Find `ne_op = IntNotequal(ci_out, 0)` in `post_ci_blk` (or `ci_blk`).
+                                        let ne_op = by_block
+                                            .get(&post_ci_blk)
+                                            .unwrap_or(&empty)
+                                            .iter()
+                                            .chain(by_block.get(&ci_blk).unwrap_or(&empty).iter())
+                                            .copied()
+                                            .find(|&o| {
+                                                let op = self.op(o);
+                                                op.code() == OpCode::IntNotequal
+                                                    && ((self.same_vn(
+                                                        self.peel_copy_cast(op.get_in(0)),
+                                                        ci_out,
+                                                    ) && self.constant(op.get_in(1))
+                                                        == Some(0))
+                                                        || (self.same_vn(
+                                                            self.peel_copy_cast(op.get_in(1)),
+                                                            ci_out,
+                                                        ) && self.constant(op.get_in(0))
+                                                            == Some(0)))
+                                            });
+                                        let Some(ne_op_id) = ne_op else {
+                                            continue;
+                                        };
+                                        let Some(ne_out) = self.op(ne_op_id).get_out() else {
+                                            continue;
+                                        };
+                                        (ne_out, Some(ne_op_id))
+                                    } else {
+                                        (ci_out, None)
+                                    };
+                                let null_pure_to_join = null_out == join
+                                    || (live_preds.get(&null_out).map(Vec::as_slice)
+                                        == Some(&[head])
+                                        && live_succs.get(&null_out).map(Vec::as_slice)
+                                            == Some(&[join])
+                                        && by_block.get(&null_out).unwrap_or(&empty).iter().all(
+                                            |&no| {
+                                                self.dropped.contains(&no)
+                                                    || !matches!(
+                                                        self.op(no).code(),
+                                                        OpCode::Call
+                                                            | OpCode::Callind
+                                                            | OpCode::Store
+                                                            | OpCode::Branchind
+                                                    )
+                                            },
+                                        ));
+                                if !null_pure_to_join {
+                                    continue;
+                                }
+                                let phi_match = by_block
+                                    .get(&join)
+                                    .unwrap_or(&empty)
+                                    .iter()
+                                    .copied()
+                                    .find(|&jo| {
+                                        let jop = self.op(jo);
+                                        if jop.code() != OpCode::Multiequal || jop.num_input() != 2
+                                        {
+                                            return false;
+                                        }
+                                        let a = self.peel_copy_cast(jop.get_in(0));
+                                        let b = self.peel_copy_cast(jop.get_in(1));
+                                        (self.same_vn(a, arm_val) && self.constant(b) == Some(nc))
+                                            || (self.same_vn(b, arm_val)
+                                                && self.constant(a) == Some(nc))
+                                    });
+                                let Some(phi_op_id) = phi_match else {
+                                    continue;
+                                };
+                                let Some(phi_out) = self.op(phi_op_id).get_out() else {
+                                    continue;
+                                };
+                                if !self
+                                    .f
+                                    .vn(arm_val)
+                                    .descend()
+                                    .iter()
+                                    .all(|&u| u == phi_op_id || self.dropped.contains(&u))
+                                {
+                                    continue;
+                                }
+                                self.dropped.insert(cmp_id);
+                                self.dropped.insert(ci_op_id);
+                                if let Some(nid) = ne_drop {
+                                    self.dropped.insert(nid);
+                                }
+                                self.dropped.insert(phi_op_id);
+                                candidate_load_drops.extend(load_id_opt);
+                                candidate_load_drops.extend(extra_drop);
+                                forced.insert(head, join);
+                                live_succs.insert(head, vec![join]);
+                                bypassed_blocks.extend(arm_chain.iter().copied());
+                                if let Some(pb) = extra_bypass_blk {
+                                    bypassed_blocks.insert(pb);
+                                }
+                                if null_out != join {
+                                    bypassed_blocks.insert(null_out);
+                                }
+                                if let Some(seeds) = eh_seed_lps {
+                                    for &ab in &arm_chain {
+                                        if let Some(&lp) = seeds.get(&ab) {
+                                            transferred_eh_seeds.insert(head, lp);
+                                        }
+                                    }
+                                }
+                                self.ext_calls.insert(
+                                    cb_op,
+                                    ExtCall {
+                                        method: tmpl.method,
+                                        parent_ty,
+                                        receiver: Some(recv_place.clone()),
+                                        args: call_args,
+                                        returns: true,
+                                        out_vn: Some(phi_out),
+                                        store_to_local: true,
+                                        noreturn_throw: false,
+                                        branch_on_ret: None,
+                                    },
+                                );
+                                matched = true;
+                                break;
+                            }
+                        } else if !ret_is_void
+                            && !*returns_bool_ne_zero
+                            && let Some(ret_path) = null_ret_field_path
+                        {
+                            // Case 4: Value-returning GuardedIface with null-branch field load
+                            // (e.g. `UniTask<T>+Awaiter.GetResult()` returning `task.result`).
+                            let Some(ci_out) = ci_op.get_out() else {
+                                continue;
+                            };
+                            if ci_succs.len() != 1 {
+                                continue;
+                            }
+                            let join = ci_succs[0];
+                            if live_preds.get(&null_out).map(Vec::as_slice) != Some(&[head])
+                                || live_succs.get(&null_out).map(Vec::as_slice) != Some(&[join])
+                            {
+                                continue;
+                            }
+                            let null_ops = by_block.get(&null_out).unwrap_or(&empty);
+                            let null_clean = null_ops.iter().all(|&no| {
+                                self.dropped.contains(&no)
+                                    || match self.op(no).code() {
+                                        OpCode::Callind | OpCode::Store | OpCode::Branchind => {
+                                            false
+                                        }
+                                        OpCode::Call => self.is_pure_runtime_init_call(self.op(no)),
+                                        _ => true,
+                                    }
+                            });
+                            if !null_clean {
+                                continue;
+                            }
+                            let null_load = null_ops.iter().copied().find(|&no| {
+                                let nop = self.op(no);
+                                if nop.code() != OpCode::Load {
+                                    return false;
+                                }
+                                let Ok(Some(np)) = self.place_of(nop.get_in(1)) else {
+                                    return false;
+                                };
+                                self.external_struct_ancestors(&np)
+                                    .iter()
+                                    .any(|(p, od, _, fp)| {
+                                        *od == *owner_def
+                                            && fp == ret_path
+                                            && self.same_place(p, recv_place)
+                                    })
+                            });
+                            let Some(null_load_id) = null_load else {
+                                continue;
+                            };
+                            let Some(null_load_out) = self.op(null_load_id).get_out() else {
+                                continue;
+                            };
+                            let phi_match = by_block
+                                .get(&join)
+                                .unwrap_or(&empty)
+                                .iter()
+                                .copied()
+                                .find(|&jo| {
+                                    let jop = self.op(jo);
+                                    if jop.code() != OpCode::Multiequal || jop.num_input() != 2 {
+                                        return false;
+                                    }
+                                    let a = self.peel_copy_cast(jop.get_in(0));
+                                    let b = self.peel_copy_cast(jop.get_in(1));
+                                    (self.same_vn(a, ci_out) && self.same_vn(b, null_load_out))
+                                        || (self.same_vn(b, ci_out)
+                                            && self.same_vn(a, null_load_out))
+                                });
+                            let Some(phi_op_id) = phi_match else {
+                                continue;
+                            };
+                            let Some(phi_out) = self.op(phi_op_id).get_out() else {
+                                continue;
+                            };
+                            if !self
+                                .f
+                                .vn(ci_out)
+                                .descend()
+                                .iter()
+                                .all(|&u| u == phi_op_id || self.dropped.contains(&u))
+                                || !self
+                                    .f
+                                    .vn(null_load_out)
+                                    .descend()
+                                    .iter()
+                                    .all(|&u| u == phi_op_id || self.dropped.contains(&u))
+                            {
+                                continue;
+                            }
+
+                            self.dropped.insert(cmp_id);
+                            self.dropped.insert(ci_op_id);
+                            self.dropped.insert(null_load_id);
+                            self.dropped.insert(phi_op_id);
+                            candidate_load_drops.extend(load_id_opt);
+                            candidate_load_drops.extend(extra_drop);
+                            forced.insert(head, join);
+                            live_succs.insert(head, vec![join]);
+                            bypassed_blocks.extend(arm_chain.iter().copied());
+                            bypassed_blocks.insert(null_out);
+                            if let Some(seeds) = eh_seed_lps {
+                                for &ab in &arm_chain {
+                                    if let Some(&lp) = seeds.get(&ab) {
+                                        transferred_eh_seeds.insert(head, lp);
+                                    }
+                                }
+                            }
+                            self.ext_calls.insert(
+                                cb_op,
+                                ExtCall {
+                                    method: tmpl.method,
+                                    parent_ty,
+                                    receiver: Some(recv_place.clone()),
+                                    args: call_args,
+                                    returns: true,
+                                    out_vn: Some(phi_out),
+                                    store_to_local: true,
+                                    noreturn_throw: false,
+                                    branch_on_ret: None,
+                                },
+                            );
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if matched {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Drop matched private-field loads whose outputs have no remaining live
+        // consumers outside bypassed blocks and dropped ops.
+        for ld_id in candidate_load_drops {
+            if let Some(out) = self.op(ld_id).get_out() {
+                let all_dead = self.f.vn(out).descend().iter().all(|&u| {
+                    self.dropped.contains(&u)
+                        || self
+                            .op(u)
+                            .get_parent()
+                            .is_some_and(|p| bypassed_blocks.contains(&self.block_index(p)))
+                });
+                if all_dead {
+                    self.dropped.insert(ld_id);
+                }
+            }
         }
 
         Ok(())

@@ -1662,6 +1662,360 @@ impl Translator<'_, '_, '_, '_> {
         }
     }
 
+    /// Coalesces split `Load`s in an unconditional predecessor `src` that feed
+    /// `Multiequal` arms of a non-settable struct stack slot in `dst` directly
+    /// into one whole-struct `CoalescedKind::Copy` emitted at the loads' site
+    /// in `src` (before any subsequent zeroing/overwrite of the source field,
+    /// e.g. `awaiter = this.<>u__1; this.<>u__1 = default;`).
+    pub(super) fn coalesce_edge_struct_loads(
+        &mut self,
+        order: &[i32],
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        by_index: &HashMap<i32, BlockId>,
+        successors: &HashMap<i32, Vec<i32>>,
+    ) -> R<()> {
+        let empty_ops: Vec<OpId> = Vec::new();
+        let emitted: HashSet<i32> = order.iter().copied().collect();
+        let active_blocks: HashSet<BlockId> = order
+            .iter()
+            .filter_map(|b| by_index.get(b).copied())
+            .collect();
+
+        // Collect `(src, dst, start) -> (ty, Vec<(phi_op, out_vn, val_vn)>)`.
+        let mut groups: std::collections::BTreeMap<
+            (i32, i32, u64),
+            (Ty, Vec<(OpId, VarnodeId, VarnodeId)>),
+        > = std::collections::BTreeMap::new();
+
+        for &dst in order {
+            let Some(&dst_bid) = by_index.get(&dst) else {
+                continue;
+            };
+            let fb = self.f.block(dst_bid);
+            for &o in by_block.get(&dst).unwrap_or(&empty_ops) {
+                if self.dropped.contains(&o) {
+                    continue;
+                }
+                let op = self.op(o);
+                if op.code() != OpCode::Multiequal {
+                    continue;
+                }
+                let Some(out) = op.get_out() else { continue };
+                if self.space(out) != "stack" || self.coalesced_dead.contains(&out) {
+                    continue;
+                }
+                let Some((start, ty)) = self.struct_slot_for_vn(out) else {
+                    continue;
+                };
+                if self.fields_settable(&ty) {
+                    continue;
+                }
+                let out_slot = self.f.vn(out).get_offset();
+                let n_in = op.num_input().min(fb.size_in());
+                for k in 0..n_in {
+                    let src = self.block_index(fb.get_in(k));
+                    if !emitted.contains(&src)
+                        || successors.get(&src).map(Vec::as_slice) != Some(&[dst])
+                    {
+                        continue;
+                    }
+                    let val = op.get_in(k);
+                    if (self.space(val) == "stack" && self.f.vn(val).get_offset() == out_slot)
+                        || self.same_stack_origin(val) == Some(out_slot)
+                    {
+                        continue;
+                    }
+                    let entry = groups
+                        .entry((src, dst, start))
+                        .or_insert_with(|| (ty.clone(), Vec::new()));
+                    if entry.0 == ty {
+                        entry.1.push((o, out, val));
+                    }
+                }
+            }
+        }
+
+        for ((src, dst, start), (ty, group)) in groups {
+            let struct_size = self.size_of(&ty);
+            if struct_size <= 0 || group.is_empty() {
+                continue;
+            }
+            let Some(src_ops) = by_block.get(&src) else {
+                continue;
+            };
+            let Some(&src_bid) = by_index.get(&src) else {
+                continue;
+            };
+            let op_pos: HashMap<OpId, usize> =
+                src_ops.iter().enumerate().map(|(i, &o)| (o, i)).collect();
+
+            let mut load_ops: Vec<(usize, OpId)> = Vec::new();
+            let mut copy_ops: Vec<OpId> = Vec::new();
+            let mut covered: Vec<(i64, i64)> = Vec::new();
+            let mut src_place: Option<Place> = None;
+            let mut ok = true;
+
+            for &(phi_op, go, gv) in &group {
+                let gn = self.f.vn(go);
+                let rel = gn.get_offset().wrapping_sub(start) as i64;
+                let sz = i64::from(gn.get_size());
+                if rel < 0 || sz <= 0 || rel + sz > struct_size {
+                    ok = false;
+                    break;
+                }
+                // Peel single-use `Copy`/`Cast` ops in `src` back to `OpCode::Load`.
+                let mut cur = gv;
+                let mut expected_user = phi_op;
+                let mut chain_copies = Vec::new();
+                for _ in 0..4 {
+                    let Some(def_id) = self.f.vn(cur).get_def() else {
+                        break;
+                    };
+                    let dop = self.op(def_id);
+                    if !matches!(dop.code(), OpCode::Copy | OpCode::Cast) {
+                        break;
+                    }
+                    if dop.get_parent() != Some(src_bid)
+                        || self.dropped.contains(&def_id)
+                        || self.struct_writes.contains_key(&def_id)
+                        || self.ext_calls.contains_key(&def_id)
+                    {
+                        break;
+                    }
+                    let sole_use = self.f.vn(cur).descend().iter().all(|&u| {
+                        u == expected_user
+                            || self.dropped.contains(&u)
+                            || self
+                                .op(u)
+                                .get_parent()
+                                .is_none_or(|p| !active_blocks.contains(&p))
+                    });
+                    if !sole_use {
+                        break;
+                    }
+                    chain_copies.push(def_id);
+                    expected_user = def_id;
+                    cur = dop.get_in(0);
+                }
+                let Some(load_id) = self.f.vn(cur).get_def() else {
+                    ok = false;
+                    break;
+                };
+                let lop = self.op(load_id);
+                if lop.code() != OpCode::Load
+                    || lop.get_parent() != Some(src_bid)
+                    || self.dropped.contains(&load_id)
+                    || self.struct_writes.contains_key(&load_id)
+                    || self.ext_calls.contains_key(&load_id)
+                {
+                    ok = false;
+                    break;
+                }
+                let Some(&lpos) = op_pos.get(&load_id) else {
+                    ok = false;
+                    break;
+                };
+                let load_sole_use = self.f.vn(cur).descend().iter().all(|&u| {
+                    u == expected_user
+                        || self.dropped.contains(&u)
+                        || self
+                            .op(u)
+                            .get_parent()
+                            .is_none_or(|p| !active_blocks.contains(&p))
+                });
+                if !load_sole_use {
+                    ok = false;
+                    break;
+                }
+                let Ok(Some(laddr)) = self.addr_of(lop.get_in(1)) else {
+                    ok = false;
+                    break;
+                };
+                let base_addr = Addr {
+                    base: laddr.base,
+                    offset: laddr.offset - rel,
+                    index: laddr.index,
+                };
+                let Ok(Some((cand_place, cand_ty))) =
+                    self.nonsettable_struct_at(&base_addr, struct_size)
+                else {
+                    ok = false;
+                    break;
+                };
+                if cand_ty != ty {
+                    ok = false;
+                    break;
+                }
+                match &src_place {
+                    None => src_place = Some(cand_place),
+                    Some(prev) if self.same_place(prev, &cand_place) => {}
+                    Some(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+                load_ops.push((lpos, load_id));
+                copy_ops.extend(chain_copies);
+                covered.push((rel, rel + sz));
+            }
+            if !ok || load_ops.is_empty() {
+                continue;
+            }
+            let Some(src_place) = src_place else {
+                continue;
+            };
+            // Verify every field of `ty` is covered by the coalesced slices.
+            covered.sort_unstable();
+            let mut merged: Vec<(i64, i64)> = Vec::new();
+            for (s, e) in covered {
+                if let Some(last) = merged.last_mut()
+                    && s <= last.1
+                {
+                    last.1 = last.1.max(e);
+                } else {
+                    merged.push((s, e));
+                }
+            }
+            let covers_all_fields = self.struct_fields(&ty).is_some_and(|(_, fields)| {
+                !fields.is_empty()
+                    && fields.iter().all(|&(_, foff, ref fty)| {
+                        let fend = foff + self.size_of(fty);
+                        merged.iter().any(|&(s, e)| s <= foff && fend <= e)
+                    })
+            });
+            if !covers_all_fields {
+                continue;
+            }
+            load_ops.sort_unstable_by_key(|&(pos, _)| pos);
+            load_ops.dedup_by_key(|x| x.1);
+            let min_pos = load_ops.first().unwrap().0;
+            let max_pos = load_ops.last().unwrap().0;
+            // No intervening Store/Call/Callind/struct_writes between the first and last load.
+            let between_clean = (min_pos..=max_pos).all(|idx| {
+                let bo = src_ops[idx];
+                if self.dropped.contains(&bo) || load_ops.iter().any(|&(_, lo)| lo == bo) {
+                    return true;
+                }
+                if self.struct_writes.contains_key(&bo) || self.ext_calls.contains_key(&bo) {
+                    return false;
+                }
+                !matches!(
+                    self.op(bo).code(),
+                    OpCode::Store | OpCode::Call | OpCode::Callind
+                )
+            });
+            if !between_clean {
+                continue;
+            }
+            // No op after `max_pos` in `src` may read, write, or take the address of
+            // `Slot(start, ty)`.
+            let slot_end = start.wrapping_add(struct_size as u64);
+            let overlaps_slot = |off: u64, sz: i64| -> bool {
+                let a = off as i64;
+                let b = a + sz;
+                let s = start as i64;
+                let e = slot_end as i64;
+                a < e && s < b
+            };
+            let after_clean = (max_pos + 1..src_ops.len()).all(|idx| {
+                let bo = src_ops[idx];
+                if self.dropped.contains(&bo) || copy_ops.contains(&bo) {
+                    return true;
+                }
+                if let Some(Some(cw)) = self.struct_writes.get(&bo)
+                    && let Place::Slot {
+                        start: cs,
+                        ty: ref cty,
+                    } = cw.place
+                    && overlaps_slot(cs, self.size_of(cty))
+                {
+                    return false;
+                }
+                if let Some(ec) = self.ext_calls.get(&bo)
+                    && let Some((s, e)) = self.ext_call_receiver_stack_range(ec)
+                    && overlaps_slot(s as u64, e - s)
+                {
+                    return false;
+                }
+                let bop = self.op(bo);
+                if bop.code() == OpCode::Indirect && !self.folded_stack_store(bop) {
+                    return true;
+                }
+                if let Some(out) = bop.get_out()
+                    && self.space(out) == "stack"
+                    && overlaps_slot(
+                        self.f.vn(out).get_offset(),
+                        i64::from(self.f.vn(out).get_size()),
+                    )
+                {
+                    return false;
+                }
+                for i in 0..bop.num_input() {
+                    let iv = bop.get_in(i);
+                    if self.space(iv) == "stack"
+                        && overlaps_slot(
+                            self.f.vn(iv).get_offset(),
+                            i64::from(self.f.vn(iv).get_size()),
+                        )
+                    {
+                        return false;
+                    }
+                }
+                match bop.code() {
+                    OpCode::Call => {
+                        if self.rt.helper(self.target(bop)) == Some(Helper::WriteBarrier)
+                            && bop.num_input() >= 2
+                        {
+                            // WriteBarrier on a disjoint address (e.g. zeroing `this.<>u__1`)
+                            // cannot touch `Slot(start, ty)`.
+                            !matches!(
+                                self.addr_of(bop.get_in(1)),
+                                Ok(Some(Addr {
+                                    base: Base::Stack(so),
+                                    offset,
+                                    ..
+                                })) if overlaps_slot(so.wrapping_add(offset as u64), 8)
+                            )
+                        } else {
+                            false
+                        }
+                    }
+                    OpCode::Callind => false,
+                    _ => true,
+                }
+            });
+            if !after_clean {
+                continue;
+            }
+
+            let last_load = load_ops.last().unwrap().1;
+            let dst_place = Place::Slot {
+                start,
+                ty: ty.clone(),
+            };
+            self.struct_writes.insert(
+                last_load,
+                Some(CoalescedWrite {
+                    place: dst_place,
+                    ty: ty.clone(),
+                    kind: CoalescedKind::Copy(src_place),
+                }),
+            );
+            for &(_, lo) in &load_ops {
+                if lo != last_load {
+                    self.struct_writes.insert(lo, None);
+                }
+            }
+            for co in copy_ops {
+                self.struct_writes.insert(co, None);
+            }
+            for &(_, go, gv) in &group {
+                self.coalesced_edge_stack_stores.insert((src, dst, go, gv));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn emit_coalesced_struct_write(&mut self, w: CoalescedWrite) -> R<()> {
         match w.kind {
             CoalescedKind::Default => self.store_default(&w.place, &w.ty),
