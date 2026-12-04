@@ -2211,6 +2211,113 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         Some((name, value))
     }
 
+    /// Debugging: prints a state machine's MoveNext when
+    /// FATHOM_CS_ASYNC_DUMP names it.
+    fn dump_machine(&self, name: &str, function: &fathom_cil::ir::Function) {
+        use fathom_cil::ir::Op;
+        if !std::env::var("FATHOM_CS_ASYNC_DUMP").is_ok_and(|n| name.contains(n.as_str())) {
+            return;
+        }
+        for (bi, b) in function.blocks.iter().enumerate() {
+            eprintln!(
+                "b{bi} region={:?} params={:?} il={}",
+                b.region, b.params, b.il_start
+            );
+            for i in &b.insts {
+                let callee = match i.op {
+                    Op::Call { method, .. } => self
+                        .method_token_info(method)
+                        .map(|x| x.0)
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                eprintln!("  {:?} = {:?} {:?} {callee}", i.result, i.op, i.args);
+            }
+            eprintln!("  -> {:?}", b.terminator);
+        }
+    }
+
+    /// Whether C# takes `ret` as an async method's return type: void, the
+    /// tasks, or a type whose definition names its builder with
+    /// `[AsyncMethodBuilder]` (as UniTask's do, where the referenced
+    /// assembly keeps the attribute).
+    fn task_like(&self, ret: &TypeSig) -> bool {
+        let token = match ret {
+            TypeSig::Primitive(Primitive::Void) => return true,
+            TypeSig::Type(_, token) => *token,
+            TypeSig::GenericInst(generic, _) => match generic.as_ref() {
+                TypeSig::Type(_, token) => *token,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        if let Some((namespace, names)) = self.universe.full_name(self.module, token)
+            && namespace == b"System.Threading.Tasks"
+            && matches!(
+                names.as_slice(),
+                [b"Task"] | [b"Task`1"] | [b"ValueTask"] | [b"ValueTask`1"]
+            )
+        {
+            return true;
+        }
+        let Ok(def) = self.universe.resolve_type_token(self.module, token) else {
+            return false;
+        };
+        has_attribute_in(
+            self.universe,
+            def.module,
+            Token::new(TableId::TypeDef, def.rid),
+            "System.Runtime.CompilerServices",
+            "AsyncMethodBuilderAttribute",
+        )
+    }
+
+    /// The type declaring a method token: its full name (`Namespace.Outer.Inner`,
+    /// generic arity marks kept) and the generic arguments it is
+    /// instantiated with.
+    fn method_owner(&self, token: Token) -> Option<(String, Vec<TypeSig>)> {
+        let parent = match token.table_id()? {
+            TableId::MethodDef => Token::new(
+                TableId::TypeDef,
+                *self
+                    .universe
+                    .module(self.module)
+                    .relations
+                    .method_owner
+                    .get(&token.rid())?,
+            ),
+            TableId::MemberRef => MemberRefRow::read(self.tables(), token.rid()).ok()?.class,
+            TableId::MethodSpec => {
+                let row = MethodSpecRow::read(self.tables(), token.rid()).ok()?;
+                return self.method_owner(row.method);
+            }
+            _ => return None,
+        };
+        let (ty, args) = match parent.table_id()? {
+            TableId::TypeDef | TableId::TypeRef => (parent, Vec::new()),
+            TableId::TypeSpec => {
+                let row = TypeSpecRow::read(self.tables(), parent.rid()).ok()?;
+                match sig::type_spec(self.blob(row.signature)).ok()? {
+                    TypeSig::GenericInst(generic, args) => match *generic {
+                        TypeSig::Type(_, ty) => (ty, args),
+                        _ => return None,
+                    },
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let (namespace, parts) = self.universe.full_name(self.module, ty)?;
+        let mut name = String::from_utf8_lossy(namespace).to_string();
+        for part in parts {
+            if !name.is_empty() {
+                name.push('.');
+            }
+            name.push_str(&String::from_utf8_lossy(part));
+        }
+        Some((name, args))
+    }
+
     /// For a method that only starts an async state machine: its MoveNext
     /// rewritten as the method's body, with the context to write it in.
     fn async_method(
@@ -2219,13 +2326,15 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         kickoff: &fathom_cil::ir::Function,
     ) -> Option<(fathom_cil::ir::Function, MethodContext)> {
         use fathom_cil::ir::{Op, StackKind, Ty};
-        // `<>t__builder` of a state machine nested in this type.
+        // `<>t__builder` of a state machine nested in this type: set
+        // (`Create()`), or only used (IL2CPP code leaves the zeroed
+        // builder of `default(SM)` and calls `Start`/`Task` on it).
         let machine = kickoff
             .blocks
             .iter()
             .flat_map(|b| &b.insts)
             .find_map(|inst| {
-                let Op::StFld(token) = inst.op else {
+                let (Op::StFld(token) | Op::LdFldA(token) | Op::LdFld(token)) = inst.op else {
                     return None;
                 };
                 let field = self.field_row(token)?;
@@ -2295,6 +2404,15 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         ) {
             return None;
         }
+        // It starts the machine: the builder's `Start`, or (inlined) the
+        // machine's own `MoveNext`.
+        let starts = kickoff.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+            matches!(inst.op, Op::Call { method, .. }
+                if self.method_token_info(method).is_some_and(|(n, _)| n == "Start" || n == "MoveNext"))
+        });
+        if !starts {
+            return None;
+        }
         let move_next = metadata
             .type_methods(machine)
             .unwrap_or_default()
@@ -2308,6 +2426,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             .ok()?;
         let method_name = |t: Token| self.method_token_info(t).map(|(n, _)| n);
         let returns_value = |t: Token| self.method_token_info(t).map(|(_, v)| v);
+        let method_owner = |t: Token| self.method_owner(t);
         let setup = crate::asyncs::Setup {
             fields: &fields,
             argument_fields,
@@ -2315,9 +2434,25 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             instance: context.arg_names.first().is_some_and(|n| n == "this"),
             method_name: &method_name,
             returns_value: &returns_value,
+            method_owner: &method_owner,
         };
-        let mut rewritten =
-            crate::asyncs::rewrite(&function, &setup, &|t| self.field_row(t)).ok()?;
+        self.dump_machine(&name, &function);
+        let mut rewritten = match crate::asyncs::rewrite(&function, &setup, &|t| self.field_row(t))
+        {
+            Ok(f) => f,
+            Err(reason) => {
+                if std::env::var_os("FATHOM_CS_ASYNC_DEBUG").is_some() {
+                    eprintln!("async {name}: {reason}");
+                }
+                return None;
+            }
+        };
+        if !self.task_like(unmodified(&context.ret)) {
+            if std::env::var_os("FATHOM_CS_ASYNC_DEBUG").is_some() {
+                eprintln!("async {name}: return type not task-like here");
+            }
+            return None;
+        }
         let mut cx = self.machine_generics(machine, context, &mut rewritten)?;
         // `Task<T>` and the like return a `T`; `Task`, `void` nothing.
         cx.async_result = Some(match unmodified(&cx.ret) {
@@ -2485,8 +2620,17 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             method_name: &method_name,
             finally_methods,
         };
-        let rewritten =
-            crate::iterators::rewrite(&function, &setup, &|t| self.field_row(t)).ok()?;
+        let machine_name = self.string(TypeDefRow::read(self.tables(), machine).ok()?.name);
+        self.dump_machine(&machine_name, &function);
+        let rewritten = match crate::iterators::rewrite(&function, &setup, &|t| self.field_row(t)) {
+            Ok(f) => f,
+            Err(reason) => {
+                if std::env::var_os("FATHOM_CS_ASYNC_DEBUG").is_some() {
+                    eprintln!("iterator {machine_name}: {reason}");
+                }
+                return None;
+            }
+        };
         let mut rewritten = rewritten;
         let mut cx = self.machine_generics(machine, context, &mut rewritten)?;
         cx.yield_type = Some(crate::body::subst(

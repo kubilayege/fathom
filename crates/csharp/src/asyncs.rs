@@ -15,11 +15,12 @@
 //! becomes `return x`.
 
 use crate::iterators::{
-    dispatch, forward_this, leaves_only, prune, reachable, redefine, remove_dead_clears,
-    remove_regions,
+    constant, dispatch, dispatch_resume, forward_this, leaves_only, prune, reachable, redefine,
+    remove_dead_clears, remove_regions,
 };
 use fathom_cil::Token;
 use fathom_cil::ir::*;
+use fathom_cil::sig::TypeSig;
 use std::collections::{HashMap, HashSet};
 
 pub use crate::iterators::Field;
@@ -36,6 +37,9 @@ pub struct Setup<'a> {
     pub method_name: &'a dyn Fn(Token) -> Option<String>,
     /// The type a method token returns.
     pub returns_value: &'a dyn Fn(Token) -> Option<bool>,
+    /// The type declaring a method token: its full name and generic
+    /// arguments.
+    pub method_owner: &'a dyn Fn(Token) -> Option<(String, Vec<TypeSig>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -55,6 +59,7 @@ pub fn rewrite(
     field_of: &dyn Fn(Token) -> Option<u32>,
 ) -> Result<Function, String> {
     let mut f = move_next.clone();
+    fuse_chains(&mut f);
     let mut roles: HashMap<u32, Role> = HashMap::new();
     let mut hoisted: HashSet<u16> = HashSet::new();
     for field in setup.fields {
@@ -107,7 +112,10 @@ pub fn rewrite(
     }
 
     // Awaits: `a = e.GetAwaiter(); if (!a.IsCompleted) { suspend }` then
-    // `a.GetResult()`.
+    // `a.GetResult()`. UniTask's awaits are inlined in IL2CPP code:
+    // `a = new UniTask.Awaiter(in t); if (t.Status == 0) { suspend }`.
+    let mut suspended_states: HashSet<i64> = HashSet::new();
+    let mut suspensions: HashSet<usize> = HashSet::new();
     for b in 0..f.blocks.len() {
         let Terminator::Branch {
             condition,
@@ -118,68 +126,170 @@ pub fn rewrite(
         else {
             continue;
         };
-        let [completed] = operands.as_slice() else {
+        let [tested] = operands.as_slice() else {
             continue;
         };
-        let Some((cb, ci)) = def(&f, *completed) else {
+        let Some(guard) = guard_of(&f, b, *tested, &name_of, setup.method_owner) else {
             continue;
         };
-        if cb.0 as usize != b {
-            continue;
-        }
-        let Op::Call { method, .. } = f.blocks[b].insts[ci].op else {
-            continue;
-        };
-        if name_of(method) != "get_IsCompleted" {
-            continue;
-        }
-        let (resume, suspend) = match condition {
-            Condition::True => (taken.target, fallthrough.target),
-            Condition::False => (fallthrough.target, taken.target),
+        let (resume, suspend) = match (condition, guard.true_when_completed) {
+            (Condition::True, true) | (Condition::False, false) => {
+                (taken.target, fallthrough.target)
+            }
+            (Condition::False, true) | (Condition::True, false) => {
+                (fallthrough.target, taken.target)
+            }
             _ => continue,
         };
+        let (resume, suspend) = (through(&f, resume), through(&f, suspend));
         // The suspension stores the awaiter and leaves.
-        let suspends = f.block(suspend).insts.iter().any(|i| {
+        let on_completed = f.block(suspend).insts.iter().find(|i| {
             matches!(i.op, Op::Call { method, .. }
                 if name_of(method).starts_with("Await") && name_of(method).ends_with("OnCompleted"))
-        }) && matches!(
-            f.block(suspend).terminator,
-            Terminator::Leave(_) | Terminator::Return(None)
-        );
+        });
+        let suspends = on_completed.is_some() && leaves_quietly(&f, suspend);
         if !suspends {
             continue;
         }
-        // The awaiter: `ldloca a` given to IsCompleted.
-        let receiver = f.blocks[b].insts[ci].args[0];
-        let Some((rb, ri)) = def(&f, receiver) else {
+        // The awaiter: the local whose address the suspension hands the
+        // builder (and IsCompleted reads).
+        let given = on_completed
+            .and_then(|i| i.args.get(1).copied())
+            .and_then(|v| def(&f, v))
+            .map(|(xb, xi)| f.block(xb).insts[xi].op.clone());
+        let Some(Op::LdLocA(awaiter)) = given else {
             return Err("awaiter that is not a local".into());
         };
-        let Op::LdLocA(awaiter) = f.block(rb).insts[ri].op else {
-            return Err("awaiter that is not a local".into());
-        };
-        // `a = e.GetAwaiter()` earlier in this block.
-        let store = f.blocks[b]
-            .insts
+        if guard.awaiter.is_some_and(|a| a != awaiter) {
+            return Err("IsCompleted of another awaiter".into());
+        }
+        // The suspension sets a state the dispatch resumes at this await.
+        let state = resumes_here(&f, suspend, awaiter, resume, &role_of, &is_state)?;
+        if !suspended_states.insert(state) {
+            return Err("two awaits suspend with one state".into());
+        }
+        suspensions.insert(suspend.0 as usize);
+        let ci = guard.call;
+        // `a = e.GetAwaiter()` earlier in this block, possibly through
+        // temporaries (`t = e.GetAwaiter(); a = t; a = t;`, how lifted
+        // IL2CPP code copies the awaiter).
+        let store = f.blocks[b].insts[..ci]
             .iter()
             .rposition(|i| matches!(i.op, Op::StLoc(n) if n == awaiter))
             .ok_or("awaiter got in another block")?;
-        let got = f.blocks[b].insts[store].args[0];
-        let Some((gb, gi)) = def(&f, got) else {
-            return Err("awaiter that is not a call".into());
+        let mut copies: Vec<usize> = vec![store];
+        let mut temps: Vec<u16> = Vec::new();
+        let mut got = f.blocks[b].insts[store].args[0];
+        let (gb, gi) = loop {
+            let Some((gb, gi)) = def(&f, got) else {
+                return Err("awaiter that is not a call".into());
+            };
+            match f.block(gb).insts[gi].op {
+                Op::LdLoc(t) if gb.0 as usize == b && t != awaiter && temps.len() < 4 => {
+                    let s = f.blocks[b].insts[..gi]
+                        .iter()
+                        .rposition(|i| matches!(i.op, Op::StLoc(n) if n == t))
+                        .ok_or("awaiter copied from another block")?;
+                    temps.push(t);
+                    copies.push(s);
+                    got = f.blocks[b].insts[s].args[0];
+                }
+                _ => break (gb, gi),
+            }
         };
+        if gb.0 as usize != b || gi > ci {
+            return Err("awaiter got after its test".into());
+        }
+        // Every other store of the awaiter or a temporary in this block
+        // copies the same value (`a = t; a = t;`); they all go, and the
+        // temporaries are read nowhere else.
+        for (index, inst) in f.blocks[b].insts.iter().enumerate() {
+            match inst.op {
+                Op::StLoc(n)
+                    if (n == awaiter || temps.contains(&n)) && !copies.contains(&index) =>
+                {
+                    let same = def(&f, inst.args[0]).is_some_and(|(xb, xi)| {
+                        xb.0 as usize == b
+                            && (xi == gi
+                                || matches!(f.block(xb).insts[xi].op, Op::LdLoc(m) if temps.contains(&m)))
+                    });
+                    if !same {
+                        return Err("awaiter set twice".into());
+                    }
+                    copies.push(index);
+                }
+                _ => {}
+            }
+        }
+        for (bi, block) in f.blocks.iter().enumerate() {
+            for inst in &block.insts {
+                if let Op::LdLoc(n) | Op::LdLocA(n) = inst.op
+                    && temps.contains(&n)
+                    && (bi != b
+                        || !inst.result.is_some_and(|r| {
+                            block
+                                .insts
+                                .iter()
+                                .enumerate()
+                                .any(|(k, i)| copies.contains(&k) && i.args.first() == Some(&r))
+                        }))
+                {
+                    return Err("awaiter temporary read elsewhere".into());
+                }
+            }
+        }
         let get = f.block(gb).insts[gi].clone();
+        if get.result.is_none_or(|r| uses(&f, r) != 1) {
+            return Err("awaiter used before it is stored".into());
+        }
         let Op::Call {
-            method: get_method, ..
+            kind: get_kind,
+            method: get_method,
         } = get.op
         else {
             return Err("awaiter that is not a call".into());
         };
-        if name_of(get_method) != "GetAwaiter" || gb.0 as usize != b {
-            return Err("awaiter from something other than GetAwaiter".into());
-        }
+        // What the test and the awaiter drop besides: the Status
+        // comparison.
+        let mut dropped: Vec<usize> = guard.compare.into_iter().collect();
         // The awaitable: the call's argument, or the local whose address
         // a struct awaitable's GetAwaiter takes.
-        let awaitable = *get.args.first().ok_or("GetAwaiter without an awaitable")?;
+        // `new UniTask.Awaiter(in t)` is `t.GetAwaiter()` inlined.
+        let unitask_awaiter = get_kind == CallKind::NewObj
+            && name_of(get_method) == ".ctor"
+            && get.args.len() == 1
+            && (setup.method_owner)(get_method).is_some_and(|(name, _)| {
+                matches!(
+                    name.as_str(),
+                    "Cysharp.Threading.Tasks.UniTask.Awaiter"
+                        | "Cysharp.Threading.Tasks.UniTask`1.Awaiter"
+                )
+            });
+        let awaitable = match guard.task {
+            None if unitask_awaiter => get.args[0],
+            None => {
+                if name_of(get_method) != "GetAwaiter" {
+                    return Err(format!(
+                        "awaiter from something other than GetAwaiter: {}",
+                        name_of(get_method)
+                    ));
+                }
+                *get.args.first().ok_or("GetAwaiter without an awaitable")?
+            }
+            Some((task, ref owner)) => {
+                // The awaiter of the task whose Status the test reads.
+                let awaiter_of_task = unitask_awaiter
+                    && (setup.method_owner)(get_method).is_some_and(|(name, args)| {
+                        name == format!("{}.Awaiter", owner.0) && args == owner.1
+                    });
+                if !awaiter_of_task {
+                    return Err("UniTask Status test of something other than its awaiter".into());
+                }
+                same_task(&f, b, get.args[0], gi, task, ci)?;
+                get.args[0]
+            }
+        };
+        dropped.push(ci);
         let mut awaitable_value = awaitable;
         let mut loads: Vec<Inst> = Vec::new();
         if let Some((ab, ai)) = def(&f, awaitable)
@@ -225,6 +335,11 @@ pub fn rewrite(
         else {
             unreachable!("matched a call")
         };
+        if unitask_awaiter
+            && (setup.method_owner)(result_method) != (setup.method_owner)(get_method)
+        {
+            return Err("GetResult of another awaiter type".into());
+        }
         let has_value = (setup.returns_value)(result_method).unwrap_or(false);
         // The await, its result kept in a new local GetResult reads.
         let await_result = has_value.then_some(ValueId(f.values.len() as u32));
@@ -267,7 +382,7 @@ pub fn rewrite(
         for (index, inst) in block.insts.drain(..).enumerate() {
             if index == gi {
                 insts.append(&mut replacement);
-            } else if index == store || index == ci {
+            } else if copies.contains(&index) || dropped.contains(&index) {
                 continue;
             } else {
                 insts.push(inst);
@@ -296,7 +411,27 @@ pub fn rewrite(
         redefine(&mut f);
     }
 
+    // The state is only ever set to an await's state where it suspends,
+    // and to -1 (running) or -2 (finished) otherwise.
+    for (bi, block) in f.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if let Op::StFld(t) = inst.op
+                && is_state(t)
+            {
+                let accounted = match inst.args.get(1).and_then(|&v| constant(&f, v)) {
+                    Some(-1 | -2) => true,
+                    Some(k) => suspensions.contains(&bi) && suspended_states.contains(&k),
+                    None => false,
+                };
+                if !accounted {
+                    return Err("state set where no await suspends".into());
+                }
+            }
+        }
+    }
+
     // `SetResult(x)` ends the method with `return x`.
+    let mut results: HashSet<usize> = HashSet::new();
     for b in 0..f.blocks.len() {
         let Some(at) = f.blocks[b].insts.iter().position(
             |i| matches!(i.op, Op::Call { method, .. } if name_of(method) == "SetResult"),
@@ -306,6 +441,7 @@ pub fn rewrite(
         let args = f.blocks[b].insts[at].args.clone();
         f.blocks[b].insts.truncate(at);
         f.blocks[b].terminator = Terminator::Return(args.get(1).copied());
+        results.insert(b);
     }
 
     // The entry goes straight to the body; the builder's try/catch goes.
@@ -327,10 +463,12 @@ pub fn rewrite(
 
     // The state local, read by finally blocks to tell a suspension from
     // leaving: never suspending now, it is always -1.
+    // (Lifted code reads it after the dispatch's first block.) It is only
+    // ever set to the state, -1, or where an await suspends.
     let state_locals: HashSet<u16> = f
-        .block(BlockId(0))
-        .insts
+        .blocks
         .iter()
+        .flat_map(|b| &b.insts)
         .filter_map(|i| match i.op {
             Op::StLoc(n)
                 if def(&f, i.args[0]).is_some_and(
@@ -342,6 +480,26 @@ pub fn rewrite(
             _ => None,
         })
         .collect();
+    for (bi, block) in f.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            let Op::StLoc(n) = inst.op else { continue };
+            if !state_locals.contains(&n) {
+                continue;
+            }
+            let from_state = def(&f, inst.args[0]).is_some_and(
+                |(xb, xi)| matches!(f.block(xb).insts[xi].op, Op::LdFld(t) if is_state(t)),
+            );
+            let accounted = from_state
+                || match constant(&f, inst.args[0]) {
+                    Some(-1) => true,
+                    Some(k) => suspensions.contains(&bi) && suspended_states.contains(&k),
+                    None => false,
+                };
+            if !accounted {
+                return Err("state local set to something else".into());
+            }
+        }
+    }
 
     // Never suspending now, the state local is -1 wherever it is read:
     // dispatches inside try blocks go straight on, and finally blocks run.
@@ -461,9 +619,420 @@ pub fn rewrite(
     redefine(&mut f);
     fold_constant_branches(&mut f);
     remove_dead_clears(&mut f, &hoisted);
+    crate::iterators::remove_unread(&mut f);
+    // Every way out sets the result: a return of MoveNext reached
+    // otherwise (lifted code choosing where to leave a finally by a
+    // computed target) would leave it suspended, not finished.
+    let live = reachable(&f);
+    for (b, block) in f.blocks.iter().enumerate() {
+        if live[b] && matches!(block.terminator, Terminator::Return(_)) && !results.contains(&b) {
+            return Err("a return that sets no result".into());
+        }
+    }
     f.args = setup.args.clone();
     f.ret = None;
     Ok(f)
+}
+
+fn def_of(f: &Function, value: ValueId) -> Option<(BlockId, usize)> {
+    match f.value(value).def {
+        ValueDef::Inst { block, index } => Some((block, index as usize)),
+        ValueDef::Param { .. } => None,
+    }
+}
+
+/// The instruction defining `value` in block `b`.
+fn op_in(f: &Function, b: usize, value: ValueId) -> Option<(usize, &Op)> {
+    let (xb, xi) = def_of(f, value)?;
+    (xb.0 as usize == b).then(|| (xi, &f.block(xb).insts[xi].op))
+}
+
+/// How often `value` is used, by instructions and terminators.
+fn uses(f: &Function, value: ValueId) -> usize {
+    f.blocks
+        .iter()
+        .map(|block| {
+            block
+                .insts
+                .iter()
+                .flat_map(|i| &i.args)
+                .filter(|&&a| a == value)
+                .count()
+                + block
+                    .terminator
+                    .operands()
+                    .iter()
+                    .filter(|&&a| a == value)
+                    .count()
+                + block
+                    .terminator
+                    .edges()
+                    .iter()
+                    .flat_map(|e| &e.args)
+                    .filter(|&&a| a == value)
+                    .count()
+        })
+        .sum()
+}
+
+/// Whether `b` ends returning from `MoveNext` with nothing more to do: it
+/// returns, or leaves (maybe by a jump to an empty block leaving, as lifted
+/// code shares one) to an empty block that returns.
+fn leaves_quietly(f: &Function, b: BlockId) -> bool {
+    let mut terminator = &f.block(b).terminator;
+    if let Terminator::Jump(edge) = terminator {
+        let next = through(f, edge.target);
+        if !edge.args.is_empty() || !f.block(next).insts.is_empty() {
+            return false;
+        }
+        terminator = &f.block(next).terminator;
+    }
+    match terminator {
+        Terminator::Return(None) => true,
+        Terminator::Leave(target) => {
+            let end = f.block(through(f, *target));
+            end.insts.is_empty() && matches!(end.terminator, Terminator::Return(None))
+        }
+        _ => false,
+    }
+}
+
+/// Past blocks that only jump on (lifted IL branches to `br`s).
+fn through(f: &Function, mut b: BlockId) -> BlockId {
+    for _ in 0..8 {
+        match &f.block(b).terminator {
+            Terminator::Jump(edge)
+                if f.block(b).insts.is_empty()
+                    && f.block(b).params.is_empty()
+                    && edge.args.is_empty() =>
+            {
+                b = edge.target
+            }
+            _ => break,
+        }
+    }
+    b
+}
+
+/// The test of an await: `a.IsCompleted`, or (UniTask's inlined
+/// `IsCompleted`, which is `Status != Pending`) `t.Status == 0` or
+/// `t.Status` of the task `t` the awaiter was made from.
+struct Guard {
+    /// The IsCompleted or Status call.
+    call: usize,
+    /// The comparison of Status with 0 (Pending).
+    compare: Option<usize>,
+    /// Whether the tested value is true when the await has completed.
+    true_when_completed: bool,
+    /// The awaiter IsCompleted reads.
+    awaiter: Option<u16>,
+    /// The task local Status reads, and the UniTask type declaring Status.
+    task: Option<(u16, (String, Vec<TypeSig>))>,
+}
+
+fn guard_of(
+    f: &Function,
+    b: usize,
+    tested: ValueId,
+    name_of: &dyn Fn(Token) -> String,
+    method_owner: &dyn Fn(Token) -> Option<(String, Vec<TypeSig>)>,
+) -> Option<Guard> {
+    let (at, op) = op_in(f, b, tested)?;
+    if uses(f, tested) != 1 {
+        return None;
+    }
+    let inst = &f.block(BlockId(b as u32)).insts[at];
+    let (call, compare, true_when_completed) = match op {
+        Op::Compare(CompareOp::Eq) => {
+            let (ci, _) = op_in(f, b, inst.args[0])?;
+            if constant(f, inst.args[1]) != Some(0) || uses(f, inst.args[0]) != 1 {
+                return None;
+            }
+            (ci, Some(at), false)
+        }
+        Op::Call { .. } => (at, None, true),
+        _ => return None,
+    };
+    let call_inst = &f.block(BlockId(b as u32)).insts[call];
+    let Op::Call {
+        kind: CallKind::Call,
+        method,
+    } = call_inst.op
+    else {
+        return None;
+    };
+    let [receiver] = call_inst.args.as_slice() else {
+        return None;
+    };
+    let Some((_, Op::LdLocA(local))) = op_in(f, b, *receiver) else {
+        return None;
+    };
+    let local = *local;
+    match (name_of(method).as_str(), compare) {
+        ("get_IsCompleted", None) => Some(Guard {
+            call,
+            compare,
+            true_when_completed,
+            awaiter: Some(local),
+            task: None,
+        }),
+        ("get_Status", _) => {
+            let owner = method_owner(method)?;
+            if !matches!(
+                owner.0.as_str(),
+                "Cysharp.Threading.Tasks.UniTask" | "Cysharp.Threading.Tasks.UniTask`1"
+            ) {
+                return None;
+            }
+            Some(Guard {
+                call,
+                compare,
+                true_when_completed,
+                awaiter: None,
+                task: Some((local, owner)),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Checks that the awaiter made at `made` (from the struct `argument`
+/// points at) holds the task the Status test at `tested` reads from the
+/// local `task`: the argument is a copy of `task`, and between the copy
+/// and the test nothing but copies and the awaiter's construction runs and
+/// nothing sets `task`.
+fn same_task(
+    f: &Function,
+    b: usize,
+    argument: ValueId,
+    made: usize,
+    task: u16,
+    tested: usize,
+) -> Result<(), String> {
+    let insts = &f.blocks[b].insts;
+    let Some((ia, Op::LdLocA(copy))) = op_in(f, b, argument) else {
+        return Err("UniTask awaiter of something other than a local".into());
+    };
+    let copy = *copy;
+    // Where the value the awaiter is made of was read from `task`.
+    let read = if copy == task {
+        ia
+    } else {
+        let set = insts[..ia]
+            .iter()
+            .rposition(|i| matches!(i.op, Op::StLoc(n) if n == copy))
+            .ok_or("UniTask awaiter of a task set in another block")?;
+        let from = match op_in(f, b, insts[set].args[0]) {
+            Some((iw, Op::LdObj(_))) => match op_in(f, b, insts[iw].args[0]) {
+                Some((_, Op::LdLocA(n))) if *n == task => iw,
+                _ => return Err("UniTask awaiter of another task".into()),
+            },
+            Some((iw, Op::LdLoc(n))) if *n == task => iw,
+            _ => return Err("UniTask awaiter of another task".into()),
+        };
+        // The copy is not set or lent between its setting and the awaiter.
+        for (k, inst) in insts.iter().enumerate().take(made).skip(set + 1) {
+            if matches!(inst.op, Op::StLoc(n) if n == copy)
+                || matches!(inst.op, Op::LdLocA(n) if n == copy) && k != ia
+            {
+                return Err("UniTask awaiter's task copy changes".into());
+            }
+        }
+        from
+    };
+    let receiver = def_of(f, insts[tested].args[0]).map(|(_, i)| i);
+    for (k, inst) in insts.iter().enumerate().take(tested).skip(read + 1) {
+        if k == made {
+            continue;
+        }
+        let pure = matches!(
+            inst.op,
+            Op::LdLoc(_) | Op::LdLocA(_) | Op::StLoc(_) | Op::LdObj(_) | Op::Const(_)
+        );
+        let sets_task = matches!(inst.op, Op::StLoc(n) if n == task)
+            || matches!(inst.op, Op::LdLocA(n) if n == task) && Some(k) != receiver && k != ia;
+        if !pure || sets_task {
+            return Err("UniTask task changes between its awaiter and its Status".into());
+        }
+    }
+    Ok(())
+}
+
+/// The state an await's suspension sets, checked to resume the await: the
+/// suspension stores the awaiter `a` in an awaiter field and sets the
+/// state, and the dispatch for that state reloads `a` from that field,
+/// sets the state to -1 and goes on to `resume`.
+fn resumes_here(
+    f: &Function,
+    suspend: BlockId,
+    awaiter: u16,
+    resume: BlockId,
+    role_of: &dyn Fn(Token) -> Option<Role>,
+    is_state: &dyn Fn(Token) -> bool,
+) -> Result<i64, String> {
+    let insts = &f.block(suspend).insts;
+    let is_awaiter = |v: ValueId| match def_of(f, v) {
+        Some((xb, xi)) => match &f.block(xb).insts[xi].op {
+            Op::LdLoc(n) => *n == awaiter,
+            Op::LdObj(_) => def_of(f, f.block(xb).insts[xi].args[0]).is_some_and(
+                |(yb, yi)| matches!(f.block(yb).insts[yi].op, Op::LdLocA(n) if n == awaiter),
+            ),
+            _ => false,
+        },
+        None => false,
+    };
+    let mut state = None;
+    let mut field = None;
+    for inst in insts {
+        let Op::StFld(t) = inst.op else { continue };
+        if is_state(t) {
+            let k = constant(f, inst.args[1]).filter(|&k| k >= 0);
+            if state.is_some() || k.is_none() {
+                return Err("suspension with an unknown state".into());
+            }
+            state = k;
+        } else if role_of(t) == Some(Role::Awaiter) {
+            if field.is_some() || !is_awaiter(inst.args[1]) {
+                return Err("suspension storing another awaiter".into());
+            }
+            field = Some(t);
+        }
+    }
+    let (Some(state), Some(field)) = (state, field) else {
+        return Err("suspension without its state or awaiter".into());
+    };
+    let same_field = |t: Token| role_of(t) == Some(Role::Awaiter) && t == field;
+    // Fields MoveNext never sets: reading them again on resuming gives what
+    // they held when suspending.
+    let stable = |t: Token| {
+        !f.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.op, Op::StFld(u) | Op::LdFldA(u) if u == t))
+    };
+    let back =
+        dispatch_resume(f, state, is_state, &stable).ok_or("suspended state not dispatched")?;
+    let block = f.block(back);
+    let mut reloaded = false;
+    let mut running = false;
+    for inst in &block.insts {
+        match inst.op {
+            Op::LdArg(0) | Op::LdLoc(_) | Op::LdLocA(_) | Op::Const(_) | Op::LdObj(_) => {}
+            // `<>u__1 = default`: on the field, or through a local only
+            // ever used for it.
+            Op::InitObj(_) => {
+                match def_of(f, inst.args[0]).map(|(xb, xi)| &f.block(xb).insts[xi].op) {
+                    Some(Op::LdFldA(t)) if same_field(*t) => {}
+                    Some(Op::LdLocA(n)) if clears_only(f, *n, role_of) => {}
+                    _ => return Err("resumption clearing something else".into()),
+                }
+            }
+            Op::LdFld(t) | Op::LdFldA(t) if same_field(t) => {}
+            Op::StFld(t) if same_field(t) => {}
+            Op::StFld(t) if is_state(t) && constant(f, inst.args[1]) == Some(-1) => running = true,
+            Op::StLoc(n) if n == awaiter => {
+                let from_field = match def_of(f, inst.args[0]) {
+                    Some((xb, xi)) => match &f.block(xb).insts[xi].op {
+                        Op::LdFld(t) => same_field(*t),
+                        Op::LdObj(_) => def_of(f, f.block(xb).insts[xi].args[0]).is_some_and(
+                            |(yb, yi)| matches!(f.block(yb).insts[yi].op, Op::LdFldA(t) if same_field(t)),
+                        ),
+                        _ => false,
+                    },
+                    None => false,
+                };
+                if !from_field || reloaded {
+                    return Err("resumption reloading another awaiter".into());
+                }
+                reloaded = true;
+            }
+            // The state local, -1.
+            Op::StLoc(_) if constant(f, inst.args[0]) == Some(-1) => {}
+            _ => return Err("resumption doing more than reloading the awaiter".into()),
+        }
+    }
+    let Terminator::Jump(edge) = &block.terminator else {
+        return Err("resumption that does not go on".into());
+    };
+    if !reloaded || !running || !edge.args.is_empty() || through(f, edge.target) != resume {
+        return Err("suspended state resumes elsewhere".into());
+    }
+    Ok(state)
+}
+
+/// Whether the local `n` only ever is cleared and stored in awaiter fields.
+fn clears_only(f: &Function, n: u16, role_of: &dyn Fn(Token) -> Option<Role>) -> bool {
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .all(|inst| match inst.op {
+            Op::StLoc(m) => m != n,
+            Op::LdLocA(m) if m == n => inst.result.is_some_and(|r| {
+                f.blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .filter(|i| i.args.contains(&r))
+                    .all(|i| matches!(i.op, Op::InitObj(_)))
+            }),
+            Op::LdLoc(m) if m == n => inst.result.is_some_and(|r| {
+                f.blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .filter(|i| i.args.contains(&r))
+                    .all(|i| matches!(i.op, Op::StFld(t) if role_of(t) == Some(Role::Awaiter)))
+                    && f.blocks
+                        .iter()
+                        .all(|b| !b.terminator.operands().contains(&r))
+            }),
+            _ => true,
+        })
+}
+
+/// Joins a block that only jumps to a block with no other predecessor in
+/// the same region (lifted IL keeps each step in its own block).
+fn fuse_chains(f: &mut Function) {
+    loop {
+        let mut preds = vec![0usize; f.blocks.len()];
+        for block in &f.blocks {
+            for s in block.terminator.successors() {
+                preds[s.0 as usize] += 1;
+            }
+        }
+        let mut fused = false;
+        for a in 0..f.blocks.len() {
+            let Terminator::Jump(edge) = &f.blocks[a].terminator else {
+                continue;
+            };
+            let t = edge.target.0 as usize;
+            // (Block 0 stays the entry the dispatch starts from.)
+            if t == a
+                || a == 0
+                || t == 0
+                || preds[t] != 1
+                || !edge.args.is_empty()
+                || !f.blocks[t].params.is_empty()
+                || f.blocks[a].region != f.blocks[t].region
+            {
+                continue;
+            }
+            let start = f.blocks[t].il_start;
+            if f.regions.iter().any(|r| r.start == start || r.end == start) {
+                continue;
+            }
+            let moved = std::mem::take(&mut f.blocks[t].insts);
+            let terminator =
+                std::mem::replace(&mut f.blocks[t].terminator, Terminator::Return(None));
+            f.blocks[a].insts.extend(moved);
+            f.blocks[a].terminator = terminator;
+            f.blocks[a].il_end = f.blocks[t].il_end;
+            fused = true;
+            break;
+        }
+        if !fused {
+            break;
+        }
+    }
+    redefine(f);
 }
 
 fn state_machine_arg(f: &Function, value: Option<ValueId>) -> bool {
