@@ -2218,7 +2218,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         context: &MethodContext,
         kickoff: &fathom_cil::ir::Function,
     ) -> Option<(fathom_cil::ir::Function, MethodContext)> {
-        use fathom_cil::ir::{Op, StackKind, Ty, ValueDef};
+        use fathom_cil::ir::{Op, StackKind, Ty};
         // `<>t__builder` of a state machine nested in this type.
         let machine = kickoff
             .blocks
@@ -2271,10 +2271,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         let mut argument_fields = HashMap::new();
         for inst in kickoff.blocks.iter().flat_map(|b| &b.insts) {
             let Op::StFld(token) = inst.op else { continue };
-            let ValueDef::Inst { block, index } = kickoff.value(inst.args[1]).def else {
-                continue;
-            };
-            let Op::LdArg(argument) = kickoff.block(block).insts[index as usize].op else {
+            let Some(argument) = kickoff_argument(kickoff, inst.args[1]) else {
                 continue;
             };
             let Some(field) = self.field_row(token) else {
@@ -2286,6 +2283,17 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             if f.name != "<>4__this" {
                 argument_fields.insert(field, argument);
             }
+        }
+        // Every other field the kickoff sets carries a value into MoveNext
+        // that the rewrite would lose: it becomes a local of the method,
+        // read before it is set. Only rewrite when each is accounted for.
+        if !kickoff_sets_only(
+            kickoff,
+            &|token| self.field_row(token),
+            &fields,
+            &argument_fields,
+        ) {
+            return None;
         }
         let move_next = metadata
             .type_methods(machine)
@@ -2327,7 +2335,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         context: &MethodContext,
         kickoff: &fathom_cil::ir::Function,
     ) -> Option<(fathom_cil::ir::Function, MethodContext)> {
-        use fathom_cil::ir::{CallKind, Op, StackKind, Ty, ValueDef};
+        use fathom_cil::ir::{CallKind, Op, StackKind, Ty};
         let names = |sig: &TypeSig| -> Option<String> {
             let TypeSig::Type(_, token) = sig else {
                 return None;
@@ -2412,10 +2420,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             if !machine_values.contains(&inst.args[0]) {
                 continue;
             }
-            let ValueDef::Inst { block, index } = kickoff.value(inst.args[1]).def else {
-                continue;
-            };
-            let Op::LdArg(argument) = kickoff.block(block).insts[index as usize].op else {
+            let Some(argument) = kickoff_argument(kickoff, inst.args[1]) else {
                 continue;
             };
             let field = self.field_row(token)?;
@@ -2428,6 +2433,21 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 continue;
             };
             argument_fields.insert(field.rid, argument);
+        }
+        // `<>3__x` holds what `GetEnumerator` copies into `x`; every other
+        // field the method sets must be accounted for (see `async_method`).
+        let mut stored: HashMap<u32, u16> = argument_fields.clone();
+        for inst in &insts {
+            let Op::StFld(token) = inst.op else { continue };
+            if let (Some(rid), Some(argument)) = (
+                self.field_row(token),
+                kickoff_argument(kickoff, inst.args[1]),
+            ) {
+                stored.insert(rid, argument);
+            }
+        }
+        if !kickoff_sets_only(kickoff, &|token| self.field_row(token), &fields, &stored) {
+            return None;
         }
         let move_next = metadata
             .type_methods(machine)
@@ -4074,4 +4094,87 @@ fn final_yield_break(lines: &[&str]) -> Option<usize> {
         at = at.checked_sub(1)?;
     }
     None
+}
+
+/// The argument a kickoff method copies into its state machine as `value`:
+/// `ldarg a` itself, or a local it sets once from one and never takes the
+/// address of (IL2CPP lifts copy arguments through locals). The kickoff
+/// must run straight through so that the one store precedes the read.
+fn kickoff_argument(
+    kickoff: &fathom_cil::ir::Function,
+    value: fathom_cil::ir::ValueId,
+) -> Option<u16> {
+    use fathom_cil::ir::{Op, Terminator, ValueDef};
+    let straight = kickoff
+        .blocks
+        .iter()
+        .enumerate()
+        .all(|(i, b)| match &b.terminator {
+            Terminator::Jump(edge) => edge.target.0 as usize > i,
+            Terminator::Return(_) => true,
+            _ => false,
+        });
+    let insts = || kickoff.blocks.iter().flat_map(|b| &b.insts);
+    let position = |v: fathom_cil::ir::ValueId| match kickoff.value(v).def {
+        ValueDef::Inst { block, index } => Some((block.0, index)),
+        ValueDef::Param { .. } => None,
+    };
+    let mut value = value;
+    for _ in 0..4 {
+        let (block, index) = position(value)?;
+        match kickoff.blocks[block as usize].insts[index as usize].op {
+            Op::LdArg(a) => {
+                let written =
+                    insts().any(|i| matches!(i.op, Op::StArg(b) | Op::LdArgA(b) if b == a));
+                return (!written).then_some(a);
+            }
+            Op::LdLoc(n) if straight => {
+                if insts().any(|i| matches!(i.op, Op::LdLocA(m) if m == n)) {
+                    return None;
+                }
+                let mut stores = kickoff.blocks.iter().enumerate().flat_map(|(bi, b)| {
+                    b.insts
+                        .iter()
+                        .enumerate()
+                        .filter(move |(_, i)| matches!(i.op, Op::StLoc(m) if m == n))
+                        .map(move |(ii, i)| ((bi as u32, ii as u32), i.args[0]))
+                });
+                let (at, stored) = stores.next()?;
+                if stores.next().is_some() || at >= (block, index) {
+                    return None;
+                }
+                value = stored;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether every field of the state machine `fields` that `kickoff` sets
+/// is its state, builder or `this`, or one of `arguments`, and no other
+/// field's address is taken (which could set it).
+fn kickoff_sets_only(
+    kickoff: &fathom_cil::ir::Function,
+    field_row: &dyn Fn(Token) -> Option<u32>,
+    fields: &[crate::iterators::Field],
+    arguments: &HashMap<u32, u16>,
+) -> bool {
+    use fathom_cil::ir::Op;
+    kickoff.blocks.iter().flat_map(|b| &b.insts).all(|inst| {
+        let token = match inst.op {
+            Op::StFld(t) | Op::LdFldA(t) => t,
+            _ => return true,
+        };
+        let Some(rid) = field_row(token) else {
+            return true;
+        };
+        let Some(field) = fields.iter().find(|f| f.rid == rid) else {
+            return true;
+        };
+        matches!(
+            field.name.as_str(),
+            "<>1__state" | "<>t__builder" | "<>4__this" | "<>2__current" | "<>l__initialThreadId"
+        ) || (matches!(inst.op, Op::StFld(_)) && arguments.contains_key(&rid))
+    })
 }
