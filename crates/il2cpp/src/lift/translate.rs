@@ -609,6 +609,10 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     current: Option<OpId>,
     /// `IsInst` calls whose null result raises: casts.
     castclass: HashSet<OpId>,
+    /// Blocks ending in an inlined type test whose failure raises
+    /// InvalidCastException: (object, Il2CppType index of the class). The
+    /// cast is written where the test is, before what follows it runs.
+    cast_checks: HashMap<i32, (VarnodeId, u32)>,
     /// The classes (Il2CppType indices) each variable is tested for.
     tests: HashMap<u32, Vec<u32>>,
     /// Call arguments (op, input slot) the caller left unset because the
@@ -841,6 +845,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             block_guard: HashMap::default(),
             current: None,
             castclass: HashSet::default(),
+            cast_checks: HashMap::default(),
             tests: HashMap::default(),
             null_checked: Vec::new(),
             receivers: HashMap::default(),

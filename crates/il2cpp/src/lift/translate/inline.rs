@@ -527,6 +527,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // are not listed in the op's raw P-code inputs (e.g. `plans` reads
         // arguments from `self.dropped` field stores that follow the call).
         let mut extra_users: HashMap<VarnodeId, Vec<OpId>> = HashMap::default();
+        // The cast check at the end of a type-test block reads its object.
+        for (&b, &(object, _)) in &self.cast_checks {
+            if let Some(&last) = by_block.get(&b).and_then(|ops| ops.last()) {
+                extra_users
+                    .entry(self.resolve_alias(object))
+                    .or_default()
+                    .push(last);
+            }
+        }
         for &b in order {
             for &o in by_block.get(&b).unwrap_or(&empty) {
                 if self.dropped.contains(&o) || self.inline_skip.contains(&o) {

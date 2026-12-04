@@ -5,6 +5,24 @@ use super::tables::RodataTable;
 use super::*;
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
+    /// The cast an inlined hierarchy test makes (its failure raises
+    /// InvalidCastException), checked where the test is: `_ = (K)object;`.
+    /// Later uses still read the object as `K`; the code before them may
+    /// have effects the failed cast must come first of.
+    pub(super) fn emit_cast_check(&mut self, object: VarnodeId, class: u32) -> R<()> {
+        let ty = self.rt.registration.ty(class);
+        if !is_ref(&ty) {
+            fail!("a cast check to a value type");
+        }
+        let at = self.asm.position();
+        self.load(object, None)?;
+        let token = self.e.type_def_or_ref(&ty);
+        self.asm.castclass(token);
+        self.asm.pop();
+        self.asm.mark_cast_check(at);
+        Ok(())
+    }
+
     /// Emits one op; true when it ended the block.
     pub(super) fn emit(
         &mut self,
@@ -594,6 +612,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.emit_block_end_counter_steps(block);
                 let outs = successors.get(&block).cloned().unwrap_or_default();
                 if forced || outs.len() == 1 {
+                    if let Some(&(object, class)) = self.cast_checks.get(&block) {
+                        self.emit_cast_check(object, class)?;
+                    }
                     self.emit_jump(block, outs[0])?;
                     return Ok(true);
                 }

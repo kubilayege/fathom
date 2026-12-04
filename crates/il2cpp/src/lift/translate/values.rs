@@ -1008,6 +1008,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// `K`'s depth with `K`, or, for a sealed `K`, the object's class
     /// itself: (object, Il2CppType index of `K`).
     pub(super) fn type_test(&mut self, op: &PcodeOp) -> R<Option<(VarnodeId, u32)>> {
+        Ok(self
+            .type_test_read(op)?
+            .map(|(object, class)| (self.root(object), class)))
+    }
+
+    /// [`Self::type_test`] with the object as the test reads it, not the
+    /// variable it is a copy of.
+    pub(super) fn type_test_read(&mut self, op: &PcodeOp) -> R<Option<(VarnodeId, u32)>> {
         if !matches!(op.code(), OpCode::IntEqual | OpCode::IntNotequal) {
             return Ok(None);
         }
@@ -1017,7 +1025,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             };
             match self.sem(x)? {
                 Sem::Ancestor { object, class } if class == k => {
-                    return Ok(Some((self.root(object), k)));
+                    return Ok(Some((object, k)));
                 }
                 Sem::Klass(object) => {
                     let sealed_class = match self.rt.registration.ty(k) {
@@ -1033,7 +1041,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         _ => false,
                     };
                     if sealed_class {
-                        return Ok(Some((self.root(object), k)));
+                        return Ok(Some((object, k)));
                     }
                 }
                 _ => {}

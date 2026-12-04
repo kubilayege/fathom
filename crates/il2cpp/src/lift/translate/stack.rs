@@ -131,7 +131,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// Pushes the value of `v`, as type `want` when known.
+    /// Pushes `v` for a use that takes it as `want`. A variable pushed for
+    /// a class a cast check tests is noted ([`crate::lift::il::Asm::note_load_as`]):
+    /// C# casts it there.
     pub(super) fn load(&mut self, v: VarnodeId, want: Option<&Ty>) -> R<()> {
+        let at = self.asm.position();
+        self.load_value(v, want)?;
+        if !self.cast_checks.is_empty()
+            && let Some(w) = want
+            && is_ref(w)
+            && self.asm.position() == at + 4
+            && self
+                .cast_checks
+                .values()
+                .any(|&(_, k)| self.rt.registration.ty(k) == *w)
+        {
+            let token = self.e.type_def_or_ref(w);
+            self.asm.note_load_as(at, token);
+        }
+        Ok(())
+    }
+
+    fn load_value(&mut self, v: VarnodeId, want: Option<&Ty>) -> R<()> {
         let v = self.resolve_alias(v);
         if !self.f.vn(v).is_input()
             && let Some(a) = self.byref_arg(v)?

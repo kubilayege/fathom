@@ -959,6 +959,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                     self.castclass.insert(call);
                                 }
                             }
+                            // An inlined hierarchy test: the cast is checked
+                            // here, before the code after it runs, not at the
+                            // first use that needs the class.
+                            if let Some((object, class)) = self.type_test_read(cond)? {
+                                self.cast_checks.insert(index, (object, class));
+                            }
                         }
                         // A null check: the value is about to be a call's
                         // receiver.
@@ -1236,6 +1242,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             .collect();
         // What the kept effects read, transitively.
         let mut work: Vec<VarnodeId> = Vec::new();
+        work.extend(self.cast_checks.values().map(|&(object, _)| object));
         for &b in &order {
             for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
                 let op = f.op(o);

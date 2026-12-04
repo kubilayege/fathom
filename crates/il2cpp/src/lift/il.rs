@@ -26,6 +26,11 @@ pub struct Asm {
     clauses: Vec<ClauseLabels>,
     depth: i32,
     pub max_depth: i32,
+    /// Where cast checks (`ldloc|ldarg x; castclass K; pop`) start.
+    cast_checks: Vec<u32>,
+    /// `ldloc|ldarg` instructions whose value the C# casts to a class:
+    /// position -> the class's token.
+    loads_as: std::collections::HashMap<u32, Token>,
 }
 
 impl Asm {
@@ -292,6 +297,20 @@ impl Asm {
         self.token(0x74, token, 1, 1);
     }
 
+    /// Marks the code from `at` on as a cast check, `ldloc|ldarg x;
+    /// castclass K; pop`, which [`Self::finish`] drops when the same cast of
+    /// the same variable always follows with nothing observable between.
+    pub fn mark_cast_check(&mut self, at: usize) {
+        self.cast_checks.push(at as u32);
+    }
+
+    /// Notes that the variable the `ldloc|ldarg` at `at` pushes is taken as
+    /// class `class` by what uses it: the C# casts it there, as `castclass`
+    /// right after the load would.
+    pub fn note_load_as(&mut self, at: usize, class: Token) {
+        self.loads_as.insert(at as u32, class);
+    }
+
     pub fn ldobj(&mut self, token: Token) {
         self.token(0x71, token, 1, 1);
     }
@@ -392,6 +411,17 @@ impl Asm {
             self.code[at..at + 4].copy_from_slice(&(delta as i32).to_le_bytes());
         }
         let mut clauses = Vec::with_capacity(self.clauses.len());
+        let mut regions = Vec::with_capacity(self.clauses.len());
+        for c in &self.clauses {
+            for (s, e) in [(c.try_start, c.try_end), (c.handler_start, c.handler_end)] {
+                if let (Some(s), Some(e)) = (self.labels[s], self.labels[e]) {
+                    regions.push((s, e));
+                }
+            }
+        }
+        if !self.cast_checks.is_empty() {
+            drop_redundant_cast_checks(&mut self.code, &self.cast_checks, &self.loads_as, &regions);
+        }
         for c in &self.clauses {
             let ts = self.labels[c.try_start].ok_or("try start label never placed")?;
             let te = self.labels[c.try_end].ok_or("try end label never placed")?;
@@ -414,5 +444,89 @@ impl Asm {
             self.max_depth.clamp(1, u16::MAX as i32) as u16 + 1,
             clauses,
         ))
+    }
+}
+
+/// Drops the cast checks at `checks` (each `ldloc|ldarg x; castclass K;
+/// pop`, overwritten with `nop`s) after which the code always goes on, in
+/// the same exception regions, through loads that neither throw nor change
+/// anything and unconditional branches, to `ldloc|ldarg x; castclass K`, or
+/// to a load of `x` the C# casts to `K` (`loads_as`): the same cast fails at
+/// the same point with the same state.
+fn drop_redundant_cast_checks(
+    code: &mut [u8],
+    checks: &[u32],
+    loads_as: &std::collections::HashMap<u32, Token>,
+    regions: &[(u32, u32)],
+) {
+    use fathom_cil::opcodes::{Instruction, Operand, decode};
+    let Ok(insts) = decode(code) else {
+        return;
+    };
+    let at: std::collections::HashMap<u32, usize> = insts
+        .iter()
+        .enumerate()
+        .map(|(i, inst)| (inst.offset, i))
+        .collect();
+    let var = |inst: &Instruction| -> Option<(bool, u16)> {
+        match (inst.opcode.value, &inst.operand) {
+            (0xfe0c, Operand::Var(n)) => Some((false, *n)),
+            (0xfe09, Operand::Var(n)) => Some((true, *n)),
+            _ => None,
+        }
+    };
+    let inside = |offset: u32| -> Vec<usize> {
+        regions
+            .iter()
+            .enumerate()
+            .filter(|(_, (s, e))| *s <= offset && offset < *e)
+            .map(|(i, _)| i)
+            .collect()
+    };
+    for &check in checks {
+        let Some(&i) = at.get(&check) else { continue };
+        let (Some(load), Some(cast), Some(pop)) =
+            (insts.get(i), insts.get(i + 1), insts.get(i + 2))
+        else {
+            continue;
+        };
+        let (Some(x), 0x74, 0x26) = (var(load), cast.opcode.value, pop.opcode.value) else {
+            continue;
+        };
+        let home = inside(check);
+        let mut j = i + 3;
+        let mut redundant = false;
+        for _ in 0..64 {
+            let Some(inst) = insts.get(j) else { break };
+            if inside(inst.offset) != home {
+                break;
+            }
+            if var(inst) == Some(x)
+                && (insts
+                    .get(j + 1)
+                    .is_some_and(|c| c.opcode.value == 0x74 && c.operand == cast.operand)
+                    || loads_as
+                        .get(&inst.offset)
+                        .is_some_and(|&t| cast.operand == Operand::Token(t)))
+            {
+                redundant = true;
+                break;
+            }
+            match (inst.opcode.value, &inst.operand) {
+                // br, br.s
+                (0x38 | 0x2b, Operand::Target(t)) => match at.get(&(*t as u32)) {
+                    Some(&k) => j = k,
+                    None => break,
+                },
+                // nop, ldarg*, ldloc*, ldloca, ldarga, ldnull, ldc.*, ldstr, dup
+                (0x00 | 0x02..=0x09 | 0x0e | 0x0f | 0x11 | 0x12 | 0x14..=0x23 | 0x25 | 0x72, _)
+                | (0xfe09 | 0xfe0a | 0xfe0c | 0xfe0d, _) => j += 1,
+                _ => break,
+            }
+        }
+        if redundant {
+            let end = pop.offset as usize + 1;
+            code[check as usize..end].fill(0);
+        }
     }
 }
