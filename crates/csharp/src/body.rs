@@ -125,6 +125,26 @@ fn paren(text: &str) -> String {
     }
 }
 
+/// The negation of a bool expression: the operand of a `!`, a comparison
+/// of an operand cast to object (reference equality, whose `==` and `!=`
+/// negate each other) flipped, or `!` and the expression.
+fn not(text: &str) -> String {
+    if let Some(inner) = structure::unwrap_negation(text) {
+        return paren(inner);
+    }
+    if structure::strip_parens(text).starts_with("(object)(") {
+        let flipped = structure::negate(text);
+        if !flipped.starts_with('!') {
+            return paren(&flipped);
+        }
+    }
+    if is_postfix(text) || structure::wrapped(text) {
+        format!("!{text}")
+    } else {
+        format!("!({text})")
+    }
+}
+
 /// Whether an expression is a name, member access, call or index chain,
 /// which binds tighter than a prefix operator: its spaces are all inside
 /// brackets.
@@ -683,7 +703,9 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             && !ty.contains('(')
         {
             let literal = literal.trim_start_matches('(').trim_end_matches(')');
-            if let Ok(number) = literal.parse::<i128>() {
+            // A suffix types the literal; the cast gives the type.
+            let digits = literal.trim_end_matches(['L', 'U', 'u', 'l']);
+            if let Ok(number) = digits.parse::<i128>() {
                 if let Some(typed) = typed_literal(ty, number) {
                     return typed;
                 }
@@ -2398,10 +2420,89 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             return Ok(format!("({target_text})(object)({})", expr.text));
         }
         if numeric(target) && numeric(from) {
-            // IL conversions never check overflow unless they say so.
-            return Ok(self.unchecked(format!("({target_text})({})", expr.text)));
+            // IL conversions never check overflow unless they say so. One
+            // that cannot overflow needs no unchecked.
+            let text = format!("({target_text})({})", expr.text);
+            if self.never_overflows(from, target) {
+                return Ok(format!("({text})"));
+            }
+            return Ok(self.unchecked(text));
         }
         Ok(format!("({target_text})({})", expr.text))
+    }
+
+    /// `expr` as the value assigned to a variable, field, array element or
+    /// return value of type `target`: as `convert` writes it, without a
+    /// cast C# makes implicitly there. Assignment binds the same whatever
+    /// the value's static type, so an implicit conversion needs no cast:
+    /// a cast to object (boxing or a reference conversion: C# allows no
+    /// other cast to object), the null literal, or a class converted to
+    /// one of its base classes.
+    fn assigned(&self, expr: &Expr, target: &TypeSig) -> Result<String, Unsupported> {
+        let text = self.convert(expr, target)?;
+        let target = self.canonical(target);
+        if text.ends_with(")null") && text.starts_with('(') && self.is_reference_type(&target) {
+            let ty = &text[1..text.len() - ")null".len()];
+            if !ty.contains(['(', ')']) {
+                return Ok("null".into());
+            }
+        }
+        if target == prim(Primitive::Object)
+            && let Some(inner) = text.strip_prefix("(object)")
+            && structure::wrapped(inner)
+        {
+            return Ok(inner[1..inner.len() - 1].to_string());
+        }
+        if !expr.byref
+            && text != expr.text
+            && let (Some(from), TypeSig::Type(_, target_token)) = (expr.ty.as_ref(), &target)
+            && let TypeSig::Type(_, from_token) = self.canonical(from)
+            && let Some(chain) = self.class_chain(from_token)
+            && let Ok(target_id) = self
+                .universe
+                .resolve_type_token(self.cx.universe_module, *target_token)
+            && chain.contains(&target_id)
+            && text == format!("({})({})", self.ty(&target)?, expr.text)
+        {
+            return Ok(expr.text.clone());
+        }
+        Ok(text)
+    }
+
+    /// Whether converting a `from` to a `target` (numeric types or enums)
+    /// never overflows, so a constant converts without `unchecked`: every
+    /// value of `from` is one of `target`, or `target` is a float type
+    /// (out-of-range constants become infinities there, not errors).
+    fn never_overflows(&self, from: &TypeSig, target: &TypeSig) -> bool {
+        let primitive = |sig: &TypeSig| match unmodified(sig) {
+            TypeSig::Primitive(p) => Some(*p),
+            other => self.enum_underlying(other),
+        };
+        let (Some(from), Some(target)) = (primitive(from), primitive(target)) else {
+            return false;
+        };
+        let range = |p: Primitive| -> Option<(i128, i128)> {
+            Some(match p {
+                Primitive::I1 => (i8::MIN.into(), i8::MAX.into()),
+                Primitive::U1 => (0, u8::MAX.into()),
+                Primitive::I2 => (i16::MIN.into(), i16::MAX.into()),
+                Primitive::U2 | Primitive::Char => (0, u16::MAX.into()),
+                Primitive::I4 => (i32::MIN.into(), i32::MAX.into()),
+                Primitive::U4 => (0, u32::MAX.into()),
+                Primitive::I8 => (i64::MIN.into(), i64::MAX.into()),
+                Primitive::U8 => (0, u64::MAX.into()),
+                _ => return None,
+            })
+        };
+        if matches!(target, Primitive::R4 | Primitive::R8) {
+            return range(from).is_some() || matches!(from, Primitive::R4 | Primitive::R8);
+        }
+        match (range(from), range(target)) {
+            (Some((from_low, from_high)), Some((low, high))) => {
+                low <= from_low && from_high <= high
+            }
+            _ => false,
+        }
     }
 
     /// A numeric operand as an integer that `!= 0` accepts.
@@ -2526,7 +2627,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     .yield_type
                     .clone()
                     .ok_or("yield outside an iterator")?;
-                let value = self.convert(&args[0], &ty)?;
+                let value = self.assigned(&args[0], &ty)?;
                 self.statement(format!("yield return {value};"))?;
                 None
             }
@@ -2556,7 +2657,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     format!(
                         "{} = {};",
                         target.text,
-                        self.convert(&args[0], target.ty.as_ref().unwrap_or(&int()))?
+                        self.assigned(&args[0], target.ty.as_ref().unwrap_or(&int()))?
                     )
                 };
                 self.statement(text)?;
@@ -2592,7 +2693,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     format!(
                         "{} = {};",
                         target.text,
-                        self.convert(&args[0], target.ty.as_ref().unwrap_or(&int()))?
+                        self.assigned(&args[0], target.ty.as_ref().unwrap_or(&int()))?
                     )
                 };
                 self.statement(text)?;
@@ -2731,7 +2832,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             Op::StFld(field) => {
                 let (name, field_ty, _) = self.field(*field)?;
                 let receiver = self.receiver(&args[0], *field)?;
-                let value = self.convert(&args[1], &field_ty)?;
+                let value = self.assigned(&args[1], &field_ty)?;
                 self.statement(format!("{receiver}.{name} = {value};"))?;
                 None
             }
@@ -2761,7 +2862,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             }
             Op::StSFld(field) => {
                 let (name, field_ty, owner) = self.field(*field)?;
-                let value = self.convert(&args[0], &field_ty)?;
+                let value = self.assigned(&args[0], &field_ty)?;
                 self.statement(format!("{owner}.{name} = {value};"))?;
                 None
             }
@@ -2895,7 +2996,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 }) =>
             {
                 let element = self.initializers.last().expect("checked").element.clone();
-                let value = self.convert(&args[2], &element)?;
+                let value = self.assigned(&args[2], &element)?;
                 let init = self.initializers.last_mut().expect("checked");
                 init.uses_locals |= args[2].uses_locals;
                 init.elements.push(value);
@@ -2909,7 +3010,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 };
                 let array = self.array_operand(&args[0], &element)?;
                 let index = self.index(&args[1])?;
-                let value = self.convert(&args[2], &element)?;
+                let value = self.assigned(&args[2], &element)?;
                 self.statement(format!("{array}[{index}] = {value};"))?;
                 None
             }
@@ -3355,6 +3456,254 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
     /// typed context.
     fn object_text(&self, expr: &Expr) -> String {
         expr.text.clone()
+    }
+
+    /// `left op right` (`==` or `!=`) as a reference comparison. An operand
+    /// is cast to object unless C# compares it by reference as it is: the
+    /// null literal, or a class, interface or array type no class of which
+    /// declares `==` or `!=` (string, delegates and `UnityEngine.Object`
+    /// do), compared with null or with a type it converts to or from.
+    fn reference_comparison(&self, left: &Expr, operator: &str, right: &Expr) -> String {
+        let is_null = |e: &Expr| e.text == "null" && e.ty.is_none();
+        let plain =
+            |e: &Expr| !e.byref && e.ty.as_ref().is_some_and(|t| self.compares_by_reference(t));
+        let bare = |e: &Expr| {
+            if is_postfix(&e.text) || structure::wrapped(&e.text) {
+                e.text.clone()
+            } else {
+                format!("({})", e.text)
+            }
+        };
+        let cast = |e: &Expr| format!("(object)({})", self.object_text(e));
+        let (l, r) = match (is_null(left), is_null(right)) {
+            (true, true) => (cast(left), cast(right)),
+            (false, true) if plain(left) => (bare(left), "null".into()),
+            (false, true) => (cast(left), "null".into()),
+            (true, false) if plain(right) => ("null".into(), bare(right)),
+            (true, false) => ("null".into(), cast(right)),
+            (false, false)
+                if plain(left)
+                    && plain(right)
+                    && self.related(left.ty.as_ref(), right.ty.as_ref()) =>
+            {
+                (bare(left), bare(right))
+            }
+            (false, false) => (cast(left), cast(right)),
+        };
+        format!("({l} {operator} {r})")
+    }
+
+    /// Whether C# compares values of `sig` with `==` by reference: object,
+    /// an array, or a class or interface none of whose classes declares
+    /// `operator ==` or `operator !=`.
+    fn compares_by_reference(&self, sig: &TypeSig) -> bool {
+        match unmodified(sig) {
+            TypeSig::Primitive(Primitive::Object) => true,
+            TypeSig::SzArray(_) | TypeSig::Array(..) => true,
+            TypeSig::Type(_, token) => self.without_equality(*token),
+            TypeSig::GenericInst(generic, _) => match &**generic {
+                TypeSig::Type(_, token) => self.without_equality(*token),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether `token` is a reference type none of whose classes declares
+    /// `op_Equality` or `op_Inequality`.
+    fn without_equality(&self, token: Token) -> bool {
+        let Some(chain) = self.class_chain(token) else {
+            return false;
+        };
+        chain.iter().all(|&id| {
+            self.methods_named(id, "op_Equality") == 0
+                && self.methods_named(id, "op_Inequality") == 0
+        })
+    }
+
+    /// A reference type and its base classes, most derived first; `None`
+    /// for a value type or a type that does not resolve.
+    fn class_chain(&self, token: Token) -> Option<Vec<TypeDefId>> {
+        let mut id = self
+            .universe
+            .resolve_type_token(self.cx.universe_module, token)
+            .ok()?;
+        if self.universe.is_value_type(id).unwrap_or(true) {
+            return None;
+        }
+        let mut chain = vec![id];
+        for _ in 0..64 {
+            match self.universe.base_type(id) {
+                Ok(Some(base)) => {
+                    chain.push(base);
+                    id = base;
+                }
+                Ok(None) => return Some(chain),
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether a call to `name` (a constructor for `NewObj`) on `owner`,
+    /// through `receiver` if it has one, has one candidate method: the
+    /// classes C# may look the name up in (the owner's and the receiver's,
+    /// with their base classes) declare one method of that name in all.
+    fn single_candidate(
+        &self,
+        kind: CallKind,
+        name: &str,
+        owner: Option<&TypeSig>,
+        receiver: Option<&Expr>,
+    ) -> bool {
+        let class = |sig: &TypeSig| match unmodified(sig) {
+            TypeSig::Type(_, token) => Some(*token),
+            TypeSig::GenericInst(generic, _) => match &**generic {
+                TypeSig::Type(_, token) => Some(*token),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(owner) = owner.and_then(class) else {
+            return false;
+        };
+        let Some(owner_chain) = self.class_chain(owner) else {
+            return false;
+        };
+        if kind == CallKind::NewObj {
+            return self.methods_named(owner_chain[0], ".ctor") == 1;
+        }
+        let mut types: Vec<TypeDefId> = owner_chain;
+        if let Some(receiver) = receiver {
+            if receiver.byref {
+                return false;
+            }
+            let Some(chain) = receiver
+                .ty
+                .as_ref()
+                .and_then(class)
+                .and_then(|t| self.class_chain(t))
+            else {
+                return false;
+            };
+            types.extend(chain);
+        }
+        types.sort_unstable_by_key(|id| (id.module.0, id.rid));
+        types.dedup();
+        let interface = types.iter().any(|id| {
+            TypeDefRow::read(&self.universe.module(id.module).metadata().tables, id.rid)
+                .is_ok_and(|row| row.flags & 0x20 != 0)
+        });
+        !interface
+            && types
+                .iter()
+                .map(|&id| self.methods_named(id, name))
+                .sum::<usize>()
+                == 1
+    }
+
+    /// How many methods `id` declares with the name `name`.
+    fn methods_named(&self, id: TypeDefId, name: &str) -> usize {
+        let module = self.universe.module(id.module);
+        let metadata = module.metadata();
+        metadata
+            .type_methods(id.rid)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&m| {
+                MethodDefRow::read(&metadata.tables, m)
+                    .is_ok_and(|row| metadata.strings.get(row.name.0).ok().as_deref() == Some(name))
+            })
+            .count()
+    }
+
+    /// Whether one of two types converts to the other by an identity or
+    /// implicit reference conversion through base classes.
+    fn related(&self, a: Option<&TypeSig>, b: Option<&TypeSig>) -> bool {
+        let (Some(a), Some(b)) = (a.map(|t| self.canonical(t)), b.map(|t| self.canonical(t)))
+        else {
+            return false;
+        };
+        let object = TypeSig::Primitive(Primitive::Object);
+        if a == b || a == object || b == object {
+            return true;
+        }
+        let token = |t: &TypeSig| match t {
+            TypeSig::Type(_, token) => Some(*token),
+            _ => None,
+        };
+        let (Some(ta), Some(tb)) = (token(&a), token(&b)) else {
+            return false;
+        };
+        let resolve = |t: Token| {
+            self.universe
+                .resolve_type_token(self.cx.universe_module, t)
+                .ok()
+        };
+        let (Some(ia), Some(ib)) = (resolve(ta), resolve(tb)) else {
+            return false;
+        };
+        self.class_chain(ta)
+            .is_some_and(|chain| chain.contains(&ib))
+            || self
+                .class_chain(tb)
+                .is_some_and(|chain| chain.contains(&ia))
+    }
+
+    /// The operands of a call to the user-defined `==` or `!=` (`name`) of
+    /// `owner`, written without their conversions to `owner` where C#
+    /// would pick the same operator: `owner` declares one of that name and
+    /// each operand is null or of a class deriving from `owner` with no
+    /// such operator between.
+    fn operator_operands(
+        &self,
+        name: &str,
+        owner: Option<&TypeSig>,
+        args: &[Expr],
+    ) -> Option<Vec<String>> {
+        if !matches!(name, "op_Equality" | "op_Inequality") || args.len() != 2 {
+            return None;
+        }
+        let owner_token = match owner.map(unmodified)? {
+            TypeSig::Type(_, token) => *token,
+            _ => return None,
+        };
+        let owner_id = *self.class_chain(owner_token)?.first()?;
+        if self.methods_named(owner_id, name) != 1 {
+            return None;
+        }
+        let is_null = |e: &Expr| e.text == "null" && e.ty.is_none();
+        if args.iter().all(is_null) {
+            return None;
+        }
+        let mut texts = Vec::new();
+        for arg in args {
+            if is_null(arg) {
+                texts.push("null".to_string());
+                continue;
+            }
+            if arg.byref {
+                return None;
+            }
+            let token = match arg.ty.as_ref().map(unmodified)? {
+                TypeSig::Type(_, token) => *token,
+                _ => return None,
+            };
+            let chain = self.class_chain(token)?;
+            let at = chain.iter().position(|&id| id == owner_id)?;
+            if chain[..at]
+                .iter()
+                .any(|&id| self.methods_named(id, name) > 0)
+            {
+                return None;
+            }
+            texts.push(if is_postfix(&arg.text) || structure::wrapped(&arg.text) {
+                arg.text.clone()
+            } else {
+                format!("({})", arg.text)
+            });
+        }
+        Some(texts)
     }
 
     fn as_object(&self, expr: &Expr) -> Result<String, Unsupported> {
@@ -3853,20 +4202,13 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 }
                 unsupported!("comparison of a managed pointer with a value");
             }
-            return Ok(format!(
-                "((object)({}) {operator} (object)({}))",
-                self.object_text(left),
-                self.object_text(right)
-            ));
+            return Ok(self.reference_comparison(left, operator, right));
         }
         // A bool compared with 0, 1 or another bool, as compilers test
         // and negate bools: the bool itself, its negation, `==`.
         let is_bool =
             |e: &Expr| !e.byref && e.ty.as_ref().map(unmodified) == Some(&prim(Primitive::Bool));
-        let negated = |e: &Expr| match structure::unwrap_negation(&e.text) {
-            Some(inner) => paren(inner),
-            None => format!("!{}", paren(&e.text)),
-        };
+        let negated = |e: &Expr| not(&e.text);
         for (b, other) in [(left, right), (right, left)] {
             if !is_bool(b) {
                 continue;
@@ -4303,7 +4645,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 )
                 .reference(),
                 (_, "Set") => {
-                    let value = self.convert(args.last().unwrap(), &element)?;
+                    let value = self.assigned(args.last().unwrap(), &element)?;
                     return self.statement(format!("{} = {value};", access(&args[0])));
                 }
                 _ => unsupported!("array method {name}"),
@@ -4495,6 +4837,26 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             }
             texts.push(format!("__arglist({})", extra.join(", ")));
         }
+        // With one method of that name to call, an argument needs no cast
+        // C# makes implicitly: overload resolution has nothing else to pick.
+        if !vararg
+            && callee.property.is_none()
+            && callee.event.is_none()
+            && callee.operator.is_none()
+            && self.single_candidate(kind, &name, owner_sig.as_ref(), receiver)
+        {
+            for (index, (arg, param)) in rest
+                .iter()
+                .zip(&signature.params)
+                .enumerate()
+                .take(required)
+            {
+                let mode = callee.modes.get(index).copied().unwrap_or("");
+                if mode.is_empty() && !matches!(unmodified(param), TypeSig::ByRef(_)) {
+                    texts[index] = self.assigned(arg, param)?;
+                }
+            }
+        }
 
         let ret = unmodified(&signature.ret).clone();
         let returns = !matches!(ret, TypeSig::Primitive(Primitive::Void));
@@ -4634,6 +4996,9 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             ));
         }
         if let Some(symbol) = callee.operator {
+            let texts = self
+                .operator_operands(&name, owner_sig.as_ref(), rest)
+                .unwrap_or(texts);
             let text = match (symbol, texts.as_slice()) {
                 ("implicit" | "explicit", [operand]) => {
                     format!("(({})({operand}))", self.ty(&ret)?)
@@ -5240,25 +5605,39 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     Condition::True | Condition::False => {
                         let value = &exprs[0];
                         let kind = self.kind_of_value(operands[0]);
-                        let truth = match kind {
+                        let when_true = *condition == Condition::True;
+                        match kind {
                             StackKind::Ref | StackKind::Unknown | StackKind::Value => {
-                                format!("(object)({}) != null", value.text)
+                                let null = Expr::new("null", None);
+                                let operator = if when_true { "!=" } else { "==" };
+                                let test = self.reference_comparison(value, operator, &null);
+                                structure::strip_parens(&test).to_string()
                             }
                             StackKind::ByRef if value.byref => format!(
-                                "!global::System.Runtime.CompilerServices.Unsafe.IsNullRef(ref {})",
+                                "{}global::System.Runtime.CompilerServices.Unsafe.IsNullRef(ref {})",
+                                if when_true { "!" } else { "" },
                                 value.text
                             ),
                             StackKind::ByRef => unsupported!("branch on a managed pointer"),
-                            _ => match value.ty.as_ref().map(unmodified) {
-                                Some(TypeSig::Primitive(Primitive::Bool)) => paren(&value.text),
-                                Some(TypeSig::Ptr(_)) => format!("{} != null", paren(&value.text)),
-                                _ => format!("{} != 0", paren(&self.as_kind(value, kind)?)),
-                            },
-                        };
-                        if *condition == Condition::True {
-                            truth
-                        } else {
-                            format!("!({truth})")
+                            _ => {
+                                let operator = if when_true { "!=" } else { "==" };
+                                match value.ty.as_ref().map(unmodified) {
+                                    Some(TypeSig::Primitive(Primitive::Bool)) => {
+                                        if when_true {
+                                            paren(&value.text)
+                                        } else {
+                                            structure::strip_parens(&not(&value.text)).to_string()
+                                        }
+                                    }
+                                    Some(TypeSig::Ptr(_)) => {
+                                        format!("{} {operator} null", paren(&value.text))
+                                    }
+                                    _ => format!(
+                                        "{} {operator} 0",
+                                        paren(&self.as_kind(value, kind)?)
+                                    ),
+                                }
+                            }
                         }
                     }
                     other => {
@@ -5300,14 +5679,14 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                         .clone()
                         .flatten()
                         .ok_or("value returned from an async method without one")?;
-                    format!("return {};", self.convert(&exprs[0], &ret)?)
+                    format!("return {};", self.assigned(&exprs[0], &ret)?)
                 }
                 Some(_) => {
                     let ret = self.cx.ret.clone();
                     if let TypeSig::ByRef(_) = unmodified(&ret) {
                         format!("return ref {};", self.address(&exprs[0])?)
                     } else {
-                        format!("return {};", self.convert(&exprs[0], &ret)?)
+                        format!("return {};", self.assigned(&exprs[0], &ret)?)
                     }
                 }
                 None if self.cx.yield_type.is_some() => "yield break;".into(),

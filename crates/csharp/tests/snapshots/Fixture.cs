@@ -93,7 +93,7 @@ namespace Fixture
             ref U u = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<U>();
             ref U u2 = ref global::System.Runtime.CompilerServices.Unsafe.NullRef<U>();
             U u3 = default(U);
-            if ((object)((object)(u3)) != null)
+            if (((object)(u3)) != null)
             {
                 u2 = ref factor;
             }
@@ -149,7 +149,7 @@ namespace Fixture
             }
             else
             {
-                if (!(value != 0))
+                if (value == 0)
                 {
                     label = "zero";
                     goto L_0056;
@@ -236,7 +236,7 @@ namespace Fixture
             {
                 obj = exception;
                 object obj3 = obj is global::System.InvalidOperationException invalidOperationException3 ? (object)invalidOperationException3 : null;
-                if ((object)(obj3) != null)
+                if (obj3 != null)
                 {
                     invalidOperationException2 = (global::System.InvalidOperationException)(obj3);
                     bool flag = ((((global::System.Exception)((object)(invalidOperationException2))).get_Message()).get_Length()) > 3;
@@ -279,12 +279,12 @@ namespace Fixture
             int[] array3 = (int[])(array);
             fixed (byte* __pin0 = &global::__FathomRuntime.PinTarget(array2))
             {
-                if ((object)(array3) != null && array2.Length != 0)
+                if (array3 != null && array2.Length != 0)
                 {
                     ptr = (int*)(((nuint)((nint)global::System.Runtime.CompilerServices.Unsafe.AsPointer<int>(ref array2[0]))));
                     goto L_0031;
                 }
-                ptr = (int*)(unchecked((nuint)0u));
+                ptr = (int*)(((nuint)0));
                 L_0031: ;
                 return (*(int*)(ptr)) + ((int)((long)(((ulong)((nuint)((*(nint*)((((nint)(slots)) + (unchecked((nint)(sizeof(void*)))))))))))));
             }
@@ -297,7 +297,7 @@ namespace Fixture
 
         public unsafe static object Generic()
         {
-            return (object)(global::Fixture.Square<T>.Make<string, global::System.Collections.Generic.List<int>>("x"));
+            return global::Fixture.Square<T>.Make<string, global::System.Collections.Generic.List<int>>("x");
         }
 
         public unsafe static float Floats(double d)
