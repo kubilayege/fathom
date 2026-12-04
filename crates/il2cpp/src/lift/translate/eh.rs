@@ -90,6 +90,15 @@ pub(super) struct EhPlan {
     /// Shared exit trampoline `(label, ret_local)` used for `Return` inside
     /// `try` or `catch` (allocated lazily during emission).
     pub ret_trampoline: Option<(usize, Option<u16>)>,
+    /// Synthetic 0-op dispatcher blocks giving a multi-entry `try` region a
+    /// single entry (its first instruction): `dispatcher -> (entries in
+    /// switch order, int local selecting the entry)`. The local is allocated
+    /// before emission.
+    pub entry_dispatch: HashMap<i32, (Vec<i32>, Option<u16>)>,
+    /// Entry block of a dispatched region -> `(dispatcher, switch index)`.
+    /// A jump into the entry from outside the region sets the local and
+    /// branches (or `leave`s) to the dispatcher instead.
+    pub entry_of: HashMap<i32, (i32, usize)>,
 }
 
 impl EhPlan {
@@ -1190,6 +1199,158 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             (r.try_blocks.len(), is_finally, r.lp)
         });
 
+        // A normal exit from a `try` with a `finally` handler must pass through
+        // the handler's entry. Clang drops the `finally` call on a path where
+        // it proved the body a no-op from values it knows there (an async
+        // `MoveNext` suspending returns from inside `try { } finally { if
+        // (state < 0) Dispose(); }` after `state = 0`, which it never writes
+        // back to the local), but in CIL every exit from the `try` runs the
+        // `finally`, with the local as it was. Fail closed.
+        for r in &regions {
+            let HandlerKind::Finally(fin) = &r.handler else {
+                continue;
+            };
+            for &b in &r.try_blocks {
+                let returns = by_block.get(&b).is_some_and(|ops| {
+                    ops.iter().any(|&o| {
+                        let op = self.op(o);
+                        op.code() == OpCode::Return && op.get_halt_type() == 0
+                    })
+                });
+                let leaves = successors
+                    .get(&b)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|s| {
+                        // Exception exits (a raise, or Ghidra's halting return
+                        // after a throwing call) run the `finally` both ways.
+                        let exceptional = by_block.get(s).is_some_and(|ops| {
+                            self.is_raise_block(ops)
+                                || ops.last().is_some_and(|&o| {
+                                    let op = self.op(o);
+                                    op.code() == OpCode::Return && op.get_halt_type() != 0
+                                })
+                        });
+                        !r.try_blocks.contains(s)
+                            && *s != fin.entry
+                            && !fin.blocks.contains(s)
+                            && !excluded_blocks.contains(s)
+                            && !exceptional
+                    });
+                if returns || leaves {
+                    eh_fail!("finally_bypass");
+                }
+            }
+        }
+
+        // Give each multi-entry `try` region a single entry: a synthetic
+        // dispatcher `d` placed as the region's first instruction, switching on
+        // a local that every entering jump sets (`ldc i; stloc; br/leave d`).
+        // Clang jump-threads into the middle of a `try` (e.g. an `await`
+        // resumed inside an inner `try` of an async `MoveNext`); widening the
+        // region instead would route exceptions from outside it into its
+        // handler. Every entering edge still runs its own edge copies before
+        // the jump, so values reach each entry exactly as before. Fails closed
+        // (keeps the multi-entry error below) when the method entry is inside
+        // the region, when an entering edge comes from a `finally` (its exit is
+        // an `endfinally`, not a jump) or from outside a region enclosing this
+        // one (the jump would enter that region mid-way), or when an entry
+        // already belongs to another dispatcher.
+        let mut entry_dispatch: HashMap<i32, (Vec<i32>, Option<u16>)> = HashMap::new();
+        let mut entry_of: HashMap<i32, (i32, usize)> = HashMap::new();
+        {
+            let finally_blocks: HashSet<i32> = regions
+                .iter()
+                .filter_map(|r| match &r.handler {
+                    HandlerKind::Finally(fin) => Some(fin.blocks.iter().copied()),
+                    HandlerKind::Catches(_) => None,
+                })
+                .flatten()
+                .collect();
+            let mut done: Vec<HashSet<i32>> = Vec::new();
+            for ri in 0..regions.len() {
+                let try_set = regions[ri].try_blocks.clone();
+                if done.contains(&try_set) || try_set.contains(&entry) {
+                    continue;
+                }
+                let mut edges: Vec<(i32, i32)> = Vec::new();
+                for &b in &live_blocks {
+                    if try_set.contains(&b) {
+                        continue;
+                    }
+                    for &s in successors.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+                        if try_set.contains(&s) {
+                            edges.push((b, s));
+                        }
+                    }
+                }
+                let mut entries: Vec<i32> = edges.iter().map(|&(_, s)| s).collect();
+                entries.sort_unstable();
+                entries.dedup();
+                if entries.len() < 2 || entries.len() > 255 {
+                    continue;
+                }
+                // Block sets strictly enclosing this `try`: every entering edge
+                // must come from inside all of them.
+                let mut enclosing_sets: Vec<&HashSet<i32>> = Vec::new();
+                for r in &regions {
+                    if r.try_blocks != try_set && try_set.is_subset(&r.try_blocks) {
+                        enclosing_sets.push(&r.try_blocks);
+                    }
+                    match &r.handler {
+                        HandlerKind::Catches(arms) => {
+                            for a in arms {
+                                if try_set.is_subset(&a.blocks) {
+                                    enclosing_sets.push(&a.blocks);
+                                }
+                            }
+                        }
+                        HandlerKind::Finally(fin) => {
+                            if try_set.is_subset(&fin.blocks) {
+                                enclosing_sets.push(&fin.blocks);
+                            }
+                        }
+                    }
+                }
+                let sound = entries.iter().all(|e| !entry_of.contains_key(e))
+                    && edges.iter().all(|&(p, _)| {
+                        !finally_blocks.contains(&p)
+                            && enclosing_sets.iter().all(|bs| bs.contains(&p))
+                    });
+                if !sound {
+                    continue;
+                }
+                let d = next_synth;
+                next_synth -= 1;
+                for r in regions.iter_mut() {
+                    if try_set.is_subset(&r.try_blocks) {
+                        r.try_blocks.insert(d);
+                    }
+                    match &mut r.handler {
+                        HandlerKind::Catches(arms) => {
+                            for a in arms.iter_mut() {
+                                if try_set.is_subset(&a.blocks) {
+                                    a.blocks.insert(d);
+                                }
+                            }
+                        }
+                        HandlerKind::Finally(fin) => {
+                            if try_set.is_subset(&fin.blocks) {
+                                fin.blocks.insert(d);
+                            }
+                        }
+                    }
+                }
+                live_blocks.insert(d);
+                for (i, &e) in entries.iter().enumerate() {
+                    entry_of.insert(e, (d, i));
+                }
+                entry_dispatch.insert(d, (entries, None));
+                done.push(try_set);
+            }
+        }
+
         // 6. Validate ECMA-335 region nesting & finally entry invariants.
         let mut all_slots: Vec<(RegionSlot, HashSet<i32>)> = Vec::new();
         for (ri, r) in regions.iter().enumerate() {
@@ -1334,7 +1495,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 for &s in successors.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
                     if r.try_blocks.contains(&s) {
-                        entries.insert(s);
+                        // A jump from outside a dispatched region enters at
+                        // its dispatcher.
+                        match entry_of.get(&s) {
+                            Some(&(d, _)) if r.try_blocks.contains(&d) => entries.insert(d),
+                            _ => entries.insert(s),
+                        };
                     }
                 }
             }
@@ -1356,7 +1522,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             &try_entries,
             &all_slots,
             &live_blocks,
-            successors,
+            &{
+                let mut with_dispatch = successors.clone();
+                for (&d, (entries, _)) in &entry_dispatch {
+                    with_dispatch.insert(d, entries.clone());
+                }
+                with_dispatch
+            },
             &finally_redirects,
         )
         else {
@@ -1505,6 +1677,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             boundary_before,
             boundary_after,
             ret_trampoline: None,
+            entry_dispatch,
+            entry_of,
         })
     }
 }

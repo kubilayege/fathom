@@ -299,19 +299,61 @@ pub(super) struct EdgeTrampoline {
     pub dst: i32,
     pub target: usize,
     pub leave: bool,
+    /// `(local, index)` to set before jumping to a `try` entry dispatcher.
+    pub entry: Option<(u16, usize)>,
 }
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Emits a branch (or `leave`) from `src` to `dst`, applying edge place
     /// loads, `finally` redirects, and region-exit rules.
+    /// When a jump from `src` to `actual` enters a dispatched multi-entry
+    /// `try` region from outside, the `(dispatcher, local, index)` to go
+    /// through instead.
+    fn entry_redirect(&self, src: i32, actual: i32) -> Option<(i32, u16, usize)> {
+        let eh = self.eh.as_ref()?;
+        let &(d, idx) = eh.entry_of.get(&actual)?;
+        let try_slot = *eh.enclosing.get(&d)?.last()?;
+        if eh
+            .enclosing
+            .get(&src)
+            .is_some_and(|st| st.contains(&try_slot))
+        {
+            return None;
+        }
+        let local = eh.entry_dispatch.get(&d)?.1?;
+        Some((d, local, idx))
+    }
+
+    /// Emits a dispatched `try` region's synthetic entry: `switch` on the
+    /// entry local to the selected entry block.
+    pub(super) fn emit_entry_dispatch(&mut self, d: i32) -> R<bool> {
+        let Some((entries, Some(local))) = self
+            .eh
+            .as_ref()
+            .and_then(|eh| eh.entry_dispatch.get(&d).cloned())
+        else {
+            return Ok(false);
+        };
+        let labels: Vec<usize> = entries.iter().map(|e| self.labels[e]).collect();
+        self.asm.ldloc(local);
+        self.asm.switch(&labels);
+        self.asm.br(labels[0]);
+        Ok(true)
+    }
+
     pub(super) fn emit_jump(&mut self, src: i32, dst: i32) -> R<()> {
         self.emit_edge_stack_stores(src, dst)?;
         self.emit_edge_place_loads(src, dst)?;
-        let actual = self
+        let mut actual = self
             .eh
             .as_ref()
             .and_then(|eh| eh.finally_redirects.get(&(src, dst)).copied())
             .unwrap_or(dst);
+        if let Some((d, local, idx)) = self.entry_redirect(src, actual) {
+            self.asm.ldc_i4(idx as i32);
+            self.asm.stloc(local);
+            actual = d;
+        }
         let label = self.labels[&actual];
         if self
             .eh
@@ -335,11 +377,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         dst: i32,
         trampolines: &mut Vec<EdgeTrampoline>,
     ) -> usize {
-        let actual = self
+        let mut actual = self
             .eh
             .as_ref()
             .and_then(|eh| eh.finally_redirects.get(&(src, dst)).copied())
             .unwrap_or(dst);
+        let entry = self.entry_redirect(src, actual).map(|(d, local, idx)| {
+            actual = d;
+            (local, idx)
+        });
         let target = self.labels[&actual];
         let leave = self
             .eh
@@ -347,11 +393,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             .is_some_and(|eh| eh.exits_region(src, actual));
         let has_loads = self.edge_place_loads.contains_key(&(src, dst))
             || self.edge_stack_stores.contains_key(&(src, dst));
-        if leave || has_loads {
-            if let Some(existing) = trampolines
-                .iter()
-                .find(|t| t.src == src && t.dst == dst && t.target == target && t.leave == leave)
-            {
+        if leave || has_loads || entry.is_some() {
+            if let Some(existing) = trampolines.iter().find(|t| {
+                t.src == src
+                    && t.dst == dst
+                    && t.target == target
+                    && t.leave == leave
+                    && t.entry == entry
+            }) {
                 return existing.label;
             }
             let label = self.asm.label();
@@ -361,6 +410,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 dst,
                 target,
                 leave,
+                entry,
             });
             label
         } else {
@@ -374,6 +424,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.asm.place(t.label);
             self.emit_edge_stack_stores(t.src, t.dst)?;
             self.emit_edge_place_loads(t.src, t.dst)?;
+            if let Some((local, idx)) = t.entry {
+                self.asm.ldc_i4(idx as i32);
+                self.asm.stloc(local);
+            }
             if t.leave {
                 self.asm.leave(t.target);
             } else {

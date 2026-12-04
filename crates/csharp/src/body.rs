@@ -266,18 +266,39 @@ fn declare_at(stmts: &mut [Stmt], prefix: &str, ty: &str, total: usize) -> bool 
             if crate::ctor::occurrences(&rest.join("\n"), name).len() != total {
                 return false;
             }
-            // A goto to a label in the scope would pass the declaration.
-            // Labels elsewhere cannot: C# jumps only out of blocks, and one
-            // before the declaration makes a backward jump run it again.
+            // A goto to a label in the scope from before the declaration
+            // would pass it. Labels elsewhere cannot: C# jumps only out of
+            // blocks, and one before the declaration makes a backward jump
+            // run it again. Labels print as `L: ;`.
             let label = |l: &String| {
                 let t = l.trim();
-                t.strip_suffix(':').is_some_and(|w| {
-                    w != "default"
-                        && !w.is_empty()
-                        && w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                })
+                t.strip_suffix(": ;")
+                    .or_else(|| t.strip_suffix(':'))
+                    .filter(|w| {
+                        *w != "default"
+                            && !w.is_empty()
+                            && w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    })
+                    .map(str::to_string)
             };
-            if rest.iter().any(label) {
+            // Such a jump leaves the variable unassigned for C# when its
+            // first mention after the label reads it.
+            let mut before = Vec::new();
+            structure::print(&stmts[..k], 0, &mut before);
+            let before = before.join("\n");
+            let assigns = |line: &str| {
+                line.trim_start()
+                    .strip_prefix(prefix)
+                    .is_some_and(|value| crate::ctor::occurrences(value, name).is_empty())
+            };
+            let passes = rest.iter().enumerate().any(|(i, l)| {
+                label(l).is_some_and(|l| before.contains(&format!("goto {l};")))
+                    && rest[i + 1..]
+                        .iter()
+                        .find(|m| !crate::ctor::occurrences(m, name).is_empty())
+                        .is_some_and(|m| !assigns(m))
+            });
+            if passes {
                 return false;
             }
             match (&mut stmts[k], out) {
@@ -5441,5 +5462,49 @@ pub fn subst_method(signature: &MethodSig, class: &[TypeSig], method: &[TypeSig]
             .map(|p| subst(p, class, method))
             .collect(),
         ..signature.clone()
+    }
+}
+
+#[cfg(test)]
+mod declare_tests {
+    use super::*;
+
+    fn line(s: &str) -> Stmt {
+        Stmt::Line(s.into())
+    }
+
+    #[test]
+    fn declaration_passed_by_a_jump_that_reads_it_stays_default() {
+        // `goto L` from before the assignment reaches a read of x: C# would
+        // report x unassigned, so x keeps its `= default` declaration.
+        let mut stmts = vec![
+            Stmt::If {
+                cond: "c".into(),
+                then: vec![Stmt::Goto("L".into())],
+                otherwise: vec![],
+            },
+            line("x = F();"),
+            Stmt::Label("L".into()),
+            line("G(x);"),
+        ];
+        assert!(!declare_at(&mut stmts, "x = ", "int", 2));
+    }
+
+    #[test]
+    fn declaration_passed_by_a_jump_that_assigns_it_first_moves_in_place() {
+        let mut stmts = vec![
+            Stmt::If {
+                cond: "c".into(),
+                then: vec![Stmt::Goto("L".into())],
+                otherwise: vec![],
+            },
+            line("x = F();"),
+            line("G(x);"),
+            Stmt::Label("L".into()),
+            line("x = H();"),
+            line("G(x);"),
+        ];
+        assert!(declare_at(&mut stmts, "x = ", "int", 4));
+        assert_eq!(stmts[1], line("int x = F();"));
     }
 }

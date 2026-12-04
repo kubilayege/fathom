@@ -1404,6 +1404,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
+        // Allocate the entry selector of each multi-entry `try` dispatcher.
+        if let Some(mut eh) = self.eh.take() {
+            for (_, local) in eh.entry_dispatch.values_mut() {
+                *local = Some(self.temp(&Ty::Primitive(kind::I4)));
+            }
+            self.eh = Some(eh);
+        }
         // Allocate locals for live caught exceptions in `catch` handlers.
         if let Some(mut eh) = self.eh.take() {
             for (ri, r) in eh.regions.iter_mut().enumerate() {
@@ -1503,6 +1510,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .is_some_and(|eh| eh.synth_rethrows.contains(&b))
             {
                 self.asm.rethrow();
+                ended = true;
+            }
+            if !ended && self.emit_entry_dispatch(b)? {
                 ended = true;
             }
             for &o in if ended { &empty } else { &ops } {
