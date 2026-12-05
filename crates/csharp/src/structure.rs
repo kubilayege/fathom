@@ -801,12 +801,17 @@ pub fn negate(cond: &str) -> String {
 pub fn unwrap_negation(expr: &str) -> Option<&str> {
     let plain = strip_parens(expr.trim());
     let inner = plain.strip_prefix('!')?.trim();
-    if (inner.starts_with('(') && balanced_outer(inner))
-        || (!inner.is_empty()
-            && inner
+    let path = |text: &str| {
+        !text.is_empty()
+            && text
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.'))
-    {
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    };
+    // A call of a member path whose argument list ends the text.
+    let call = inner
+        .find('(')
+        .is_some_and(|at| path(&inner[..at]) && balanced_outer(&inner[at..]));
+    if (inner.starts_with('(') && balanced_outer(inner)) || path(inner) || call {
         Some(strip_parens(inner))
     } else {
         None
@@ -940,8 +945,17 @@ fn hoist_guards(stmts: &mut Vec<Stmt>) {
 /// section that only breaks is dropped when there is no default: the value
 /// then reaches the code after the switch, as the break did.
 fn recover_switch_breaks(stmts: &mut [Stmt]) {
+    recover_switch_breaks_in(stmts, &[]);
+}
+
+/// `outer_after`: the labels falling off the end of `stmts` reaches.
+fn recover_switch_breaks_in(stmts: &mut [Stmt], outer_after: &[String]) {
     for index in 0..stmts.len() {
-        let after = leading_labels(stmts, index + 1);
+        let after = if index + 1 < stmts.len() {
+            leading_labels(stmts, index + 1)
+        } else {
+            outer_after.to_vec()
+        };
         if let Stmt::Switch { cases, .. } = &mut stmts[index] {
             for (_, body) in cases.iter_mut() {
                 if !after.is_empty() {
@@ -960,18 +974,19 @@ fn recover_switch_breaks(stmts: &mut [Stmt]) {
             Stmt::If {
                 then, otherwise, ..
             } => {
-                recover_switch_breaks(then);
-                recover_switch_breaks(otherwise);
+                recover_switch_breaks_in(then, &after);
+                recover_switch_breaks_in(otherwise, &after);
             }
             Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => recover_switch_breaks(body),
             Stmt::Switch { cases, .. } => cases
                 .iter_mut()
                 .for_each(|(_, body)| recover_switch_breaks(body)),
             Stmt::Try { body, handlers, .. } => {
-                recover_switch_breaks(body);
-                handlers
-                    .iter_mut()
-                    .for_each(|(_, body)| recover_switch_breaks(body));
+                recover_switch_breaks_in(body, &after);
+                handlers.iter_mut().for_each(|(header, body)| {
+                    let after: &[String] = if header == "finally" { &[] } else { &after };
+                    recover_switch_breaks_in(body, after)
+                });
             }
             _ => {}
         }

@@ -546,6 +546,34 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             Some((f, cases)) => (f, cases.clone()),
             None => (function, HashMap::default()),
         };
+        let domain = |ty: &Ty| plain.switch_domain(ty);
+        let int_switched = crate::switches::recover(function, &domain);
+        let (function, string_cases) = match &int_switched {
+            Some((f, cases)) => {
+                let mut labels = string_cases;
+                for (block, values) in cases {
+                    let Terminator::Switch { value, .. } = &f.block(*block).terminator else {
+                        continue;
+                    };
+                    let sig = f.value(*value).ty.sig.clone();
+                    let case = |k: i64| plain.case_label(sig.as_ref(), k);
+                    labels.insert(
+                        *block,
+                        values
+                            .iter()
+                            .map(|v| {
+                                v.iter()
+                                    .map(|&k| case(k))
+                                    .collect::<Vec<_>>()
+                                    .join(":\ncase ")
+                            })
+                            .collect(),
+                    );
+                }
+                (f, labels)
+            }
+            None => (function, string_cases),
+        };
         let direct = crate::returns::direct(function);
         let function = direct.as_ref().unwrap_or(function);
         let mut writer = match crate::pinned::add_regions(function, &pins_string)? {
@@ -554,7 +582,11 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     .with_string_cases(string_cases)
                     .run();
             }
-            None if uncached.is_some() || direct.is_some() || switched.is_some() => {
+            None if uncached.is_some()
+                || direct.is_some()
+                || switched.is_some()
+                || int_switched.is_some() =>
+            {
                 BodyWriter::new(universe, cx, function, HashMap::default())
             }
             None => plain,
@@ -1346,8 +1378,12 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 // Default code of its own goes in the switch, so the cases'
                 // jumps past it become breaks.
                 let first = otherwise.iter().find(|s| !matches!(s, Stmt::Label(_)));
+                // So does a default that only jumps: the code after the
+                // switch is then where the cases go on, which their jumps
+                // there say as breaks.
                 let own_code = first.is_some()
-                    && !matches!(first, Some(Stmt::Goto(_)))
+                    && (!matches!(first, Some(Stmt::Goto(_)))
+                        || matches!(otherwise.as_slice(), [Stmt::Goto(_)]))
                     && !matches!(otherwise.last(), Some(Stmt::Label(_)));
                 if own_code && !sections.is_empty() {
                     if !structure::ends_in_jump(&otherwise) {
@@ -1978,6 +2014,53 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 Ok(TypeSig::Type(kind, token))
             }
             _ => unsupported!("token {:#010x} is not a type", token.0),
+        }
+    }
+
+    /// The values a variable of type `ty` holds as an `int` on the stack,
+    /// for the integer and enum types a switch may test.
+    fn switch_domain(&self, ty: &Ty) -> Option<(i64, i64)> {
+        let sig = ty.sig.as_ref()?;
+        let primitive = match unmodified(sig) {
+            TypeSig::Primitive(p) => *p,
+            other => self.enum_underlying(other)?,
+        };
+        Some(match primitive {
+            Primitive::I1 => (i8::MIN.into(), i8::MAX.into()),
+            Primitive::U1 => (0, u8::MAX.into()),
+            Primitive::I2 => (i16::MIN.into(), i16::MAX.into()),
+            Primitive::U2 | Primitive::Char => (0, u16::MAX.into()),
+            Primitive::I4 | Primitive::U4 => (i32::MIN.into(), i32::MAX.into()),
+            _ => return None,
+        })
+    }
+
+    /// The case label of `k`, a switched `int` stack value, for a switch
+    /// on a variable of type `sig`.
+    fn case_label(&self, sig: Option<&TypeSig>, k: i64) -> String {
+        let Some(sig) = sig else {
+            return k.to_string();
+        };
+        match unmodified(sig) {
+            TypeSig::Primitive(Primitive::Char) => {
+                crate::names::char_literal(k as u16).unwrap_or_else(|| format!("(char){k}"))
+            }
+            TypeSig::Primitive(Primitive::U4) => (k as u32).to_string(),
+            TypeSig::Primitive(_) => k.to_string(),
+            other => {
+                if let Some(member) = self.enum_member_text(other, k.into(), true) {
+                    return member;
+                }
+                let value = match self.enum_underlying(other) {
+                    Some(Primitive::U4) => (k as u32).to_string(),
+                    _ => k.to_string(),
+                };
+                match self.ty(other) {
+                    Ok(ty) if value.starts_with('-') => format!("({ty})({value})"),
+                    Ok(ty) => format!("({ty}){value}"),
+                    Err(_) => value,
+                }
+            }
         }
     }
 
@@ -6463,12 +6546,36 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             Terminator::Switch {
                 targets, default, ..
             } => {
+                // A switch on an enum value of 32 bits or fewer: on the
+                // enum, its cases the members.
+                let enum_switch = exprs[0]
+                    .ty
+                    .as_ref()
+                    .filter(|sig| {
+                        !exprs[0].byref
+                            && !matches!(unmodified(sig), TypeSig::Primitive(_))
+                            && self
+                                .switch_domain(&Ty {
+                                    kind: StackKind::I4,
+                                    sig: Some((*sig).clone()),
+                                })
+                                .is_some()
+                    })
+                    .cloned();
                 let (value, labels) = match self.string_cases.get(&block_id) {
                     Some(labels) => (exprs[0].text.clone(), labels.clone()),
-                    None => (
-                        self.convert(&exprs[0], &int())?,
-                        (0..targets.len()).map(|i| i.to_string()).collect(),
-                    ),
+                    None => match enum_switch {
+                        Some(sig) => (
+                            exprs[0].text.clone(),
+                            (0..targets.len())
+                                .map(|i| self.case_label(Some(&sig), i as i64))
+                                .collect(),
+                        ),
+                        None => (
+                            self.convert(&exprs[0], &int())?,
+                            (0..targets.len()).map(|i| i.to_string()).collect(),
+                        ),
+                    },
                 };
                 let mut cases = Vec::new();
                 for target in targets {

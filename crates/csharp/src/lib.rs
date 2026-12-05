@@ -24,6 +24,7 @@ pub mod statements;
 pub mod strings;
 pub mod structs;
 pub mod structure;
+pub mod switches;
 pub mod tidy;
 pub mod usings;
 
