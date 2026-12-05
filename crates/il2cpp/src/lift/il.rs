@@ -28,9 +28,6 @@ pub struct Asm {
     pub max_depth: i32,
     /// Where cast checks (`ldloc|ldarg x; castclass K; pop`) start.
     cast_checks: Vec<u32>,
-    /// `ldloc|ldarg` instructions whose value the C# casts to a class:
-    /// position -> the class's token.
-    loads_as: std::collections::HashMap<u32, Token>,
 }
 
 impl Asm {
@@ -304,13 +301,6 @@ impl Asm {
         self.cast_checks.push(at as u32);
     }
 
-    /// Notes that the variable the `ldloc|ldarg` at `at` pushes is taken as
-    /// class `class` by what uses it: the C# casts it there, as `castclass`
-    /// right after the load would.
-    pub fn note_load_as(&mut self, at: usize, class: Token) {
-        self.loads_as.insert(at as u32, class);
-    }
-
     pub fn ldobj(&mut self, token: Token) {
         self.token(0x71, token, 1, 1);
     }
@@ -420,7 +410,7 @@ impl Asm {
             }
         }
         if !self.cast_checks.is_empty() {
-            drop_redundant_cast_checks(&mut self.code, &self.cast_checks, &self.loads_as, &regions);
+            drop_redundant_cast_checks(&mut self.code, &self.cast_checks, &regions);
         }
         for c in &self.clauses {
             let ts = self.labels[c.try_start].ok_or("try start label never placed")?;
@@ -450,15 +440,12 @@ impl Asm {
 /// Drops the cast checks at `checks` (each `ldloc|ldarg x; castclass K;
 /// pop`, overwritten with `nop`s) after which the code always goes on, in
 /// the same exception regions, through loads that neither throw nor change
-/// anything and unconditional branches, to `ldloc|ldarg x; castclass K`, or
-/// to a load of `x` the C# casts to `K` (`loads_as`): the same cast fails at
-/// the same point with the same state.
-fn drop_redundant_cast_checks(
-    code: &mut [u8],
-    checks: &[u32],
-    loads_as: &std::collections::HashMap<u32, Token>,
-    regions: &[(u32, u32)],
-) {
+/// anything and unconditional branches, to `ldloc|ldarg x; castclass K`:
+/// the same cast fails at the same point with the same state. A load of
+/// `x` without its `castclass` does not count, even where the C# would
+/// cast it: the IL is what is lifted, and the C# casts only where the types
+/// it gives the variable need it.
+fn drop_redundant_cast_checks(code: &mut [u8], checks: &[u32], regions: &[(u32, u32)]) {
     use fathom_cil::opcodes::{Instruction, Operand, decode};
     let Ok(insts) = decode(code) else {
         return;
@@ -502,12 +489,9 @@ fn drop_redundant_cast_checks(
                 break;
             }
             if var(inst) == Some(x)
-                && (insts
+                && insts
                     .get(j + 1)
                     .is_some_and(|c| c.opcode.value == 0x74 && c.operand == cast.operand)
-                    || loads_as
-                        .get(&inst.offset)
-                        .is_some_and(|&t| cast.operand == Operand::Token(t)))
             {
                 redundant = true;
                 break;
