@@ -155,11 +155,37 @@ fn writes_csharp_the_same_way_twice() {
         );
     }
     let (mut lifted, mut not_lifted, mut writer) = (0, 0, 0);
-    for line in rows
+    let all: Vec<serde_json::Value> = rows
         .split(|&byte| byte == b'\n')
         .filter(|line| !line.is_empty())
-    {
-        let row: serde_json::Value = serde_json::from_slice(line).unwrap();
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    // Every body is written: a member of its own, with its line, or inside
+    // the member of a method that has one (a lambda, a local function, a
+    // state machine's methods). Only the constructors of a generated class
+    // whose lambdas are all written in place are in neither.
+    let by_token: std::collections::HashMap<&str, &serde_json::Value> = all
+        .iter()
+        .map(|row| (row["token"].as_str().unwrap(), row))
+        .collect();
+    let mut nowhere = Vec::new();
+    for row in &all {
+        let mut at = row;
+        for _ in 0..8 {
+            match at["inside"].as_str() {
+                Some(host) if at["line"].is_null() => at = by_token[host],
+                _ => break,
+            }
+        }
+        // (A constructor is named after its type.)
+        let ty = row["type"].as_str().unwrap();
+        let plumbing = ty.contains('<') && ty.rsplit('.').next() == row["method"].as_str();
+        if at["line"].is_null() && !plumbing {
+            nowhere.push(format!("{} {}", row["type"], row["method"]));
+        }
+    }
+    assert!(nowhere.is_empty(), "written nowhere: {nowhere:#?}");
+    for row in &all {
         let file = row["file"].as_str().expect("every method has a file");
         let relative = file.strip_prefix("cs/").unwrap();
         assert!(first.contains_key(relative), "{row}");

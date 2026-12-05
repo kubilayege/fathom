@@ -143,3 +143,126 @@ fn fixture_types() {
 fn consumer_types() {
     check_types("Consumer");
 }
+
+fn fixtures() -> Vec<LoadedFile> {
+    let here = env!("CARGO_MANIFEST_DIR");
+    vec![
+        LoadedFile::read(format!("{here}/../cil/tests/fixture/Fixture.dll")).unwrap(),
+        LoadedFile::read(format!("{here}/../cil/tests/consumer/Consumer.dll")).unwrap(),
+    ]
+}
+
+/// The rows of the methods of `module` whose written name `pick` accepts.
+fn rows(
+    universe: &Universe,
+    module: fathom_cil::universe::ModuleId,
+    pick: &dyn Fn(&str) -> bool,
+) -> Vec<u32> {
+    let tables = &universe.module(module).metadata().tables;
+    (1..=tables.row_count(fathom_cil::TableId::MethodDef))
+        .filter(|&rid| pick(&fathom_csharp::decl::method_name(universe, module, rid)))
+        .collect()
+}
+
+/// Every method with a body is written once: as a member of its own, or
+/// inside the member of the method that makes it (a lambda, a local
+/// function, a state machine's methods), so its code is somewhere. That
+/// holds when some bodies are left for the caller to fill in (here, every
+/// method that makes a lambda or a state machine), whose lambdas are then
+/// members of their own.
+fn every_body_is_written(name: &str, not_recovered: &dyn Fn(&str) -> bool) {
+    let files = fixtures();
+    let universe = Universe::new(&files);
+    let module = universe.find_assembly(name).unwrap();
+    let marked: fathom_cil::det::HashSet<u32> =
+        rows(&universe, module, not_recovered).into_iter().collect();
+    let (types, _) =
+        fathom_csharp::decompile_module_types(&universe, module, Some(marked), &|_| true);
+    let mut members = std::collections::HashMap::new();
+    let mut inside = std::collections::HashMap::new();
+    for file in &types {
+        for member in &file.members {
+            let text = file.lines[member.lines.clone()].join("\n");
+            for &m in &member.methods {
+                assert!(
+                    members.insert(m, text.clone()).is_none(),
+                    "{name}: {m} twice"
+                );
+            }
+            for &m in &member.inside {
+                inside.insert(m, member.methods[0]);
+            }
+        }
+    }
+    let tables = &universe.module(module).metadata().tables;
+    for rid in 1..=tables.row_count(fathom_cil::TableId::MethodDef) {
+        let row = fathom_cil::tables::MethodDefRow::read(tables, rid).unwrap();
+        let method = fathom_csharp::decl::method_name(&universe, module, rid);
+        if row.rva == 0 || members.contains_key(&rid) {
+            continue;
+        }
+        // The plumbing of a generated class that is not written (its
+        // lambdas are written in place): constructors.
+        let plumbing = ["_ctor", "_cctor", ".ctor", ".cctor"].contains(&method.as_str());
+        assert!(
+            inside.contains_key(&rid) || plumbing,
+            "{name}: {method} ({rid}) is written nowhere"
+        );
+    }
+}
+
+#[test]
+fn every_body_is_written_once() {
+    let makes = |m: &str| ["Adder", "LaterAsync", "Squares"].contains(&m);
+    for name in ["Fixture", "Consumer"] {
+        every_body_is_written(name, &|_| false);
+        every_body_is_written(name, &makes);
+    }
+}
+
+/// A lambda whose maker's body is left to the caller (it is pseudocode)
+/// is a member of its closure class, with its own body; otherwise it is
+/// written inside the method that makes it.
+#[test]
+fn a_lambda_whose_maker_is_pseudocode_is_a_member() {
+    let files = fixtures();
+    let universe = Universe::new(&files);
+    let module = universe.find_assembly("Fixture").unwrap();
+    let adder = rows(&universe, module, &|m| m == "Adder");
+    let lambda = rows(&universe, module, &|m| {
+        m.contains("Adder") && m.contains("b__")
+    });
+    assert_eq!((adder.len(), lambda.len()), (1, 1));
+    for marked in [false, true] {
+        let rows: fathom_cil::det::HashSet<u32> = if marked {
+            adder.iter().copied().collect()
+        } else {
+            Default::default()
+        };
+        let (types, _) =
+            fathom_csharp::decompile_module_types(&universe, module, Some(rows), &|_| true);
+        let members: Vec<(&fathom_csharp::Member, String)> = types
+            .iter()
+            .flat_map(|file| {
+                file.members
+                    .iter()
+                    .map(|m| (m, file.lines[m.lines.clone()].join("\n")))
+            })
+            .collect();
+        let own = members.iter().find(|(m, _)| m.methods == lambda);
+        let maker = members.iter().find(|(m, _)| m.methods == adder).unwrap();
+        if marked {
+            let (_, text) = own.expect("the lambda is a member");
+            assert!(
+                text.contains("n + this.bias") || text.contains("n + bias"),
+                "{text}"
+            );
+            assert!(maker.1.contains("//@fathom-fallback"), "{}", maker.1);
+            assert!(maker.0.inside.is_empty());
+        } else {
+            assert!(own.is_none(), "the lambda is written in Adder");
+            assert_eq!(maker.0.inside, lambda);
+            assert!(maker.1.contains("n + bias"), "{}", maker.1);
+        }
+    }
+}

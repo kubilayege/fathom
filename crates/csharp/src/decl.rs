@@ -543,6 +543,16 @@ pub struct ModuleWriter<'u, 'a> {
     /// methods (rows) it stands for: a method, or a property's or event's
     /// accessors.
     member_spans: Vec<(Vec<u32>, usize, usize)>,
+    /// The methods written inside others so far (a lambda, a local
+    /// function, a state machine's methods), in order: what a member's
+    /// span adds to it is written inside that member. An attempt that is
+    /// given up takes its entries back out.
+    inlined: Vec<u32>,
+    /// For each of `member_spans`, the methods written inside it.
+    member_inlined: Vec<Vec<u32>>,
+    /// For each method whose body was written, the methods written inside
+    /// that body (a constructor's is written before its member is).
+    body_inlined: HashMap<u32, Vec<u32>>,
 }
 
 /// A property whose accessors the compiler generated around a backing
@@ -592,10 +602,13 @@ pub struct TypeText {
 }
 
 /// A member of a [`TypeText`]: the methods (rows) it stands for (a method,
-/// or a property's or event's accessors) and its lines.
+/// or a property's or event's accessors), the methods written inside it
+/// (lambdas, local functions, and the state machine of an async method or
+/// an iterator), and its lines.
 #[derive(Clone, Debug)]
 pub struct Member {
     pub methods: Vec<u32>,
+    pub inside: Vec<u32>,
     pub lines: std::ops::Range<usize>,
 }
 
@@ -611,6 +624,12 @@ struct Generated {
     end: usize,
     name: String,
     qualified: Option<String>,
+    /// For a lambda or local function written as a method, its row; for a
+    /// state machine, its `MoveNext`. When no method's text holds that
+    /// method (see `ModuleWriter::inlined`), because the method that makes
+    /// it has a pseudocode body, say, this is where its code is, and it
+    /// stays.
+    code: Option<u32>,
 }
 
 /// Whether a type name is one compilers give closure classes and the
@@ -638,12 +657,26 @@ fn is_lambda_name(raw: &str) -> bool {
 /// member with a body marked for the caller to fill in (see
 /// `crate::decompile_module_marked`) stays: an async method's state
 /// machine whose `MoveNext` did not lift, say, holds the method's code.
-fn unused_lines(out: &[String], generated: &[Generated]) -> Vec<bool> {
+/// So does a lambda, local function or state machine that is not written
+/// inside another method (`inlined`), with the type around it.
+fn unused_lines(out: &[String], generated: &[Generated], inlined: &[u32]) -> Vec<bool> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '@';
+    // A lambda, local function or state machine no other method's text
+    // holds: its code is here only. So is the code of the generated type
+    // around it.
+    let inlined: HashSet<u32> = inlined.iter().copied().collect();
+    let only_here: Vec<(usize, usize)> = generated
+        .iter()
+        .filter(|g| g.code.is_some_and(|rid| !inlined.contains(&rid)))
+        .map(|g| (g.start, g.end))
+        .collect();
     let marked = |member: &Generated| {
         out[member.start..member.end]
             .iter()
             .any(|line| line.trim_start().starts_with(crate::FALLBACK_MARK))
+            || only_here
+                .iter()
+                .any(|&(start, end)| member.start <= start && end <= member.end)
     };
     let wanted: HashSet<&str> = generated.iter().map(|g| g.name.as_str()).collect();
     let mut mentions: HashMap<&str, Vec<usize>> = HashMap::default();
@@ -734,6 +767,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             scopes: Vec::new(),
             namespace_scopes: Vec::new(),
             member_spans: Vec::new(),
+            inlined: Vec::new(),
+            member_inlined: Vec::new(),
+            body_inlined: HashMap::default(),
         }
     }
 
@@ -798,6 +834,22 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         self.fallbacks.as_ref().is_some_and(|f| f.contains(&rid))
     }
 
+    /// Records lines `start..` (to the end of the output) as the member
+    /// that stands for `methods`, with the methods written inside it since
+    /// `inlined` held `from` of them.
+    fn push_member(&mut self, methods: Vec<u32>, start: usize, from: usize) {
+        let mut inside = self.inlined[from..].to_vec();
+        for method in &methods {
+            for &m in self.body_inlined.get(method).into_iter().flatten() {
+                if !inside.contains(&m) {
+                    inside.push(m);
+                }
+            }
+        }
+        self.member_spans.push((methods, start, self.out.len()));
+        self.member_inlined.push(inside);
+    }
+
     /// `text`, a body, between fallback marker lines.
     fn marked(rid: u32, reason: &str, text: &str) -> String {
         format!(
@@ -814,7 +866,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         self.write_all();
         let stats = self.stats.clone();
         let out = std::mem::take(&mut self.out);
-        let unused = unused_lines(&out, &self.generated);
+        let unused = unused_lines(&out, &self.generated, &self.inlined);
         let (out, scopes): (Vec<String>, Vec<u32>) = out
             .into_iter()
             .zip(std::mem::take(&mut self.scopes))
@@ -842,7 +894,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
     pub fn write_types(mut self, keep: &dyn Fn(u32) -> bool) -> (Vec<TypeText>, Stats) {
         let layout = self.write_all();
         let stats = self.stats.clone();
-        let unused = unused_lines(&self.out, &self.generated);
+        let unused = unused_lines(&self.out, &self.generated, &self.inlined);
         let kept: Vec<bool> = self
             .out
             .iter()
@@ -929,9 +981,13 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             let members = self
                 .member_spans
                 .iter()
-                .filter(|(_, start, end)| range.start <= *start && *end <= range.end && start < end)
-                .map(|(methods, start, end)| Member {
+                .zip(&self.member_inlined)
+                .filter(|((_, start, end), _)| {
+                    range.start <= *start && *end <= range.end && start < end
+                })
+                .map(|((methods, start, end), inside)| Member {
                     methods: methods.clone(),
+                    inside: inside.clone(),
                     lines: at(*start)..at(*end),
                 })
                 .filter(|member| !member.lines.is_empty())
@@ -1046,6 +1102,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 end: self.out.len(),
                 name: "__FathomRuntime".into(),
                 qualified: Some("global::__FathomRuntime".into()),
+                code: None,
             });
             layout.runtime = Some(start..self.out.len());
         }
@@ -1324,11 +1381,27 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             // and mention `<>c`.
             let qualified = text.split('<').next().unwrap_or(&text).to_string();
             let name = ident(split_arity(&raw).0);
+            // A state machine's code is its `MoveNext`.
+            let code = if is_state_machine_name(&raw) {
+                self.universe
+                    .module(self.module)
+                    .metadata()
+                    .type_methods(rid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|&m| {
+                        MethodDefRow::read(self.tables(), m)
+                            .is_ok_and(|r| self.string(r.name) == "MoveNext")
+                    })
+            } else {
+                None
+            };
             self.generated.push(Generated {
                 start,
                 end: self.out.len(),
                 name,
                 qualified: Some(qualified),
+                code,
             });
         }
     }
@@ -1651,9 +1724,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 continue;
             }
             let start = self.out.len();
+            let from = self.inlined.len();
             self.write_method(method, &generics, &name, interface, value_type);
-            self.member_spans
-                .push((vec![method], start, self.out.len()));
+            self.push_member(vec![method], start, from);
             let raw = MethodDefRow::read(self.tables(), method)
                 .map(|row| self.string(row.name))
                 .unwrap_or_default();
@@ -1666,21 +1739,24 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     end: self.out.len(),
                     name: method_name(self.universe, self.module, method),
                     qualified: None,
+                    code: Some(method),
                 });
             }
         }
         for property in properties {
             let start = self.out.len();
+            let from = self.inlined.len();
             self.write_property(property, &generics, interface, value_type);
             let methods = self.accessors_of(Token::new(TableId::Property, property));
-            self.member_spans.push((methods, start, self.out.len()));
+            self.push_member(methods, start, from);
         }
         let mut field_like: Vec<(String, String)> = Vec::new();
         for event in events {
             let start = self.out.len();
+            let from = self.inlined.len();
             let methods = self.accessors_of(Token::new(TableId::Event, event));
             let written = self.write_event(event, &generics, interface, value_type);
-            self.member_spans.push((methods, start, self.out.len()));
+            self.push_member(methods, start, from);
             if let Some((backing, declaration)) = written
                 && let Some(&field_line) = field_lines.get(&backing)
                 && !self.out[field_line].contains(" = ")
@@ -2435,15 +2511,17 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         function: &fathom_cil::ir::Function,
     ) -> Result<crate::body::Translated, String> {
         self.last_async = false;
-        if let Some((body, cx)) = self.async_method(context, function)
+        if let Some((body, cx, machine)) = self.async_method(context, function)
             && let Ok(translated) = BodyWriter::translate(self.universe, &cx, &body)
         {
             self.last_async = true;
+            self.inline_machine(machine);
             return Ok(translated);
         }
-        if let Some((body, cx)) = self.iterator(context, function)
+        if let Some((body, cx, machine)) = self.iterator(context, function)
             && let Ok(mut translated) = BodyWriter::translate(self.universe, &cx, &body)
         {
+            self.inline_machine(machine);
             // Falling off the end ends the iteration.
             if translated.text.contains("yield return ") {
                 let mut lines: Vec<&str> = translated.text.lines().collect();
@@ -2457,8 +2535,34 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         BodyWriter::translate(self.universe, context, function)
     }
 
+    /// Records that the methods of state machine `machine` are written
+    /// inside the method being written, as its body.
+    fn inline_machine(&mut self, machine: u32) {
+        let methods = self
+            .universe
+            .module(self.module)
+            .metadata()
+            .type_methods(machine)
+            .unwrap_or_default();
+        self.inlined.extend(methods);
+    }
+
     /// The body text, or `throw null;` with the reason when unsupported.
     fn body(&mut self, rid: u32, context: &MethodContext) -> BodyResult {
+        let from = self.inlined.len();
+        let result = self.body_text(rid, context);
+        // A body the caller replaces holds nothing written inside it.
+        if self.not_recovered(rid) || result.0.contains(crate::FALLBACK_MARK) {
+            self.inlined.truncate(from);
+        } else if self.inlined.len() > from {
+            let inside = self.inlined[from..].to_vec();
+            self.body_inlined.entry(rid).or_default().extend(inside);
+        }
+        result
+    }
+
+    /// The text of `body`, which records what it writes inside.
+    fn body_text(&mut self, rid: u32, context: &MethodContext) -> BodyResult {
         let importer = Importer::in_universe(self.universe, self.module);
         let result = importer
             .import(rid)
@@ -2890,7 +2994,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         &self,
         context: &MethodContext,
         kickoff: &fathom_cil::ir::Function,
-    ) -> Option<(fathom_cil::ir::Function, MethodContext)> {
+    ) -> Option<(fathom_cil::ir::Function, MethodContext, u32)> {
         use fathom_cil::ir::{Op, StackKind, Ty};
         // `<>t__builder` of a state machine nested in this type: set
         // (`Create()`), or only used (IL2CPP code leaves the zeroed
@@ -3034,7 +3138,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             TypeSig::GenericInst(_, args) if args.len() == 1 => Some(args[0].clone()),
             _ => None,
         });
-        Some((rewritten, cx))
+        Some((rewritten, cx, machine))
     }
 
     /// For a method that only makes an iterator's state machine: its
@@ -3044,7 +3148,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         &self,
         context: &MethodContext,
         kickoff: &fathom_cil::ir::Function,
-    ) -> Option<(fathom_cil::ir::Function, MethodContext)> {
+    ) -> Option<(fathom_cil::ir::Function, MethodContext, u32)> {
         use fathom_cil::ir::{CallKind, Op, StackKind, Ty};
         let names = |sig: &TypeSig| -> Option<String> {
             let TypeSig::Type(_, token) = sig else {
@@ -3219,7 +3323,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             &[],
             &self.method_as_machine(context, machine),
         ));
-        Some((rewritten, cx))
+        Some((rewritten, cx, machine))
     }
 
     /// The method's own type parameters as the state machine names them:
@@ -3516,6 +3620,28 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         context: &MethodContext,
         text: &str,
     ) -> Option<String> {
+        let from = self.inlined.len();
+        let text = self.local_function_text(method, ty, owner, written, name, context, text);
+        if text.is_some() {
+            self.inlined.push(method);
+        } else {
+            self.inlined.truncate(from);
+        }
+        text
+    }
+
+    /// The text of `local_function`, which records what it writes inside.
+    #[allow(clippy::too_many_arguments)]
+    fn local_function_text(
+        &mut self,
+        method: u32,
+        ty: u32,
+        owner: u32,
+        written: &str,
+        name: &str,
+        context: &MethodContext,
+        text: &str,
+    ) -> Option<String> {
         use crate::local_functions::{replace_identifier, sites, split_args};
         let generics = Generics {
             type_params: self.generic_names(Token::new(TableId::TypeDef, ty)),
@@ -3733,6 +3859,26 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
 
     /// The lambda for compiler-generated method `rid` called on `receiver`.
     fn lambda_text(
+        &mut self,
+        rid: u32,
+        receiver: &str,
+        fallback: &str,
+        depth: usize,
+        reserved: &HashSet<String>,
+        in_struct: bool,
+    ) -> Option<String> {
+        let from = self.inlined.len();
+        let text = self.lambda_text_of(rid, receiver, fallback, depth, reserved, in_struct);
+        if text.is_some() {
+            self.inlined.push(rid);
+        } else {
+            self.inlined.truncate(from);
+        }
+        text
+    }
+
+    /// The text of `lambda_text`, which records what it writes inside.
+    fn lambda_text_of(
         &mut self,
         rid: u32,
         receiver: &str,

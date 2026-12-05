@@ -36,6 +36,10 @@ struct MethodRow<'a> {
     /// The first line of the member that holds the method, from 1.
     #[serde(skip_serializing_if = "Option::is_none")]
     line: Option<usize>,
+    /// For a method written inside another's member (a lambda, a local
+    /// function, a state machine's method), that method's token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inside: Option<String>,
     /// `lifted` or `not_lifted`.
     csharp: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -248,15 +252,33 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
     }
     // The first line of the member each method is written in.
     let mut member_line: HashMap<(usize, u32), (usize, usize)> = HashMap::new();
+    // The method whose member each method written inside one is in.
+    let mut inside: HashMap<(usize, u32), u32> = HashMap::new();
     for (number, module) in written.modules.iter().enumerate() {
         for (file, text) in module.files.iter().enumerate() {
             for (k, member) in text.members.iter().enumerate() {
                 for &method in &member.methods {
                     member_line.entry((number, method)).or_insert((file, k));
                 }
+                if let Some(&host) = member.methods.first() {
+                    for &method in &member.inside {
+                        inside.entry((number, method)).or_insert(host);
+                    }
+                }
             }
         }
     }
+    let token_of: HashMap<(usize, u32), u32> = written
+        .modules
+        .iter()
+        .enumerate()
+        .flat_map(|(number, module)| {
+            module
+                .methods
+                .iter()
+                .map(move |method| ((number, method.index), method.token))
+        })
+        .collect();
 
     let lifted = rows
         .iter()
@@ -300,6 +322,13 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
                     length: address.map(|address| index.length(address)),
                     file: row.method.file.map(|file| paths[row.module][file].as_str()),
                     line: at.map(|&(file, k)| module.files[file].members[k].lines.start + 1),
+                    inside: match at {
+                        Some(_) => None,
+                        None => inside
+                            .get(&(row.module, row.method.index))
+                            .and_then(|host| token_of.get(&(row.module, *host)))
+                            .map(|token| format!("{token:#x}")),
+                    },
                     csharp: if row.method.not_lifted.is_none() {
                         "lifted"
                     } else {

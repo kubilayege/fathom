@@ -263,10 +263,13 @@ pub struct File {
     pub members: Vec<Member>,
 }
 
-/// A member of a [`File`]: the methods (metadata indices) it stands for
-/// and the lines of the file it takes.
+/// A member of a [`File`]: the methods (metadata indices) it stands for,
+/// the methods written inside it (lambdas, local functions, and the
+/// methods of an async method's or iterator's state machine), and the
+/// lines of the file it takes.
 pub struct Member {
     pub methods: Vec<u32>,
+    pub inside: Vec<u32>,
     pub lines: Range<usize>,
 }
 
@@ -507,6 +510,11 @@ impl Build<'_> {
                 .map(|m| Member {
                     methods: m
                         .methods
+                        .iter()
+                        .filter_map(|rid| self.by_row.get(&(image, *rid)).copied())
+                        .collect(),
+                    inside: m
+                        .inside
                         .iter()
                         .filter_map(|rid| self.by_row.get(&(image, *rid)).copied())
                         .collect(),

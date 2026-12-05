@@ -60,7 +60,9 @@ The assemblies in `out/dll` keep a stub (`throw null`) in IL either way.
 A compiler-generated class (an async state machine, a closure class) stays in
 the readable C# when a body in it shows pseudocode, even if nothing else
 refers to it: when an async method's `MoveNext` does not lift, that is where
-the method's code is.
+the method's code is. It also stays, with the lambda, local function or
+`MoveNext` written as a method of its own, when that code lifted but the
+method that makes it did not: the C# is not written inside pseudocode.
 
 `il2cs` is a thin wrapper over the library entry point `fathom_il2cpp::csharp`:
 `csharp::build` rebuilds the assemblies and lifts the chosen bodies (whole
