@@ -33,14 +33,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// Whether `addr` is a field, element or length of the object `x`
     /// (past the object header).
-    /// For a bounds check (`at` the index it checks), an element of the
-    /// array `xs`.
+    /// For a bounds check (`at` the index it checks: a value plus a
+    /// constant), an element of the array `xs` that fails whenever the
+    /// check does: at the same index, at a constant index no smaller than
+    /// a constant one, or any element for index 0 (the array is empty).
     fn addr_in(
         &mut self,
         addr: VarnodeId,
         xs: &[VarnodeId],
         addrs: &[VarnodeId],
-        at: Option<VarnodeId>,
+        at: Option<(VarnodeId, i64)>,
     ) -> bool {
         if self.is_x(addr, addrs) {
             return true;
@@ -56,16 +58,148 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if !self.is_x(o, xs) {
             return false;
         }
-        // An element covers a bounds check whatever its index: the lift
-        // keeps loop counters the code merged apart, so the same index is
-        // not always the same variable.
-        match at {
-            None => offset >= 0x10 || index.is_some(),
-            Some(_) => offset >= 0x20 || index.is_some(),
+        let Some((at, adjust)) = at else {
+            return offset >= 0x10 || index.is_some();
+        };
+        if offset < 0x20 && index.is_none() {
+            return false;
+        }
+        let checked = self
+            .constant(self.strip_ext(at))
+            .map(|c| (c as i64).wrapping_add(adjust) as u64);
+        if checked == Some(0) {
+            return true;
+        }
+        match index {
+            Some((Index::Value(i), scale)) if scale > 0 => {
+                // The element's index: `i` plus what the offset adds past
+                // the header (`a[i - 4]` is `a + (i << 3)`), the rest a
+                // field of the element.
+                let (i, added) = self.linear_index(i);
+                let (at, checked) = self.linear_index(at);
+                added + (offset - 0x20).div_euclid(scale) == checked + adjust
+                    && self.same_index(i, at, 4)
+            }
+            Some((Index::Value(_), _)) => false,
+            Some((Index::Counter(_), _)) => false,
+            None => {
+                // A constant index: the element's, from its offset.
+                let Ok(Some(Ty::SzArray(element))) = self.ty(o) else {
+                    return false;
+                };
+                let size = self.element_size(&element);
+                size > 0 && checked.is_some_and(|c| ((offset - 0x20) / size) as u64 >= c)
+            }
         }
     }
 
-    /// `v` without the copies, casts and extensions an index goes through.
+    /// Whether a load at `addr` that is not the checked access throws
+    /// another exception first in the lift where the native code throws
+    /// the check's: a field or element of an object whose own null check
+    /// comes after the check on this path (`nulls`: a null object throws
+    /// `NullReferenceException`), or an element of an array whose bounds
+    /// check does (`bounds`), when the check throws the other exception.
+    /// An object checked before it throws there natively as well.
+    fn load_throws_first(
+        &mut self,
+        addr: VarnodeId,
+        xs: &[VarnodeId],
+        at: Option<(VarnodeId, i64)>,
+        (nulls, bounds): (&[VarnodeId], &[VarnodeId]),
+    ) -> R<bool> {
+        let Some(Addr {
+            base: Base::Object(o),
+            offset,
+            index,
+        }) = self.address(addr)?
+        else {
+            return Ok(false);
+        };
+        if (offset < 0x10 && index.is_none()) || self.is_x(o, xs) {
+            return Ok(false);
+        }
+        Ok(match at {
+            Some(_) => self.is_x(o, nulls),
+            None => {
+                let array = matches!(self.ty(o)?, Some(Ty::SzArray(_)));
+                (index.is_some() || (array && offset >= 0x20)) && self.is_x(o, bounds)
+            }
+        })
+    }
+
+    /// An index as a value plus a constant (`i - 4` as `i` and -4).
+    fn linear_index(&self, mut v: VarnodeId) -> (VarnodeId, i64) {
+        let mut added = 0i64;
+        for _ in 0..8 {
+            v = self.strip_ext(v);
+            let Some(op) = self.def(v) else { break };
+            let sign = match op.code() {
+                OpCode::IntAdd => 1,
+                OpCode::IntSub => -1,
+                _ => break,
+            };
+            let constant = |t: &Self, x: VarnodeId| {
+                t.constant(x).map(|c| {
+                    let bits = 8 * t.f.vn(x).get_size().clamp(1, 8) as u32;
+                    ((c << (64 - bits)) as i64) >> (64 - bits)
+                })
+            };
+            if let Some(c) = constant(self, op.get_in(1)) {
+                added = added.wrapping_add(sign * c);
+                v = op.get_in(0);
+            } else if sign == 1
+                && let Some(c) = constant(self, op.get_in(0))
+            {
+                added = added.wrapping_add(c);
+                v = op.get_in(1);
+            } else {
+                break;
+            }
+        }
+        (self.strip_ext(v), added)
+    }
+
+    /// Whether two indices are the same: the same value, equal constants,
+    /// or the same arithmetic of such (the lift may compute `i - 4` once
+    /// for the check and again for the access), through the copies, casts,
+    /// extensions and truncations an index goes through.
+    fn same_index(&self, a: VarnodeId, b: VarnodeId, depth: u32) -> bool {
+        let (a, b) = (self.strip_ext(a), self.strip_ext(b));
+        if self.same_value(a, b) {
+            return true;
+        }
+        let signed = |t: &Self, v: VarnodeId| {
+            t.constant(v).map(|c| {
+                let bits = 8 * t.f.vn(v).get_size().clamp(1, 8) as u32;
+                ((c << (64 - bits)) as i64) >> (64 - bits)
+            })
+        };
+        if let (Some(x), Some(y)) = (signed(self, a), signed(self, b)) {
+            return x == y;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let (Some(da), Some(db)) = (self.def(a), self.def(b)) else {
+            return false;
+        };
+        da.code() == db.code()
+            && matches!(
+                da.code(),
+                OpCode::IntAdd
+                    | OpCode::IntSub
+                    | OpCode::IntMult
+                    | OpCode::IntLeft
+                    | OpCode::IntAnd
+                    | OpCode::IntOr
+                    | OpCode::IntXor
+            )
+            && da.num_input() == db.num_input()
+            && (0..da.num_input()).all(|k| self.same_index(da.get_in(k), db.get_in(k), depth - 1))
+    }
+
+    /// `v` without the copies, casts, extensions and truncations an index
+    /// goes through.
     fn strip_ext(&self, mut v: VarnodeId) -> VarnodeId {
         for _ in 0..8 {
             match self.def(v) {
@@ -73,7 +207,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     if matches!(
                         op.code(),
                         OpCode::Copy | OpCode::Cast | OpCode::IntZext | OpCode::IntSext
-                    ) =>
+                    ) || (op.code() == OpCode::Subpiece
+                        && self.constant(op.get_in(1)) == Some(0)) =>
                 {
                     v = op.get_in(0);
                 }
@@ -83,9 +218,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         v
     }
 
-    /// A bounds check's condition: `index` compared with `array.Length`:
-    /// (array, index).
-    pub(super) fn bounds_test(&mut self, cond: VarnodeId) -> R<Option<(VarnodeId, VarnodeId)>> {
+    /// A bounds check's condition: `index` compared with `array.Length`, or
+    /// the length with 0 for index 0 (`cbz`): (array, index, a constant to
+    /// add to it). The index is what passes when it is below the length
+    /// (`i < length`, `length <= i`); `length < c` and `c <= length` check
+    /// index `c - 1`.
+    pub(super) fn bounds_test(
+        &mut self,
+        cond: VarnodeId,
+    ) -> R<Option<(VarnodeId, VarnodeId, i64)>> {
         let mut c = cond;
         for _ in 0..4 {
             match self.def(c) {
@@ -98,13 +239,25 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let Some(op) = self.def(c) else {
             return Ok(None);
         };
-        if !matches!(
-            op.code(),
-            OpCode::IntLess | OpCode::IntLessequal | OpCode::IntSless | OpCode::IntSlessequal
-        ) {
-            return Ok(None);
-        }
-        for (len, at) in [(op.get_in(0), op.get_in(1)), (op.get_in(1), op.get_in(0))] {
+        let (zero, strict) = match op.code() {
+            OpCode::IntLess | OpCode::IntSless => (false, true),
+            OpCode::IntLessequal | OpCode::IntSlessequal => (false, false),
+            OpCode::IntEqual | OpCode::IntNotequal => (true, false),
+            _ => return Ok(None),
+        };
+        for (first, (len, at)) in [(op.get_in(0), op.get_in(1)), (op.get_in(1), op.get_in(0))]
+            .into_iter()
+            .enumerate()
+        {
+            if zero && self.constant(at) != Some(0) {
+                continue;
+            }
+            // `length < c` (the length first) and `c <= length` check c - 1.
+            let adjust = if !zero && strict == (first == 0) {
+                -1
+            } else {
+                0
+            };
             if let Some(load) = self.def(self.strip_ext(len))
                 && load.code() == OpCode::Load
                 && let Some(Addr {
@@ -113,7 +266,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     index: None,
                 }) = self.address(load.get_in(1))?
             {
-                return Ok(Some((array, at)));
+                return Ok(Some((array, at, adjust)));
             }
         }
         Ok(None)
@@ -179,7 +332,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         o: OpId,
         xs: &[VarnodeId],
         addrs: &[VarnodeId],
-        at: Option<VarnodeId>,
+        at: Option<(VarnodeId, i64)>,
+        later: (&[VarnodeId], &[VarnodeId]),
     ) -> R<Step> {
         // A bounds check: only an access to the element covers it.
         let on_x = |found: bool| {
@@ -195,10 +349,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let op = self.op(o);
         Ok(match op.code() {
             OpCode::Load => {
-                if self.addr_in(op.get_in(1), xs, addrs, at)
-                    && op.get_out().is_some_and(|v| self.read_by_kept_code(v))
-                {
+                if !op.get_out().is_some_and(|v| self.read_by_kept_code(v)) {
+                    Step::Nothing
+                } else if self.addr_in(op.get_in(1), xs, addrs, at) {
                     Step::Deref
+                } else if self.load_throws_first(op.get_in(1), xs, at, later)? {
+                    Step::Observable
                 } else {
                     Step::Nothing
                 }
@@ -329,11 +485,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Whether every path from op `start` of block `block` dereferences `x`
     /// (or throws `NullReferenceException`) before anything observable.
     /// A merge that takes `x` from the block a path comes through is `x`
-    /// on that path.
+    /// on that path. The null and bounds checks of other values a path
+    /// passes are noted on it: a load through one of those values throws
+    /// where the native code throws this check's exception.
     pub(super) fn null_check_covered(
         &mut self,
         x: VarnodeId,
-        at: Option<VarnodeId>,
+        at: Option<(VarnodeId, i64)>,
         block: i32,
         start: usize,
         by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
@@ -341,12 +499,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         successors: &HashMap<i32, Vec<i32>>,
     ) -> R<bool> {
         let empty = Vec::new();
-        type Carried = (Vec<VarnodeId>, Vec<VarnodeId>);
-        let mut work: Vec<(i32, usize, Carried)> = vec![(block, start, (vec![x], Vec::new()))];
+        // The checked value and its merges, addresses in it, and the values
+        // null checked and bounds checked since.
+        type Carried = (
+            Vec<VarnodeId>,
+            Vec<VarnodeId>,
+            Vec<VarnodeId>,
+            Vec<VarnodeId>,
+        );
+        let mut work: Vec<(i32, usize, Carried)> =
+            vec![(block, start, (vec![x], Vec::new(), Vec::new(), Vec::new()))];
         let mut seen: HashSet<(i32, Carried)> = HashSet::default();
         let mut steps = 0usize;
-        while let Some((b, from, carried)) = work.pop() {
-            let (xs, addrs) = &carried;
+        while let Some((b, from, mut carried)) = work.pop() {
             // A block followed once with the same values answers for every
             // way into it; a loop back into one did nothing observable.
             if from == 0 && !seen.insert((b, carried.clone())) {
@@ -359,7 +524,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if steps > 4000 {
                     return Ok(false);
                 }
-                match self.null_check_step(o, xs, addrs, at)? {
+                // An outlined null check of another value.
+                for &(_, _, y) in self
+                    .null_checked
+                    .iter()
+                    .filter(|c| c.0 == b && c.1 == Some(o))
+                {
+                    carried.2.push(y);
+                }
+                let (xs, addrs, nulls, bounds) = &carried;
+                match self.null_check_step(o, xs, addrs, at, (nulls, bounds))? {
                     Step::Deref | Step::Throws => {
                         ended = true;
                         break;
@@ -374,16 +548,31 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             // A cast checked here of another value throws
             // InvalidCastException first.
             if let Some(&(object, _)) = self.cast_checks.get(&b)
-                && !self.is_x(object, xs)
+                && !self.is_x(object, &carried.0)
             {
                 return Ok(false);
             }
+            // The checks at this block's end (not the one followed from
+            // the end of its own block).
+            if !(b == block && from == start) {
+                for &(_, _, y) in self
+                    .null_checked
+                    .iter()
+                    .filter(|c| c.0 == b && c.1.is_none())
+                {
+                    carried.2.push(y);
+                }
+                for &(_, array, _, _) in self.bounds_checked.iter().filter(|c| c.0 == b) {
+                    carried.3.push(array);
+                }
+            }
+            let (xs, addrs, nulls, bounds) = &carried;
             let succ = successors.get(&b).cloned().unwrap_or_default();
             if succ.is_empty() {
                 return Ok(false);
             }
             for s in succ {
-                let (mut next, mut next_addrs) = carried.clone();
+                let (mut next, mut next_addrs) = (xs.clone(), addrs.clone());
                 if let Some(&sb) = by_index.get(&s) {
                     let fb = self.f.block(sb);
                     if let Some(i) =
@@ -411,7 +600,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 next.sort_unstable();
                 next_addrs.sort_unstable();
-                work.push((s, 0, (next, next_addrs)));
+                let (mut nulls, mut bounds) = (nulls.clone(), bounds.clone());
+                for list in [&mut nulls, &mut bounds] {
+                    list.sort_unstable();
+                    list.dedup();
+                }
+                work.push((s, 0, (next, next_addrs, nulls, bounds)));
             }
         }
         Ok(true)
@@ -473,7 +667,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             kept.push(x);
         }
-        for (b, array, at) in self.bounds_checked.clone() {
+        for (b, array, at, adjust) in self.bounds_checked.clone() {
             if self.bounds_checks.contains_key(&b)
                 || successors.get(&b).is_none_or(|next| next.len() != 1)
                 || !self.is_needed(array)
@@ -486,7 +680,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let ops = by_block.get(&b).unwrap_or(&empty);
             if self.null_check_covered(
                 array,
-                Some(at),
+                Some((at, adjust)),
                 b,
                 ops.len(),
                 by_block,
@@ -495,7 +689,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             )? {
                 continue;
             }
-            self.bounds_checks.insert(b, (array, at));
+            self.bounds_checks.insert(b, (array, at, adjust));
             kept.push(array);
             kept.push(at);
         }
@@ -503,7 +697,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// `if ((uint)index >= (uint)array.Length) throw new IndexOutOfRangeException();`
-    pub(super) fn emit_bounds_check(&mut self, array: VarnodeId, at: VarnodeId) -> R<()> {
+    pub(super) fn emit_bounds_check(
+        &mut self,
+        array: VarnodeId,
+        at: VarnodeId,
+        adjust: i64,
+    ) -> R<()> {
         let ctor = self
             .rt
             .library_ctor("IndexOutOfRangeException")
@@ -512,6 +711,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.spill();
         let index_ty = Ty::Primitive(if wide { kind::I8 } else { kind::I4 });
         self.load(at, Some(&index_ty))?;
+        if adjust != 0 {
+            if wide {
+                self.asm.ldc_i8(adjust);
+            } else {
+                self.asm.ldc_i4(adjust as i32);
+            }
+            // add
+            self.asm.binary(0x58);
+        }
         self.load(array, None)?;
         self.asm.ldlen();
         // conv.i8 / conv.i4

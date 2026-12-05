@@ -619,10 +619,10 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     null_checks: HashMap<i32, VarnodeId>,
     null_check_ops: HashMap<OpId, VarnodeId>,
     /// Bounds checks whose raiser was dropped: (block, array, index).
-    bounds_checked: Vec<(i32, VarnodeId, VarnodeId)>,
+    bounds_checked: Vec<(i32, VarnodeId, VarnodeId, i64)>,
     /// Bounds checks no element access covers, kept at the end of these
     /// blocks: (array, index).
-    bounds_checks: HashMap<i32, (VarnodeId, VarnodeId)>,
+    bounds_checks: HashMap<i32, (VarnodeId, VarnodeId, i64)>,
     /// The classes (Il2CppType indices) each variable is tested for.
     tests: HashMap<u32, Vec<u32>>,
     /// Call arguments (op, input slot) the caller left unset because the

@@ -537,7 +537,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             .chain(
                 self.bounds_checks
                     .iter()
-                    .flat_map(|(&b, &(array, at))| [(b, array), (b, at)]),
+                    .flat_map(|(&b, &(array, at, _))| [(b, array), (b, at)]),
             )
             .collect();
         for (b, object) in block_checks {

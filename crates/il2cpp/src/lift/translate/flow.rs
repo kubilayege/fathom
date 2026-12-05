@@ -998,9 +998,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             )
                         }) && let Some(&last) = by_block.get(&index).and_then(|ops| ops.last())
                             && f.op(last).code() == OpCode::Cbranch
-                            && let Some((array, at)) = self.bounds_test(f.op(last).get_in(1))?
+                            && let Some((array, at, adjust)) =
+                                self.bounds_test(f.op(last).get_in(1))?
                         {
-                            self.bounds_checked.push((index, array, at));
+                            self.bounds_checked.push((index, array, at, adjust));
                         }
                         break;
                     }

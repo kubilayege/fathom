@@ -128,9 +128,13 @@ assemblies from their ARM64 code (`src/lift`):
    NullReferenceException();`, `if ((uint)i >= (uint)a.Length) throw new
    IndexOutOfRangeException();`) when, on some path after it, the code does
    something observable (a call, a store outside the stack, a return,
-   another exception) before it reads or writes through the value, or an
-   element of the array (`translate/checks.rs`): the compiler moved the
-   access, or inlined the call that made it.
+   another exception) before it reads or writes through the value, or the
+   element at the same index (any element for index 0, whose check is the
+   length compared with 0) (`translate/checks.rs`): the compiler moved the
+   access, or inlined the call that made it. A load through another value
+   whose own check comes after this one natively counts as another
+   exception when a null object or a bad index would throw a different one
+   there first.
 
 What Clang's whole-program optimisation did to the code is undone where the
 metadata says how:
@@ -434,13 +438,16 @@ Status on December 5, 2026:
   **`Division.cs`** (`smulh` division by constants), **`TypeOf.cs`**,
   **`ArrayLoops.cs`**, **`CastOrder.cs`**, **`NullCheckOrder.cs`** (casts,
   null and bounds checks that fail before later side effects),
+  **`CheckCoverage.cs`** (a bounds or null check followed by a load
+  through another object or array checked after it, and checks of index
+  0),
   **`InterfaceResultArgs.cs`**, **`TryBounds.cs`** (a `try` covering only
   its call-site ranges), **`SingleMath.cs`** (single-precision libm calls)
   and **`BitCasts.cs`** (bit casts both ways, 32 and 64 bit, from
   parameters, locals, fields, array elements, a union and a pointer, and
   integer tests of a float's bits) and **`StructMergeShifts.cs`** (an
   `int?`, a pair of ints and a pair of floats merged across branches and
-  read field by field): all 41 recompiled programs print the same as the
+  read field by field): all 42 recompiled programs print the same as the
   originals.
 - **`Assembly-CSharp` of ten games** (five version 31, five version 39;
   `tools/corpus` lifts and checks them): the lifted C# compiles with Roslyn

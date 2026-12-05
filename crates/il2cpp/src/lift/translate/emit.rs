@@ -640,8 +640,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     if let Some(&x) = self.null_checks.get(&block) {
                         self.emit_null_check(x)?;
                     }
-                    if let Some(&(array, at)) = self.bounds_checks.get(&block) {
-                        self.emit_bounds_check(array, at)?;
+                    if let Some(&(array, at, adjust)) = self.bounds_checks.get(&block) {
+                        self.emit_bounds_check(array, at, adjust)?;
                     }
                     if let Some(&(object, class)) = self.cast_checks.get(&block) {
                         self.emit_cast_check(object, class)?;
