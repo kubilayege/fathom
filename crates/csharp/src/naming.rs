@@ -251,9 +251,31 @@ fn from_value(value: &str) -> Option<String> {
         return None;
     }
     let member = head.rsplit(['.', ':']).next()?.trim_start_matches('@');
-    if member.is_empty() || member.starts_with('_') || !member.chars().next()?.is_uppercase() {
+    if member.is_empty() {
         return None;
     }
+    // A field or property read names what it holds whatever its case, its
+    // `m_` or `_` prefix left out (`_card` and `m_Card` as `card`), as
+    // ILSpy names it. Only a call must be a `GetFoo()`.
+    let member = if call {
+        if member.starts_with('_') || !member.chars().next()?.is_uppercase() {
+            return None;
+        }
+        member
+    } else {
+        let bare = member
+            .strip_prefix("m_")
+            .or_else(|| member.strip_prefix('_'))
+            .unwrap_or(member);
+        if !bare.chars().next()?.is_alphabetic() {
+            return None;
+        }
+        // A plain variable copied says nothing the type would not.
+        if head == member {
+            return None;
+        }
+        bare
+    };
     let name = match member {
         "GetEnumerator" => "enumerator",
         "ToString" => "text",
@@ -376,16 +398,20 @@ pub fn name_variables(texts: &[&str], reserved: &HashSet<String>) -> Vec<String>
         } else {
             base
         };
-        // `num`, `num2`, `num3`.
-        let mut n = *used.get(&base).unwrap_or(&1);
-        let mut name = if n == 1 {
-            base.clone()
-        } else {
-            format!("{base}{n}")
+        // `num`, `num2`, `num3`; `vector3`, `vector3_2` for a name ending
+        // in a digit, which a counter would run into (`vector32`).
+        let numbered = |n: usize| {
+            if base.ends_with(|c: char| c.is_ascii_digit()) {
+                format!("{base}_{n}")
+            } else {
+                format!("{base}{n}")
+            }
         };
+        let mut n = *used.get(&base).unwrap_or(&1);
+        let mut name = if n == 1 { base.clone() } else { numbered(n) };
         while taken.contains(&name) {
             n += 1;
-            name = format!("{base}{n}");
+            name = numbered(n);
         }
         used.insert(base, n + 1);
         taken.insert(name.clone());
@@ -420,6 +446,16 @@ mod tests {
         assert_eq!(
             out[0],
             "int num = 0;\nglobal::System.Collections.Generic.List<int> list = new global::System.Collections.Generic.List<int>();\nfor (int i = 0; i < 3; i++)\n{\n    list.Add(i + num);\n}\nstring text = list.Count.ToString();\nint length = x.GetLength(0);\ntry { } catch (global::System.Exception ex) { throw ex; }"
+        );
+    }
+
+    #[test]
+    fn names_from_fields_and_digits() {
+        let text = "float l0 = this._fadeDuration;\nglobal::UnityEngine.Vector2 l1 = rt.sizeDelta;\nfloat l2 = this.m_FillAmount;\nfloat l3 = l1.x;\nglobal::UnityEngine.Vector3 l4 = default;\nglobal::UnityEngine.Vector3 l5 = default;\nint l6 = l0;";
+        let out = name_variables(&[text], &HashSet::default());
+        assert_eq!(
+            out[0],
+            "float fadeDuration = this._fadeDuration;\nglobal::UnityEngine.Vector2 sizeDelta = rt.sizeDelta;\nfloat fillAmount = this.m_FillAmount;\nfloat x = sizeDelta.x;\nglobal::UnityEngine.Vector3 vector3 = default;\nglobal::UnityEngine.Vector3 vector3_2 = default;\nint num = fadeDuration;"
         );
     }
 
