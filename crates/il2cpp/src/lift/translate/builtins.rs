@@ -549,12 +549,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     fail!("sincos with too few arguments");
                 }
                 let ty = Ty::Primitive(if single { kind::R4 } else { kind::R8 });
-                let (sin, widen) = self.math_method("Sin", single, 1)?;
-                let (cos, _) = self.math_method("Cos", single, 1)?;
+                let sin = self.math_method("Sin", single, 1)?;
+                let cos = self.math_method("Cos", single, 1)?;
                 let tx = self.temp(&ty);
                 self.load(op.get_in(1), Some(&ty))?;
                 self.asm.stloc(tx);
-                for (slot, m) in [(2, sin), (3, cos)] {
+                for (slot, m, widen) in sincos_calls(sin, cos) {
                     self.store_out_place(op.get_in(slot), &ty, |t| {
                         t.asm.ldloc(tx);
                         if widen {
@@ -703,5 +703,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             .map(|&s| op.get_in(s))
             .collect();
         Ok(Some((d, invoke, dty, args)))
+    }
+}
+
+/// The out arguments of `sincos`/`sincosf` (sin's, then cos's) with the
+/// method that computes each and whether it widens: each its own, as the
+/// linker may keep `MathF.Sin` and strip `MathF.Cos`.
+fn sincos_calls(sin: (u32, bool), cos: (u32, bool)) -> [(i32, u32, bool); 2] {
+    [(2, sin.0, sin.1), (3, cos.0, cos.1)]
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sin_and_cos_widen_each_as_its_method_needs() {
+        // MathF.Sin kept, MathF.Cos stripped (Math.Cos on a widened float).
+        assert_eq!(
+            super::sincos_calls((7, false), (9, true)),
+            [(2, 7, false), (3, 9, true)]
+        );
+        assert_eq!(
+            super::sincos_calls((7, true), (9, false)),
+            [(2, 7, true), (3, 9, false)]
+        );
     }
 }
