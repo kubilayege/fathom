@@ -33,7 +33,8 @@ struct MethodRow<'a> {
     /// The C# file, relative to the output folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     file: Option<&'a str>,
-    /// The first line of the member that holds the method, from 1.
+    /// The first line of the member that holds the method, from 1: its
+    /// first attribute or, without one, its declaration.
     #[serde(skip_serializing_if = "Option::is_none")]
     line: Option<usize>,
     /// For a method written inside another's member (a lambda, a local

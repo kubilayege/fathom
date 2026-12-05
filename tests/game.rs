@@ -185,6 +185,20 @@ fn writes_csharp_the_same_way_twice() {
         }
     }
     assert!(nowhere.is_empty(), "written nowhere: {nowhere:#?}");
+    // A line is its member's first: an attribute or the declaration (or
+    // the comment a member left out is written as).
+    for row in &all {
+        let Some(line) = row["line"].as_u64() else {
+            continue;
+        };
+        let file = row["file"].as_str().unwrap().strip_prefix("cs/").unwrap();
+        let text = std::str::from_utf8(&first[file]).unwrap();
+        let head = text.lines().nth(line as usize - 1).unwrap_or("").trim();
+        assert!(
+            !head.is_empty() && head != "{" && head != "}",
+            "{row}: line {line} is {head:?}"
+        );
+    }
     for row in &all {
         let file = row["file"].as_str().expect("every method has a file");
         let relative = file.strip_prefix("cs/").unwrap();

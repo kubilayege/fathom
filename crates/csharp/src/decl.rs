@@ -604,7 +604,8 @@ pub struct TypeText {
 /// A member of a [`TypeText`]: the methods (rows) it stands for (a method,
 /// or a property's or event's accessors), the methods written inside it
 /// (lambdas, local functions, and the state machine of an async method or
-/// an iterator), and its lines.
+/// an iterator), and its lines, from its first attribute or, without one,
+/// its declaration.
 #[derive(Clone, Debug)]
 pub struct Member {
     pub methods: Vec<u32>,
@@ -976,8 +977,19 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             // The `using` lines go in after the header: the type's lines
             // move down by as many.
             let shift = text.len() - before;
-            let at =
-                |global: usize| indices.partition_point(|&i| i == usize::MAX || i < global) + shift;
+            // An entry may hold several lines (an auto-property with its
+            // field's attributes): one per line, and where each entry went.
+            let mut starts = Vec::with_capacity(text.len() + 1);
+            let mut physical = Vec::with_capacity(text.len());
+            for entry in text {
+                starts.push(physical.len());
+                physical.extend(entry.split('\n').map(str::to_string));
+            }
+            starts.push(physical.len());
+            let text = physical;
+            let at = |global: usize| {
+                starts[indices.partition_point(|&i| i == usize::MAX || i < global) + shift]
+            };
             let members = self
                 .member_spans
                 .iter()
@@ -985,10 +997,17 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 .filter(|((_, start, end), _)| {
                     range.start <= *start && *end <= range.end && start < end
                 })
-                .map(|((methods, start, end), inside)| Member {
-                    methods: methods.clone(),
-                    inside: inside.clone(),
-                    lines: at(*start)..at(*end),
+                .map(|((methods, start, end), inside)| {
+                    // From its first line (its first attribute, or its
+                    // declaration), not the blank line written before it.
+                    let first = (*start..*end)
+                        .find(|&i| kept[i] && !blank(i))
+                        .unwrap_or(*end);
+                    Member {
+                        methods: methods.clone(),
+                        inside: inside.clone(),
+                        lines: at(first)..at(*end),
+                    }
                 })
                 .filter(|member| !member.lines.is_empty())
                 .collect();

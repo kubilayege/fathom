@@ -91,6 +91,13 @@ fn check_types(name: &str) {
         for member in &file.members {
             assert!(member.lines.end <= file.lines.len());
             assert!(!member.methods.is_empty());
+            // It starts at its first attribute or its declaration.
+            let head = file.lines[member.lines.start].trim();
+            assert!(
+                !head.is_empty() && head != "{" && head != "}",
+                "{name}: {} has a member starting with {head:?}",
+                file.name
+            );
             let first = file.lines[member.lines.clone()]
                 .iter()
                 .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('['));
