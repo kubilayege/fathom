@@ -80,7 +80,6 @@ namespace Fixture
         private unsafe T _tag = global::System.Activator.CreateInstance<T>();
         private unsafe int[,] _grid = new int[3, 4];
         private unsafe global::System.Collections.Generic.List<global::System.Collections.Generic.KeyValuePair<string, T[]>>[] _jagged;
-        private unsafe global::System.EventHandler Changed__field;
 
         unsafe static Square()
         {
@@ -107,7 +106,7 @@ namespace Fixture
             {
                 this._side *= 2.5d;
             }
-            global::System.EventHandler changed__field = this.Changed__field;
+            global::System.EventHandler changed__field = this.Changed;
             if ((object)(changed__field) != null)
             {
                 global::System.EventHandler eventHandler = changed__field;
@@ -342,35 +341,7 @@ namespace Fixture
             }
         }
 
-        public unsafe event global::System.EventHandler Changed
-        {
-            add
-            {
-                global::System.EventHandler eventHandler = default;
-                global::System.EventHandler changed__field = this.Changed__field;
-                do
-                {
-                    eventHandler = changed__field;
-                    global::System.EventHandler eventHandler2 = (global::System.EventHandler)((global::System.EventHandler)((global::System.Delegate.Combine((global::System.Delegate)(eventHandler), (global::System.Delegate)(value)))));
-                    ref global::System.EventHandler eventHandler3 = ref this.Changed__field;
-                    changed__field = global::System.Threading.Interlocked.CompareExchange<global::System.EventHandler>(ref eventHandler3, eventHandler2, eventHandler);
-                }
-                while ((object)(changed__field) != (object)(eventHandler));
-            }
-            remove
-            {
-                global::System.EventHandler eventHandler = default;
-                global::System.EventHandler changed__field = this.Changed__field;
-                do
-                {
-                    eventHandler = changed__field;
-                    global::System.EventHandler eventHandler2 = (global::System.EventHandler)((global::System.EventHandler)((global::System.Delegate.Remove((global::System.Delegate)(eventHandler), (global::System.Delegate)(value)))));
-                    ref global::System.EventHandler eventHandler3 = ref this.Changed__field;
-                    changed__field = global::System.Threading.Interlocked.CompareExchange<global::System.EventHandler>(ref eventHandler3, eventHandler2, eventHandler);
-                }
-                while ((object)(changed__field) != (object)(eventHandler));
-            }
-        }
+        public unsafe event global::System.EventHandler Changed;
     }
 
     public static class Native

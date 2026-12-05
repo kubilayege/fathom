@@ -1482,8 +1482,36 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         for property in properties {
             self.write_property(property, &generics, interface, value_type);
         }
+        let mut field_like: Vec<(String, String)> = Vec::new();
         for event in events {
-            self.write_event(event, &generics, interface, value_type);
+            let start = self.out.len();
+            if let Some((backing, declaration)) =
+                self.write_event(event, &generics, interface, value_type)
+                && let Some(&field_line) = field_lines.get(&backing)
+                && !self.out[field_line].contains(" = ")
+                && field_line > members_start
+                && !self.out[field_line - 1].trim_start().starts_with('[')
+            {
+                // A field-like event: its declaration stands for the
+                // accessors and the field both.
+                let head = (start..self.out.len())
+                    .find(|&l| self.out[l].contains(" event "))
+                    .unwrap_or(start);
+                let indent = self.out[head]
+                    [..self.out[head].len() - self.out[head].trim_start().len()]
+                    .to_string();
+                self.out[head] = format!("{indent}{declaration};");
+                for line in head + 1..self.out.len() {
+                    self.out[line] = REMOVED_LINE.into();
+                }
+                self.out[field_line] = REMOVED_LINE.into();
+                let name = declaration
+                    .rsplit(' ')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                field_like.push((backing, name));
+            }
         }
         self.ctor_bodies = saved_bodies;
         self.field_initializers = saved_initializers;
@@ -1505,6 +1533,14 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             &ctor_spans,
             &nested_spans,
         );
+        // Inside its type, a field-like event names its field.
+        for (backing, name) in field_like {
+            for line in self.out[members_start..].iter_mut() {
+                if line.contains(backing.as_str()) {
+                    *line = replace_word(line, &backing, &name);
+                }
+            }
+        }
         self.scope = parent_scope;
         self.indent -= 1;
         self.line("}");
@@ -4287,30 +4323,40 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         }
     }
 
-    fn write_event(&mut self, rid: u32, generics: &Generics, interface: bool, value_type: bool) {
+    /// Writes an event with its accessors. For one whose accessors are
+    /// those C# gives a field-like event (see `field_like_accessor`), also
+    /// gives its backing field's name and the declaration (`public event
+    /// T Name`) that stands for both.
+    fn write_event(
+        &mut self,
+        rid: u32,
+        generics: &Generics,
+        interface: bool,
+        value_type: bool,
+    ) -> Option<(String, String)> {
         let Ok(row) = EventRow::read(self.tables(), rid) else {
-            return;
+            return None;
         };
         let token = Token::new(TableId::Event, rid);
         let raw = self.string(row.name);
         let adder = self.accessor(token, 0x8);
         let remover = self.accessor(token, 0x10);
         let (Some(adder), Some(remover)) = (adder, remover) else {
-            return;
+            return None;
         };
         let Ok(event_type) = self
             .token_type_sig(row.event_type)
             .and_then(|s| self.namer.ty(&s, generics))
         else {
             self.line(format!("// fathom: event {raw} has an unwritable type"));
-            return;
+            return None;
         };
         let (modifiers, explicit) = self.method_modifiers(adder, interface);
         let abstract_event = MethodDefRow::read(self.tables(), adder)
             .is_ok_and(|r| r.flags & 0x400 != 0 || r.rva == 0);
         let name = if explicit {
             let Some(interface_type) = self.explicit_interface(adder, generics) else {
-                return;
+                return None;
             };
             let implemented = self
                 .implemented_name(adder)
@@ -4327,7 +4373,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         self.attribute_lines(token, "");
         if abstract_event {
             self.line(format!("{} event {event_type} {name};", modifiers.join(" ")).trim_start());
-            return;
+            return None;
         }
         self.line(format!("{} event {event_type} {name}", modifiers.join(" ")).trim_start());
         self.line("{");
@@ -4336,10 +4382,46 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             type_params: generics.type_params.clone(),
             method_params: Vec::new(),
         };
+        // The field of the event's name a field-like event keeps its
+        // handlers in, as written (`Name__field`, renamed beside the event).
+        let owner = self
+            .universe
+            .module(self.module)
+            .relations
+            .method_owner
+            .get(&adder)
+            .copied();
+        let backing = owner.and_then(|owner| {
+            self.universe
+                .module(self.module)
+                .metadata()
+                .type_fields(owner)
+                .unwrap_or_default()
+                .into_iter()
+                // Private, so only the type and its nested types (whose
+                // text is renamed) can name it.
+                .find(|&f| {
+                    FieldRow::read(self.tables(), f)
+                        .is_ok_and(|r| self.string(r.name) == raw && r.flags & 7 == 1)
+                })
+                .map(|f| field_name(self.universe, self.module, f))
+        });
+        let owner_text = owner
+            .and_then(|o| self.namer.ty(&self.type_sig(o), generics).ok())
+            .unwrap_or_default();
+        let mut field_like = !explicit && !interface && backing.is_some();
         for (accessor, keyword) in [(adder, "add"), (remover, "remove")] {
             match self.signature(accessor, &accessor_generics, true) {
                 Ok((_, _, context)) => {
                     let (body, _, _, _) = self.body(accessor, &context);
+                    let combine = if keyword == "add" {
+                        "Combine"
+                    } else {
+                        "Remove"
+                    };
+                    field_like &= backing.as_deref().is_some_and(|backing| {
+                        field_like_accessor(&body, backing, &owner_text, combine)
+                    });
                     self.line(keyword);
                     self.line("{");
                     for line in body.lines() {
@@ -4348,6 +4430,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     self.line("}");
                 }
                 Err(reason) => {
+                    field_like = false;
                     self.line(format!("{keyword} {{ throw null; }} // fathom: {reason}"))
                 }
             }
@@ -4355,7 +4438,150 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         self.indent -= 1;
         self.line("}");
         let _ = value_type;
+        field_like.then(|| {
+            (
+                backing.unwrap_or_default(),
+                format!("{} event {event_type} {name}", modifiers.join(" "))
+                    .trim_start()
+                    .to_string(),
+            )
+        })
     }
+}
+
+/// Whether an event accessor's body is the one C# writes for a field-like
+/// event (any loop shape): it reads and writes nothing but locals,
+/// `value` and the event's `backing` field (`this.F`, or `owner.F` when
+/// static), and calls nothing but `Delegate.<combine>(copy, value)`
+/// (`Combine` to add, `Remove` to remove) and `Interlocked.CompareExchange`.
+fn field_like_accessor(body: &str, backing: &str, owner: &str, combine: &str) -> bool {
+    const DELEGATE: &str = "global::System.Delegate.";
+    const INTERLOCKED: &str = "global::System.Threading.Interlocked.CompareExchange<";
+    if !body.contains(INTERLOCKED) || body.contains('"') || body.contains("throw") {
+        return false;
+    }
+    // The handler is the second argument.
+    let call = format!("{DELEGATE}{combine}(");
+    let Some(at) = body.find(&call) else {
+        return false;
+    };
+    let args_start = at + call.len();
+    let mut depth = 1usize;
+    let mut end = args_start;
+    for (i, b) in body[args_start..].bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = args_start + i;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let args = &body[args_start..end];
+    let Some(comma) = crate::ctor::top_level_comma(args) else {
+        return false;
+    };
+    // Each argument, without a cast (`(global::System.Delegate)(x)`).
+    let uncast = |arg: &str| {
+        let arg = arg.trim();
+        arg.strip_prefix('(')
+            .and_then(|a| a.split_once(")("))
+            .map_or(arg, |(_, inner)| inner)
+            .trim_end_matches(')')
+            .to_string()
+    };
+    if uncast(&args[comma + 1..]) != "value" || uncast(&args[..comma]) == "value" {
+        return false;
+    }
+    // Nothing else is called or accessed.
+    let mut rest = body
+        .replace(&format!("{DELEGATE}{combine}("), "(")
+        .replace("global::System.Delegate", "Delegate")
+        .replace(INTERLOCKED, "<");
+    rest = rest.replace(&format!("this.{backing}"), backing);
+    if !owner.is_empty() {
+        rest = rest.replace(&format!("{owner}.{backing}"), backing);
+    }
+    // Type names: a qualified name followed by `)` (a cast), `>` or `,`
+    // (type arguments) or a declared name.
+    let mut types = String::with_capacity(rest.len());
+    let mut remaining = rest.as_str();
+    while let Some(at) = remaining.find("global::") {
+        types.push_str(&remaining[..at]);
+        let mut name_end = remaining[at..]
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == ':'))
+            .map_or(remaining.len(), |e| at + e);
+        // Type arguments belong to the name.
+        if remaining[name_end..].starts_with('<') {
+            let mut depth = 0usize;
+            for (i, b) in remaining[name_end..].bytes().enumerate() {
+                match b {
+                    b'<' => depth += 1,
+                    b'>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            name_end += i + 1;
+                            break;
+                        }
+                    }
+                    b';' | b'(' | b'=' => break,
+                    _ => {}
+                }
+            }
+        }
+        let after = &remaining[name_end..];
+        let declares = after.strip_prefix(' ').is_some_and(|a| {
+            a.starts_with(|c: char| c.is_alphabetic() || c == '_') && !a.starts_with("is ")
+        });
+        if after.starts_with([')', '>', ',']) || declares {
+            types.push('T');
+        } else {
+            types.push_str(&remaining[at..name_end]);
+        }
+        remaining = &remaining[name_end..];
+    }
+    types.push_str(remaining);
+    let rest = types;
+    if rest.contains('.') {
+        return false;
+    }
+    // Calls: an identifier right before `(`.
+    let bytes = rest.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'(' && i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+            let word_start = rest[..i]
+                .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .map_or(0, |p| p + 1);
+            if !matches!(&rest[word_start..i], "while" | "if") {
+                return false;
+            }
+        }
+    }
+    rest.contains(backing) && rest.contains("value")
+}
+
+/// `text` with every `word` that stands alone (not part of a longer name)
+/// replaced by `with`.
+fn replace_word(text: &str, word: &str, with: &str) -> String {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '@';
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (at, _) in text.match_indices(word) {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        if before.is_some_and(is_word) || after.is_some_and(is_word) {
+            continue;
+        }
+        out.push_str(&text[last..at]);
+        out.push_str(with);
+        last = at + word.len();
+    }
+    out.push_str(&text[last..]);
+    out
 }
 
 /// The C# operator a special method name declares.
@@ -4715,6 +4941,67 @@ fn simple_il(code: &[u8]) -> Option<Vec<Simple>> {
 #[cfg(test)]
 mod simple_il_tests {
     use super::*;
+
+    #[test]
+    fn field_like_event_accessors() {
+        let add = "bool flag = default;
+global::System.Action changed__field = this.Changed__field;
+do
+{
+    global::System.Delegate delegateValue = global::System.Delegate.Combine((global::System.Delegate)(changed__field), (global::System.Delegate)(value));
+    if ((object)(delegateValue) != null)
+    {
+        _ = (global::System.Action)(delegateValue);
+    }
+    ref global::System.Action action = ref this.Changed__field;
+    global::System.Action action2 = global::System.Threading.Interlocked.CompareExchange<global::System.Action>(ref action, (global::System.Action)(delegateValue), changed__field);
+    flag = (object)(action2) == (object)(changed__field);
+    changed__field = action2;
+}
+while (!(flag));";
+        assert!(field_like_accessor(
+            add,
+            "Changed__field",
+            "global::Ns.C",
+            "Combine"
+        ));
+        assert!(!field_like_accessor(
+            add,
+            "Changed__field",
+            "global::Ns.C",
+            "Remove"
+        ));
+        let reversed = add.replace(
+            "(global::System.Delegate)(changed__field), (global::System.Delegate)(value)",
+            "(global::System.Delegate)(value), (global::System.Delegate)(changed__field)",
+        );
+        assert!(!field_like_accessor(
+            &reversed,
+            "Changed__field",
+            "global::Ns.C",
+            "Combine"
+        ));
+        let extra = add.replace(
+            "bool flag = default;",
+            "bool flag = default;\nthis.Other = 1;",
+        );
+        assert!(!field_like_accessor(
+            &extra,
+            "Changed__field",
+            "global::Ns.C",
+            "Combine"
+        ));
+        let call = add.replace(
+            "bool flag = default;",
+            "bool flag = default;\nglobal::Ns.Log.Write(1);",
+        );
+        assert!(!field_like_accessor(
+            &call,
+            "Changed__field",
+            "global::Ns.C",
+            "Combine"
+        ));
+    }
 
     #[test]
     fn short_and_long_forms_decode_alike() {
