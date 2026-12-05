@@ -96,16 +96,7 @@ fn block_at(stmts: &[Stmt], at: usize, local: &str, ty: &str) -> Option<(usize, 
     if !crate::tidy::runs_nothing_before(&use_text[..*mention]) {
         return None;
     }
-    let construction = if values
-        .iter()
-        .all(|v| matches!(v.as_str(), "0.0f" | "0f" | "0.0" | "0"))
-        && ty != "global::UnityEngine.Color"
-        && ty != "global::UnityEngine.Quaternion"
-    {
-        format!("{ty}.zero")
-    } else {
-        format!("new {ty}({})", values.join(", "))
-    };
+    let construction = construction(ty, &values);
     Some((
         fields.len() + 1,
         format!(
@@ -114,6 +105,20 @@ fn block_at(stmts: &[Stmt], at: usize, local: &str, ty: &str) -> Option<(usize, 
             &use_text[mention + local.len()..]
         ),
     ))
+}
+
+/// `new T(values)`, or `T.zero` for zeros of a vector.
+fn construction(ty: &str, values: &[String]) -> String {
+    if values
+        .iter()
+        .all(|v| matches!(v.as_str(), "0.0f" | "0f" | "0.0" | "0"))
+        && ty != "global::UnityEngine.Color"
+        && ty != "global::UnityEngine.Quaternion"
+    {
+        format!("{ty}.zero")
+    } else {
+        format!("new {ty}({})", values.join(", "))
+    }
 }
 
 /// The blocks of `stmts` (and nested statements) for `local`, as
@@ -194,7 +199,165 @@ pub fn constructions(
         blocks(stmts, local, ty, true);
         done.push(local.clone());
     }
+    let remaining: HashMap<String, String> = types
+        .iter()
+        .filter(|(local, ty)| constructor_fields(ty).is_some() && !done.contains(local))
+        .map(|(l, t)| (l.clone(), t.clone()))
+        .collect();
+    done.extend(chains(stmts, whole, &remaining));
     done
+}
+
+/// The field stores of one construction block of a local of `types` at
+/// `stmts[at..]`: the local, its type and the values.
+fn fields_at<'t>(
+    stmts: &[Stmt],
+    at: usize,
+    types: &'t HashMap<String, String>,
+) -> Option<(&'t String, &'t String, Vec<String>)> {
+    let first = line(stmts.get(at)?)?;
+    let (local, ty) = types.iter().find(|(local, ty)| {
+        constructor_fields(ty).is_some_and(|fields| field_store(first, local, fields[0]).is_some())
+    })?;
+    let mut values = Vec::new();
+    for (i, field) in constructor_fields(ty)?.iter().enumerate() {
+        let value = field_store(line(stmts.get(at + i)?)?, local, field)?;
+        if !movable(value, local) {
+            return None;
+        }
+        values.push(value.to_string());
+    }
+    Some((local, ty, values))
+}
+
+/// Whether evaluating `text` (what a statement holds between two of the
+/// locals it reads) runs nothing: separators, operators, names and
+/// numeric literals only, no call, member or element access.
+fn runs_nothing(text: &str) -> bool {
+    text.split(|c: char| c.is_whitespace() || ",+-*/%".contains(c))
+        .filter(|token| !token.is_empty())
+        .all(|token| {
+            let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            match token.chars().next() {
+                // A local or parameter: the body writer spells members
+                // with their receiver (`this.F`, `T.F`).
+                Some(c) if c.is_alphabetic() || c == '_' => token.chars().all(word),
+                // A numeric literal (`1.5f`).
+                Some(c) if c.is_ascii_digit() => token.chars().all(|c| word(c) || c == '.'),
+                _ => false,
+            }
+        })
+}
+
+/// Construction blocks of two or more locals one after the other, then
+/// one statement reading each of them once, in the same order, by value:
+/// `q.x = a; ...; q.w = d; v.x = e; ...; v.z = g; r = q * v;` as `r = new
+/// Quaternion(a, b, c, d) * new Vector3(e, f, g);`. The values are computed
+/// in the same order, and nothing runs before the first local is read or
+/// between two of them. Only for locals that appear nowhere else (their
+/// declaration aside).
+fn chains(stmts: &mut Vec<Stmt>, whole: &str, types: &HashMap<String, String>) -> Vec<String> {
+    let mut done = Vec::new();
+    let mut index = 0;
+    while index < stmts.len() {
+        let mut found: Vec<(&String, &String, Vec<String>)> = Vec::new();
+        let mut at = index;
+        while let Some((local, ty, values)) = fields_at(stmts, at, types) {
+            if found.iter().any(|(l, _, _)| *l == local) {
+                break;
+            }
+            at += values.len();
+            found.push((local, ty, values));
+        }
+        let rewritten = (found.len() >= 2)
+            .then(|| chain_use(stmts.get(at)?, whole, &found))
+            .flatten();
+        if let Some(text) = rewritten {
+            done.extend(found.iter().map(|(l, _, _)| (*l).clone()));
+            stmts.splice(index..=at, [Stmt::Line(text)]);
+            index += 1;
+            continue;
+        }
+        match &mut stmts[index] {
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                done.extend(chains(then, whole, types));
+                done.extend(chains(otherwise, whole, types));
+            }
+            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => {
+                done.extend(chains(body, whole, types));
+            }
+            Stmt::Switch { cases, .. } => {
+                for (_, body) in cases {
+                    done.extend(chains(body, whole, types));
+                }
+            }
+            Stmt::Try { body, handlers, .. } => {
+                done.extend(chains(body, whole, types));
+                for (_, body) in handlers {
+                    done.extend(chains(body, whole, types));
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    done
+}
+
+/// The use of a chain's locals with their constructions in place.
+fn chain_use(
+    use_stmt: &Stmt,
+    whole: &str,
+    found: &[(&String, &String, Vec<String>)],
+) -> Option<String> {
+    let Stmt::Line(use_text) = use_stmt else {
+        return None;
+    };
+    let indent = &use_text[..use_text.len() - use_text.trim_start().len()];
+    let use_text = use_text.trim();
+    let mut out = String::new();
+    let mut last = 0;
+    for (i, (local, ty, values)) in found.iter().enumerate() {
+        let fields = constructor_fields(ty)?.len();
+        // This block and the use are all its mentions, its declaration
+        // aside.
+        let mentions = occurrences(whole, local).len();
+        if !(mentions == fields + 1 || mentions == fields + 2 && declared_default(whole, local, ty))
+        {
+            return None;
+        }
+        let [mention] = occurrences(use_text, local)[..] else {
+            return None;
+        };
+        if mention < last {
+            return None;
+        }
+        let between = &use_text[last..mention];
+        let ordered = if i == 0 {
+            crate::tidy::runs_nothing_before(between)
+        } else {
+            runs_nothing(between)
+        };
+        let before = between.trim_end();
+        let after = &use_text[mention + local.len()..];
+        if !ordered
+            || before.ends_with("ref")
+            || before.ends_with("out")
+            || before.ends_with(" in")
+            || before.ends_with('&')
+            || after.starts_with(['.', '[', '?'])
+            || after.trim_start().starts_with('=') && !after.trim_start().starts_with("==")
+        {
+            return None;
+        }
+        out.push_str(between);
+        out.push_str(&construction(ty, values));
+        last = mention + local.len();
+    }
+    out.push_str(&use_text[last..]);
+    Some(format!("{indent}{out}"))
 }
 
 /// Whether `whole` declares `local` as `T local = default;` (or with
@@ -260,5 +423,61 @@ mod tests {
         let texts = ["l4.x = a;", "l4.y = b;", "M(ref l4);"];
         let mut stmts = lines(&texts);
         assert!(constructions(&mut stmts, &texts.join("\n"), &types).is_empty());
+    }
+
+    #[test]
+    fn chains_of_blocks_read_in_order() {
+        let types = HashMap::from_iter([
+            (
+                "l1".to_string(),
+                "global::UnityEngine.Quaternion".to_string(),
+            ),
+            ("l2".to_string(), "global::UnityEngine.Vector2".to_string()),
+        ]);
+        let texts = [
+            "l1.x = a;",
+            "l1.y = b;",
+            "l1.z = c;",
+            "l1.w = d;",
+            "l2.x = e;",
+            "l2.y = this.F;",
+            "r = M(l1, n, 1.5f, l2);",
+        ];
+        let mut stmts = lines(&texts);
+        let mut done = constructions(&mut stmts, &texts.join("\n"), &types);
+        done.sort();
+        assert_eq!(done, ["l1", "l2"]);
+        let out: Vec<&str> = stmts.iter().filter_map(line).collect();
+        assert_eq!(
+            out,
+            [
+                "r = M(new global::UnityEngine.Quaternion(a, b, c, d), n, 1.5f, new global::UnityEngine.Vector2(e, this.F));"
+            ]
+        );
+        // A call between the two would run before the second's values.
+        let texts = [
+            "l1.x = a;",
+            "l1.y = b;",
+            "l1.z = c;",
+            "l1.w = d;",
+            "l2.x = e;",
+            "l2.y = f;",
+            "r = M(l1, G(), l2);",
+        ];
+        let mut stmts = lines(&texts);
+        assert!(constructions(&mut stmts, &texts.join("\n"), &types).is_empty());
+        // Read in the other order.
+        let texts = [
+            "l1.x = a;",
+            "l1.y = b;",
+            "l1.z = c;",
+            "l1.w = d;",
+            "l2.x = e;",
+            "l2.y = f;",
+            "r = M(l2, l1);",
+        ];
+        // (l2's block is right before the use: it alone becomes one.)
+        let mut stmts = lines(&texts);
+        assert_eq!(constructions(&mut stmts, &texts.join("\n"), &types), ["l2"]);
     }
 }
