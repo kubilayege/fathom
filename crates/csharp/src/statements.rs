@@ -377,7 +377,8 @@ fn printed(stmts: &[Stmt]) -> String {
     out.join("\n")
 }
 
-/// Whether `stmts` assign `name` (as `name = ...`, `ref name` or `out name`).
+/// Whether `stmts` assign `name` (as `name = ...`, `ref name`, `out name`
+/// or `&name`).
 fn assigns(stmts: &[Stmt], name: &str) -> bool {
     let text = printed(stmts);
     occurrences(&text, name).into_iter().any(|at| {
@@ -393,8 +394,26 @@ fn assigns(stmts: &[Stmt], name: &str) -> bool {
             || after.starts_with("--")
             || before.ends_with("ref")
             || before.ends_with("out")
+            || (before.ends_with('&') && !before.ends_with("&&"))
             || before.ends_with("++")
             || before.ends_with("--")
+    })
+}
+
+/// Whether `stmts` hold a label anywhere: code elsewhere may jump into them.
+fn labelled(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Label(_) => true,
+        Stmt::Raw(_) => true,
+        Stmt::If {
+            then, otherwise, ..
+        } => labelled(then) || labelled(otherwise),
+        Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => labelled(body),
+        Stmt::Switch { cases, .. } => cases.iter().any(|(_, body)| labelled(body)),
+        Stmt::Try { body, handlers, .. } => {
+            labelled(body) || handlers.iter().any(|(_, body)| labelled(body))
+        }
+        _ => false,
     })
 }
 
@@ -992,7 +1011,8 @@ fn offset_selects(stmts: &mut Vec<Stmt>, cx: &Context, whole: &str) -> bool {
 /// The index of the test in `stmts` and the if replacing it, when
 /// `stmts` start with an offset select. Statements may stand between the
 /// select and the test when c is a local (or its negation) none of them
-/// can change: no assignment, `ref`, `out` or address of it.
+/// can change (no assignment, `ref`, `out` or address of it) and none of
+/// them is a label, which code that did not run the select jumps to.
 fn offset_select(stmts: &[Stmt], cx: &Context, whole: &str) -> Option<(usize, Stmt)> {
     let [
         first,
@@ -1039,6 +1059,7 @@ fn offset_select(stmts: &[Stmt], cx: &Context, whole: &str) -> Option<(usize, St
                 .is_none_or(|ty| ty.starts_with("ref "))
             || assigns(between, local)
             || printed(between).contains(&format!("&{local}"))
+            || labelled(between)
         {
             return None;
         }
@@ -1320,8 +1341,10 @@ fn counted(
         ),
     };
     let narrowed = narrowed.is_some();
-    // `n = a.Length;` before the step, read only by the test.
+    // `n = a.Length;` before the step, read only by the test: unless a
+    // `continue` skips it, when the test reads the length n kept.
     if body.len() >= 2
+        && !continues(&body[..body.len() - 2])
         && let Some((held, read)) = assignment_to(&body[body.len() - 2])
         && cond == format!("{counter} < {held}")
         && (occurrences(whole, held).len() == 2
@@ -1665,5 +1688,105 @@ mod lifted_shapes {
         }];
         recover(&mut stmts, &cx);
         assert!(printed(&stmts).starts_with("if (0 < l14)"));
+    }
+
+    #[test]
+    fn a_length_kept_for_the_test_stays_when_continue_skips_it() {
+        let mut types = fathom_cil::det::HashMap::default();
+        types.insert("l1".to_string(), "int[]".to_string());
+        types.insert("l2".to_string(), "int".to_string());
+        types.insert("l3".to_string(), "int".to_string());
+        let cx = Context {
+            local_types: &types,
+            retyped: Default::default(),
+        };
+        let looped = |middle: Vec<Stmt>| {
+            let mut body = middle;
+            body.extend(lines(&["l2 = l1.Length;", "l3++;"]));
+            vec![
+                Stmt::Line("l2 = l1.Length;".into()),
+                Stmt::If {
+                    cond: "0 < l2".into(),
+                    then: vec![
+                        Stmt::Line("l3 = 0;".into()),
+                        Stmt::DoWhile {
+                            body,
+                            cond: "l3 < l2".into(),
+                        },
+                    ],
+                    otherwise: Vec::new(),
+                },
+            ]
+        };
+        let mut stmts = looped(lines(&["F(l1, l3);"]));
+        recover(&mut stmts, &cx);
+        assert!(
+            printed(&stmts).contains("l3 < l1.Length"),
+            "{}",
+            printed(&stmts)
+        );
+        // A `continue` that replaced the array skips the length read: the
+        // test reads the length the variable kept.
+        let mut stmts = looped(vec![
+            Stmt::If {
+                cond: "G(l3)".into(),
+                then: vec![Stmt::Line("l1 = H();".into()), Stmt::Continue],
+                otherwise: Vec::new(),
+            },
+            Stmt::Line("F(l1, l3);".into()),
+        ]);
+        recover(&mut stmts, &cx);
+        assert!(
+            !printed(&stmts).contains("l3 < l1.Length"),
+            "{}",
+            printed(&stmts)
+        );
+    }
+
+    #[test]
+    fn an_offset_select_does_not_reach_past_a_label() {
+        let mut types = fathom_cil::det::HashMap::default();
+        types.insert("wild".to_string(), "bool".to_string());
+        let cx = Context {
+            local_types: &types,
+            retyped: Default::default(),
+        };
+        let select = |between: Vec<Stmt>| {
+            let mut stmts = vec![
+                Stmt::Line("l3 = 48L;".into()),
+                Stmt::If {
+                    cond: "wild".into(),
+                    then: lines(&["l3 = 224L;"]),
+                    otherwise: Vec::new(),
+                },
+            ];
+            stmts.extend(between);
+            stmts.push(Stmt::If {
+                cond: "l3 == 48L".into(),
+                then: lines(&["F();"]),
+                otherwise: Vec::new(),
+            });
+            stmts
+        };
+        let mut stmts = select(lines(&["G();"]));
+        recover(&mut stmts, &cx);
+        assert!(
+            printed(&stmts).contains("if (!(wild))"),
+            "{}",
+            printed(&stmts)
+        );
+        // Code elsewhere that jumps to the label has not run the select.
+        let mut stmts = select(vec![
+            Stmt::Label("L_0010".into()),
+            Stmt::Line("G();".into()),
+        ]);
+        recover(&mut stmts, &cx);
+        assert!(printed(&stmts).contains("l3 == 48L"), "{}", printed(&stmts));
+    }
+
+    #[test]
+    fn an_address_taken_is_an_assignment() {
+        assert!(assigns(&lines(&["Set(&l3);"]), "l3"));
+        assert!(!assigns(&lines(&["b = a && l3 < 4;"]), "l3"));
     }
 }
