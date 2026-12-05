@@ -839,6 +839,25 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let mut printed = Vec::new();
         structure::print(&stmts, 0, &mut printed);
         crate::tidy::fold_temporaries(&mut stmts, &printed.join("\n"));
+        // Struct locals filled field by field for one use: constructions.
+        // A local whose declaration is all the rest of the body says of it.
+        let mut printed = Vec::new();
+        structure::print(&stmts, 0, &mut printed);
+        let prelude = self.lines.join("\n");
+        let struct_locals: HashMap<String, String> = local_types
+            .iter()
+            .filter(|(name, ty)| {
+                let declaration = format!("{ty} {name} = default;");
+                let mentions = crate::ctor::occurrences(&prelude, name).len();
+                mentions == 0
+                    || (mentions == 1 && self.lines.iter().any(|l| l.trim() == declaration))
+            })
+            .map(|(name, ty)| (name.clone(), ty.clone()))
+            .collect();
+        for name in crate::structs::constructions(&mut stmts, &printed.join("\n"), &struct_locals) {
+            let declaration = format!(" {name} = default;");
+            self.lines.retain(|line| !line.ends_with(&declaration));
+        }
         let mut printed = Vec::new();
         structure::print(&stmts, 0, &mut printed);
         crate::tidy::math_calls(&mut stmts, &printed.join("\n"), self.mathf());

@@ -103,7 +103,7 @@ fn without_markers(text: &str) -> String {
 /// Whether the text of a statement before a temporary runs nothing first:
 /// an assignment or declaration prefix, `return`, and the heads of calls
 /// the temporary is the first argument of.
-fn runs_nothing_before(before: &str) -> bool {
+pub(crate) fn runs_nothing_before(before: &str) -> bool {
     let before = without_markers(before);
     let mut rest = before.trim_start();
     if let Some(r) = rest.strip_prefix("return ") {
