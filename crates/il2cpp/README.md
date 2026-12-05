@@ -255,7 +255,8 @@ struct's bytes is taken apart field by field (`translate/parts.rs`):
   several fields kept whole in a variable (a merge of an `int?` and null)
   is read the same way, by the field at the shifted offset. The upper
   bytes of a frame slot as the method found it, which Ghidra keeps in
-  place when the code stores fewer bytes, are 0, not another variable; a
+  place when the code stores fewer bytes (and no call it gives the slot's
+  address can write them), are 0, not another variable; a
   store, load or box of a value wider than its slot's variable fails.
 - A store of several fields is a store per field. A struct passed, returned
   or given to a variable is the struct its fields come from when they all

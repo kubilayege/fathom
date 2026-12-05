@@ -84,11 +84,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// Whether bytes `shift..` of stack slot value `v` are what the slot
     /// held when the method began (a frame slot below the stack pointer):
-    /// `v` is that input, or comes from it through calls (`Indirect`),
-    /// copies, merges, and stores of fewer bytes into the slot that keep
-    /// its upper ones (`Piece(Subpiece(slot, k), low)` with `low` the `k`
-    /// bytes below `shift`).
-    fn frame_leftover(&self, v: VarnodeId, shift: i64, seen: &mut HashSet<VarnodeId>) -> bool {
+    /// `v` is that input, or comes from it through copies, merges, calls
+    /// that cannot write those bytes (`Indirect`), and stores of fewer
+    /// bytes into the slot that keep its upper ones (`Piece(Subpiece(slot,
+    /// k), low)` with `low` the `k` bytes below `shift`).
+    fn frame_leftover(&mut self, v: VarnodeId, shift: i64, seen: &mut HashSet<VarnodeId>) -> bool {
         if self.space(v) != "stack" || seen.len() > 1 << 14 {
             return false;
         }
@@ -100,27 +100,31 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if n.is_input() {
             return (n.get_offset() as i64) < 0;
         }
+        let (offset, size) = (n.get_offset(), n.get_size());
         let Some(op) = self.def(v) else {
             return false;
         };
+        let code = op.code();
+        let inputs: Vec<VarnodeId> = (0..op.num_input()).map(|i| op.get_in(i)).collect();
         let same_slot = |t: &Self, x: VarnodeId| {
-            t.space(x) == "stack" && t.f.vn(x).get_offset() == n.get_offset()
+            t.space(x) == "stack"
+                && t.f.vn(x).get_offset() == offset
+                && t.f.vn(x).get_size() == size
         };
-        match op.code() {
-            OpCode::Indirect | OpCode::Copy => {
-                let x = op.get_in(0);
-                same_slot(self, x)
-                    && self.f.vn(x).get_size() == n.get_size()
-                    && self.frame_leftover(x, shift, seen)
+        match code {
+            OpCode::Copy => {
+                same_slot(self, inputs[0]) && self.frame_leftover(inputs[0], shift, seen)
             }
-            OpCode::Multiequal => (0..op.num_input()).all(|i| {
-                let x = op.get_in(i);
-                same_slot(self, x)
-                    && self.f.vn(x).get_size() == n.get_size()
-                    && self.frame_leftover(x, shift, seen)
-            }),
+            OpCode::Indirect => {
+                same_slot(self, inputs[0])
+                    && !self.may_write_slot(inputs[1], offset, i64::from(size), shift)
+                    && self.frame_leftover(inputs[0], shift, seen)
+            }
+            OpCode::Multiequal => inputs
+                .iter()
+                .all(|&x| same_slot(self, x) && self.frame_leftover(x, shift, seen)),
             OpCode::Piece => {
-                let (high, low) = (op.get_in(0), op.get_in(1));
+                let (high, low) = (inputs[0], inputs[1]);
                 let k = i64::from(self.f.vn(low).get_size());
                 if k > shift {
                     return false;
@@ -129,14 +133,56 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let Some(def) = self.def(high) else {
                     return false;
                 };
-                def.code() == OpCode::Subpiece
-                    && self.constant(def.get_in(1)) == Some(k as u64)
-                    && same_slot(self, def.get_in(0))
-                    && self.f.vn(def.get_in(0)).get_size() == n.get_size()
-                    && self.frame_leftover(def.get_in(0), shift, seen)
+                let (subpiece, from, at) =
+                    (def.code() == OpCode::Subpiece, def.get_in(0), def.get_in(1));
+                subpiece
+                    && self.constant(at) == Some(k as u64)
+                    && same_slot(self, from)
+                    && self.frame_leftover(from, shift, seen)
             }
             _ => false,
         }
+    }
+
+    /// Whether what an `Indirect` of a stack slot stands for (`cause`, its
+    /// second input) may write bytes `shift..` of the slot at `slot`, `size`
+    /// bytes long: a store through a pointer, or a call given an address in
+    /// the slot whose `out` or `ref` value reaches those bytes (to the
+    /// slot's end when its type is not known).
+    fn may_write_slot(&mut self, cause: VarnodeId, slot: u64, size: i64, shift: i64) -> bool {
+        if self.space(cause) != "iop" {
+            return true;
+        }
+        let call = PcodeOp::get_op_from_const(self.f.vn(cause).get_addr());
+        let op = self.op(call);
+        if !matches!(op.code(), OpCode::Call | OpCode::Callind) {
+            return true;
+        }
+        let args: Vec<VarnodeId> = (1..op.num_input()).map(|i| op.get_in(i)).collect();
+        for arg in args {
+            let Ok(Some(Addr {
+                base: Base::Stack(base),
+                offset,
+                index: None,
+            })) = self.address(arg)
+            else {
+                continue;
+            };
+            let at = base.wrapping_add(offset as u64);
+            let start = at.wrapping_sub(slot) as i64;
+            if start >= size {
+                continue;
+            }
+            let reach = match self.stack_types.get(&at).cloned() {
+                Some(t) => self.size_of(&t),
+                None if start < 0 => return true,
+                None => size - start,
+            };
+            if start + reach > shift {
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn arithmetic(&mut self, op: &PcodeOp) -> R<()> {
