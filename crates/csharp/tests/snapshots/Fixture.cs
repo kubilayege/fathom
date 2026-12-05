@@ -281,10 +281,11 @@ namespace Fixture
                 if (array3 != null && array2.Length != 0)
                 {
                     ptr = (int*)(((nuint)((nint)global::System.Runtime.CompilerServices.Unsafe.AsPointer<int>(ref array2[0]))));
-                    goto L_0031;
                 }
-                ptr = (int*)(((nuint)0));
-                L_0031: ;
+                else
+                {
+                    ptr = (int*)(((nuint)0));
+                }
                 return (*(int*)(ptr)) + ((int)((long)(((ulong)((nuint)((*(nint*)((((nint)(slots)) + (unchecked((nint)(sizeof(void*)))))))))))));
             }
         }

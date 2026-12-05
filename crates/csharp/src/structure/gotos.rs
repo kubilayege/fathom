@@ -753,3 +753,153 @@ fn combine_if_gotos_in(
         index += 1;
     }
 }
+
+/// `if (c) { A; goto L; } B; L:` (or L after the sequence, which falling
+/// off its end reaches) becomes `if (c) { A; } else { B; } L:`: both arms
+/// then go on at L, as the goto and falling through did. Only when no jump
+/// from outside B reaches a label inside it (it would jump into the else
+/// block) and every variable B declares at its top level is used only in B
+/// (the else block scopes it).
+pub(super) fn skips_to_else(stmts: &mut Vec<Stmt>) {
+    let mut printed = Vec::new();
+    super::print(stmts, 0, &mut printed);
+    let whole = printed.join("\n");
+    let mut ref_counts = HashMap::default();
+    count_target_refs(stmts, &mut ref_counts);
+    skips_to_else_in(stmts, &[], &whole, &ref_counts);
+}
+
+fn skip_goto(stmt: &Stmt) -> Option<&str> {
+    match stmt {
+        Stmt::If {
+            then, otherwise, ..
+        } if otherwise.is_empty() && then.len() >= 2 => match then.last() {
+            Some(Stmt::Goto(label)) => Some(label),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The names `stmts` declare at their top level, or None for opaque code.
+fn top_level_declarations(stmts: &[Stmt]) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for stmt in stmts {
+        match stmt {
+            Stmt::Raw(_) => return None,
+            Stmt::Line(text) => {
+                let trimmed = text.trim();
+                let lhs = match trimmed.split_once(" = ") {
+                    Some((lhs, _)) => lhs.trim(),
+                    None if trimmed.starts_with("ref ") => trimmed.trim_end_matches(';'),
+                    None => continue,
+                };
+                if trimmed.starts_with("ref ") || has_top_level_space(lhs) {
+                    let name: String = lhs
+                        .rsplit(' ')
+                        .next()
+                        .unwrap_or(lhs)
+                        .chars()
+                        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '@')
+                        .collect();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    names.push(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(names)
+}
+
+fn skips_to_else_in(
+    stmts: &mut Vec<Stmt>,
+    outer_after: &[String],
+    whole: &str,
+    ref_counts: &HashMap<String, usize>,
+) {
+    let mut index = 0;
+    while index < stmts.len() {
+        if let Some(target) = skip_goto(&stmts[index]) {
+            let target = target.to_string();
+            // B runs up to the first label of this sequence, which must be
+            // L, or to its end when L follows it.
+            let end = match stmts[index + 1..]
+                .iter()
+                .position(|s| matches!(s, Stmt::Label(_)))
+            {
+                Some(rel) => leading_labels(stmts, index + 1 + rel)
+                    .contains(&target)
+                    .then_some(index + 1 + rel),
+                None => outer_after.contains(&target).then_some(stmts.len()),
+            };
+            if let Some(end) = end
+                && end > index + 1
+            {
+                let rest = &stmts[index + 1..end];
+                let mut labels = HashSet::default();
+                collect_labels(rest, &mut labels);
+                let mut inner = HashMap::default();
+                count_target_refs(rest, &mut inner);
+                let closed = labels.iter().all(|l| {
+                    inner.get(l).copied().unwrap_or(0) == ref_counts.get(l).copied().unwrap_or(0)
+                });
+                let mut printed = Vec::new();
+                super::print(rest, 0, &mut printed);
+                let text = printed.join("\n");
+                let scoped = top_level_declarations(rest).is_some_and(|names| {
+                    names.iter().all(|name| {
+                        crate::ctor::occurrences(whole, name).len()
+                            == crate::ctor::occurrences(&text, name).len()
+                    })
+                });
+                if closed && scoped {
+                    let rest: Vec<Stmt> = stmts.drain(index + 1..end).collect();
+                    if let Stmt::If {
+                        then, otherwise, ..
+                    } = &mut stmts[index]
+                    {
+                        then.pop();
+                        *otherwise = rest;
+                    }
+                }
+            }
+        }
+        let child_after = if index + 1 < stmts.len() {
+            leading_labels(stmts, index + 1)
+        } else {
+            outer_after.to_vec()
+        };
+        match &mut stmts[index] {
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                skips_to_else_in(then, &child_after, whole, ref_counts);
+                skips_to_else_in(otherwise, &child_after, whole, ref_counts);
+            }
+            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => {
+                skips_to_else_in(body, &[], whole, ref_counts);
+            }
+            Stmt::Switch { cases, .. } => {
+                for (_, body) in cases {
+                    skips_to_else_in(body, &[], whole, ref_counts);
+                }
+            }
+            Stmt::Try { body, handlers, .. } => {
+                skips_to_else_in(body, &child_after, whole, ref_counts);
+                for (header, body) in handlers {
+                    let after = if header == "finally" {
+                        &[][..]
+                    } else {
+                        &child_after[..]
+                    };
+                    skips_to_else_in(body, after, whole, ref_counts);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+}

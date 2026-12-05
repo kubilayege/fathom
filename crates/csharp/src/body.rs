@@ -527,6 +527,8 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         cx: &'c MethodContext,
         function: &'c Function,
     ) -> Result<Translated, Unsupported> {
+        let jumped = crate::branches::drop_empty(function);
+        let function = jumped.as_ref().unwrap_or(function);
         let plain = BodyWriter::new(universe, cx, function, HashMap::default());
         let pins_string = |token: Token| {
             plain.method_ref(token).is_ok_and(|(name, _, _, _, owner)| {
@@ -825,12 +827,22 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 local_types.insert(format!("l{index}"), self.ty(sig)?);
             }
         }
-        let declared = crate::statements::recover(
-            &mut stmts,
-            &crate::statements::Context {
-                local_types: &local_types,
-            },
-        );
+        let statements_cx = crate::statements::Context {
+            local_types: &local_types,
+            retyped: Default::default(),
+        };
+        let declared = crate::statements::recover(&mut stmts, &statements_cx);
+        // Locals the passes narrowed keep their declaration, retyped.
+        for (name, ty) in statements_cx.retyped.into_inner() {
+            for line in &mut self.lines {
+                if let Some(old) = local_types.get(&name)
+                    && line.trim() == format!("{old} {name} = default;")
+                {
+                    *line = line.replacen(old.as_str(), &ty, 1);
+                }
+            }
+            local_types.insert(name, ty);
+        }
         for name in declared {
             let declaration = format!(" {name} = default;");
             self.lines.retain(|line| !line.ends_with(&declaration));

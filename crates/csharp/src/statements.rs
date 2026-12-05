@@ -15,6 +15,16 @@ use crate::structure::{self, Stmt};
 pub struct Context<'a> {
     /// Declared type of each local, by name.
     pub local_types: &'a fathom_cil::det::HashMap<String, String>,
+    /// Locals these passes gave another type (a `long` loop counter that
+    /// only ever holds `int` values).
+    pub retyped: std::cell::RefCell<fathom_cil::det::HashMap<String, String>>,
+}
+
+impl Context<'_> {
+    fn local_type(&self, name: &str) -> Option<String> {
+        let retyped = self.retyped.borrow().get(name).cloned();
+        retyped.or_else(|| self.local_types.get(name).cloned())
+    }
 }
 
 /// Rewrites the statements in place; returns the locals now declared by a
@@ -24,6 +34,11 @@ pub fn recover(stmts: &mut Vec<Stmt>, cx: &Context) -> Vec<String> {
     let whole = printed(stmts);
     // Mentions are counted again on the normalized statements.
     normalize(stmts, &whole);
+    let mut whole = printed(stmts);
+    if offset_selects(stmts, cx, &whole) {
+        whole = printed(stmts);
+    }
+    guarded_loops(stmts, cx, &whole);
     let whole = printed(stmts);
     let merged = increments(stmts, &whole);
     let whole = if merged { printed(stmts) } else { whole };
@@ -516,7 +531,7 @@ fn foreach(stmts: &[Stmt], cx: &Context, whole: &str) -> Option<Found> {
     // `v = e.Current;` (or a cast of it) first names the variable.
     if let Some(first) = loop_body.first()
         && let Some((variable, value)) = assignment_to(first)
-        && let Some(ty) = cx.local_types.get(variable)
+        && let Some(ty) = cx.local_type(variable)
         && (value == current
             || value
                 .strip_suffix(&format!("({current})"))
@@ -742,7 +757,7 @@ fn foreach_indexed(stmts: &[Stmt], cx: &Context, whole: &str) -> Option<Found> {
         return None;
     }
     let (variable, value) = assignment_to(first)?;
-    let ty = cx.local_types.get(variable)?;
+    let ty = cx.local_type(variable)?;
     if structure::strip_parens(value) != format!("{array}[{counter}]") {
         return None;
     }
@@ -789,7 +804,7 @@ fn for_loop(stmts: &[Stmt], cx: &Context, whole: &str) -> Option<Found> {
     let step = increment(last, counter)?;
     let core = extract_step_continues(middle, whole)?;
     let own = occurrences(whole, counter).len() == count(&stmts[..2], counter);
-    let (init, declared) = match cx.local_types.get(counter) {
+    let (init, declared) = match cx.local_type(counter) {
         Some(ty) if own => (
             format!("{ty} {counter} = {value}"),
             vec![counter.to_string()],
@@ -931,6 +946,577 @@ fn lock(stmts: &[Stmt], whole: &str) -> Option<Found> {
     ))
 }
 
+/// Clang's select of a field offset: `n = A; if (c) { n = B; } if (n ==
+/// A) { X } else { Y }`, A and B two different literals and n used nowhere
+/// else, tests whether c failed: `if (c) { Y } else { X }`. c is tested at
+/// the same point, once.
+///
+/// Returns whether anything changed.
+fn offset_selects(stmts: &mut Vec<Stmt>, cx: &Context, whole: &str) -> bool {
+    let mut changed = false;
+    let mut index = 0;
+    while index < stmts.len() {
+        if let Some((at, select)) = offset_select(&stmts[index..], cx, whole) {
+            stmts[index + at] = select;
+            stmts.drain(index..index + 2);
+            changed = true;
+        }
+        match &mut stmts[index] {
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                changed |= offset_selects(then, cx, whole);
+                changed |= offset_selects(otherwise, cx, whole);
+            }
+            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => {
+                changed |= offset_selects(body, cx, whole)
+            }
+            Stmt::Switch { cases, .. } => {
+                for (_, body) in cases {
+                    changed |= offset_selects(body, cx, whole);
+                }
+            }
+            Stmt::Try { body, handlers, .. } => {
+                changed |= offset_selects(body, cx, whole);
+                for (_, body) in handlers {
+                    changed |= offset_selects(body, cx, whole);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    changed
+}
+
+/// The index of the test in `stmts` and the if replacing it, when
+/// `stmts` start with an offset select. Statements may stand between the
+/// select and the test when c is a local (or its negation) none of them
+/// can change: no assignment, `ref`, `out` or address of it.
+fn offset_select(stmts: &[Stmt], cx: &Context, whole: &str) -> Option<(usize, Stmt)> {
+    let [
+        first,
+        Stmt::If {
+            cond: picks,
+            then: set,
+            otherwise: none,
+        },
+        ..,
+    ] = stmts
+    else {
+        return None;
+    };
+    let (held, a) = assignment_to(first)?;
+    let [second] = set.as_slice() else {
+        return None;
+    };
+    let (again, b) = assignment_to(second)?;
+    let (a, b) = (literal(a)?, literal(b)?);
+    if !none.is_empty() || again != held || a == b || occurrences(whole, held).len() != 3 {
+        return None;
+    }
+    let at = 2 + stmts[2..]
+        .iter()
+        .position(|s| count(std::slice::from_ref(s), held) > 0)?;
+    let Stmt::If {
+        cond: test,
+        then,
+        otherwise,
+    } = &stmts[at]
+    else {
+        return None;
+    };
+    let picks = structure::strip_parens(picks).to_string();
+    if at > 2 {
+        let local = structure::unwrap_negation(&picks)
+            .map(structure::strip_parens)
+            .unwrap_or(&picks);
+        let between = &stmts[2..at];
+        if !is_name(local)
+            || cx
+                .local_types
+                .get(local)
+                .is_none_or(|ty| ty.starts_with("ref "))
+            || assigns(between, local)
+            || printed(between).contains(&format!("&{local}"))
+        {
+            return None;
+        }
+    }
+    // Whether the test holds when c held, by the literal it compares with.
+    let test = structure::strip_parens(test);
+    let (negated, compared) = match structure::unwrap_negation(test) {
+        Some(inner) => (true, structure::strip_parens(inner)),
+        None => (false, test),
+    };
+    let (equal, value) = if let Some((left, right)) = compared.split_once(" == ") {
+        (true, (left, right))
+    } else {
+        (false, compared.split_once(" != ")?)
+    };
+    let (left, right) = (
+        structure::strip_parens(value.0),
+        structure::strip_parens(value.1),
+    );
+    let literal_side = if left == held {
+        right
+    } else if right == held {
+        left
+    } else {
+        return None;
+    };
+    let value = literal(literal_side)?;
+    let equal = equal != negated;
+    let holds_when_picked = match (value == b, value == a) {
+        (true, _) => equal,
+        (_, true) => !equal,
+        _ => return None,
+    };
+    Some((
+        at,
+        if holds_when_picked {
+            Stmt::If {
+                cond: picks,
+                then: then.clone(),
+                otherwise: otherwise.clone(),
+            }
+        } else if otherwise.is_empty() {
+            Stmt::If {
+                cond: structure::negate(&picks),
+                then: then.clone(),
+                otherwise: Vec::new(),
+            }
+        } else {
+            Stmt::If {
+                cond: picks,
+                then: otherwise.clone(),
+                otherwise: then.clone(),
+            }
+        },
+    ))
+}
+
+/// Clang's loop inversion back to the loop the source wrote:
+///
+/// - `if (C) { do { B } while (C); }` is `while (C) { B }`: both test C,
+///   then run B and test C again until it fails, a `continue` going to the
+///   test in either;
+/// - `if (C[i := X]) { i = X; do { B } while (C); }` is `i = X; while (C)
+///   { B }` when i appears nowhere else (setting it where the guard fails
+///   changes nothing anyone reads) and X is a literal or a variable, so
+///   testing C after the store reads what the guard read before it; so is
+///   `i = X; do { B } while (C);` when C[i := X] compares two literals and
+///   holds.
+///
+/// On the way the loop's test is put back as written:
+///
+/// - a `long` counter `i = 0L` stepped by `i += 1L` and read only as
+///   `(int)i`, tested `(int)i < N` or `i < (long)N` with N an `int`, never
+///   leaves the `int` range (each step follows a test that it is below N),
+///   so it is an `int`;
+/// - `n = a.Length;` right before the step, with `i < n` the test and n
+///   used nowhere else, tests `i < a.Length` (only the step runs between);
+///   likewise `g = E; if (0 < g)` guards `0 < E`;
+/// - `i != N` (Clang's form of `i < N` for a loop it knows runs N times),
+///   for an `int` counter starting below N and stepped by `i++`, with
+///   neither changed in the body, is `i < N`: i never passes N.
+///
+/// Returns whether anything changed.
+fn guarded_loops(stmts: &mut Vec<Stmt>, cx: &Context, whole: &str) -> bool {
+    let mut changed = false;
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                changed |= guarded_loops(then, cx, whole);
+                changed |= guarded_loops(otherwise, cx, whole);
+            }
+            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => {
+                changed |= guarded_loops(body, cx, whole)
+            }
+            Stmt::Switch { cases, .. } => {
+                for (_, body) in cases {
+                    changed |= guarded_loops(body, cx, whole);
+                }
+            }
+            Stmt::Try { body, handlers, .. } => {
+                changed |= guarded_loops(body, cx, whole);
+                for (_, body) in handlers {
+                    changed |= guarded_loops(body, cx, whole);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut index = 0;
+    while index < stmts.len() {
+        if let Some((from, to, replacement)) = guarded_loop(stmts, index, cx, whole) {
+            let count = replacement.len();
+            stmts.splice(from..to, replacement);
+            changed = true;
+            index = from + count;
+            continue;
+        }
+        index += 1;
+    }
+    changed
+}
+
+fn same_test(a: &str, b: &str) -> bool {
+    structure::strip_parens(a.trim()) == structure::strip_parens(b.trim())
+}
+
+fn is_name(text: &str) -> bool {
+    !text.is_empty()
+        && !text.starts_with(|c: char| c.is_ascii_digit())
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// The operand of a test that an integer is positive: `0 < n`, `n > 0`,
+/// `!(n < 1)`, `n >= 1`, `1 <= n`, `!(n <= 0)`.
+fn positive(test: &str) -> Option<&str> {
+    fn operand<'t>(text: &'t str, prefix: &str, suffix: &str) -> Option<&'t str> {
+        text.strip_prefix(prefix)
+            .and_then(|r| r.strip_suffix(suffix))
+            .map(structure::strip_parens)
+            .filter(|n| !n.contains(' '))
+    }
+    let test = structure::strip_parens(test);
+    match structure::unwrap_negation(test).map(structure::strip_parens) {
+        Some(inner) => operand(inner, "", " < 1").or_else(|| operand(inner, "", " <= 0")),
+        None => operand(test, "0 < ", "")
+            .or_else(|| operand(test, "", " > 0"))
+            .or_else(|| operand(test, "", " >= 1"))
+            .or_else(|| operand(test, "1 <= ", "")),
+    }
+}
+
+/// An integer literal's value (`5`, `-1`, `(-1)`, `5L`).
+fn literal(text: &str) -> Option<i64> {
+    let text = structure::strip_parens(text.trim());
+    let text = text.strip_suffix('L').unwrap_or(text);
+    text.parse().ok()
+}
+
+/// The loop statement for the loop starting at `stmts[index]`: the range
+/// of statements it replaces and the statements replacing them.
+fn guarded_loop(
+    stmts: &[Stmt],
+    index: usize,
+    cx: &Context,
+    whole: &str,
+) -> Option<(usize, usize, Vec<Stmt>)> {
+    match &stmts[index] {
+        Stmt::If {
+            cond: guard,
+            then,
+            otherwise,
+        } if otherwise.is_empty() => match then.as_slice() {
+            [Stmt::DoWhile { body, cond }] if same_test(guard, cond) => Some((
+                index,
+                index + 1,
+                vec![Stmt::Loop {
+                    cond: structure::strip_parens(cond).to_string(),
+                    body: body.clone(),
+                }],
+            )),
+            [start, Stmt::DoWhile { body, cond }] => {
+                let (counter, value) = assignment_to(start)?;
+                // Every mention of the counter is in this statement.
+                if occurrences(whole, counter).len() != count(then, counter) {
+                    return None;
+                }
+                let mut guard = structure::strip_parens(guard).to_string();
+                // `!(n < 1)`, `n > 0` and `n >= 1` of an int are `0 < n`.
+                if let Some(n) = positive(&guard)
+                    && (n.strip_suffix(".Length").is_some_and(is_name)
+                        || (is_name(n) && cx.local_type(n).as_deref() == Some("int")))
+                {
+                    guard = format!("0 < {n}");
+                }
+                let hold = index
+                    .checked_sub(1)
+                    .and_then(|before| assignment_to(&stmts[before]))
+                    .filter(|(held, _)| guard == format!("0 < {held}"));
+                let (value, body, cond, narrowed) =
+                    counted(counter, value, body, cond, cx, whole, hold)?;
+                let mut from = index;
+                // `g = E; if (0 < g)`, g used nowhere else (or only by
+                // the length read the test no longer needs): `if (0 < E)`.
+                if let Some((held, read)) = hold {
+                    let total = occurrences(whole, held).len();
+                    let left = count(&body, held) + occurrences(&cond, held).len();
+                    if left == 0 && (total == 2 || (total == 4 && count(then, held) == 2)) {
+                        guard = format!("0 < {read}");
+                        from = index - 1;
+                    }
+                }
+                if !same_test(&guard, &substitute_ident(&cond, counter, &value)) {
+                    return None;
+                }
+                narrow(cx, counter, narrowed);
+                Some((
+                    from,
+                    index + 1,
+                    vec![
+                        Stmt::Line(format!("{counter} = {value};")),
+                        Stmt::Loop { cond, body },
+                    ],
+                ))
+            }
+            _ => None,
+        },
+        start @ Stmt::Line(_) => {
+            let Some(Stmt::DoWhile { body, cond }) = stmts.get(index + 1) else {
+                return None;
+            };
+            let (counter, value) = assignment_to(start)?;
+            literal(value)?;
+            let (value, body, cond, narrowed) =
+                counted(counter, value, body, cond, cx, whole, None)?;
+            // The first test compares two literals and holds.
+            let bound = cond.strip_prefix(&format!("{counter} < "))?;
+            if literal(&value)? >= literal(bound)? {
+                return None;
+            }
+            narrow(cx, counter, narrowed);
+            Some((
+                index,
+                index + 2,
+                vec![
+                    Stmt::Line(format!("{counter} = {value};")),
+                    Stmt::Loop { cond, body },
+                ],
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The start, body and test of a counted loop `i = X; do { B } while (C);`
+/// with its test put back as written (see [`guarded_loops`]); None when
+/// the start is not a literal or a variable. `hold` is the `g = E;` before
+/// a guard `0 < g`, whose g the loop may read its length into again.
+fn counted(
+    counter: &str,
+    value: &str,
+    body: &[Stmt],
+    cond: &str,
+    cx: &Context,
+    whole: &str,
+    hold: Option<(&str, &str)>,
+) -> Option<(String, Vec<Stmt>, String, bool)> {
+    if !(is_name(value) || literal(value).is_some()) || value == counter {
+        return None;
+    }
+    let narrowed = int_counter(counter, value, body, cond, cx);
+    let (value, mut body, mut cond) = match narrowed.clone() {
+        Some((body, cond)) => ("0".to_string(), body, cond),
+        None => (
+            value.to_string(),
+            body.to_vec(),
+            structure::strip_parens(cond).to_string(),
+        ),
+    };
+    let narrowed = narrowed.is_some();
+    // `n = a.Length;` before the step, read only by the test.
+    if body.len() >= 2
+        && let Some((held, read)) = assignment_to(&body[body.len() - 2])
+        && cond == format!("{counter} < {held}")
+        && (occurrences(whole, held).len() == 2
+            || (hold == Some((held, read)) && occurrences(whole, held).len() == 4))
+        && read
+            .strip_suffix(".Length")
+            .is_some_and(|array| is_name(array) && array != counter)
+        && increment(&body[body.len() - 1], counter).is_some()
+    {
+        cond = format!("{counter} < {read}");
+        body.remove(body.len() - 2);
+    }
+    // `i != N` for `i < N`.
+    if (narrowed || cx.local_type(counter).as_deref() == Some("int"))
+        && let [middle @ .., last] = body.as_slice()
+        && increment(last, counter).as_deref() == Some(&format!("{counter}++"))
+        && !assigns(middle, counter)
+    {
+        let unequal = structure::unwrap_negation(&cond)
+            .and_then(|inner| {
+                let inner = structure::strip_parens(inner);
+                inner
+                    .split_once(" == ")
+                    .map(|(a, b)| (a.to_string(), b.to_string()))
+            })
+            .or_else(|| {
+                cond.split_once(" != ")
+                    .map(|(a, b)| (a.to_string(), b.to_string()))
+            });
+        if let Some((a, b)) = unequal {
+            let (a, b) = (structure::strip_parens(&a), structure::strip_parens(&b));
+            let bound = if a == counter {
+                Some(b)
+            } else if b == counter {
+                Some(a)
+            } else {
+                None
+            };
+            if let Some(bound) = bound
+                && (literal(bound).is_some()
+                    || (is_name(bound)
+                        && bound != counter
+                        && cx.local_type(bound).as_deref() == Some("int")
+                        && !assigns(middle, bound)))
+            {
+                cond = format!("{counter} < {bound}");
+            }
+        }
+    }
+    Some((value, body, cond, narrowed))
+}
+
+/// Records a counter [`int_counter`] made an `int`.
+fn narrow(cx: &Context, counter: &str, narrowed: bool) {
+    if narrowed {
+        cx.retyped
+            .borrow_mut()
+            .insert(counter.to_string(), "int".to_string());
+    }
+}
+
+/// `text` with each whole-identifier mention of `name` replaced by `value`.
+fn substitute_ident(text: &str, name: &str, value: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for at in occurrences(text, name) {
+        out.push_str(&text[last..at]);
+        out.push_str(value);
+        last = at + name.len();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// For the `long` counter of `i = 0L; do { B; i += 1L; } while ((int)i <
+/// N);` (or `i < (long)N`) with N an `int`: the body and test with `i` an
+/// `int`.
+fn int_counter(
+    counter: &str,
+    value: &str,
+    body: &[Stmt],
+    cond: &str,
+    cx: &Context,
+) -> Option<(Vec<Stmt>, String)> {
+    if value != "0L" || cx.local_type(counter).as_deref() != Some("long") {
+        return None;
+    }
+    let [middle @ .., last] = body else {
+        return None;
+    };
+    if structure::tidy(line(last)?) != format!("{counter} += 1L;") {
+        return None;
+    }
+    let cond = structure::strip_parens(cond);
+    let (left, right) = cond.split_once(" < ")?;
+    let (left, right) = (
+        structure::strip_parens(left),
+        structure::strip_parens(right),
+    );
+    let bound = if left == format!("(int){counter}") {
+        right
+    } else if left == counter {
+        right.strip_prefix("(long)")?
+    } else {
+        return None;
+    };
+    let bound = structure::strip_parens(bound);
+    // N is an int: a local declared so, or an array's or string's length.
+    let is_int = match bound.strip_suffix(".Length") {
+        Some(array) => is_name(array) && array != counter,
+        None => is_name(bound) && cx.local_type(bound).as_deref() == Some("int"),
+    };
+    if !is_int {
+        return None;
+    }
+    // Each mention in the body reads `(int)i`.
+    let text = printed(middle);
+    if occurrences(&text, counter)
+        .iter()
+        .any(|&at| !text[..at].ends_with("(int)"))
+    {
+        return None;
+    }
+    let mut middle = middle.to_vec();
+    uncast(&mut middle, counter);
+    middle.push(Stmt::Line(format!("{counter}++;")));
+    Some((middle, format!("{counter} < {bound}")))
+}
+
+/// Rewrites `((int)name)` and `(int)name` to `name` throughout.
+fn uncast(stmts: &mut [Stmt], name: &str) {
+    let fix = |text: &mut String| {
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for at in occurrences(text, name) {
+            let before = &text[last..at];
+            let Some(head) = before.strip_suffix("(int)") else {
+                out.push_str(&text[last..at + name.len()]);
+                last = at + name.len();
+                continue;
+            };
+            let after = &text[at + name.len()..];
+            // `((int)name)` loses its parentheses too.
+            if head.ends_with('(') && after.starts_with(')') {
+                out.push_str(&head[..head.len() - 1]);
+                out.push_str(name);
+                last = at + name.len() + 1;
+            } else {
+                out.push_str(head);
+                out.push_str(name);
+                last = at + name.len();
+            }
+        }
+        out.push_str(&text[last..]);
+        *text = out;
+    };
+    for stmt in stmts {
+        match stmt {
+            Stmt::Line(text) => fix(text),
+            Stmt::Raw(lines) => lines.iter_mut().for_each(&fix),
+            Stmt::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                fix(cond);
+                uncast(then, name);
+                uncast(otherwise, name);
+            }
+            Stmt::Loop { cond, body } | Stmt::DoWhile { body, cond } => {
+                fix(cond);
+                uncast(body, name);
+            }
+            Stmt::Switch { value, cases } => {
+                fix(value);
+                for (_, body) in cases {
+                    uncast(body, name);
+                }
+            }
+            Stmt::Try {
+                head,
+                body,
+                handlers,
+            } => {
+                fix(head);
+                uncast(body, name);
+                for (_, body) in handlers {
+                    uncast(body, name);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod lifted_shapes {
     use super::*;
@@ -982,5 +1568,102 @@ mod lifted_shapes {
         ];
         let whole = printed(&stmts);
         assert!(!normalize(&mut stmts, &whole));
+    }
+
+    #[test]
+    fn offset_selects_test_the_condition() {
+        let types = fathom_cil::det::HashMap::default();
+        let cx = Context {
+            local_types: &types,
+            retyped: Default::default(),
+        };
+        let mut stmts = vec![
+            Stmt::Line("l3 = 48L;".into()),
+            Stmt::If {
+                cond: "!wild".into(),
+                then: lines(&["l3 = 224L;"]),
+                otherwise: Vec::new(),
+            },
+            Stmt::If {
+                cond: "!(l3 == 48L)".into(),
+                then: lines(&["l4 = this.a;"]),
+                otherwise: lines(&["l4 = this.b;"]),
+            },
+        ];
+        recover(&mut stmts, &cx);
+        assert_eq!(
+            printed(&stmts),
+            "if (!wild)\n{\n    l4 = this.a;\n}\nelse\n{\n    l4 = this.b;\n}"
+        );
+        // Tested against the picked literal, with no else.
+        let mut stmts = vec![
+            Stmt::Line("l3 = 48L;".into()),
+            Stmt::If {
+                cond: "c".into(),
+                then: lines(&["l3 = 224L;"]),
+                otherwise: Vec::new(),
+            },
+            Stmt::If {
+                cond: "l3 == 48L".into(),
+                then: lines(&["F();"]),
+                otherwise: Vec::new(),
+            },
+        ];
+        recover(&mut stmts, &cx);
+        assert_eq!(printed(&stmts), "if (!(c))\n{\n    F();\n}");
+    }
+
+    #[test]
+    fn guarded_array_loop_is_foreach() {
+        let mut types = fathom_cil::det::HashMap::default();
+        types.insert("l12".to_string(), "T[]".to_string());
+        types.insert("l14".to_string(), "int".to_string());
+        types.insert("l16".to_string(), "long".to_string());
+        types.insert("l17".to_string(), "T".to_string());
+        let cx = Context {
+            local_types: &types,
+            retyped: Default::default(),
+        };
+        let mut stmts = vec![
+            Stmt::Line("l12 = this.Effects;".into()),
+            Stmt::Line("l14 = l12.Length;".into()),
+            Stmt::If {
+                cond: "0 < l14".into(),
+                then: vec![
+                    Stmt::Line("l16 = 0L;".into()),
+                    Stmt::DoWhile {
+                        body: lines(&[
+                            "l17 = l12[((int)l16)];",
+                            "l17.enabled = true;",
+                            "l14 = l12.Length;",
+                            "l16 = (l16 + 1L);",
+                        ]),
+                        cond: "((int)l16) < l14".into(),
+                    },
+                ],
+                otherwise: Vec::new(),
+            },
+            Stmt::Line("return;".into()),
+        ];
+        let declared = recover(&mut stmts, &cx);
+        assert_eq!(
+            printed(&stmts),
+            "foreach (T l17 in this.Effects)\n{\n    l17.enabled = true;\n}\nreturn;"
+        );
+        assert_eq!(declared, ["l17", "l12", "l16"]);
+        // A counter read otherwise than as an int stays a long.
+        let mut stmts = vec![Stmt::If {
+            cond: "0 < l14".into(),
+            then: vec![
+                Stmt::Line("l16 = 0L;".into()),
+                Stmt::DoWhile {
+                    body: lines(&["Use(l16 * 8L);", "l16 += 1L;"]),
+                    cond: "((int)l16) < l14".into(),
+                },
+            ],
+            otherwise: Vec::new(),
+        }];
+        recover(&mut stmts, &cx);
+        assert!(printed(&stmts).starts_with("if (0 < l14)"));
     }
 }

@@ -15,7 +15,7 @@ mod gotos;
 
 use fathom_cil::det::HashSet;
 
-use gotos::{combine_if_gotos, duplicate_small_returns, pull_try_catch_tail};
+use gotos::{combine_if_gotos, duplicate_small_returns, pull_try_catch_tail, skips_to_else};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stmt {
@@ -456,6 +456,7 @@ pub fn simplify(stmts: &mut Vec<Stmt>) {
         tidy_ifs(stmts);
         duplicate_small_returns(stmts);
         combine_if_gotos(stmts);
+        skips_to_else(stmts);
         drop_unreachable(stmts);
         if *stmts == before {
             break;
@@ -1592,6 +1593,44 @@ mod tests {
     }
 
     #[test]
+    fn skips_become_else_arms() {
+        // `if (c) { A; goto L; } B; L: After();`, B's local used only in B.
+        let mut stmts = vec![
+            Stmt::If {
+                cond: "c".into(),
+                then: vec![Stmt::Line("x = 1;".into()), Stmt::Goto("L_end".into())],
+                otherwise: vec![],
+            },
+            Stmt::Line("int v5 = Read();".into()),
+            Stmt::Line("x = v5;".into()),
+            Stmt::Label("L_end".into()),
+            Stmt::Line("Use(x);".into()),
+        ];
+        simplify(&mut stmts);
+        let mut out = Vec::new();
+        print(&stmts, 0, &mut out);
+        assert_eq!(
+            out.join("\n"),
+            "if (c)\n{\n    x = 1;\n}\nelse\n{\n    int v5 = Read();\n    x = v5;\n}\nUse(x);"
+        );
+        // A local B declares and the code after L reads stays in scope.
+        let mut stmts = vec![
+            Stmt::If {
+                cond: "c".into(),
+                then: vec![Stmt::Line("x = 1;".into()), Stmt::Goto("L_end".into())],
+                otherwise: vec![],
+            },
+            Stmt::Line("int v5 = Read();".into()),
+            Stmt::Label("L_end".into()),
+            Stmt::Line("Use(v5);".into()),
+        ];
+        simplify(&mut stmts);
+        let mut out = Vec::new();
+        print(&stmts, 0, &mut out);
+        assert!(out.join("\n").contains("goto L_end;"));
+    }
+
+    #[test]
     fn combines_if_guard_chains_into_and_else_and_or() {
         // C3: `if (!a) goto L_else; if (!b) goto L_else; A; goto L_end; L_else: B; L_end:`
         let mut stmts = vec![
@@ -1751,6 +1790,7 @@ mod tests {
             &mut for_stmts,
             &crate::statements::Context {
                 local_types: &local_types,
+                retyped: Default::default(),
             },
         );
         let mut out4 = Vec::new();

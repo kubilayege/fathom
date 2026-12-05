@@ -6,6 +6,7 @@
 pub mod asyncs;
 pub mod attributes;
 pub mod body;
+pub mod branches;
 pub mod closures;
 pub mod ctor;
 pub mod decl;
