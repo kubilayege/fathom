@@ -65,8 +65,10 @@ $FATHOM_CORPUS/<group>/<package>/in/
   (or a 32-bit cast of such a left shift), (f) a `throw null` stub in the
   readable output (`lift/readable`), which must be 0, (g) an ordered or
   `==` comparison with a NaN constant (always false: an integer test of a
-  float's bits lifted as a float comparison). Calls on fieldless
-  receivers (`UniTaskVoid`) are counted separately as benign. Run it at
+  float's bits lifted as a float comparison). Calls on some fieldless
+  awaitables (`YieldAwaitable`, `SwitchToThreadPoolAwaitable.Awaiter`) are
+  counted separately as benign; `UniTaskVoid.Forget()` on a `default` is
+  not, since the lifter passes it the result it was given. Run it at
   every checkpoint; the counts must not increase.
   `uv run tools/corpus/bugshapes.py` (or `python3` with `tree_sitter` and
   `tree_sitter_c_sharp` importable; `--json OUT` for a full report).

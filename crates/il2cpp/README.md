@@ -260,7 +260,10 @@ struct's bytes is taken apart field by field (`translate/parts.rs`):
 - A struct with no instance fields (`UniTaskVoid`, `ValueTuple`, empty tag
   structs), which IL2CPP lays out as a 1-byte dummy member under AAPCS64,
   lifts to `default(T)` (`initobj`) on loads, stores, returns, and packed
-  values.
+  values. A value of it that is a call's result, a parameter or a variable
+  and is stored on the stack is copied there, so the struct a call then
+  gets by reference is that value (`StartLevel(n).Forget()`, not
+  `default(UniTaskVoid).Forget()`).
 - Readonly fields this code writes outside a constructor lose `initonly`,
   as IL allows: C# would make copies the code does not. A field of a
   struct behind an auto-property is changed through a copy of the
@@ -409,7 +412,9 @@ Status on December 5, 2026:
   **`Switches.cs`** (ARM64 jump-table switches on dense integers, enums,
   negative bases, and non-zero offsets), **`EmptyStructs.cs`** (empty
   value types such as `UniTaskVoid`-like tokens, `ValueTuple`, empty struct
-  fields, returns, and structs containing empty struct fields) and
+  fields, returns, and structs containing empty struct fields; a returned
+  token and a returned struct passed by `in` or `ref` to a method or an
+  extension) and
   **`AbstractVirtuals.cs`** (abstract classes, multi-level abstract
   hierarchies, generic abstract classes, `is`-narrowed abstract calls, and
   `System.Type.Name` resolved via tag-0 and tag-6 vtable slots) and

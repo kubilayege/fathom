@@ -13,6 +13,50 @@ public struct EmptyEvent
 {
 }
 
+// A struct with no fields whose method reads `this`, a struct with a
+// state, and extensions that take a struct a call returned by `in` or
+// `ref` (`StartLevel(n).Forget()` on UniTask's `UniTaskVoid`).
+public struct EmptyTicket
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void Forget()
+    {
+        TokenExtensions.Last = this;
+        Console.WriteLine("forget");
+    }
+}
+
+public struct Ticket
+{
+    public int Id;
+    public int Status;
+}
+
+public static class TokenExtensions
+{
+    public static EmptyTicket Last;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void Observe(in this EmptyTicket token)
+    {
+        Last = token;
+        Console.WriteLine("observe");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void Observe(in this Ticket ticket)
+    {
+        Console.WriteLine("ticket:" + ticket.Id + "/" + ticket.Status);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void Close(ref this Ticket ticket)
+    {
+        ticket.Status = 9;
+        Console.WriteLine("closed:" + ticket.Id);
+    }
+}
+
 public struct WithEmpty
 {
     public int Code;
@@ -66,8 +110,37 @@ public static class Program
         return new WithEmpty { Code = w.Code + by, Evt = w.Evt };
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static EmptyTicket Start(int level)
+    {
+        Console.WriteLine("start:" + level);
+        return default(EmptyTicket);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static Ticket Issue(int id)
+    {
+        return new Ticket { Id = id, Status = id * 3 };
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void Play(bool ready, int level)
+    {
+        if (ready)
+        {
+            Start(level).Forget();
+            Start(level + 1).Observe();
+            Issue(level).Observe();
+            Ticket t = Issue(level + 2);
+            t.Close();
+            t.Observe();
+        }
+    }
+
     public static void Main()
     {
+        Play(true, 3);
+        Play(false, 4);
         Listener a = new Listener();
         Listener b = new SubListener();
         RunAndReturn(a, 3).Forget();

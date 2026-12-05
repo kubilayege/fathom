@@ -42,7 +42,8 @@ loops, switches, exception regions and jumps. Expressions are scanned
 lexically. A whole-place write kills the origin. A child write ends the
 search for that child but can leave other parts of the receiver zeroed.
 
-Receivers whose type is fieldless (for example `UniTaskVoid`) read nothing,
+Receivers of some fieldless awaitables (`YieldAwaitable`,
+`SwitchToThreadPoolAwaitable.Awaiter`) read nothing,
 and a default `Nullable<T>`'s `GetValueOrDefault()` or `HasValue` reads what
 null means, so they go to a separate `benign` count and are excluded from
 the gate.
@@ -81,7 +82,6 @@ PARSER = ts.Parser(ts.Language(tscs.language()))
 # member together so this exclusion never applies to an extension method
 # or to a different member that has not been checked.
 BENIGN_RECEIVERS = {
-    "Cysharp.Threading.Tasks.UniTaskVoid": {"Forget"},
     "Cysharp.Threading.Tasks.SwitchToThreadPoolAwaitable.Awaiter": {
         "GetResult", "IsCompleted",
     },
@@ -93,7 +93,7 @@ BENIGN_RECEIVERS = {
 def benign_members(typ):
     """The benign members of a receiver type, written in full or, as the
     C# writer shortens names with `using` directives, by its last names
-    (`UniTaskVoid`, `SwitchToThreadPoolAwaitable.Awaiter`)."""
+    (`YieldAwaitable`, `SwitchToThreadPoolAwaitable.Awaiter`)."""
     if typ in BENIGN_RECEIVERS:
         return BENIGN_RECEIVERS[typ]
     # A default `Nullable<T>` is null: reading whether it has a value, or

@@ -1974,6 +1974,26 @@ impl Translator<'_, '_, '_, '_> {
                 |t| t.build_struct(value, &ty),
             );
         }
+        // A struct with no fields (`UniTaskVoid`) given a value that is a
+        // call's result, a parameter or a variable (a merge of results):
+        // that value, not its no fields. Its dummy byte means nothing, but
+        // the code passes on that value (to `Forget`).
+        if a.offset == 0
+            && matches!(op.code(), OpCode::Copy | OpCode::Cast | OpCode::Indirect)
+            && self.is_empty_struct(&ty)
+            && !self.f.vn(op.get_in(0)).is_constant()
+            && self.ty(op.get_in(0))?.as_ref() == Some(&ty)
+            && !matches!(self.struct_of(op.get_in(0), &ty)?, StructOf::Fields(_))
+        {
+            let value = op.get_in(0);
+            return self.store_place(
+                &Place::Slot {
+                    start,
+                    ty: ty.clone(),
+                },
+                |t| t.build_struct(value, &ty),
+            );
+        }
         // When Clang/Ghidra splits a whole-struct stack copy (e.g. `var s = h.Opt;
         // if (!s.HasValue)`) into a single non-writable leaf write like
         // `stack[-0x30]:1 = Subpiece(Load(h.Opt), 0)` before a branch, promote it
