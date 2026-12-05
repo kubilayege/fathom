@@ -21,13 +21,62 @@ pub struct Context<'a> {
 /// statement (`foreach (T x in ...)`), whose own declarations must go.
 pub fn recover(stmts: &mut Vec<Stmt>, cx: &Context) -> Vec<String> {
     let mut declared = Vec::new();
-    let mut whole = Vec::new();
-    structure::print(stmts, 0, &mut whole);
-    let whole = whole.join("\n");
+    let whole = printed(stmts);
+    // Mentions are counted again on the normalized statements.
+    normalize(stmts, &whole);
+    let whole = printed(stmts);
     let merged = increments(stmts, &whole);
     let whole = if merged { printed(stmts) } else { whole };
     walk(stmts, cx, &whole, &mut declared);
+    for name in &declared {
+        remove_default_stores(stmts, name);
+    }
     declared
+}
+
+/// How many lines of `whole` store `name`'s default value: `name =
+/// default;` or `name = default(T);`.
+fn default_stores(whole: &str, name: &str) -> usize {
+    whole
+        .lines()
+        .filter(|l| is_default_store(l.trim(), name))
+        .count()
+}
+
+fn is_default_store(line: &str, name: &str) -> bool {
+    line.strip_prefix(name)
+        .and_then(|r| r.strip_prefix(" = default"))
+        .is_some_and(|r| r == ";" || (r.starts_with('(') && r.ends_with(");")))
+}
+
+/// Removes the lines storing `name`'s default value from `stmts`.
+fn remove_default_stores(stmts: &mut Vec<Stmt>, name: &str) {
+    stmts.retain(|s| !matches!(s, Stmt::Line(l) if is_default_store(l.trim(), name)));
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                remove_default_stores(then, name);
+                remove_default_stores(otherwise, name);
+            }
+            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => {
+                remove_default_stores(body, name)
+            }
+            Stmt::Switch { cases, .. } => {
+                for (_, body) in cases {
+                    remove_default_stores(body, name);
+                }
+            }
+            Stmt::Try { body, handlers, .. } => {
+                remove_default_stores(body, name);
+                for (_, body) in handlers {
+                    remove_default_stores(body, name);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn walk(stmts: &mut Vec<Stmt>, cx: &Context, whole: &str, declared: &mut Vec<String>) {
@@ -65,6 +114,211 @@ fn walk(stmts: &mut Vec<Stmt>, cx: &Context, whole: &str, declared: &mut Vec<Str
         }
         index += 1;
     }
+}
+
+/// Puts code native compilers rewrote back in the shapes C# compiles
+/// `foreach`, `using` and `lock` to, where the two mean the same:
+///
+/// - `try { B } catch (Exception e) { F; throw; } F` (Clang's copy of a
+///   finally block on each way out) as `try { B } finally { F }`, when `B`
+///   leaves only by falling off its end or by an exception (no `return`,
+///   `goto`, `yield`, label, or `break`/`continue` out of it), so `F` ran
+///   on exactly the paths a finally block runs it;
+/// - `while (true) { bool f = X; if (!f) break; ... }` as
+///   `while (X) { ... }`, when nothing else reads `f`.
+///
+/// Returns whether anything changed.
+fn normalize(stmts: &mut Vec<Stmt>, whole: &str) -> bool {
+    let mut changed = false;
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                changed |= normalize(then, whole);
+                changed |= normalize(otherwise, whole);
+            }
+            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => {
+                changed |= normalize(body, whole)
+            }
+            Stmt::Switch { cases, .. } => {
+                for (_, body) in cases {
+                    changed |= normalize(body, whole);
+                }
+            }
+            Stmt::Try { body, handlers, .. } => {
+                changed |= normalize(body, whole);
+                for (_, body) in handlers {
+                    changed |= normalize(body, whole);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut index = 0;
+    while index < stmts.len() {
+        if let Some(copied) = finally_copies(&stmts[index..], whole) {
+            let Stmt::Try { handlers, .. } = &mut stmts[index] else {
+                unreachable!()
+            };
+            let (_, handler) = &mut handlers[0];
+            let finally = handler[handler.len() - 1 - copied..handler.len() - 1].to_vec();
+            handlers[0] = ("finally".to_string(), finally);
+            stmts.drain(index + 1..index + 1 + copied);
+            changed = true;
+        }
+        if let Stmt::Loop { cond, body } = &mut stmts[index]
+            && cond == "true"
+            && let Some(test) = loop_test(body, whole)
+        {
+            *cond = test;
+            body.drain(0..2);
+            changed = true;
+        }
+        index += 1;
+    }
+    changed
+}
+
+/// For `stmts` starting with a `try` whose one handler catches every
+/// exception, copies the statements before its `throw;` and rethrows, and
+/// is followed by the same statements: how many those are.
+fn finally_copies(stmts: &[Stmt], whole: &str) -> Option<usize> {
+    let Stmt::Try {
+        head,
+        body,
+        handlers,
+    } = stmts.first()?
+    else {
+        return None;
+    };
+    let [(catch, handler)] = handlers.as_slice() else {
+        return None;
+    };
+    if head != "try" {
+        return None;
+    }
+    let exception = match catch.as_str() {
+        "catch" => None,
+        _ => {
+            let inner = catch
+                .strip_prefix("catch (global::System.Exception")
+                .or_else(|| catch.strip_prefix("catch (System.Exception"))
+                .or_else(|| catch.strip_prefix("catch (Exception"))?
+                .strip_suffix(')')?
+                .trim();
+            (!inner.is_empty()).then(|| inner.to_string())
+        }
+    };
+    let [rest @ .., Stmt::Line(last)] = handler.as_slice() else {
+        return None;
+    };
+    if last.trim() != "throw;" {
+        return None;
+    }
+    // Copies of the exception into variables read only by the next copy
+    // may lead: `s = e; l = s;`.
+    let mut copy = rest;
+    let mut source = exception.clone();
+    while let (Some(name), Some(first)) = (&source, copy.first()) {
+        let Some((variable, value)) = line(first)
+            .and_then(|l| l.strip_suffix(';'))
+            .and_then(|l| l.split_once(" = "))
+        else {
+            break;
+        };
+        let variable = variable.rsplit(' ').next().unwrap_or(variable);
+        let next_reads = copy
+            .get(1)
+            .and_then(line)
+            .is_some_and(|l| l.ends_with(&format!(" = {variable};")));
+        let mentions = occurrences(whole, variable).len();
+        if value != name || !(mentions == 1 || (mentions == 2 && next_reads)) {
+            break;
+        }
+        source = Some(variable.to_string());
+        copy = &copy[1..];
+    }
+    if copy.is_empty() {
+        return None;
+    }
+    // The exception is named only by the catch and its first copy.
+    if let Some(name) = &exception
+        && occurrences(whole, name).len() != 1 + usize::from(copy.len() != rest.len())
+    {
+        return None;
+    }
+    let after = stmts.get(1..1 + copy.len())?;
+    if printed(after) != printed(copy) || !stays_inside(body, false) {
+        return None;
+    }
+    Some(copy.len())
+}
+
+/// Whether `stmts` leave only by falling off their end or by throwing:
+/// no `return`, `goto`, `yield` or label anywhere, and `break` and
+/// `continue` only inside loops (and `break` inside switches) within them.
+fn stays_inside(stmts: &[Stmt], in_loop: bool) -> bool {
+    stmts.iter().all(|stmt| match stmt {
+        Stmt::Line(text) => {
+            let text = text.trim();
+            !(text.starts_with("return") || text.starts_with("goto ") || text.starts_with("yield "))
+        }
+        Stmt::Raw(_) | Stmt::Label(_) | Stmt::Goto(_) => false,
+        Stmt::Break | Stmt::Continue => in_loop,
+        Stmt::If {
+            then, otherwise, ..
+        } => stays_inside(then, in_loop) && stays_inside(otherwise, in_loop),
+        Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => stays_inside(body, true),
+        Stmt::Switch { cases, .. } => cases.iter().all(|(_, body)| {
+            // A switch's break stays in it; its continue does not.
+            stays_inside_switch(body, in_loop)
+        }),
+        Stmt::Try { body, handlers, .. } => {
+            stays_inside(body, in_loop) && handlers.iter().all(|(_, h)| stays_inside(h, in_loop))
+        }
+    })
+}
+
+fn stays_inside_switch(stmts: &[Stmt], in_loop: bool) -> bool {
+    stmts.iter().all(|stmt| match stmt {
+        Stmt::Break => true,
+        Stmt::Continue => in_loop,
+        Stmt::If {
+            then, otherwise, ..
+        } => stays_inside_switch(then, in_loop) && stays_inside_switch(otherwise, in_loop),
+        other => stays_inside(std::slice::from_ref(other), in_loop),
+    })
+}
+
+/// For an endless loop's body starting `bool f = X; if (!f) break;` with
+/// `f` read nowhere else (or `if (!X) break;`), the condition `X`.
+fn loop_test(body: &[Stmt], whole: &str) -> Option<String> {
+    let [
+        Stmt::Line(first),
+        Stmt::If {
+            cond,
+            then,
+            otherwise,
+        },
+        ..,
+    ] = body
+    else {
+        return None;
+    };
+    if !matches!(then.as_slice(), [Stmt::Break]) || !otherwise.is_empty() {
+        return None;
+    }
+    let (left, value) = first.trim().strip_suffix(';')?.split_once(" = ")?;
+    let flag = left.strip_prefix("bool ").unwrap_or(left);
+    if !flag.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    let negated = structure::unwrap_negation(cond)?;
+    if negated != flag || occurrences(whole, flag).len() != 2 {
+        return None;
+    }
+    Some(value.to_string())
 }
 
 /// `text` without parentheses around all of it.
@@ -246,9 +500,10 @@ fn foreach(stmts: &[Stmt], cx: &Context, whole: &str) -> Option<Found> {
         Dispose::Cast(d) if occurrences(whole, &d).len() != count(handler, &d) => return None,
         _ => {}
     }
-    // The enumerator appears only in these statements, and in the loop
-    // only to read Current.
-    let mentions = occurrences(whole, enumerator).len();
+    // The enumerator appears only in these statements (and in stores of
+    // its default value, which are dead: each read follows the store of
+    // GetEnumerator()), and in the loop only to read Current.
+    let mentions = occurrences(whole, enumerator).len() - default_stores(whole, enumerator);
     if mentions != count(&stmts[..2], enumerator) {
         return None;
     }
@@ -674,4 +929,58 @@ fn lock(stmts: &[Stmt], whole: &str) -> Option<Found> {
         3,
         Vec::new(),
     ))
+}
+
+#[cfg(test)]
+mod lifted_shapes {
+    use super::*;
+
+    fn lines(text: &[&str]) -> Vec<Stmt> {
+        text.iter().map(|l| Stmt::Line(l.to_string())).collect()
+    }
+
+    #[test]
+    fn clang_finally_copies_and_loop_tests() {
+        let mut stmts = vec![
+            Stmt::Line("l0 = this.items.GetEnumerator();".into()),
+            Stmt::Try {
+                head: "try".into(),
+                body: vec![Stmt::Loop {
+                    cond: "true".into(),
+                    body: vec![
+                        Stmt::Line("bool flag = l0.MoveNext();".into()),
+                        Stmt::If {
+                            cond: "!flag".into(),
+                            then: vec![Stmt::Break],
+                            otherwise: Vec::new(),
+                        },
+                        Stmt::Line("Use(l0.Current);".into()),
+                    ],
+                }],
+                handlers: vec![(
+                    "catch (global::System.Exception ex)".into(),
+                    lines(&["object obj = ex;", "l0.Dispose();", "throw;"]),
+                )],
+            },
+            Stmt::Line("l0.Dispose();".into()),
+            Stmt::Line("After();".into()),
+        ];
+        let whole = printed(&stmts);
+        assert!(normalize(&mut stmts, &whole));
+        assert_eq!(
+            printed(&stmts),
+            "l0 = this.items.GetEnumerator();\ntry\n{\n    while (l0.MoveNext())\n    {\n        Use(l0.Current);\n    }\n}\nfinally\n{\n    l0.Dispose();\n}\nAfter();"
+        );
+        // A return out of the try would skip the copy after it.
+        let mut stmts = vec![
+            Stmt::Try {
+                head: "try".into(),
+                body: lines(&["return;"]),
+                handlers: vec![("catch".into(), lines(&["l0.Dispose();", "throw;"]))],
+            },
+            Stmt::Line("l0.Dispose();".into()),
+        ];
+        let whole = printed(&stmts);
+        assert!(!normalize(&mut stmts, &whole));
+    }
 }

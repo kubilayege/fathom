@@ -337,6 +337,8 @@ pub fn name_variables(texts: &[&str], reserved: &HashSet<String>) -> Vec<String>
             declared_ty = Some(ty.to_string());
             if before.ends_with("catch (") {
                 base = Some("ex".to_string());
+            } else if before.ends_with("foreach (") && ty == "var" {
+                base = Some("item".to_string());
             } else if before.ends_with("for (") && matches!(ty, "int" | "long" | "uint" | "nint") {
                 let letters = ["i", "j", "k", "l", "m", "n"];
                 base = Some(
