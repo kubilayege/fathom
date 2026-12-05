@@ -265,8 +265,10 @@ impl Signer<'_> {
                 }
                 // The trailing MethodInfo of a managed callee: copies pass
                 // null where the canonical body passes whatever x1 holds.
+                // Not of shared generic code, which the MethodInfo tells
+                // which instance it runs as.
                 let managed =
-                    self.rt.methods.contains_key(&target) || self.rt.specs.contains_key(&target);
+                    self.rt.methods.contains_key(&target) && !self.rt.specs.contains_key(&target);
                 let end = if managed {
                     op.num_input().saturating_sub(1).max(1)
                 } else {
