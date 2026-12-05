@@ -88,7 +88,12 @@ async and iterator local functions, generic ones) and `AsyncMethods.cs` (await
 with ConfigureAwait, in loops, try/catch/finally and using; generic, ValueTask
 and async void methods) and `Properties.cs` (auto-properties with
 initializers, private setters, get-only ones set in constructors, static and
-struct ones) pass too.
+struct ones) and `FoldOrder.cs` (a value computed before the statement that
+uses it, written into that statement only where what C# evaluates first
+cannot see the difference: an array and index it changes by reference, a
+field it replaces before a member store or call through it, a property read
+before it as an argument, an array filled in a `try` whose element throws)
+pass too.
 
 **Coverage on larger sets** (`cargo run --release -p fathom-csharp --example
 csstats LIST`): method bodies written without an `unsupported` marker are

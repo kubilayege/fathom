@@ -60,7 +60,13 @@ fn movable(value: &str, local: &str) -> bool {
 
 /// A block at `stmts[at..]` for `local` of type `ty`: its length and the
 /// use with the construction in place of the local.
-fn block_at(stmts: &[Stmt], at: usize, local: &str, ty: &str) -> Option<(usize, String)> {
+fn block_at(
+    stmts: &[Stmt],
+    at: usize,
+    local: &str,
+    ty: &str,
+    is_type: &dyn Fn(&str) -> bool,
+) -> Option<(usize, String)> {
     let fields = constructor_fields(ty)?;
     let mut values = Vec::new();
     for (i, field) in fields.iter().enumerate() {
@@ -93,7 +99,7 @@ fn block_at(stmts: &[Stmt], at: usize, local: &str, ty: &str) -> Option<(usize, 
     {
         return None;
     }
-    if !crate::tidy::runs_nothing_before(&use_text[..*mention]) {
+    if !crate::tidy::runs_nothing_before(&use_text[..*mention], &values.join(", "), is_type) {
         return None;
     }
     let construction = construction(ty, &values);
@@ -124,11 +130,17 @@ fn construction(ty: &str, values: &[String]) -> String {
 /// The blocks of `stmts` (and nested statements) for `local`, as
 /// (statement list, index) paths are hard to keep: counts them, and with
 /// `rewrite` replaces them.
-fn blocks(stmts: &mut Vec<Stmt>, local: &str, ty: &str, rewrite: bool) -> usize {
+fn blocks(
+    stmts: &mut Vec<Stmt>,
+    local: &str,
+    ty: &str,
+    rewrite: bool,
+    is_type: &dyn Fn(&str) -> bool,
+) -> usize {
     let mut found = 0;
     let mut index = 0;
     while index < stmts.len() {
-        if let Some((len, written)) = block_at(stmts, index, local, ty) {
+        if let Some((len, written)) = block_at(stmts, index, local, ty, is_type) {
             found += 1;
             if rewrite {
                 stmts.splice(index..index + len, [Stmt::Line(written)]);
@@ -142,21 +154,21 @@ fn blocks(stmts: &mut Vec<Stmt>, local: &str, ty: &str, rewrite: bool) -> usize 
             Stmt::If {
                 then, otherwise, ..
             } => {
-                found += blocks(then, local, ty, rewrite);
-                found += blocks(otherwise, local, ty, rewrite);
+                found += blocks(then, local, ty, rewrite, is_type);
+                found += blocks(otherwise, local, ty, rewrite, is_type);
             }
             Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => {
-                found += blocks(body, local, ty, rewrite);
+                found += blocks(body, local, ty, rewrite, is_type);
             }
             Stmt::Switch { cases, .. } => {
                 for (_, body) in cases {
-                    found += blocks(body, local, ty, rewrite);
+                    found += blocks(body, local, ty, rewrite, is_type);
                 }
             }
             Stmt::Try { body, handlers, .. } => {
-                found += blocks(body, local, ty, rewrite);
+                found += blocks(body, local, ty, rewrite, is_type);
                 for (_, body) in handlers {
-                    found += blocks(body, local, ty, rewrite);
+                    found += blocks(body, local, ty, rewrite, is_type);
                 }
             }
             _ => {}
@@ -173,6 +185,7 @@ pub fn constructions(
     stmts: &mut Vec<Stmt>,
     whole: &str,
     types: &HashMap<String, String>,
+    is_type: &dyn Fn(&str) -> bool,
 ) -> Vec<String> {
     let mut done = Vec::new();
     let mut locals: Vec<(&String, &String)> = types
@@ -186,7 +199,7 @@ pub fn constructions(
         if mentions == 0 {
             continue;
         }
-        let count = blocks(stmts, local, ty, false);
+        let count = blocks(stmts, local, ty, false, is_type);
         // Every mention a block's (fields, use), and at most the one
         // declaration besides.
         let in_blocks = count * (fields.len() + 1);
@@ -196,7 +209,7 @@ pub fn constructions(
         if mentions == in_blocks + 1 && !declared_default(whole, local, ty) {
             continue;
         }
-        blocks(stmts, local, ty, true);
+        blocks(stmts, local, ty, true, is_type);
         done.push(local.clone());
     }
     let remaining: HashMap<String, String> = types
@@ -204,7 +217,7 @@ pub fn constructions(
         .filter(|(local, ty)| constructor_fields(ty).is_some() && !done.contains(local))
         .map(|(l, t)| (l.clone(), t.clone()))
         .collect();
-    done.extend(chains(stmts, whole, &remaining));
+    done.extend(chains(stmts, whole, &remaining, is_type));
     done
 }
 
@@ -231,22 +244,35 @@ fn fields_at<'t>(
 }
 
 /// Whether evaluating `text` (what a statement holds between two of the
-/// locals it reads) runs nothing: separators, operators, names and
-/// numeric literals only, no call, member or element access.
-fn runs_nothing(text: &str) -> bool {
-    text.split(|c: char| c.is_whitespace() || ",+-*/%".contains(c))
+/// locals it reads) ahead of `later` (the values of the constructions
+/// after it, which the IL computed first) reads the same and throws
+/// nothing: separators, operators that cannot throw (not `/` or `%`),
+/// numeric literals and names of locals or parameters that `later`
+/// neither mentions nor can change by reference. No call, member or
+/// element access.
+fn runs_nothing(text: &str, later: &str) -> bool {
+    let mut names = Vec::new();
+    let plain = text
+        .split(|c: char| c.is_whitespace() || ",+-*".contains(c))
         .filter(|token| !token.is_empty())
         .all(|token| {
             let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
             match token.chars().next() {
                 // A local or parameter: the body writer spells members
                 // with their receiver (`this.F`, `T.F`).
-                Some(c) if c.is_alphabetic() || c == '_' => token.chars().all(word),
+                Some(c) if c.is_alphabetic() || c == '_' => {
+                    names.push(token);
+                    token.chars().all(word)
+                }
                 // A numeric literal (`1.5f`).
                 Some(c) if c.is_ascii_digit() => token.chars().all(|c| word(c) || c == '.'),
                 _ => false,
             }
-        })
+        });
+    plain
+        && (names.is_empty()
+            || !crate::tidy::passes_by_reference(later)
+                && names.iter().all(|name| occurrences(later, name).is_empty()))
 }
 
 /// Construction blocks of two or more locals one after the other, then
@@ -256,7 +282,12 @@ fn runs_nothing(text: &str) -> bool {
 /// in the same order, and nothing runs before the first local is read or
 /// between two of them. Only for locals that appear nowhere else (their
 /// declaration aside).
-fn chains(stmts: &mut Vec<Stmt>, whole: &str, types: &HashMap<String, String>) -> Vec<String> {
+fn chains(
+    stmts: &mut Vec<Stmt>,
+    whole: &str,
+    types: &HashMap<String, String>,
+    is_type: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
     let mut done = Vec::new();
     let mut index = 0;
     while index < stmts.len() {
@@ -270,7 +301,7 @@ fn chains(stmts: &mut Vec<Stmt>, whole: &str, types: &HashMap<String, String>) -
             found.push((local, ty, values));
         }
         let rewritten = (found.len() >= 2)
-            .then(|| chain_use(stmts.get(at)?, whole, &found))
+            .then(|| chain_use(stmts.get(at)?, whole, &found, is_type))
             .flatten();
         if let Some(text) = rewritten {
             done.extend(found.iter().map(|(l, _, _)| (*l).clone()));
@@ -282,21 +313,21 @@ fn chains(stmts: &mut Vec<Stmt>, whole: &str, types: &HashMap<String, String>) -
             Stmt::If {
                 then, otherwise, ..
             } => {
-                done.extend(chains(then, whole, types));
-                done.extend(chains(otherwise, whole, types));
+                done.extend(chains(then, whole, types, is_type));
+                done.extend(chains(otherwise, whole, types, is_type));
             }
             Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => {
-                done.extend(chains(body, whole, types));
+                done.extend(chains(body, whole, types, is_type));
             }
             Stmt::Switch { cases, .. } => {
                 for (_, body) in cases {
-                    done.extend(chains(body, whole, types));
+                    done.extend(chains(body, whole, types, is_type));
                 }
             }
             Stmt::Try { body, handlers, .. } => {
-                done.extend(chains(body, whole, types));
+                done.extend(chains(body, whole, types, is_type));
                 for (_, body) in handlers {
-                    done.extend(chains(body, whole, types));
+                    done.extend(chains(body, whole, types, is_type));
                 }
             }
             _ => {}
@@ -311,6 +342,7 @@ fn chain_use(
     use_stmt: &Stmt,
     whole: &str,
     found: &[(&String, &String, Vec<String>)],
+    is_type: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     let Stmt::Line(use_text) = use_stmt else {
         return None;
@@ -335,10 +367,17 @@ fn chain_use(
             return None;
         }
         let between = &use_text[last..mention];
+        // The values of this construction and the ones after it, which
+        // the IL computed before `between` ran.
+        let later = found[i..]
+            .iter()
+            .flat_map(|(_, _, values)| values.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(", ");
         let ordered = if i == 0 {
-            crate::tidy::runs_nothing_before(between)
+            crate::tidy::runs_nothing_before(between, &later, is_type)
         } else {
-            runs_nothing(between)
+            runs_nothing(between, &later)
         };
         let before = between.trim_end();
         let after = &use_text[mention + local.len()..];
@@ -394,7 +433,7 @@ mod tests {
         let types =
             HashMap::from_iter([("l4".to_string(), "global::UnityEngine.Vector2".to_string())]);
         assert_eq!(
-            constructions(&mut stmts, &whole, &types),
+            constructions(&mut stmts, &whole, &types, &|_| false),
             vec!["l4".to_string()]
         );
         let out: Vec<&str> = stmts.iter().filter_map(line).collect();
@@ -414,15 +453,15 @@ mod tests {
         let mut stmts = lines(&texts);
         let types =
             HashMap::from_iter([("l4".to_string(), "global::UnityEngine.Vector2".to_string())]);
-        assert!(constructions(&mut stmts, &whole, &types).is_empty());
+        assert!(constructions(&mut stmts, &whole, &types, &|_| false).is_empty());
         // Something running before the local in its use keeps the order.
         let texts = ["l4.x = a;", "l4.y = b;", "M(F(), l4);"];
         let mut stmts = lines(&texts);
-        assert!(constructions(&mut stmts, &texts.join("\n"), &types).is_empty());
+        assert!(constructions(&mut stmts, &texts.join("\n"), &types, &|_| false).is_empty());
         // By reference.
         let texts = ["l4.x = a;", "l4.y = b;", "M(ref l4);"];
         let mut stmts = lines(&texts);
-        assert!(constructions(&mut stmts, &texts.join("\n"), &types).is_empty());
+        assert!(constructions(&mut stmts, &texts.join("\n"), &types, &|_| false).is_empty());
     }
 
     #[test]
@@ -444,7 +483,7 @@ mod tests {
             "r = M(l1, n, 1.5f, l2);",
         ];
         let mut stmts = lines(&texts);
-        let mut done = constructions(&mut stmts, &texts.join("\n"), &types);
+        let mut done = constructions(&mut stmts, &texts.join("\n"), &types, &|_| false);
         done.sort();
         assert_eq!(done, ["l1", "l2"]);
         let out: Vec<&str> = stmts.iter().filter_map(line).collect();
@@ -465,7 +504,7 @@ mod tests {
             "r = M(l1, G(), l2);",
         ];
         let mut stmts = lines(&texts);
-        assert!(constructions(&mut stmts, &texts.join("\n"), &types).is_empty());
+        assert!(constructions(&mut stmts, &texts.join("\n"), &types, &|_| false).is_empty());
         // Read in the other order.
         let texts = [
             "l1.x = a;",
@@ -478,6 +517,41 @@ mod tests {
         ];
         // (l2's block is right before the use: it alone becomes one.)
         let mut stmts = lines(&texts);
-        assert_eq!(constructions(&mut stmts, &texts.join("\n"), &types), ["l2"]);
+        assert_eq!(
+            constructions(&mut stmts, &texts.join("\n"), &types, &|_| false),
+            ["l2"]
+        );
+        // A local between the two that the second's values change, and
+        // a division that may throw before them.
+        for (value, between) in [("Mutate(ref n)", "n"), ("F()", "x / y")] {
+            let use_text = format!("r = M(l1, {between}, l2);");
+            let texts = [
+                "l1.x = a;",
+                "l1.y = b;",
+                "l1.z = c;",
+                "l1.w = d;",
+                &format!("l2.x = {value};"),
+                "l2.y = f;",
+                &use_text,
+            ];
+            let mut stmts = lines(&texts);
+            assert!(constructions(&mut stmts, &texts.join("\n"), &types, &|_| false).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_member_read_before_the_local_waits_for_its_values() {
+        let types =
+            HashMap::from_iter([("l4".to_string(), "global::UnityEngine.Vector2".to_string())]);
+        // `this.target` may be another object once `F()` has run.
+        let texts = ["l4.x = F();", "l4.y = 0.0f;", "this.target.position = l4;"];
+        let mut stmts = lines(&texts);
+        assert!(constructions(&mut stmts, &texts.join("\n"), &types, &|_| false).is_empty());
+        let texts = ["l4.x = a;", "l4.y = 0.0f;", "this.target.position = l4;"];
+        let mut stmts = lines(&texts);
+        assert_eq!(
+            constructions(&mut stmts, &texts.join("\n"), &types, &|_| false),
+            ["l4"]
+        );
     }
 }

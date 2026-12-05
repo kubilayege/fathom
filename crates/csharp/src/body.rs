@@ -910,7 +910,8 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         self.declare_in_place(&mut stmts);
         let mut printed = Vec::new();
         structure::print(&stmts, 0, &mut printed);
-        crate::tidy::fold_temporaries(&mut stmts, &printed.join("\n"));
+        let is_type = |text: &str| self.is_type_text(text);
+        crate::tidy::fold_temporaries(&mut stmts, &printed.join("\n"), &is_type);
         // Struct locals filled field by field for one use: constructions.
         // A local whose declaration is all the rest of the body says of it.
         let mut printed = Vec::new();
@@ -926,7 +927,10 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             })
             .map(|(name, ty)| (name.clone(), ty.clone()))
             .collect();
-        for name in crate::structs::constructions(&mut stmts, &printed.join("\n"), &struct_locals) {
+        let is_type = |text: &str| self.is_type_text(text);
+        for name in
+            crate::structs::constructions(&mut stmts, &printed.join("\n"), &struct_locals, &is_type)
+        {
             let declaration = format!(" {name} = default;");
             self.lines.retain(|line| !line.ends_with(&declaration));
         }
@@ -974,6 +978,87 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         });
         self.lines.extend(out);
         Ok(())
+    }
+
+    /// Whether `text` is a type as the namer spells one
+    /// (`global::Ns.Outer<A>.Inner`), so that a member after it is static.
+    fn is_type_text(&self, text: &str) -> bool {
+        let Some(path) = text.strip_prefix("global::") else {
+            return false;
+        };
+        // The names at the dots outside type arguments, with their arity.
+        let mut segments = Vec::new();
+        let (mut depth, mut arity, mut name) = (0usize, 0usize, String::new());
+        for c in path.chars() {
+            match c {
+                '<' => {
+                    if depth == 0 {
+                        arity = 1;
+                    }
+                    depth += 1;
+                }
+                '>' => depth = depth.saturating_sub(1),
+                ',' if depth == 1 => arity += 1,
+                '.' if depth == 0 => {
+                    segments.push((std::mem::take(&mut name), arity));
+                    arity = 0;
+                }
+                c if depth == 0 => name.push(c),
+                _ => {}
+            }
+        }
+        segments.push((name, arity));
+        // Each split into a namespace and a top-level type, then the types
+        // nested in it.
+        (0..segments.len()).any(|split| {
+            let (top, top_arity) = &segments[split];
+            if segments[..split].iter().any(|(_, arity)| *arity > 0) || top.starts_with("__") {
+                return false;
+            }
+            let namespace: Vec<&str> = segments[..split]
+                .iter()
+                .map(|(name, _)| name.trim_start_matches('@'))
+                .collect();
+            let top = match top_arity {
+                0 => top.trim_start_matches('@').to_string(),
+                n => format!("{}`{n}", top.trim_start_matches('@')),
+            };
+            let Some(mut ty) = self.universe.find_type(None, &namespace.join("."), &[&top]) else {
+                return false;
+            };
+            for (name, arity) in &segments[split + 1..] {
+                match self.nested_type(ty, name, *arity) {
+                    Some(inner) => ty = inner,
+                    None => return false,
+                }
+            }
+            true
+        })
+    }
+
+    /// The type nested in `outer` that the namer spells `name` with `arity`
+    /// type arguments.
+    fn nested_type(&self, outer: TypeDefId, name: &str, arity: usize) -> Option<TypeDefId> {
+        let module = self.universe.module(outer.module);
+        let mut inner: Vec<u32> = module
+            .relations
+            .enclosing_type
+            .iter()
+            .filter(|&(_, &enclosing)| enclosing == outer.rid)
+            .map(|(&inner, _)| inner)
+            .collect();
+        inner.sort_unstable();
+        inner.into_iter().find_map(|rid| {
+            let (_, names) = self
+                .universe
+                .full_name(outer.module, Token::new(TableId::TypeDef, rid))?;
+            let raw = String::from_utf8_lossy(names.last()?);
+            let (raw, raw_arity) = crate::names::split_arity(&raw);
+            (raw_arity == arity && ident(raw) == name).then_some(TypeDefId {
+                module: outer.module,
+                rid,
+            })
+        })
     }
 
     /// Whether a value is always the `this` reference of a struct method,
