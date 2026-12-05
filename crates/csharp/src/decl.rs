@@ -3185,7 +3185,51 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     let line = &text[line_start..marker.start];
                     let indent = &line[..line.len() - line.trim_start().len()];
                     let lambda = lambda.replace('\n', &format!("\n{indent}"));
-                    out.push_str(&format!("new {}({lambda})", marker.delegate));
+                    let after = &text[marker.end..];
+                    let statement = line.trim_start();
+                    // Where the target is the delegate type itself the
+                    // lambda converts to it as the creation makes it: a
+                    // slot the body writer marked (an argument one method
+                    // takes, a field, an element, a return), a local
+                    // declared with that type, or an event or delegate
+                    // added to or removed from.
+                    // (In the slot's parentheses, maybe parenthesized.)
+                    let opened = out.len() - out.trim_end_matches('(').len();
+                    if opened >= 1
+                        && out[..out.len() - opened].ends_with(crate::usings::GROUP_SLOT)
+                        && after.bytes().take(opened).all(|b| b == b')')
+                        && after.len() >= opened
+                    {
+                        out.truncate(out.len() - opened - crate::usings::GROUP_SLOT.len());
+                        out.push_str(&lambda);
+                        last = marker.end + opened;
+                        continue;
+                    }
+                    let declared = statement
+                        .strip_suffix(" = ")
+                        .and_then(|left| left.rsplit_once(' '))
+                        .is_some_and(|(ty, name)| {
+                            ty == marker.delegate
+                                && !name.is_empty()
+                                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        });
+                    // `x = ` of a local the body declares with that type.
+                    let assigned = statement.strip_suffix(" = ").is_some_and(|name| {
+                        !name.is_empty()
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            && text.lines().any(|l| {
+                                let l = l.trim_start();
+                                l.starts_with(&format!("{} {name} = ", marker.delegate))
+                                    || l == format!("{} {name};", marker.delegate)
+                            })
+                    });
+                    let declared = declared || assigned;
+                    let added = statement.ends_with(" += ") || statement.ends_with(" -= ");
+                    if (declared || added) && after.starts_with(';') {
+                        out.push_str(&lambda);
+                    } else {
+                        out.push_str(&format!("new {}({lambda})", marker.delegate));
+                    }
                 }
                 None => out.push_str(&marker.fallback),
             }

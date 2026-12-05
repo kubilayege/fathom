@@ -36,9 +36,9 @@ namespace Consumer
             long num = 0L;
             int num2 = global::Fixture.Square<global::Consumer.Uses>.Classify(3, ref num, out string text, in target.Layout);
             target.Scale<double>(2.0d);
-            global::System.EventHandler eventHandler = new global::System.EventHandler((object sender, global::System.EventArgs args) =>
+            global::System.EventHandler eventHandler = (object sender, global::System.EventArgs args) =>
             {
-            });
+            };
             global::Consumer.Uses uses = target;
             object obj = eventHandler;
             uses.Changed += (global::System.EventHandler)(obj);
