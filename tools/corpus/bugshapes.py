@@ -43,7 +43,9 @@ lexically. A whole-place write kills the origin. A child write ends the
 search for that child but can leave other parts of the receiver zeroed.
 
 Receivers whose type is fieldless (for example `UniTaskVoid`) read nothing,
-so they go to a separate `benign` count and are excluded from the gate.
+and a default `Nullable<T>`'s `GetValueOrDefault()` or `HasValue` reads what
+null means, so they go to a separate `benign` count and are excluded from
+the gate.
 
 Usage:
   bugshapes.py [--corpus DIR] [--games PKG ...] [--examples N] [--json OUT]
@@ -94,6 +96,10 @@ def benign_members(typ):
     (`UniTaskVoid`, `SwitchToThreadPoolAwaitable.Awaiter`)."""
     if typ in BENIGN_RECEIVERS:
         return BENIGN_RECEIVERS[typ]
+    # A default `Nullable<T>` is null: reading whether it has a value, or
+    # its value or default, is what the code means on a null path.
+    if typ.endswith("?") or typ.startswith(("Nullable<", "System.Nullable<")):
+        return ("GetValueOrDefault", "HasValue")
     for full, members in BENIGN_RECEIVERS.items():
         if full.endswith("." + typ):
             return members

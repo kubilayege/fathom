@@ -82,6 +82,63 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(Some(bits.1))
     }
 
+    /// Whether bytes `shift..` of stack slot value `v` are what the slot
+    /// held when the method began (a frame slot below the stack pointer):
+    /// `v` is that input, or comes from it through calls (`Indirect`),
+    /// copies, merges, and stores of fewer bytes into the slot that keep
+    /// its upper ones (`Piece(Subpiece(slot, k), low)` with `low` the `k`
+    /// bytes below `shift`).
+    fn frame_leftover(&self, v: VarnodeId, shift: i64, seen: &mut HashSet<VarnodeId>) -> bool {
+        if self.space(v) != "stack" || seen.len() > 1 << 14 {
+            return false;
+        }
+        // Around a loop: the merge brings nothing new.
+        if !seen.insert(v) {
+            return true;
+        }
+        let n = self.f.vn(v);
+        if n.is_input() {
+            return (n.get_offset() as i64) < 0;
+        }
+        let Some(op) = self.def(v) else {
+            return false;
+        };
+        let same_slot = |t: &Self, x: VarnodeId| {
+            t.space(x) == "stack" && t.f.vn(x).get_offset() == n.get_offset()
+        };
+        match op.code() {
+            OpCode::Indirect | OpCode::Copy => {
+                let x = op.get_in(0);
+                same_slot(self, x)
+                    && self.f.vn(x).get_size() == n.get_size()
+                    && self.frame_leftover(x, shift, seen)
+            }
+            OpCode::Multiequal => (0..op.num_input()).all(|i| {
+                let x = op.get_in(i);
+                same_slot(self, x)
+                    && self.f.vn(x).get_size() == n.get_size()
+                    && self.frame_leftover(x, shift, seen)
+            }),
+            OpCode::Piece => {
+                let (high, low) = (op.get_in(0), op.get_in(1));
+                let k = i64::from(self.f.vn(low).get_size());
+                if k > shift {
+                    return false;
+                }
+                // The high part kept in place: bytes `k..` of the slot before.
+                let Some(def) = self.def(high) else {
+                    return false;
+                };
+                def.code() == OpCode::Subpiece
+                    && self.constant(def.get_in(1)) == Some(k as u64)
+                    && same_slot(self, def.get_in(0))
+                    && self.f.vn(def.get_in(0)).get_size() == n.get_size()
+                    && self.frame_leftover(def.get_in(0), shift, seen)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn arithmetic(&mut self, op: &PcodeOp) -> R<()> {
         let Some(v) = op.get_out() else {
             fail!("{:?} without an output", op.code())
@@ -230,12 +287,52 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     self.asm.unary(0x6e); // conv.u8
                     return self.store(v);
                 }
-                // A shift of a struct of several fields kept whole in a
-                // variable has no C# form here.
+                // A right shift of a struct of several fields kept whole in
+                // a variable (a `Nullable<int>` merged with null): the field
+                // whose bytes it moves down, widened as the shift does.
+                // Any other shift of such bytes has no C# form.
                 let x = op.get_in(0);
                 if self.ty(x)?.is_some_and(|t| self.is_struct(&t))
                     && self.struct_var_part(x, 0, i64::from(in_size))?.is_none()
                 {
+                    let in_width = i64::from(in_size);
+                    let k = count.filter(|c| c % 8 == 0).map(|c| c as i64 / 8);
+                    if let Some(k) = k
+                        && k > 0
+                        && k < in_width
+                        && op.code() != OpCode::IntLeft
+                        && let Some(p) = self.struct_var_part(x, k, in_width - k)?
+                    {
+                        let s = in_width - k;
+                        let pty = self.part_ty(&p)?;
+                        // A float field: its bits, widened as the shift does.
+                        let float_bits = match pty {
+                            Some(Ty::Primitive(kind::R4)) if s == 4 => Some(kind::I4),
+                            _ => None,
+                        };
+                        if let Some(bits) = float_bits {
+                            self.emit_part(&p, Some(&Ty::Primitive(bits)))?;
+                            if size == 8 {
+                                self.asm.unary(if op.code() == OpCode::IntSright {
+                                    0x6a // conv.i8
+                                } else {
+                                    0x6e // conv.u8
+                                });
+                            }
+                            return self.store(v);
+                        }
+                        if op.code() == OpCode::IntSright && self.sign_extendable(&p, s)? {
+                            self.emit_part(&p, None)?;
+                            if size == 8 {
+                                self.asm.unary(0x6a); // conv.i8
+                            }
+                            return self.store(v);
+                        }
+                        if op.code() == OpCode::IntRight && self.is_zero_extendable_scalar(&pty) {
+                            self.emit_zero_extended_part(&p, s, false, i64::from(size), None)?;
+                            return self.store(v);
+                        }
+                    }
                     fail!("a shift of a struct's bytes");
                 }
                 // A shift by 32 or more needs a 64-bit value: CIL (and C#)
@@ -402,6 +499,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             OpCode::Subpiece => {
                 let shift = self.constant(op.get_in(1)).unwrap_or(0);
+                // The upper bytes of a frame slot as the method found it
+                // (Ghidra keeps them in place when the code stores fewer
+                // bytes into the slot): what an earlier call left there,
+                // which nothing reads for a value. IL locals start zeroed,
+                // and the slot's own variable does not have these bytes, so
+                // they are 0, not that variable shifted (which CIL would
+                // shift by the count's low bits).
+                if shift >= 4
+                    && self.space(a) == "stack"
+                    && self.space(v) == "stack"
+                    && self.f.vn(v).get_offset() == self.f.vn(a).get_offset().wrapping_add(shift)
+                    && self.frame_leftover(a, shift as i64, &mut HashSet::default())
+                {
+                    if size == 8 {
+                        self.asm.ldc_i8(0);
+                    } else {
+                        self.asm.ldc_i4(0);
+                    }
+                    return self.store(v);
+                }
                 // Bytes of a struct of several fields kept whole in a variable
                 // (a merge of two `Vector2`s, say): the field they are, read
                 // as the integer the bytes make.

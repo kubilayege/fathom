@@ -232,6 +232,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if let Some((part, src_size, mask_bit0)) = self.zero_extended_part(v)? {
                     return self.emit_zero_extended_part(&part, src_size, mask_bit0, size, want);
                 }
+                if let Some((part, _)) = self.sign_extended_part(v)? {
+                    self.emit_part(&part, None)?;
+                    if size == 8 {
+                        self.asm.unary(0x6a); // conv.i8
+                    }
+                    return Ok(());
+                }
                 fail!("a struct's bytes used as one value");
             }
             // A struct of one field used as that field.
@@ -514,6 +521,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
+    }
+
+    /// The type of `local`, the variable of stack slot `slot`: as declared,
+    /// else the slot's.
+    pub(super) fn stack_local_ty(&self, local: u16, slot: u64) -> Option<Ty> {
+        self.local_types
+            .get(&local)
+            .or_else(|| self.stack_types.get(&slot))
+            .cloned()
     }
 
     /// The local a stack slot lives in: the high variable Ghidra made of

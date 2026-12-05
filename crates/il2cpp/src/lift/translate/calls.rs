@@ -1012,6 +1012,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         // A number kept on the stack: its variable.
                         Some(Place::Stack(slot)) if !self.is_struct(&ty) => {
                             let local = self.stack_local(slot, Some(&ty))?;
+                            // A slot whose variable is narrower than the value
+                            // boxed (two `int` locals in an 8-byte slot): the
+                            // variable has only some of its bytes.
+                            if self
+                                .stack_local_ty(local, slot)
+                                .is_some_and(|lt| self.size_of(&lt) < self.size_of(&ty))
+                            {
+                                fail!("a box of a value wider than its stack variable");
+                            }
                             // A slot that also keeps the other kind of
                             // number: its bits.
                             bits = self

@@ -354,6 +354,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 {
                     want = Some(lt.clone());
                 }
+                // A value wider than the slot's variable (an 8-byte store
+                // into a slot that holds an `int`): the variable keeps only
+                // some of its bytes.
+                if self.stack_local_ty(local, slot).is_some_and(|lt| {
+                    !self.is_struct(&lt) && self.size_of(&lt) < i64::from(self.f.vn(v).get_size())
+                }) {
+                    fail!("a store wider than its stack variable");
+                }
                 if self.holder_of(value).ok() != Some(Holder::Local(local)) {
                     self.load(value, want.as_ref())?;
                     self.asm.stloc(local);
@@ -454,6 +462,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Some(Place::Stack(slot)) => {
                         let want = self.ty(v)?;
                         let local = self.stack_local(slot, want.as_ref())?;
+                        // A load wider than the slot's variable reads bytes
+                        // the variable does not have.
+                        if self.stack_local_ty(local, slot).is_some_and(|lt| {
+                            !self.is_struct(&lt)
+                                && self.size_of(&lt) < i64::from(self.f.vn(v).get_size())
+                        }) {
+                            fail!("a load wider than its stack variable");
+                        }
                         self.asm.ldloc(local);
                     }
                     Some(p) => {

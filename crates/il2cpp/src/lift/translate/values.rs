@@ -121,6 +121,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             | OpCode::Subpiece
             | OpCode::IntZext
             | OpCode::IntRight
+            | OpCode::IntSright
             | OpCode::IntLeft
             | OpCode::IntOr
             | OpCode::IntXor
@@ -1655,6 +1656,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     let size = i64::from(n.get_size());
                     if let Some(p) = self.part(v, 0, size)? {
                         return self.part_ty(&p);
+                    }
+                    if self.sign_extended_part(v)?.is_some() {
+                        return Ok(Some(int_ty(n.get_size())));
                     }
                     if let Some((p, src_size, _)) = self.zero_extended_part(v)? {
                         let pty = self.part_ty(&p)?;

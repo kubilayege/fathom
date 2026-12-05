@@ -340,6 +340,12 @@ impl Translator<'_, '_, '_, '_> {
                 Some(k) if offset + k >= in_width => Some(Part::Const(0, size)),
                 _ => None,
             },
+            // The bytes an arithmetic shift moves down; the ones it fills
+            // with the sign are no field ([`Self::sign_extended_part`]).
+            OpCode::IntSright => match shift(self) {
+                Some(k) if offset + k + size <= in_width => self.part(a, offset + k, size)?,
+                _ => None,
+            },
             OpCode::IntLeft => match shift(self) {
                 Some(k) if offset >= k => self.part(a, offset - k, size)?,
                 Some(k) if offset + size <= k => Some(Part::Const(0, size)),
@@ -441,7 +447,7 @@ impl Translator<'_, '_, '_, '_> {
 
     /// Whether `ty` is an integer, bool, char, or enum scalar (not float,
     /// reference, or struct), safe to zero-extend as raw integer bytes.
-    fn is_zero_extendable_scalar(&self, ty: &Option<Ty>) -> bool {
+    pub(super) fn is_zero_extendable_scalar(&self, ty: &Option<Ty>) -> bool {
         match ty {
             None => true,
             Some(Ty::Primitive(
@@ -512,6 +518,50 @@ impl Translator<'_, '_, '_, '_> {
         Ok(None)
     }
 
+    /// A signed field in the top bytes of struct bytes shifted down by an
+    /// arithmetic shift (`x >> 32` of a `Nullable<int>`'s register reads
+    /// its value, sign-extended): the field and its size.
+    pub(super) fn sign_extended_part(&mut self, v: VarnodeId) -> R<Option<(Part, i64)>> {
+        let Some(op) = self.def(v) else {
+            return Ok(None);
+        };
+        if op.code() != OpCode::IntSright {
+            return Ok(None);
+        }
+        let a = op.get_in(0);
+        let width = i64::from(self.f.vn(v).get_size());
+        let Some(bits) = self.constant(op.get_in(1)) else {
+            return Ok(None);
+        };
+        if bits % 8 != 0 || i64::from(self.f.vn(a).get_size()) != width {
+            return Ok(None);
+        }
+        let k = bits as i64 / 8;
+        let s = width - k;
+        if !matches!(s, 1 | 2 | 4) {
+            return Ok(None);
+        }
+        let Some(p) = self.part(a, k, s)? else {
+            return Ok(None);
+        };
+        if self.part_uses_in_progress(&p) {
+            return Ok(None);
+        }
+        Ok(self.sign_extendable(&p, s)?.then_some((p, s)))
+    }
+
+    /// Whether `p`, `s` bytes wide, pushed and widened with `conv.i8`, is
+    /// its bytes sign-extended: a field the IL stack keeps sign-extended,
+    /// or of its full width.
+    pub(super) fn sign_extendable(&mut self, p: &Part, s: i64) -> R<bool> {
+        Ok(matches!(
+            (s, self.part_ty(p)?),
+            (1, Some(Ty::Primitive(kind::I1)))
+                | (2, Some(Ty::Primitive(kind::I2)))
+                | (4, Some(Ty::Primitive(kind::I4 | kind::U4)))
+        ))
+    }
+
     /// Bytes `offset..offset + size` of a struct kept whole in a variable
     /// (a local or a by-value parameter of the struct's type) as a field
     /// of that variable.
@@ -561,7 +611,7 @@ impl Translator<'_, '_, '_, '_> {
             }
             return Ok(true);
         }
-        Ok(self.zero_extended_part(v)?.is_some())
+        Ok(self.zero_extended_part(v)?.is_some() || self.sign_extended_part(v)?.is_some())
     }
 
     /// Emits a zero-extended packed scalar field returned by `zero_extended_part`.

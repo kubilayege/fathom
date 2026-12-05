@@ -230,7 +230,13 @@ struct's bytes is taken apart field by field (`translate/parts.rs`):
 
 - A register or load that holds several fields is *packed*. Its shifts,
   masks, ors and pieces are followed back to the field, value or constant
-  each byte range is, and only whole fields are read.
+  each byte range is, and only whole fields are read. An arithmetic shift
+  that brings a signed field down reads it sign-extended, and a struct of
+  several fields kept whole in a variable (a merge of an `int?` and null)
+  is read the same way, by the field at the shifted offset. The upper
+  bytes of a frame slot as the method found it, which Ghidra keeps in
+  place when the code stores fewer bytes, are 0, not another variable; a
+  store, load or box of a value wider than its slot's variable fails.
 - A store of several fields is a store per field. A struct passed, returned
   or given to a variable is the struct its fields come from when they all
   come from one, or a new local with its fields set.
@@ -411,8 +417,10 @@ Status on December 5, 2026:
   its call-site ranges), **`SingleMath.cs`** (single-precision libm calls)
   and **`BitCasts.cs`** (bit casts both ways, 32 and 64 bit, from
   parameters, locals, fields, array elements, a union and a pointer, and
-  integer tests of a float's bits): all 40 recompiled programs print the
-  same as the originals.
+  integer tests of a float's bits) and **`StructMergeShifts.cs`** (an
+  `int?`, a pair of ints and a pair of floats merged across branches and
+  read field by field): all 41 recompiled programs print the same as the
+  originals.
 - **`Assembly-CSharp` of ten games** (five version 31, five version 39;
   `tools/corpus` lifts and checks them): the lifted C# compiles with Roslyn
   against Unity 6000.0's reference assemblies. The one exception is 2
@@ -424,15 +432,15 @@ Status on December 5, 2026:
   | --- | ---: | ---: | ---: |
   | Bee Colony | 31 | 4,553 | 5,007 |
   | Gift Sort | 31 | 8,280 | 8,940 |
-  | Color Grass | 31 | 13,795 | 16,143 |
-  | Cat Block Jam | 31 | 31,459 | 32,536 |
+  | Color Grass | 31 | 13,793 | 16,143 |
+  | Cat Block Jam | 31 | 31,455 | 32,536 |
   | Tap Arrow | 31 | 215 | 237 |
   | Cube Blast | 39 | 5,879 | 6,333 |
   | Pile Pop | 39 | 3,031 | 4,638 |
   | Can Knockdown 3 | 39 | 1,761 | 2,836 |
   | Tidy Up | 39 | 591 | 724 |
   | Block Order | 39 | 46 | 54 |
-  | **Total** | | **69,610** | **77,448** |
+  | **Total** | | **69,604** | **77,448** |
 
   That is 89.9% of all methods. 3,559 of the methods that do not lift use
   metadata usages that PairIP encrypts (Color Grass, Pile Pop, Can
