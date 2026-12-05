@@ -2500,6 +2500,64 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         Ok(text)
     }
 
+    /// [`Self::assigned`], marked for the last pass when the target is of
+    /// the value's own delegate type (see `usings::method_group`): a
+    /// delegate creation over an instance method's group that lands there,
+    /// even after tidy folds a local into it, is then written as the group,
+    /// which C# converts to that type as `new D(x.M)` creates it. Only for
+    /// targets that stay where they are (fields, elements, returns,
+    /// arguments of a call one method takes), never a local tidy could
+    /// move into another use.
+    fn assigned_group(
+        &self,
+        expr: &Expr,
+        target: &TypeSig,
+        locals: bool,
+    ) -> Result<String, Unsupported> {
+        let text = self.assigned(expr, target)?;
+        let target = self.canonical(target);
+        // What can become a creation there: one, or (as an argument, with
+        // `locals`) a local the body writer made up, which tidy may replace
+        // with its value. A named variable stays what it is, and a field
+        // store keeps its plain value, which the constructor pass reads.
+        let generated = |t: &str| {
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            t.strip_prefix('l').is_some_and(digits)
+                || t.strip_prefix('v').is_some_and(digits)
+                || t.strip_prefix('s').is_some_and(|r| {
+                    r.split_once('_').is_some_and(|(o, i)| {
+                        !o.is_empty() && o.bytes().all(|b| b.is_ascii_hexdigit()) && digits(i)
+                    })
+                })
+        };
+        if expr.byref
+            || expr.ty.as_ref().map(|t| self.canonical(t)) != Some(target.clone())
+            || !self.is_delegate(&target)
+            || text.contains('\u{2}')
+            || !(text.contains(crate::usings::METHOD_GROUP) || locals && generated(&text))
+        {
+            return Ok(text);
+        }
+        Ok(format!("{}({text})", crate::usings::GROUP_SLOT))
+    }
+
+    /// Whether `sig` names a delegate type.
+    fn is_delegate(&self, sig: &TypeSig) -> bool {
+        let token = match unmodified(sig) {
+            TypeSig::Type(_, token) => *token,
+            TypeSig::GenericInst(generic, _) => match &**generic {
+                TypeSig::Type(_, token) => *token,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        self.class_chain(token).is_some_and(|chain| {
+            chain
+                .iter()
+                .any(|&id| self.universe.type_name(id) == "System.MulticastDelegate")
+        })
+    }
+
     /// The constant `value` of enum `sig` as its members: `E.A`, or for a
     /// `[Flags]` enum `(E.A | E.B)`. With `wrap`, `value` is first taken
     /// modulo the enum's underlying type, as an IL conversion does; without,
@@ -2710,7 +2768,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     .yield_type
                     .clone()
                     .ok_or("yield outside an iterator")?;
-                let value = self.assigned(&args[0], &ty)?;
+                let value = self.assigned_group(&args[0], &ty, false)?;
                 self.statement(format!("yield return {value};"))?;
                 None
             }
@@ -2919,7 +2977,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             Op::StFld(field) => {
                 let (name, field_ty, _) = self.field(*field)?;
                 let receiver = self.receiver(&args[0], *field)?;
-                let value = self.assigned(&args[1], &field_ty)?;
+                let value = self.assigned_group(&args[1], &field_ty, false)?;
                 self.statement(format!("{receiver}.{name} = {value};"))?;
                 None
             }
@@ -2949,7 +3007,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             }
             Op::StSFld(field) => {
                 let (name, field_ty, owner) = self.field(*field)?;
-                let value = self.assigned(&args[0], &field_ty)?;
+                let value = self.assigned_group(&args[0], &field_ty, false)?;
                 self.statement(format!("{owner}.{name} = {value};"))?;
                 None
             }
@@ -3083,7 +3141,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 }) =>
             {
                 let element = self.initializers.last().expect("checked").element.clone();
-                let value = self.assigned(&args[2], &element)?;
+                let value = self.assigned_group(&args[2], &element, false)?;
                 let init = self.initializers.last_mut().expect("checked");
                 init.uses_locals |= args[2].uses_locals;
                 init.elements.push(value);
@@ -3097,7 +3155,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 };
                 let array = self.array_operand(&args[0], &element)?;
                 let index = self.index(&args[1])?;
-                let value = self.assigned(&args[2], &element)?;
+                let value = self.assigned_group(&args[2], &element, false)?;
                 self.statement(format!("{array}[{index}] = {value};"))?;
                 None
             }
@@ -3687,6 +3745,116 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 .map(|&id| self.methods_named(id, name))
                 .sum::<usize>()
                 == 1
+    }
+
+    /// Whether, of the methods C# may look `name` up in for this call (as
+    /// [`Self::single_candidate`] finds them), exactly one can take `count`
+    /// arguments: with that many parameters, or more whose extra ones are
+    /// optional, or a `params` array.
+    fn one_with_arity(
+        &self,
+        kind: CallKind,
+        name: &str,
+        owner: Option<&TypeSig>,
+        receiver: Option<&Expr>,
+        count: usize,
+    ) -> bool {
+        let class = |sig: &TypeSig| match unmodified(sig) {
+            TypeSig::Type(_, token) => Some(*token),
+            TypeSig::GenericInst(generic, _) => match &**generic {
+                TypeSig::Type(_, token) => Some(*token),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(owner_chain) = owner.and_then(class).and_then(|o| self.class_chain(o)) else {
+            return false;
+        };
+        let name = if kind == CallKind::NewObj {
+            ".ctor"
+        } else {
+            name
+        };
+        let mut types: Vec<TypeDefId> = if kind == CallKind::NewObj {
+            vec![owner_chain[0]]
+        } else {
+            owner_chain
+        };
+        if kind != CallKind::NewObj
+            && let Some(receiver) = receiver
+        {
+            if receiver.byref {
+                return false;
+            }
+            let Some(chain) = receiver
+                .ty
+                .as_ref()
+                .and_then(class)
+                .and_then(|t| self.class_chain(t))
+            else {
+                return false;
+            };
+            types.extend(chain);
+        }
+        types.sort_unstable_by_key(|id| (id.module.0, id.rid));
+        types.dedup();
+        let mut candidates = 0;
+        for id in types {
+            let module = self.universe.module(id.module);
+            let metadata = module.metadata();
+            let tables = &metadata.tables;
+            if TypeDefRow::read(tables, id.rid).is_ok_and(|row| row.flags & 0x20 != 0) {
+                return false;
+            }
+            for m in metadata.type_methods(id.rid).unwrap_or_default() {
+                let Ok(row) = MethodDefRow::read(tables, m) else {
+                    return false;
+                };
+                if metadata.strings.get(row.name.0).ok().as_deref() != Some(name) {
+                    continue;
+                }
+                let Some(sig) = metadata
+                    .blobs
+                    .get(row.signature.0)
+                    .ok()
+                    .and_then(|blob| sig::method(blob).ok())
+                else {
+                    return false;
+                };
+                let n = sig.params.len();
+                let params: Vec<(u16, u16, u32)> = metadata
+                    .method_params(m)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|rid| {
+                        let p = ParamRow::read(tables, rid).ok()?;
+                        Some((p.sequence, p.flags, rid))
+                    })
+                    .collect();
+                let flags_of = |index: usize| {
+                    params
+                        .iter()
+                        .find(|(sequence, _, _)| usize::from(*sequence) == index + 1)
+                        .copied()
+                };
+                let params_array = n > 0
+                    && flags_of(n - 1).is_some_and(|(_, _, rid)| {
+                        self.has_attribute_on(
+                            id.module,
+                            Token::new(TableId::Param, rid),
+                            "ParamArrayAttribute",
+                        )
+                    });
+                let optional_rest = n > count
+                    && (count..n).all(|i| {
+                        flags_of(i).is_some_and(|(_, flags, _)| flags & (0x1000 | 0x10) != 0)
+                    });
+                if n == count || optional_rest || (params_array && n - 1 <= count) {
+                    candidates += 1;
+                }
+            }
+        }
+        candidates == 1
     }
 
     /// How many methods `id` declares with the name `name`.
@@ -4832,6 +5000,10 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     });
                     if is_protected && owner != self.declaring_type_text()? {
                         format!("({receiver}).{target_name}{generic}")
+                    } else if receiver == "this" && owner == self.declaring_type_text()? {
+                        // A cast of `this` to its own class changes nothing
+                        // member lookup sees.
+                        format!("this.{target_name}{generic}")
                     } else {
                         format!("(({owner})({receiver})).{target_name}{generic}")
                     }
@@ -4885,7 +5057,15 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     target_owner.ok_or("delegate target without owner")?
                 )
             };
-            let mut text = format!("new {owner_text}({group})");
+            // An instance method's group marked: the last pass writes it
+            // bare where the target gives the delegate type (see
+            // `usings::method_group`). Roslyn caches the delegate of a
+            // static method's group in a field, which `new` does not.
+            let mut text = if instance {
+                format!("new {owner_text}({}({group}))", crate::usings::METHOD_GROUP)
+            } else {
+                format!("new {owner_text}({group})")
+            };
             // A compiler-generated method (`<Main>b__0_0`) is a lambda: mark
             // the creation so the declaration writer can put the lambda here.
             if matches!(
@@ -4978,7 +5158,37 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             {
                 let mode = callee.modes.get(index).copied().unwrap_or("");
                 if mode.is_empty() && !matches!(unmodified(param), TypeSig::ByRef(_)) {
-                    texts[index] = self.assigned(arg, param)?;
+                    texts[index] = self.assigned_group(arg, param, false)?;
+                }
+            }
+        }
+
+        // A delegate creation over a method group as an argument where one
+        // method of the name takes this many arguments: the group, which
+        // only that method's parameter then converts.
+        if !vararg
+            && callee.property.is_none()
+            && callee.event.is_none()
+            && callee.operator.is_none()
+            && !texts.iter().any(|t| t.contains(crate::usings::GROUP_SLOT))
+            && rest
+                .iter()
+                .zip(&signature.params)
+                .any(|(arg, param)| arg.ty.is_some() && self.is_delegate(&self.canonical(param)))
+            && self.one_with_arity(kind, &name, owner_sig.as_ref(), receiver, texts.len())
+        {
+            for (index, (arg, param)) in rest
+                .iter()
+                .zip(&signature.params)
+                .enumerate()
+                .take(required)
+            {
+                let mode = callee.modes.get(index).copied().unwrap_or("");
+                if mode.is_empty() && !matches!(unmodified(param), TypeSig::ByRef(_)) {
+                    let slot = self.assigned_group(arg, param, true)?;
+                    if slot.starts_with(crate::usings::GROUP_SLOT) {
+                        texts[index] = slot;
+                    }
                 }
             }
         }
@@ -5248,7 +5458,32 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     format!("{target}.{name}{generic}({})", texts.join(", "))
                 }
             }
-            None => format!("{owner_text}.{name}{generic}({})", texts.join(", ")),
+            None => match self.extension_receiver(method, &name, &signature, rest, &owner_text)? {
+                // Written `receiver.M(...)` where `using` can import the
+                // owner's namespace (see `crate::extensions`).
+                Some(first) => format!(
+                    "{owner_text}.{}{name}{generic}({}({first}){}{})",
+                    crate::extensions::CALL,
+                    crate::extensions::RECEIVER,
+                    if texts.len() > 1 { ", " } else { "" },
+                    texts[1..].join(", ")
+                ),
+                None if self.interpolates(&name, owner_sig.as_ref(), &signature, rest)
+                    && !texts
+                        .iter()
+                        .any(|t| t.contains('\u{2}') || t.contains('\n')) =>
+                {
+                    format!(
+                        "{owner_text}.{name}({})",
+                        texts
+                            .iter()
+                            .map(|t| format!("{}({t})", crate::interpolation::PART))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+                None => format!("{owner_text}.{name}{generic}({})", texts.join(", ")),
+            },
         };
         if returns {
             let mut call_text = call_text;
@@ -5274,6 +5509,406 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         } else {
             self.statement(format!("{call_text};"))
         }
+    }
+
+    /// Whether a static call is `string.Concat` of two to four strings or
+    /// `string.Format` of a format and one to three objects not all
+    /// strings, which the
+    /// last pass writes as an interpolated string where it can (see
+    /// `crate::interpolation`).
+    fn interpolates(
+        &self,
+        name: &str,
+        owner: Option<&TypeSig>,
+        signature: &MethodSig,
+        args: &[Expr],
+    ) -> bool {
+        let string = TypeSig::Primitive(Primitive::String);
+        let object = TypeSig::Primitive(Primitive::Object);
+        if owner.map(|o| self.canonical(o)) != Some(string.clone())
+            || signature.header & header::HAS_THIS != 0
+            || signature.generic_param_count != 0
+            || self.canonical(&signature.ret) != string
+            || !(2..=4).contains(&signature.params.len())
+        {
+            return false;
+        }
+        let params: Vec<TypeSig> = signature.params.iter().map(|p| self.canonical(p)).collect();
+        match name {
+            "Concat" => params.iter().all(|p| *p == string),
+            // With string holes only, the interpolated string would be a
+            // `Concat`: at least one hole is of another (known) type.
+            "Format" => {
+                let types: Option<Vec<TypeSig>> = args
+                    .iter()
+                    .skip(1)
+                    .map(|a| a.ty.as_ref().map(|t| self.canonical(t)))
+                    .collect();
+                params[0] == string
+                    && params[1..].iter().all(|p| *p == object)
+                    && types.is_some_and(|types| types.iter().any(|t| *t != string))
+            }
+            _ => false,
+        }
+    }
+
+    /// The receiver text of a static call to write as an extension method
+    /// call `receiver.M(...)`, when C# binds that to the same method (see
+    /// `crate::extensions`): the method is an extension method, no other
+    /// class of the loaded modules declares one of that name, member lookup
+    /// on the receiver's type finds nothing of that name, and the receiver
+    /// converts to the first parameter by an identity, reference or boxing
+    /// conversion as written.
+    fn extension_receiver(
+        &self,
+        method: Token,
+        name: &str,
+        signature: &MethodSig,
+        args: &[Expr],
+        owner_text: &str,
+    ) -> Result<Option<String>, Unsupported> {
+        let (Some(param), Some(first)) = (signature.params.first(), args.first()) else {
+            return Ok(None);
+        };
+        let param = unmodified(param);
+        if matches!(
+            param,
+            TypeSig::ByRef(_) | TypeSig::Ptr(_) | TypeSig::FnPtr(_)
+        ) || signature.header & header::KIND_MASK == header::VARARG
+            || !owner_text.starts_with("global::")
+            || owner_text.contains('<')
+        {
+            return Ok(None);
+        }
+        let Some(definition) = self.resolve_method(method) else {
+            return Ok(None);
+        };
+        if !crate::extensions::has_attribute(
+            self.universe,
+            definition.module,
+            Token::new(TableId::MethodDef, definition.rid),
+            "ExtensionAttribute",
+        ) {
+            return Ok(None);
+        }
+        let Some(&owner_rid) = self
+            .universe
+            .module(definition.module)
+            .relations
+            .method_owner
+            .get(&definition.rid)
+        else {
+            return Ok(None);
+        };
+        let owner_class = TypeDefId {
+            module: definition.module,
+            rid: owner_rid,
+        };
+        let index = crate::extensions::methods_by_name(self.universe);
+        let others: Vec<&crate::extensions::Extension> = index
+            .get(name)
+            .map(|all| all.iter().filter(|e| e.class != owner_class).collect())
+            .unwrap_or_default();
+        let Some(first_ty) = first.ty.as_ref() else {
+            return Ok(None);
+        };
+        if first.byref
+            || first.text == "null"
+            || first.text.starts_with("__")
+            || first.text.contains("=>")
+            || first.text.contains('\u{2}')
+        {
+            return Ok(None);
+        }
+        let text = self.argument(first, param, "")?;
+        // The receiver's static type: the parameter's when the argument
+        // is cast to it, else the argument's own.
+        let cast = text != first.text;
+        let receiver_ty = if cast {
+            param.clone()
+        } else {
+            self.canonical(first_ty)
+        };
+        if !cast {
+            let param_c = self.canonical(param);
+            let converts = receiver_ty == param_c
+                || matches!(param_c, TypeSig::Var(_) | TypeSig::MVar(_))
+                || param_c == TypeSig::Primitive(Primitive::Object)
+                || self.is_interface(&param_c)
+                || (self.is_reference_type(&receiver_ty)
+                    && self.related(Some(&receiver_ty), Some(&param_c)));
+            if !converts {
+                return Ok(None);
+            }
+        }
+        if self.lookup_finds(&receiver_ty, name) != Some(false) {
+            return Ok(None);
+        }
+        // Another class's extension method of the name that might apply
+        // would join the candidates once its namespace is imported.
+        for other in others {
+            let applies = match &other.first {
+                Some(first) => !self.never_receives(&receiver_ty, other.class.module, first),
+                None => true,
+            };
+            if applies {
+                return Ok(None);
+            }
+        }
+        Ok(Some(text))
+    }
+
+    /// The type definition a signature names (a primitive's `System`
+    /// struct or class, an array's `System.Array`) in `module`.
+    fn sig_definition(&self, module: ModuleId, sig: &TypeSig) -> Option<TypeDefId> {
+        let system = |n: &str| self.universe.find_type(None, "System", &[n]);
+        let sig = if module == self.cx.universe_module {
+            self.canonical(sig)
+        } else {
+            unmodified(sig).clone()
+        };
+        match sig {
+            TypeSig::Type(_, token) => self.universe.resolve_type_token(module, token).ok(),
+            TypeSig::GenericInst(generic, _) => match *generic {
+                TypeSig::Type(_, token) => self.universe.resolve_type_token(module, token).ok(),
+                _ => None,
+            },
+            TypeSig::SzArray(_) | TypeSig::Array(..) => system("Array"),
+            TypeSig::Primitive(Primitive::String) => system("String"),
+            TypeSig::Primitive(Primitive::Object) => system("Object"),
+            _ => None,
+        }
+    }
+
+    /// Every interface `id`, its base classes and their interfaces
+    /// implement or derive from (`id` itself when it is one); `None` when
+    /// one does not resolve.
+    fn interfaces_of(&self, id: TypeDefId) -> Option<HashSet<TypeDefId>> {
+        let mut found = HashSet::default();
+        let mut work = vec![id];
+        let mut seen = HashSet::default();
+        while let Some(id) = work.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let module = self.universe.module(id.module);
+            let metadata = module.metadata();
+            let tables = &metadata.tables;
+            if TypeDefRow::read(tables, id.rid).ok()?.flags & 0x20 != 0 {
+                found.insert(id);
+            }
+            if let Some(base) = self.universe.base_type(id).ok()? {
+                work.push(base);
+            }
+            for &row in module
+                .relations
+                .interface_impls
+                .get(&id.rid)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+            {
+                let implementation = InterfaceImplRow::read(tables, row).ok()?;
+                let token = match implementation.interface.table_id() {
+                    Some(TableId::TypeSpec) => {
+                        let spec =
+                            TypeSpecRow::read(tables, implementation.interface.rid()).ok()?;
+                        let blob = metadata.blobs.get(spec.signature.0).ok()?;
+                        match sig::type_spec(blob).ok()? {
+                            TypeSig::GenericInst(generic, _) => match *generic {
+                                TypeSig::Type(_, token) => token,
+                                _ => return None,
+                            },
+                            _ => return None,
+                        }
+                    }
+                    _ => implementation.interface,
+                };
+                work.push(self.universe.resolve_type_token(id.module, token).ok()?);
+            }
+        }
+        Some(found)
+    }
+
+    /// Whether a receiver of type `receiver` can never be the first
+    /// argument of an extension method whose first parameter is `first`
+    /// (in `module`): no identity, implicit reference or boxing conversion
+    /// takes it there, the only ones C# allows for a receiver.
+    fn never_receives(&self, receiver: &TypeSig, module: ModuleId, first: &TypeSig) -> bool {
+        let (Some(r), Some(p)) = (
+            self.sig_definition(self.cx.universe_module, receiver),
+            self.sig_definition(module, first),
+        ) else {
+            return false;
+        };
+        if r == p {
+            return false;
+        }
+        let flags = |id: TypeDefId| {
+            TypeDefRow::read(&self.universe.module(id.module).metadata().tables, id.rid)
+                .map(|row| row.flags)
+                .ok()
+        };
+        let (Some(r_flags), Some(p_flags)) = (flags(r), flags(p)) else {
+            return false;
+        };
+        let interface = |f: u32| f & 0x20 != 0;
+        let (Ok(r_value), Ok(p_value)) = (
+            self.universe.is_value_type(r),
+            self.universe.is_value_type(p),
+        ) else {
+            return false;
+        };
+        // A struct receives only its own type.
+        if p_value {
+            return true;
+        }
+        let name = self.universe.type_name(p);
+        if matches!(
+            name.as_str(),
+            "System.Object" | "System.ValueType" | "System.Enum"
+        ) {
+            return false;
+        }
+        if interface(p_flags) {
+            // An interface receives what implements it (or one deriving
+            // from it): never when every interface the receiver's type and
+            // its bases implement resolves and none is it.
+            return self.interfaces_of(r).is_some_and(|all| !all.contains(&p));
+        }
+        // A class other than those: a struct does not box to it, nor does
+        // an interface convert to it.
+        if r_value || interface(r_flags) {
+            return true;
+        }
+        // Two classes: only a base class receives.
+        let mut id = r;
+        for _ in 0..64 {
+            match self.universe.base_type(id) {
+                Ok(Some(base)) if base == p => return false,
+                Ok(Some(base)) => id = base,
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether member lookup of `name` on a value of type `sig` finds a
+    /// member (in the type, its base classes, or the base interfaces of an
+    /// interface); `None` when unsure.
+    fn lookup_finds(&self, sig: &TypeSig, name: &str) -> Option<bool> {
+        let system = |n: &str| self.universe.find_type(None, "System", &[n]);
+        let start = match self.canonical(sig) {
+            TypeSig::Type(_, token) => self
+                .universe
+                .resolve_type_token(self.cx.universe_module, token)
+                .ok()?,
+            TypeSig::GenericInst(generic, _) => match *generic {
+                TypeSig::Type(_, token) => self
+                    .universe
+                    .resolve_type_token(self.cx.universe_module, token)
+                    .ok()?,
+                _ => return None,
+            },
+            TypeSig::SzArray(_) | TypeSig::Array(..) => system("Array")?,
+            TypeSig::Primitive(p) => system(match p {
+                Primitive::Bool => "Boolean",
+                Primitive::Char => "Char",
+                Primitive::I1 => "SByte",
+                Primitive::U1 => "Byte",
+                Primitive::I2 => "Int16",
+                Primitive::U2 => "UInt16",
+                Primitive::I4 => "Int32",
+                Primitive::U4 => "UInt32",
+                Primitive::I8 => "Int64",
+                Primitive::U8 => "UInt64",
+                Primitive::R4 => "Single",
+                Primitive::R8 => "Double",
+                Primitive::String => "String",
+                Primitive::Object => "Object",
+                Primitive::IntPtr => "IntPtr",
+                Primitive::UIntPtr => "UIntPtr",
+                _ => return None,
+            })?,
+            _ => return None,
+        };
+        let mut work = vec![start];
+        let mut seen = HashSet::default();
+        while let Some(id) = work.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let module = self.universe.module(id.module);
+            let metadata = module.metadata();
+            let tables = &metadata.tables;
+            let named = |index: StringIndex| metadata.strings.get(index.0).is_ok_and(|n| n == name);
+            let declares = metadata
+                .type_methods(id.rid)
+                .unwrap_or_default()
+                .into_iter()
+                .any(|m| MethodDefRow::read(tables, m).is_ok_and(|r| named(r.name)))
+                || metadata
+                    .type_properties(id.rid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|p| PropertyRow::read(tables, p).is_ok_and(|r| named(r.name)))
+                || metadata
+                    .type_fields(id.rid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|f| FieldRow::read(tables, f).is_ok_and(|r| named(r.name)))
+                || metadata
+                    .type_events(id.rid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|e| EventRow::read(tables, e).is_ok_and(|r| named(r.name)))
+                || module
+                    .relations
+                    .enclosing_type
+                    .iter()
+                    .any(|(&nested, &outer)| {
+                        outer == id.rid
+                            && TypeDefRow::read(tables, nested).is_ok_and(|r| named(r.name))
+                    });
+            if declares {
+                return Some(true);
+            }
+            match self.universe.base_type(id) {
+                Ok(Some(base)) => work.push(base),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+            let interface = TypeDefRow::read(tables, id.rid).ok()?.flags & 0x20 != 0;
+            if interface {
+                work.push(system("Object")?);
+                for &row in module
+                    .relations
+                    .interface_impls
+                    .get(&id.rid)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                {
+                    let implementation = InterfaceImplRow::read(tables, row).ok()?;
+                    let token = match implementation.interface.table_id() {
+                        Some(TableId::TypeSpec) => {
+                            let spec =
+                                TypeSpecRow::read(tables, implementation.interface.rid()).ok()?;
+                            let blob = metadata.blobs.get(spec.signature.0).ok()?;
+                            match sig::type_spec(blob).ok()? {
+                                TypeSig::GenericInst(generic, _) => match *generic {
+                                    TypeSig::Type(_, token) => token,
+                                    _ => return None,
+                                },
+                                _ => return None,
+                            }
+                        }
+                        _ => implementation.interface,
+                    };
+                    work.push(self.universe.resolve_type_token(id.module, token).ok()?);
+                }
+            }
+        }
+        Some(false)
     }
 
     /// Whether the type a signature names declares a method, property or
@@ -5805,14 +6440,14 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                         .clone()
                         .flatten()
                         .ok_or("value returned from an async method without one")?;
-                    format!("return {};", self.assigned(&exprs[0], &ret)?)
+                    format!("return {};", self.assigned_group(&exprs[0], &ret, false)?)
                 }
                 Some(_) => {
                     let ret = self.cx.ret.clone();
                     if let TypeSig::ByRef(_) = unmodified(&ret) {
                         format!("return ref {};", self.address(&exprs[0])?)
                     } else {
-                        format!("return {};", self.assigned(&exprs[0], &ret)?)
+                        format!("return {};", self.assigned_group(&exprs[0], &ret, false)?)
                     }
                 }
                 None if self.cx.yield_type.is_some() => "yield break;".into(),

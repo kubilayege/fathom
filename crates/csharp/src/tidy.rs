@@ -44,10 +44,67 @@ fn declaration(line: &str) -> Option<(&str, &str)> {
     (!ty.is_empty() && !ty.starts_with("ref ") && is_ident(name)).then_some((name, value))
 }
 
+/// `text` (a statement's start) without the markers the last pass
+/// resolves: an extension call's (`crate::extensions`), an interpolated
+/// string's parts (`crate::interpolation`) and a delegate slot's
+/// (`usings::method_group`). Each is a call to nothing: what it wraps is
+/// where it is, so folding decides as it would without it.
+fn without_markers(text: &str) -> String {
+    let mut text = text.replace(crate::extensions::CALL, "");
+    for wrapper in [
+        crate::extensions::RECEIVER,
+        crate::interpolation::PART,
+        crate::usings::GROUP_SLOT,
+        crate::usings::METHOD_GROUP,
+    ] {
+        let opener = format!("{wrapper}(");
+        while let Some(at) = text.find(&opener) {
+            let open = at + wrapper.len();
+            // The matching parenthesis, if this prefix holds it.
+            let mut depth = 0usize;
+            let mut close = None;
+            let bytes = text.as_bytes();
+            let mut i = open;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' | b'\'' => {
+                        let quote = bytes[i];
+                        i += 1;
+                        while i < bytes.len() && bytes[i] != quote {
+                            i += if bytes[i] == b'\\' { 2 } else { 1 };
+                        }
+                    }
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            text = match close {
+                Some(close) => format!(
+                    "{}{}{}",
+                    &text[..at],
+                    &text[open + 1..close],
+                    &text[close + 1..]
+                ),
+                None => format!("{}{}", &text[..at], &text[open + 1..]),
+            };
+        }
+    }
+    text
+}
+
 /// Whether the text of a statement before a temporary runs nothing first:
 /// an assignment or declaration prefix, `return`, and the heads of calls
 /// the temporary is the first argument of.
 fn runs_nothing_before(before: &str) -> bool {
+    let before = without_markers(before);
     let mut rest = before.trim_start();
     if let Some(r) = rest.strip_prefix("return ") {
         rest = r;
@@ -524,6 +581,21 @@ mod tests {
         let whole = printed(&stmts);
         fold_temporaries(&mut stmts, &whole);
         assert_eq!(stmts.len(), 3);
+    }
+
+    #[test]
+    fn delegate_slots_keep_the_order() {
+        // `F()` runs before the slot: the creation does not move past it.
+        assert!(!runs_nothing_before("M(F(), __mgslot__("));
+        assert!(!runs_nothing_before("M(a, __mgslot__("));
+        assert!(runs_nothing_before("x.M(__mgslot__("));
+        // Markers the last pass resolves change nothing here.
+        assert!(runs_nothing_before(
+            "_ = global::E.__extcall__Join(__extrecv__(s2), global::E.__extcall__SetEase<T>(__extrecv__("
+        ));
+        assert!(!runs_nothing_before(
+            "string.Concat(__interp__(F()), __interp__("
+        ));
     }
 
     #[test]

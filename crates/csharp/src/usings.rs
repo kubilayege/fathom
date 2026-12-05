@@ -1018,6 +1018,26 @@ pub fn shorten(
         }
     }
     shortener.imports = imports;
+    // Extension method calls the body writer marked: `x.M()` where the
+    // owner's namespace may be imported (see `crate::extensions`).
+    let lines: Vec<String> = lines
+        .into_iter()
+        .map(|line| {
+            if !line.contains(crate::extensions::CALL) {
+                return line;
+            }
+            crate::extensions::rewrite(&line, |namespace| {
+                if namespace.is_empty() {
+                    return true;
+                }
+                if !shortener.imports.contains(namespace) {
+                    return false;
+                }
+                shortener.used.borrow_mut().insert(namespace.to_string());
+                true
+            })
+        })
+        .collect();
 
     let mut by_scope: HashMap<u32, Vec<usize>> = HashMap::default();
     for (index, &scope) in scopes.iter().enumerate() {
@@ -1137,6 +1157,28 @@ pub fn shorten(
         .map(|line| without_discard(&line).unwrap_or(line))
         .collect();
     safe_types(universe, module, &mut out, scopes, &by_scope);
+    // `D d = new D(M);` and `e += new D(M);` as `D d = M;` and `e += M;`;
+    // other delegate creations keep the creation.
+    for line in &mut out {
+        if line.contains(GROUP_SLOT) {
+            *line = group_slots(line);
+        }
+        if line.contains(METHOD_GROUP) {
+            *line = method_group(line).unwrap_or_else(|| strip_method_groups(line));
+        }
+    }
+    // Interpolated strings, from the parts' final text.
+    for line in &mut out {
+        if line.contains(crate::interpolation::PART) {
+            *line = crate::interpolation::rewrite(line);
+        }
+    }
+    // A call whose parts spread over lines keeps the calls (and parentheses).
+    for line in &mut out {
+        if line.contains(crate::interpolation::PART) {
+            *line = line.replace(crate::interpolation::PART, "");
+        }
+    }
 
     let used = shortener.used.into_inner();
     if !used.is_empty() {
@@ -1158,6 +1200,145 @@ pub fn shorten(
         out.splice(at..at, block);
     }
     out
+}
+
+/// Wraps the method group of a delegate creation the body writer makes.
+pub const METHOD_GROUP: &str = "__mg__";
+/// Wraps a value whose target is of its own delegate type (see
+/// `method_group`).
+pub const GROUP_SLOT: &str = "__mgslot__";
+
+/// The offset of the parenthesis closing the one at `open`.
+fn closing_paren(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                i = literal_end(bytes, i);
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `text` with every [`GROUP_SLOT`] holding a delegate creation over a
+/// marked group (`new D(__mg__(g))`) written as the group, and other slots
+/// as what they hold.
+fn group_slots(text: &str) -> String {
+    let marker = format!("{GROUP_SLOT}(");
+    let mut text = text.to_string();
+    // The last (innermost) first.
+    while let Some(at) = text.rfind(&marker) {
+        let open = at + GROUP_SLOT.len();
+        let Some(close) = closing_paren(&text, open) else {
+            return text.replace(GROUP_SLOT, "");
+        };
+        let inner = &text[open + 1..close];
+        let group = inner
+            .strip_prefix("new ")
+            .and_then(|rest| {
+                let paren = rest.find('(')?;
+                let args = &rest[paren..];
+                (closing_paren(args, 0) == Some(args.len() - 1)).then(|| &args[1..args.len() - 1])
+            })
+            .and_then(|args| {
+                let g = args.strip_prefix(METHOD_GROUP)?;
+                (g.starts_with('(') && closing_paren(g, 0) == Some(g.len() - 1))
+                    .then(|| &g[1..g.len() - 1])
+            })
+            .filter(|g| !g.contains(METHOD_GROUP));
+        let written = group.unwrap_or(inner).to_string();
+        text = format!("{}{written}{}", &text[..at], &text[close + 1..]);
+    }
+    text
+}
+
+/// `text` with every [`METHOD_GROUP`] and [`GROUP_SLOT`] wrapper dropped.
+pub fn strip_method_groups(text: &str) -> String {
+    let mut text = text.to_string();
+    for wrapper in [GROUP_SLOT, METHOD_GROUP] {
+        text = strip_wrapper(&text, wrapper);
+    }
+    text
+}
+
+/// `text` with every `wrapper(x)` written `x`.
+fn strip_wrapper(text: &str, wrapper: &str) -> String {
+    let marker = format!("{wrapper}(");
+    let mut text = text.to_string();
+    while let Some(at) = text.find(&marker) {
+        let open = at + wrapper.len();
+        let Some(close) = closing_paren(&text, open) else {
+            return text.replace(wrapper, "");
+        };
+        text = format!(
+            "{}{}{}",
+            &text[..at],
+            &text[open + 1..close],
+            &text[close + 1..]
+        );
+    }
+    text
+}
+
+/// A delegate creation over a method group (`new D(this.M)`, `new D(x.M)`,
+/// `new D(T.M)`, the group marked with [`METHOD_GROUP`]) written as the
+/// group where its target gives the delegate type: a local declared with
+/// that type (`D d = new D(M);`), or an event or delegate added to or
+/// removed from (`e += new D(M);`, which exists only for that type). C#
+/// converts the group to the same delegate with the same method, as the
+/// creation does.
+fn method_group(line: &str) -> Option<String> {
+    let indent = &line[..line.len() - line.trim_start().len()];
+    let text = line.trim_start().strip_suffix(';')?;
+    let (left, operator, right) = if let Some(at) = text.find(" += new ") {
+        (&text[..at], "+=", &text[at + 4..])
+    } else if let Some(at) = text.find(" -= new ") {
+        (&text[..at], "-=", &text[at + 4..])
+    } else {
+        let at = text.find(" = new ")?;
+        (&text[..at], "=", &text[at + 3..])
+    };
+    let rest = right.strip_prefix("new ")?;
+    let open = rest.find('(')?;
+    let delegate = &rest[..open];
+    let inner = rest[open + 1..].strip_suffix(')')?;
+    let group_open = METHOD_GROUP.len();
+    if !inner.starts_with(METHOD_GROUP)
+        || inner.as_bytes().get(group_open) != Some(&b'(')
+        || closing_paren(inner, group_open) != Some(inner.len() - 1)
+    {
+        return None;
+    }
+    let group = &inner[group_open + 1..inner.len() - 1];
+    if group.contains(METHOD_GROUP) || left.contains(METHOD_GROUP) {
+        return None;
+    }
+    if operator == "=" {
+        // `D name`: a declaration of a local of the creation's type.
+        let (ty, name) = left.rsplit_once(' ')?;
+        if ty != delegate
+            || name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'@')
+        {
+            return None;
+        }
+    }
+    Some(format!("{indent}{left} {operator} {group};"))
 }
 
 /// `_ = f(x);` as `f(x);`: a method or delegate invocation is a statement
@@ -1412,6 +1593,39 @@ mod tests {
         assert_eq!(
             shortener.rewrite(line, &scope, &HashSet::default(), &HashSet::default()),
             line
+        );
+    }
+
+    #[test]
+    fn method_groups() {
+        assert_eq!(
+            method_group("        Action action = new Action(__mg__(this.OnClick));").as_deref(),
+            Some("        Action action = this.OnClick;")
+        );
+        assert_eq!(
+            method_group("    button.onClick += new UnityAction(__mg__(((Base)(x)).Run));")
+                .as_deref(),
+            Some("    button.onClick += ((Base)(x)).Run;")
+        );
+        assert_eq!(
+            method_group("    Func<int, bool> f = new Func<int, bool>(__mg__(Check));").as_deref(),
+            Some("    Func<int, bool> f = Check;")
+        );
+        assert_eq!(method_group("    Other a = new Action(__mg__(M));"), None);
+        assert_eq!(method_group("    this.a = new Action(__mg__(M));"), None);
+        assert_eq!(method_group("    Texture2D t = new Texture2D(1, 1);"), None);
+        assert_eq!(
+            strip_method_groups("    F(new Action(__mg__(M)), new Action(__mg__(N)));"),
+            "    F(new Action(M), new Action(N));"
+        );
+        assert_eq!(
+            group_slots("    e.AddListener(__mgslot__(new UnityAction(__mg__(OnClick))));"),
+            "    e.AddListener(OnClick);"
+        );
+        assert_eq!(group_slots("    f = __mgslot__(l2);"), "    f = l2;");
+        assert_eq!(
+            group_slots("    return __mgslot__(new Func<int, bool>(__mg__(this.Check)));"),
+            "    return this.Check;"
         );
     }
 

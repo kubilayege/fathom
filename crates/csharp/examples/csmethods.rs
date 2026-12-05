@@ -193,7 +193,10 @@ fn main() {
     };
     let importer = Importer::in_universe(&universe, module_id);
 
-    let type_count = metadata.tables.row_count(TableId::TypeDef).saturating_sub(1);
+    let type_count = metadata
+        .tables
+        .row_count(TableId::TypeDef)
+        .saturating_sub(1);
     let method_count = metadata.tables.row_count(TableId::MethodDef);
 
     let mut out = String::new();
@@ -220,12 +223,9 @@ fn main() {
         }
         body_methods += 1;
 
-        let is_stub = module
-            .assembly
-            .method_body(row.rva)
-            .is_ok_and(|b| {
-                b.code == [0x14, 0x7a] && b.clauses.is_empty() && b.local_signature.is_null()
-            });
+        let is_stub = module.assembly.method_body(row.rva).is_ok_and(|b| {
+            b.code == [0x14, 0x7a] && b.clauses.is_empty() && b.local_signature.is_null()
+        });
         if is_stub {
             stubs += 1;
         }
@@ -317,7 +317,10 @@ fn main() {
 
         let ret_type = match unmodified(&signature.ret) {
             TypeSig::ByRef(inner) => {
-                format!("ref {}", namer.ty(inner, &generics).unwrap_or_else(|_| "?".into()))
+                format!(
+                    "ref {}",
+                    namer.ty(inner, &generics).unwrap_or_else(|_| "?".into())
+                )
             }
             other => namer.ty(other, &generics).unwrap_or_else(|_| "?".into()),
         };
@@ -348,14 +351,36 @@ fn main() {
         let (body, initializer, field_inits, err) = match translated {
             Ok(mut t) => {
                 t.text = strip_lambda_markers(&t.text);
+                // Static calls, as before extension syntax: both sides of a
+                // comparison spell them the same.
+                t.text = fathom_csharp::usings::strip_method_groups(
+                    &fathom_csharp::interpolation::strip(&fathom_csharp::extensions::strip(
+                        &t.text,
+                    )),
+                );
                 if t.text.contains("FromHandle(") {
                     t.text = fathom_csharp::tidy::handles(&t.text);
                 }
-                let init = t.initializer.map(|s| strip_lambda_markers(&s));
+                let init = t.initializer.map(|s| {
+                    fathom_csharp::usings::strip_method_groups(
+                        &fathom_csharp::interpolation::strip(&fathom_csharp::extensions::strip(
+                            &strip_lambda_markers(&s),
+                        )),
+                    )
+                });
                 let finits: Vec<(String, String)> = t
                     .field_initializers
                     .into_iter()
-                    .map(|(f, v)| (f, strip_lambda_markers(&v)))
+                    .map(|(f, v)| {
+                        (
+                            f,
+                            fathom_csharp::usings::strip_method_groups(
+                                &fathom_csharp::interpolation::strip(
+                                    &fathom_csharp::extensions::strip(&strip_lambda_markers(&v)),
+                                ),
+                            ),
+                        )
+                    })
                     .collect();
                 (t.text, init, finits, None)
             }

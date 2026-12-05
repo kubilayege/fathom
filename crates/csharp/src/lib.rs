@@ -10,6 +10,8 @@ pub mod closures;
 pub mod ctor;
 pub mod decl;
 pub mod delegates;
+pub mod extensions;
+pub mod interpolation;
 pub mod iterators;
 pub mod lambda;
 pub mod local_functions;
