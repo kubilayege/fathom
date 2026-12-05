@@ -1145,7 +1145,21 @@ impl<'a> Lifter<'a> {
     /// Whether `method`'s body lifts, or why not, without keeping it: for
     /// finding out ahead, in parallel, which bodies to lift.
     pub fn screen(&mut self, e: &mut Emitter, method: u32) -> Result<(), String> {
-        self.try_body(e, method).map(|_| ())
+        self.try_body_contained(e, method).map(|_| ())
+    }
+
+    /// [`Self::try_body`], with a panic in it a failure of this method
+    /// only: one method the lifter does not model must not stop the rest.
+    fn try_body_contained(&mut self, e: &mut Emitter, method: u32) -> Result<Body, String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.try_body(e, method)))
+            .unwrap_or_else(|panic| {
+                let what = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                Err(format!("the lifter failed: {what}"))
+            })
     }
 
     /// Records that `method` failed to lift for `reason` (found by
@@ -1209,7 +1223,7 @@ impl<'a> Lifter<'a> {
         }
         let result = match self.known_failures.remove(&method) {
             Some(reason) => Err(reason),
-            None => self.try_body(e, method),
+            None => self.try_body_contained(e, method),
         };
         match result {
             Ok(body) => {

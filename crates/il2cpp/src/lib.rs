@@ -8,6 +8,7 @@
 
 pub mod assemblies;
 mod attributes;
+pub mod csharp;
 pub mod image;
 pub mod lift;
 pub mod metadata;
@@ -41,26 +42,74 @@ pub fn write_assemblies_lifted(
     metadata: &[u8],
     lift: &dyn Fn(&str) -> bool,
 ) -> Result<(Vec<Written>, lift::Stats)> {
-    let image = image::Image::parse(library)?;
-    let metadata = metadata::Metadata::parse(metadata)?;
-    let registration = registration::Registration::find(&image, &metadata)?;
-    let layout = Layout::new(&metadata)?;
-    let chosen: Vec<u32> = (0..metadata.image_count())
-        .filter(|&i| {
+    let parsed = metadata::Metadata::parse(metadata)?;
+    let chosen: Vec<bool> = (0..parsed.image_count())
+        .map(|i| {
             lift(
-                metadata
+                parsed
                     .image(i)
                     .map_or("", |im| im.name)
                     .trim_end_matches(".dll"),
             )
         })
         .collect();
+    let layout = Layout::new(&parsed)?;
+    let lifted = write_assemblies_lifting(library, metadata, &|m| {
+        layout
+            .methods
+            .get(m as usize)
+            .is_some_and(|&(image, _)| chosen.get(image as usize) == Some(&true))
+    })?;
+    Ok((lifted.written, lifted.stats))
+}
+
+/// What [`write_assemblies_lifting`] wrote and learnt.
+pub struct Lifted {
+    pub written: Vec<Written>,
+    pub stats: lift::Stats,
+    /// Each method whose body was to be lifted (metadata index): `None`
+    /// when it lifted, or why not (with where its code is, when it has
+    /// some, and that code's length).
+    pub outcomes: fathom_cil::det::HashMap<u32, Option<lift::Failure>>,
+}
+
+/// Every assembly of a build, with the bodies of the methods `lift`
+/// accepts (by metadata method index) lifted from their ARM64 code.
+///
+/// Most of the time goes to analysing bodies that turn out not to lift. So
+/// first worker threads, each with a decompiler of its own, find out in
+/// parallel which bodies lift (dealt round-robin, long ones first); then
+/// the bodies that do are lifted again in order, as the assemblies are
+/// written, and the others are not analysed again.
+pub fn write_assemblies_lifting(
+    library: &[u8],
+    metadata: &[u8],
+    lift: &(dyn Fn(u32) -> bool + Sync),
+) -> Result<Lifted> {
+    let image = image::Image::parse(library)?;
+    let metadata = metadata::Metadata::parse(metadata)?;
+    let registration = registration::Registration::find(&image, &metadata)?;
+    let layout = Layout::new(&metadata)?;
+    let mut chosen: Vec<u32> = (0..metadata.method_count())
+        .filter(|&m| lift(m))
+        .filter_map(|m| layout.methods.get(m as usize).map(|&(image, _)| image))
+        .collect();
+    chosen.sort_unstable();
+    chosen.dedup();
     // FATHOM_LIFT_SEQUENTIAL=1 lifts every body in order, without the
     // parallel pass: to compare with it.
     let failures = if std::env::var_os("FATHOM_LIFT_SEQUENTIAL").is_some() {
         Vec::new()
     } else {
-        screen(library, &image, &metadata, &registration, &layout, &chosen)?
+        screen(
+            library,
+            &image,
+            &metadata,
+            &registration,
+            &layout,
+            &chosen,
+            lift,
+        )?
     };
     let mut lifter = lift::Lifter::new(library, &image, &metadata, &registration)?;
     for (method, reason) in failures {
@@ -70,23 +119,49 @@ pub fn write_assemblies_lifted(
     // those methods' bodies in the otherwise body-less UniTask assembly).
     let proven = lifter.unitask_facts();
     let mut written = Vec::new();
+    let mut outcomes = fathom_cil::det::HashMap::default();
     for i in 0..metadata.image_count() {
-        let lifted = chosen.contains(&i);
         written.push(assemblies::write(
             &metadata,
             &registration,
             &layout,
             i,
             &mut |e, m| {
-                if lifted {
-                    lifter.body(e, m)
+                if lift(m) {
+                    let before = (lifter.stats.failures.len(), lifter.stats.uncompiled.len());
+                    let body = lifter.body(e, m);
+                    let failure = match body {
+                        Some(_) => None,
+                        None => Some(
+                            lifter.stats.failures[before.0..]
+                                .last()
+                                .or(lifter.stats.uncompiled[before.1..].last())
+                                .cloned()
+                                .unwrap_or_else(|| lift::Failure {
+                                    assembly: String::new(),
+                                    type_name: String::new(),
+                                    method: String::new(),
+                                    signature: String::new(),
+                                    token: metadata.method(m).map_or(0, |d| d.token),
+                                    address: None,
+                                    code_size: 0,
+                                    reason: "not lifted on request (FATHOM_LIFT_ONLY)".into(),
+                                }),
+                        ),
+                    };
+                    outcomes.insert(m, failure);
+                    body
                 } else {
                     proven.get(&m).and_then(|p| lifter.proven_body(e, p))
                 }
             },
         )?);
     }
-    Ok((written, lifter.stats))
+    Ok(Lifted {
+        written,
+        stats: lifter.stats,
+        outcomes,
+    })
 }
 
 /// Code this long (in bytes) takes long enough to analyse to start first.
@@ -125,6 +200,7 @@ fn screen(
     registration: &registration::Registration,
     layout: &Layout,
     chosen: &[u32],
+    lift: &(dyn Fn(u32) -> bool + Sync),
 ) -> Result<Vec<(u32, String)>> {
     if chosen.is_empty() {
         return Ok(Vec::new());
@@ -146,7 +222,9 @@ fn screen(
                     let mut sizes: Vec<(u32, u64)> = Vec::new();
                     for &i in chosen {
                         assemblies::write(metadata, registration, layout, i, &mut |_, m| {
-                            sizes.push((m, lifter.code_size(i, m)));
+                            if lift(m) {
+                                sizes.push((m, lifter.code_size(i, m)));
+                            }
                             None
                         })?;
                     }

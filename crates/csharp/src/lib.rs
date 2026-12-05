@@ -28,7 +28,7 @@ pub mod switches;
 pub mod tidy;
 pub mod usings;
 
-pub use decl::Stats;
+pub use decl::{Member, Stats, TypeText};
 
 use fathom_cil::Universe;
 use fathom_cil::universe::ModuleId;
@@ -61,6 +61,22 @@ pub fn decompile_module_marked(
     let mut writer = decl::ModuleWriter::new(universe, module);
     writer.mark_fallbacks(not_recovered);
     writer.write()
+}
+
+/// As [`decompile_module`] (with `not_recovered`, as
+/// [`decompile_module_marked`]), one file per top-level type `keep`
+/// accepts (by TypeDef row): see [`decl::ModuleWriter::write_types`].
+pub fn decompile_module_types(
+    universe: &Universe,
+    module: ModuleId,
+    not_recovered: Option<fathom_cil::det::HashSet<u32>>,
+    keep: &dyn Fn(u32) -> bool,
+) -> (Vec<TypeText>, Stats) {
+    let mut writer = decl::ModuleWriter::new(universe, module);
+    if let Some(rows) = not_recovered {
+        writer.mark_fallbacks(rows);
+    }
+    writer.write_types(keep)
 }
 
 /// The first line of a body [`decompile_module_marked`] marks.

@@ -539,6 +539,10 @@ pub struct ModuleWriter<'u, 'a> {
     namespace_scopes: Vec<String>,
     /// The scope of each line of `out`.
     scopes: Vec<u32>,
+    /// The lines `start..end` of `out` that write a member, with the
+    /// methods (rows) it stands for: a method, or a property's or event's
+    /// accessors.
+    member_spans: Vec<(Vec<u32>, usize, usize)>,
 }
 
 /// A property whose accessors the compiler generated around a backing
@@ -557,6 +561,42 @@ struct AutoProperty {
     /// `get; set;`, `get; private set;`, `get; init;` or `get;`.
     accessors: String,
     has_setter: bool,
+}
+
+/// Where [`ModuleWriter::write_all`] wrote what, in lines of its output.
+#[derive(Default)]
+struct ModuleLayout {
+    /// The lines before the first namespace: the file's header.
+    header: usize,
+    /// Each namespace block's opening lines and closing line (none for
+    /// the global namespace).
+    blocks: Vec<(std::ops::Range<usize>, Option<usize>)>,
+    /// Each top-level type, its block and its lines.
+    types: Vec<(u32, Option<usize>, std::ops::Range<usize>)>,
+    /// The field data helpers' lines, when written.
+    runtime: Option<std::ops::Range<usize>>,
+}
+
+/// One file of [`ModuleWriter::write_types`]: a top-level type.
+#[derive(Clone, Debug)]
+pub struct TypeText {
+    /// The type's TypeDef row; 0 for the field data helpers.
+    pub rid: u32,
+    /// Its namespace and name, as the metadata has them.
+    pub namespace: String,
+    pub name: String,
+    /// The file's lines.
+    pub lines: Vec<String>,
+    /// The members written in it, in order.
+    pub members: Vec<Member>,
+}
+
+/// A member of a [`TypeText`]: the methods (rows) it stands for (a method,
+/// or a property's or event's accessors) and its lines.
+#[derive(Clone, Debug)]
+pub struct Member {
+    pub methods: Vec<u32>,
+    pub lines: std::ops::Range<usize>,
 }
 
 /// Stands for a line removed after it was written (line numbers recorded
@@ -685,6 +725,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             scope: 0,
             scopes: Vec::new(),
             namespace_scopes: Vec::new(),
+            member_spans: Vec::new(),
         }
     }
 
@@ -760,7 +801,155 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         )
     }
 
+    /// The whole module as one C# file.
     pub fn write(mut self) -> (String, Stats) {
+        self.write_all();
+        let stats = self.stats.clone();
+        let out = std::mem::take(&mut self.out);
+        let unused = unused_lines(&out, &self.generated);
+        let (out, scopes): (Vec<String>, Vec<u32>) = out
+            .into_iter()
+            .zip(std::mem::take(&mut self.scopes))
+            .zip(unused)
+            .filter(|((line, _), unused)| !unused && line != REMOVED_LINE)
+            .map(|(kept, _)| kept)
+            .unzip();
+        let out = crate::usings::shorten(
+            self.universe,
+            self.module,
+            out,
+            &scopes,
+            &self.namespace_scopes,
+        );
+        (out.join("\n") + "\n", stats)
+    }
+
+    /// The module as one C# file per top-level type (with its nested
+    /// types), in the order [`Self::write`] writes them: each file has the
+    /// module's `#define` lines, the `using` directives its own code needs
+    /// and the type in its namespace. Compiled together, the files are the
+    /// module [`Self::write`] writes. Field data helpers, when the module
+    /// needs them, are a file of their own (`rid` 0). Only the types
+    /// `keep` accepts (by row) get a file, the helpers with any.
+    pub fn write_types(mut self, keep: &dyn Fn(u32) -> bool) -> (Vec<TypeText>, Stats) {
+        let layout = self.write_all();
+        let stats = self.stats.clone();
+        let unused = unused_lines(&self.out, &self.generated);
+        let kept: Vec<bool> = self
+            .out
+            .iter()
+            .zip(&unused)
+            .map(|(line, &unused)| !unused && line != REMOVED_LINE)
+            .collect();
+        let blank = |i: usize| self.out[i].trim().is_empty();
+        let mut names = crate::usings::Names::new(self.universe);
+        let mut files = Vec::new();
+        let mut units: Vec<(u32, Option<usize>, std::ops::Range<usize>)> = layout
+            .types
+            .iter()
+            .filter(|(rid, _, _)| keep(*rid))
+            .cloned()
+            .collect();
+        if let Some(range) = &layout.runtime
+            && !units.is_empty()
+        {
+            units.push((0, None, range.clone()));
+        }
+        for (rid, block, range) in units {
+            let runtime = rid == 0;
+            // The type's lines, without the blank lines around them.
+            let mut body: Vec<usize> = range.clone().filter(|&i| kept[i]).collect();
+            while body.first().is_some_and(|&i| blank(i)) {
+                body.remove(0);
+            }
+            while body.last().is_some_and(|&i| blank(i)) {
+                body.pop();
+            }
+            if body.is_empty() {
+                continue;
+            }
+            let (open, close) = match block.and_then(|b| layout.blocks.get(b)) {
+                Some(b) if !runtime => (b.0.clone(), b.1),
+                _ => (0..0, None),
+            };
+            let mut indices: Vec<usize> = (0..layout.header).collect();
+            indices.push(usize::MAX);
+            indices.extend(open);
+            let body_from = indices.len();
+            indices.extend(&body);
+            indices.extend(close);
+            let lines: Vec<String> = indices
+                .iter()
+                .map(|&i| self.out.get(i).cloned().unwrap_or_default())
+                .collect();
+            let scopes: Vec<u32> = indices
+                .iter()
+                .map(|&i| self.scopes.get(i).copied().unwrap_or(0))
+                .collect();
+            // Blank lines the namespace's opening already has are not
+            // doubled.
+            let (lines, scopes, indices): (Vec<String>, Vec<u32>, Vec<usize>) = {
+                let mut out = (Vec::new(), Vec::new(), Vec::new());
+                for (k, ((line, scope), index)) in
+                    lines.into_iter().zip(scopes).zip(indices).enumerate()
+                {
+                    if line.is_empty()
+                        && out.0.last().is_some_and(|l: &String| l.is_empty())
+                        && k < body_from
+                    {
+                        continue;
+                    }
+                    out.0.push(line);
+                    out.1.push(scope);
+                    out.2.push(index);
+                }
+                out
+            };
+            let before = lines.len();
+            let text = crate::usings::shorten_with(
+                &mut names,
+                self.module,
+                lines,
+                &scopes,
+                &self.namespace_scopes,
+            );
+            // The `using` lines go in after the header: the type's lines
+            // move down by as many.
+            let shift = text.len() - before;
+            let at =
+                |global: usize| indices.partition_point(|&i| i == usize::MAX || i < global) + shift;
+            let members = self
+                .member_spans
+                .iter()
+                .filter(|(_, start, end)| range.start <= *start && *end <= range.end && start < end)
+                .map(|(methods, start, end)| Member {
+                    methods: methods.clone(),
+                    lines: at(*start)..at(*end),
+                })
+                .filter(|member| !member.lines.is_empty())
+                .collect();
+            let (namespace, name) = if runtime {
+                (String::new(), "__FathomRuntime".to_string())
+            } else {
+                TypeDefRow::read(self.tables(), rid).map_or_else(
+                    |_| (String::new(), String::new()),
+                    |row| (self.string(row.namespace), self.string(row.name)),
+                )
+            };
+            files.push(TypeText {
+                rid: if runtime { 0 } else { rid },
+                namespace,
+                name,
+                lines: text,
+                members,
+            });
+        }
+        (files, stats)
+    }
+
+    /// Writes every type into `self.out`, and says where each went.
+    fn write_all(&mut self) -> ModuleLayout {
+        let mut layout = ModuleLayout::default();
         let tables = self.tables().clone();
         let relations = &self.universe.module(self.module).relations;
         let mut by_namespace: BTreeMap<String, Vec<u32>> = BTreeMap::new();
@@ -783,7 +972,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             self.line(format!("#define {symbol}"));
         }
         self.line("#pragma warning disable");
+        layout.header = self.out.len();
         for (namespace, types) in by_namespace {
+            let open = self.out.len();
             self.line("");
             let scoped = !namespace.is_empty();
             if scoped {
@@ -798,12 +989,17 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 self.scope = crate::usings::NAMESPACE_SCOPE | self.namespace_scopes.len() as u32;
                 self.namespace_scopes.push(namespace.clone());
             }
+            let block = layout.blocks.len();
+            layout.blocks.push((open..self.out.len(), None));
             for rid in types {
+                let start = self.out.len();
                 self.write_type(rid);
+                layout.types.push((rid, Some(block), start..self.out.len()));
             }
             if scoped {
                 self.scope = 0;
                 self.indent -= 1;
+                layout.blocks[block].1 = Some(self.out.len());
                 self.line("}");
             }
         }
@@ -843,6 +1039,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 name: "__FathomRuntime".into(),
                 qualified: Some("global::__FathomRuntime".into()),
             });
+            layout.runtime = Some(start..self.out.len());
         }
         // Code in other types (an inlined getter, say) may still name a
         // collapsed property's backing field: it reads the property.
@@ -892,24 +1089,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 }
             }
         }
-        let stats = self.stats.clone();
-        let out = std::mem::take(&mut self.out);
-        let unused = unused_lines(&out, &self.generated);
-        let (out, scopes): (Vec<String>, Vec<u32>) = out
-            .into_iter()
-            .zip(std::mem::take(&mut self.scopes))
-            .zip(unused)
-            .filter(|((line, _), unused)| !unused && line != REMOVED_LINE)
-            .map(|(kept, _)| kept)
-            .unzip();
-        let out = crate::usings::shorten(
-            self.universe,
-            self.module,
-            out,
-            &scopes,
-            &self.namespace_scopes,
-        );
-        (out.join("\n") + "\n", stats)
+        layout
     }
 
     fn generic_names(&self, owner: Token) -> Vec<String> {
@@ -1464,6 +1644,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             }
             let start = self.out.len();
             self.write_method(method, &generics, &name, interface, value_type);
+            self.member_spans
+                .push((vec![method], start, self.out.len()));
             let raw = MethodDefRow::read(self.tables(), method)
                 .map(|row| self.string(row.name))
                 .unwrap_or_default();
@@ -1480,13 +1662,18 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             }
         }
         for property in properties {
+            let start = self.out.len();
             self.write_property(property, &generics, interface, value_type);
+            let methods = self.accessors_of(Token::new(TableId::Property, property));
+            self.member_spans.push((methods, start, self.out.len()));
         }
         let mut field_like: Vec<(String, String)> = Vec::new();
         for event in events {
             let start = self.out.len();
-            if let Some((backing, declaration)) =
-                self.write_event(event, &generics, interface, value_type)
+            let methods = self.accessors_of(Token::new(TableId::Event, event));
+            let written = self.write_event(event, &generics, interface, value_type);
+            self.member_spans.push((methods, start, self.out.len()));
+            if let Some((backing, declaration)) = written
                 && let Some(&field_line) = field_lines.get(&backing)
                 && !self.out[field_line].contains(" = ")
                 && field_line > members_start
@@ -4147,6 +4334,18 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         }
         attribute.push_str(")]");
         Some(attribute)
+    }
+
+    /// Every accessor (method row) of a property or event.
+    fn accessors_of(&self, association: Token) -> Vec<u32> {
+        let relations = &self.universe.module(self.module).relations;
+        relations
+            .semantics
+            .get(&association)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(|&rid| Some(MethodSemanticsRow::read(self.tables(), rid).ok()?.method))
+            .collect()
     }
 
     fn accessor(&self, association: Token, semantics_mask: u16) -> Option<u32> {

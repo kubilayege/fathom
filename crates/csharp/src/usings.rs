@@ -995,7 +995,32 @@ pub fn shorten(
     scopes: &[u32],
     namespaces: &[String],
 ) -> Vec<String> {
-    let mut shortener = Shortener::new(universe);
+    shorten_with(&mut Names::new(universe), module, lines, scopes, namespaces)
+}
+
+/// The type names of a universe, read once for any number of
+/// [`shorten_with`] calls (one per file of a module, say).
+pub struct Names<'u, 'a>(Shortener<'u, 'a>);
+
+impl<'u, 'a> Names<'u, 'a> {
+    pub fn new(universe: &'u Universe<'a>) -> Self {
+        Self(Shortener::new(universe))
+    }
+}
+
+/// [`shorten`], with the universe's names read already.
+pub fn shorten_with(
+    names: &mut Names,
+    module: ModuleId,
+    lines: Vec<String>,
+    scopes: &[u32],
+    namespaces: &[String],
+) -> Vec<String> {
+    let shortener = &mut names.0;
+    let universe = shortener.universe;
+    // What one file imports and uses is its own.
+    shortener.imports = BTreeSet::new();
+    shortener.used = RefCell::new(BTreeSet::new());
     // Namespaces the output names types of may be imported.
     let mut imports = BTreeSet::new();
     for line in &lines {
@@ -1189,7 +1214,7 @@ pub fn shorten(
         }
     }
 
-    let used = shortener.used.into_inner();
+    let used = shortener.used.take();
     if !used.is_empty() {
         let mut directives: Vec<&String> = used.iter().collect();
         directives.sort_by_key(|namespace| {

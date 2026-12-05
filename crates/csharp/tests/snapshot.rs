@@ -46,3 +46,100 @@ fn fixture_snapshot() {
 fn consumer_snapshot() {
     check("Consumer");
 }
+
+/// The module split into one file per top-level type: every file is a
+/// whole C# file (header, its own `using` lines, its namespace), the types'
+/// lines are the module's in the same order, and each member's lines start
+/// at its declaration.
+fn check_types(name: &str) {
+    let here = env!("CARGO_MANIFEST_DIR");
+    let files = vec![
+        LoadedFile::read(format!("{here}/../cil/tests/fixture/Fixture.dll")).unwrap(),
+        LoadedFile::read(format!("{here}/../cil/tests/consumer/Consumer.dll")).unwrap(),
+    ];
+    let universe = Universe::new(&files);
+    let module = universe.find_assembly(name).unwrap();
+    let (text, _) = fathom_csharp::decompile_module(&universe, module);
+    let (types, _) = fathom_csharp::decompile_module_types(&universe, module, None, &|_| true);
+    assert!(types.len() > 1, "{name}: {} files", types.len());
+    // Lines that are not the file's frame (header, usings, namespace).
+    let frame = |line: &str| {
+        let t = line.trim();
+        t.is_empty()
+            || t.starts_with("using ")
+            || t.starts_with("namespace ")
+            || t.starts_with('#')
+            || t.starts_with("// Decompiled by Fathom.")
+            || ((t == "{" || t == "}") && !line.starts_with(' '))
+    };
+    let mut split: Vec<String> = Vec::new();
+    let mut checked = 0;
+    for file in &types {
+        assert_eq!(file.lines[0], "// Decompiled by Fathom.", "{name}");
+        assert!(file.lines.iter().any(|l| l == "#pragma warning disable"));
+        let opens = file
+            .lines
+            .iter()
+            .map(|l| l.matches('{').count())
+            .sum::<usize>();
+        let closes = file
+            .lines
+            .iter()
+            .map(|l| l.matches('}').count())
+            .sum::<usize>();
+        assert_eq!(opens, closes, "{name}: {} braces", file.name);
+        for member in &file.members {
+            assert!(member.lines.end <= file.lines.len());
+            assert!(!member.methods.is_empty());
+            let first = file.lines[member.lines.clone()]
+                .iter()
+                .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('['));
+            assert!(first.is_some(), "{name}: {} has an empty member", file.name);
+            // A plain method's member starts with its declaration.
+            let method = fathom_csharp::decl::method_name(&universe, module, member.methods[0]);
+            if member.methods.len() == 1
+                && method.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && !method.starts_with("__")
+                && !["get_", "set_", "add_", "remove_", "op_"]
+                    .iter()
+                    .any(|p| method.starts_with(p))
+            {
+                checked += 1;
+                assert!(
+                    first.unwrap().contains(&format!("{method}("))
+                        || first.unwrap().contains(&format!("{method}<")),
+                    "{name}: member {method} starts with {:?}",
+                    first.unwrap()
+                );
+            }
+        }
+        split.extend(file.lines.iter().filter(|l| !frame(l)).cloned());
+    }
+    assert!(checked > 0, "{name}: {checked} members checked");
+    let whole: Vec<String> = text
+        .lines()
+        .filter(|l| !frame(l))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(split.len(), whole.len(), "{name}: line count");
+    for (a, b) in split.iter().zip(&whole) {
+        // The same line, give or take how a name is shortened.
+        let words = |s: &str| {
+            s.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|w| !w.is_empty())
+                .last()
+                .map(str::to_string)
+        };
+        assert_eq!(words(a), words(b), "{name}:\n{a}\n{b}");
+    }
+}
+
+#[test]
+fn fixture_types() {
+    check_types("Fixture");
+}
+
+#[test]
+fn consumer_types() {
+    check_types("Consumer");
+}
