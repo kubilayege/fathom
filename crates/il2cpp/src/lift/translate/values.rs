@@ -1373,6 +1373,22 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ty::Primitive(kind::OBJECT)
     }
 
+    /// Reinterprets the float or integer just pushed as the other kind
+    /// ([`bit_cast`]). IL2CPP keeps the metadata of every method the IL
+    /// calls, so code that used `BitConverter` has it; a cast by pointer or
+    /// union without it fails.
+    pub(super) fn bit_cast(&mut self, (name, param): (&'static str, Ty)) -> R<()> {
+        let m = self
+            .rt
+            .library_method("BitConverter", name, &[param])
+            .ok_or_else(|| {
+                format!("a bit cast without System.BitConverter.{name} in the metadata")
+            })?;
+        let token = self.method_token(m, None);
+        self.asm.call(token, false, 1, true);
+        Ok(())
+    }
+
     /// After pushing a value of static type `have`, casts it down to `want`
     /// when `have` is not implicitly assignable to `want` and the cast is a
     /// valid reference downcast or interface cast.
@@ -1380,6 +1396,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let Some(want) = want else {
             return Ok(());
         };
+        if let Some(bits) = bit_cast(have, want) {
+            return self.bit_cast(bits);
+        }
         if !is_ref(have) || !is_ref(want) {
             return Ok(());
         }
@@ -2051,4 +2070,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         Ok(None)
     }
+}
+
+/// A bit cast between a float and an integer of its size (`fmov w0, s0`,
+/// or a float loaded from an integer's place): the `System.BitConverter`
+/// method that keeps the bits, and its parameter's type. Pushing one where
+/// the other is wanted is never a numeric conversion, which the code
+/// makes with its own instructions (`scvtf`, `fcvtzs`).
+pub(super) fn bit_cast(have: &Ty, want: &Ty) -> Option<(&'static str, Ty)> {
+    let p = Ty::Primitive;
+    Some(match (have, want) {
+        (Ty::Primitive(kind::R4), Ty::Primitive(kind::I4 | kind::U4)) => {
+            ("SingleToInt32Bits", p(kind::R4))
+        }
+        (Ty::Primitive(kind::I4 | kind::U4), Ty::Primitive(kind::R4)) => {
+            ("Int32BitsToSingle", p(kind::I4))
+        }
+        (Ty::Primitive(kind::R8), Ty::Primitive(kind::I8 | kind::U8)) => {
+            ("DoubleToInt64Bits", p(kind::R8))
+        }
+        (Ty::Primitive(kind::I8 | kind::U8), Ty::Primitive(kind::R8)) => {
+            ("Int64BitsToDouble", p(kind::I8))
+        }
+        _ => return None,
+    })
 }

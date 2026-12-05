@@ -346,8 +346,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let v = out.unwrap();
                 let value = op.get_in(0);
                 let slot = self.f.vn(v).get_offset();
-                let want = self.ty(value)?;
+                let mut want = self.ty(value)?;
                 let local = self.stack_local(slot, want.as_ref())?;
+                // A float kept in an integer's slot, or the other way: its bits.
+                if let (Some(have), Some(lt)) = (&want, self.local_types.get(&local))
+                    && super::values::bit_cast(have, lt).is_some()
+                {
+                    want = Some(lt.clone());
+                }
                 if self.holder_of(value).ok() != Some(Holder::Local(local)) {
                     self.load(value, want.as_ref())?;
                     self.asm.stloc(local);

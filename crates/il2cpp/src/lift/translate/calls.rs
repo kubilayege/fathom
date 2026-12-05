@@ -1007,17 +1007,30 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         Some(a) => self.place_at_any(a)?,
                         None => None,
                     };
+                    let mut bits = None;
                     let place = match place {
                         // A number kept on the stack: its variable.
-                        Some(Place::Stack(slot)) if !self.is_struct(&ty) => Place::Local {
-                            local: self.stack_local(slot, Some(&ty))?,
-                            ty: ty.clone(),
-                        },
+                        Some(Place::Stack(slot)) if !self.is_struct(&ty) => {
+                            let local = self.stack_local(slot, Some(&ty))?;
+                            // A slot that also keeps the other kind of
+                            // number: its bits.
+                            bits = self
+                                .local_types
+                                .get(&local)
+                                .and_then(|lt| super::values::bit_cast(lt, &ty));
+                            Place::Local {
+                                local,
+                                ty: ty.clone(),
+                            }
+                        }
                         p => p
                             .and_then(|p| self.place_of_type(p, &ty))
                             .ok_or("the value a box copies")?,
                     };
-                    if self.is_struct(&ty) {
+                    if let (Some(bits), Place::Local { local, .. }) = (bits, &place) {
+                        self.asm.ldloc(*local);
+                        self.bit_cast(bits)?;
+                    } else if self.is_struct(&ty) {
                         self.load_struct(&place, &ty)?;
                     } else {
                         self.load_place(&place)?;

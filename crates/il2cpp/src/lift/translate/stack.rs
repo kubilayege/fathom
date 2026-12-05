@@ -692,11 +692,33 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if self.inline_targets.last() == Some(&v) {
             return Ok(());
         }
-        match self.checked_holder(v)? {
+        let holder = self.checked_holder(v)?;
+        self.store_bits(v, holder)?;
+        match holder {
             Holder::Arg(a) => self.asm.starg(a),
             Holder::Local(l) => self.asm.stloc(l),
         }
         Ok(())
+    }
+
+    /// A float kept in the variable of an integer, or the other way (a
+    /// register merged from both): the value just pushed is reinterpreted
+    /// as the variable's type ([`super::values::bit_cast`]). Whether it was.
+    fn store_bits(&mut self, v: VarnodeId, holder: Holder) -> R<bool> {
+        let declared = match holder {
+            Holder::Arg(a) => {
+                let p = &self.sig.params[usize::from(a)];
+                (!p.ty.by_ref).then(|| p.ty.ty.clone())
+            }
+            Holder::Local(l) => self.local_types.get(&l).cloned(),
+        };
+        if let (Some(d), Some(t)) = (declared, self.ty(v)?)
+            && let Some(bits) = super::values::bit_cast(&t, &d)
+        {
+            self.bit_cast(bits)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Whether `v` (a `Sem::Uninit` copy of an allocated object) belongs to a
@@ -767,6 +789,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return Ok(());
         }
         let holder = self.checked_holder(v)?;
+        if self.store_bits(v, holder)? {
+            match holder {
+                Holder::Arg(a) => self.asm.starg(a),
+                Holder::Local(l) => self.asm.stloc(l),
+            }
+            return Ok(());
+        }
         if let Some(user) = self.inlinable(v)? {
             self.pushes += 1;
             self.pending.push(Pending {

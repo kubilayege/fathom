@@ -2080,6 +2080,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let Some(actual) = self.ty(arg)? else {
             return Ok(true);
         };
+        // An integer in a float's register or the other way was put there
+        // (`fmov s0, w8`, or a float loaded from an integer's place): the
+        // argument is its bits ([`super::values::bit_cast`]). Passing the
+        // parameter's default instead drops a value the callee reads.
+        if super::values::bit_cast(&actual, param).is_some() {
+            return Ok(true);
+        }
         if self.fits(&actual, param)
             || self
                 .tested(arg)
@@ -2127,7 +2134,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if !matches!(self.sem(leaf)?, Sem::Value | Sem::Uninit(_)) {
                 return Ok(false);
             }
-            let fits_ty = self.ty(leaf)?.is_none_or(|lt| self.fits(&lt, param));
+            let fits_ty = self.ty(leaf)?.is_none_or(|lt| {
+                self.fits(&lt, param) || super::values::bit_cast(&lt, param).is_some()
+            });
             let fits_tested = self
                 .tested(leaf)
                 .iter()

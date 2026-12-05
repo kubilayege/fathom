@@ -7,6 +7,81 @@ use super::*;
 type Push<T> = Box<dyn Fn(&mut T)>;
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
+    /// The type `op` reads its input `x` as when `x` holds the other kind
+    /// of number: an integer of its size when `op` is an integer operation
+    /// and `x` a float, a float when `op` is a float operation and `x` an
+    /// integer (a float loaded from an integer's place, say). Registers
+    /// hold bits; only conversion instructions change them, so the input
+    /// is reinterpreted ([`super::values::bit_cast`]), never converted.
+    pub(super) fn bits_ty(&mut self, op: &PcodeOp, x: VarnodeId) -> R<Option<Ty>> {
+        let size = self.f.vn(x).get_size();
+        if !matches!(size, 4 | 8) || self.f.vn(x).is_constant() {
+            return Ok(None);
+        }
+        let float_op = matches!(
+            op.code(),
+            OpCode::FloatAdd
+                | OpCode::FloatSub
+                | OpCode::FloatMult
+                | OpCode::FloatDiv
+                | OpCode::FloatNeg
+                | OpCode::FloatAbs
+                | OpCode::FloatSqrt
+                | OpCode::FloatCeil
+                | OpCode::FloatFloor
+                | OpCode::FloatRound
+                | OpCode::FloatTrunc
+                | OpCode::FloatNan
+                | OpCode::FloatFloat2float
+                | OpCode::FloatEqual
+                | OpCode::FloatNotequal
+                | OpCode::FloatLess
+                | OpCode::FloatLessequal
+        );
+        let int_op = matches!(
+            op.code(),
+            OpCode::IntAnd
+                | OpCode::IntOr
+                | OpCode::IntXor
+                | OpCode::IntAdd
+                | OpCode::IntSub
+                | OpCode::IntMult
+                | OpCode::IntDiv
+                | OpCode::IntSdiv
+                | OpCode::IntRem
+                | OpCode::IntSrem
+                | OpCode::IntLeft
+                | OpCode::IntRight
+                | OpCode::IntSright
+                | OpCode::IntNegate
+                | OpCode::Int2comp
+                | OpCode::IntEqual
+                | OpCode::IntNotequal
+                | OpCode::IntLess
+                | OpCode::IntLessequal
+                | OpCode::IntSless
+                | OpCode::IntSlessequal
+                | OpCode::IntZext
+                | OpCode::IntSext
+                | OpCode::Subpiece
+                | OpCode::FloatInt2float
+        );
+        let have = self.ty(x)?;
+        let float = |k: u8| Ty::Primitive(k);
+        let bits = match have {
+            Some(Ty::Primitive(k @ (kind::R4 | kind::R8))) if int_op => (k, int_ty(size)),
+            Some(Ty::Primitive(k @ (kind::I4 | kind::U4 | kind::I8 | kind::U8))) if float_op => {
+                (k, float(if size == 4 { kind::R4 } else { kind::R8 }))
+            }
+            _ => return Ok(None),
+        };
+        // A value in a register wider or narrower than its type.
+        if self.size_of(&Ty::Primitive(bits.0)) != i64::from(size) {
+            fail!("a float's bits read as an integer of another size or the other way");
+        }
+        Ok(Some(bits.1))
+    }
+
     pub(super) fn arithmetic(&mut self, op: &PcodeOp) -> R<()> {
         let Some(v) = op.get_out() else {
             fail!("{:?} without an output", op.code())
@@ -47,31 +122,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .compare(if op.code() == OpCode::IntEqual { 3 } else { 1 });
             return self.store(v);
         }
-        // Integer operations on a float's bits (a sign flip by xor, an
-        // absolute value by and) have no C# form without reinterpreting.
-        if matches!(
-            op.code(),
-            OpCode::IntAnd
-                | OpCode::IntOr
-                | OpCode::IntXor
-                | OpCode::IntAdd
-                | OpCode::IntSub
-                | OpCode::IntMult
-                | OpCode::IntLeft
-                | OpCode::IntRight
-                | OpCode::IntSright
-                | OpCode::IntNegate
-                | OpCode::Int2comp
-        ) {
-            for i in 0..op.num_input() {
-                if self
-                    .ty(op.get_in(i))?
-                    .is_some_and(|t| matches!(t, Ty::Primitive(kind::R4 | kind::R8)))
-                {
-                    fail!("integer arithmetic on a float's bits");
-                }
-            }
-        }
         // Only comparisons may take an object reference (with null or
         // another reference).
         if !matches!(op.code(), OpCode::IntEqual | OpCode::IntNotequal) {
@@ -84,8 +134,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let size = self.f.vn(v).get_size();
         let a = op.get_in(0);
         let in_size = self.f.vn(a).get_size();
-        // Operand type: what the inputs are, so `x == null` loads null.
+        // Operand type: what the inputs are, so `x == null` loads null. An
+        // integer operation on a float takes its bits (a sign flip by xor,
+        // a sign test), and a float operation on an integer's place the
+        // float those bits are ([`Self::bits_ty`]).
         let operand = |t: &mut Self| -> R<Option<Ty>> {
+            for i in 0..op.num_input() {
+                let x = op.get_in(i);
+                if let Some(bits) = t.bits_ty(op, x)? {
+                    return Ok(Some(bits));
+                }
+            }
             for i in 0..op.num_input() {
                 // A struct of one field takes part as its field.
                 if let Some(ty) = t.ty(op.get_in(i))?
@@ -171,6 +230,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     self.asm.unary(0x6e); // conv.u8
                     return self.store(v);
                 }
+                // A shift of a struct of several fields kept whole in a
+                // variable has no C# form here.
+                let x = op.get_in(0);
+                if self.ty(x)?.is_some_and(|t| self.is_struct(&t))
+                    && self.struct_var_part(x, 0, i64::from(in_size))?.is_none()
+                {
+                    fail!("a shift of a struct's bytes");
+                }
                 // A shift by 32 or more needs a 64-bit value: CIL (and C#)
                 // shift a 32-bit one by the count's low 5 bits.
                 if count.is_some_and(|c| c >= 32) {
@@ -184,7 +251,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         fail!("a shift by 32 or more of a 32-bit value");
                     }
                 }
-                self.load(op.get_in(0), None)?;
+                let bits = self.bits_ty(op, op.get_in(0))?;
+                self.load(op.get_in(0), bits.as_ref())?;
                 self.load(op.get_in(1), Some(&Ty::Primitive(kind::I4)))?;
                 if self.f.vn(op.get_in(1)).get_size() == 8 {
                     self.asm.unary(0x69);
@@ -196,11 +264,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 });
             }
             OpCode::Int2comp | OpCode::FloatNeg => {
-                self.load(a, None)?;
+                let bits = self.bits_ty(op, a)?;
+                self.load(a, bits.as_ref())?;
                 self.asm.unary(0x65);
             }
             OpCode::IntNegate => {
-                self.load(a, None)?;
+                let bits = self.bits_ty(op, a)?;
+                self.load(a, bits.as_ref())?;
                 self.asm.unary(0x66);
             }
             OpCode::BoolNegate => {
@@ -303,14 +373,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             OpCode::IntSlessequal => compare(self, 2, true, false)?,
             OpCode::IntLessequal => compare(self, 3, true, false)?,
             OpCode::FloatNan => {
-                self.load(a, None)?;
-                self.load(a, None)?;
+                let bits = self.bits_ty(op, a)?;
+                self.load(a, bits.as_ref())?;
+                self.load(a, bits.as_ref())?;
                 self.asm.compare(1);
                 self.asm.ldc_i4(0);
                 self.asm.compare(1);
             }
             OpCode::IntZext => {
-                self.load(a, None)?;
+                let bits = self.bits_ty(op, a)?;
+                self.load(a, bits.as_ref())?;
                 self.asm.unary(match (in_size, size) {
                     (1, _) if size <= 4 => 0xd2, // conv.u1
                     (2, _) if size <= 4 => 0xd1, // conv.u2
@@ -319,7 +391,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 });
             }
             OpCode::IntSext => {
-                self.load(a, None)?;
+                let bits = self.bits_ty(op, a)?;
+                self.load(a, bits.as_ref())?;
                 self.asm.unary(match (in_size, size) {
                     (1, _) if size <= 4 => 0x67, // conv.i1
                     (2, _) if size <= 4 => 0x68, // conv.i2
@@ -329,6 +402,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             OpCode::Subpiece => {
                 let shift = self.constant(op.get_in(1)).unwrap_or(0);
+                // Bytes of a struct of several fields kept whole in a variable
+                // (a merge of two `Vector2`s, say): the field they are, read
+                // as the integer the bytes make.
+                if self.ty(a)?.is_some_and(|t| self.is_struct(&t))
+                    && self.struct_var_part(a, 0, i64::from(in_size))?.is_none()
+                {
+                    match self.struct_var_part(a, shift as i64, i64::from(size))? {
+                        Some(p) => {
+                            self.emit_part(&p, Some(&int_ty(size)))?;
+                            return self.store(v);
+                        }
+                        None => fail!("bytes of a struct of several fields"),
+                    }
+                }
                 // Bytes of a stack variable that are a variable of their own
                 // (an `out` argument's, say): that variable.
                 if self.space(a) == "stack" {
@@ -367,7 +454,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     if shift < 8 || shift + u64::from(size as u32) > 16 {
                         fail!("low bytes of a 128-bit product");
                     }
-                    self.load(a, None)?;
+                    let bits = self.bits_ty(op, a)?;
+                    self.load(a, bits.as_ref())?;
                     if shift > 8 {
                         self.asm.ldc_i4(((shift - 8) * 8) as i32);
                         self.asm.binary(if signed { 0x63 } else { 0x64 });
@@ -383,6 +471,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         && self.space(v) == "stack"
                         && self.f.vn(v).get_offset()
                             == self.f.vn(a).get_offset().wrapping_add(shift);
+
                     // (Only a shift by 4 bytes or more can be past it, the
                     // IL stack holding at least 4.)
                     if shift >= 4 && !in_place {
@@ -414,7 +503,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     {
                         fail!("bytes past the width of the variable the value is kept in");
                     }
-                    self.load(a, None)?;
+                    let bits = self.bits_ty(op, a)?;
+                    self.load(a, bits.as_ref())?;
                     if shift != 0 {
                         self.asm.ldc_i4((shift * 8) as i32);
                         self.asm.binary(0x64);
@@ -428,11 +518,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 });
             }
             OpCode::FloatInt2float => {
-                self.load(a, None)?;
+                let bits = self.bits_ty(op, a)?;
+                self.load(a, bits.as_ref())?;
                 self.asm.unary(if size == 4 { 0x6b } else { 0x6c });
             }
             OpCode::FloatFloat2float => {
-                self.load(a, None)?;
+                let bits = self.bits_ty(op, a)?;
+                self.load(a, bits.as_ref())?;
                 self.asm.unary(if size == 4 { 0x6b } else { 0x6c });
             }
             OpCode::FloatTrunc => {
@@ -450,7 +542,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         wide,
                     }) => {
                         if kind == FloatRoundKind::Trunc {
-                            self.load(a, None)?;
+                            let bits = self.bits_ty(op, a)?;
+                            self.load(a, bits.as_ref())?;
                         } else {
                             self.emit_float_round(a, in_size, kind, false)?;
                         }
@@ -462,7 +555,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         });
                     }
                     None => {
-                        self.load(a, None)?;
+                        let bits = self.bits_ty(op, a)?;
+                        self.load(a, bits.as_ref())?;
                         self.asm.unary(if size == 8 { 0x6a } else { 0x69 });
                     }
                 }

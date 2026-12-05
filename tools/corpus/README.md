@@ -57,7 +57,9 @@ $FATHOM_CORPUS/<group>/<package>/in/
   enum, (d) an `async` method that never reads a parameter but reads a
   same-typed `default` local, (e) a shift by 32 or more of a 32-bit value
   (or a 32-bit cast of such a left shift), (f) a `throw null` stub in the
-  readable output (`lift/readable`), which must be 0. Calls on fieldless
+  readable output (`lift/readable`), which must be 0, (g) an ordered or
+  `==` comparison with a NaN constant (always false: an integer test of a
+  float's bits lifted as a float comparison). Calls on fieldless
   receivers (`UniTaskVoid`) are counted separately as benign. Run it at
   every checkpoint; the counts must not increase.
   `uv run tools/corpus/bugshapes.py` (or `python3` with `tree_sitter` and

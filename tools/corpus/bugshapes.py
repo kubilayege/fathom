@@ -25,6 +25,11 @@ Scans `<corpus>/<group>/<pkg>/lift/cs/Assembly-CSharp.cs` for every game in
       of, `int`/`uint` (C# masks the count to 5 bits, so it shifts by
       `n - 32`; native code shifted a 64-bit value), or `(int)(x << n)`
       with `n >= 32`, which keeps none of the shifted bits.
+  (g) a comparison with a NaN constant: `<`, `<=`, `>`, `>=` or `==`
+      against `float.NaN`, `double.NaN` or a `BitConverter` bit cast of a
+      NaN pattern, which is always false. No source writes it; it is what
+      an integer comparison of a float's bits (a NaN or infinity test by
+      exponent) becomes when lifted as a float comparison.
   (f) a `throw null` stub in the readable output
       (`<corpus>/<group>/<pkg>/lift/readable/Assembly-CSharp.cs`, which
       `il2cs` writes with `FATHOM_CS_MODE=both`): a `throw` of `null`,
@@ -515,6 +520,48 @@ def scan_wide_shifts(body, local_types):
             yield n
 
 
+def is_nan_constant(n):
+    """Whether an expression is a NaN constant: `float.NaN`, `double.NaN`
+    or `BitConverter.Int32BitsToSingle(k)` / `Int64BitsToDouble(k)` of a
+    NaN bit pattern."""
+    n = unwrap(n)
+    if n is None:
+        return False
+    text = norm(txt(n))
+    if text in ("float.NaN", "double.NaN", "System.Single.NaN", "System.Double.NaN",
+                "Single.NaN", "Double.NaN"):
+        return True
+    if n.type != "invocation_expression":
+        return False
+    function = norm(txt(n.child_by_field_name("function")))
+    args = n.child_by_field_name("arguments")
+    values = [unwrap(a.named_children[0]) for a in args.named_children] if args is not None else []
+    if len(values) != 1 or values[0] is None:
+        return False
+    try:
+        k = int(txt(values[0]).strip("()").rstrip("uUlL"), 0)
+    except ValueError:
+        return False
+    if function.endswith("Int32BitsToSingle"):
+        k &= 0xFFFFFFFF
+        return (k & 0x7F800000) == 0x7F800000 and (k & 0x7FFFFF) != 0
+    if function.endswith("Int64BitsToDouble"):
+        k &= 0xFFFFFFFFFFFFFFFF
+        return (k & 0x7FF0000000000000) == 0x7FF0000000000000 and (k & 0xFFFFFFFFFFFFF) != 0
+    return False
+
+
+def scan_nan_compares(body):
+    """(g): an ordered or `==` comparison with a NaN constant."""
+    for n in walk(body, owned=False):
+        if n.type != "binary_expression":
+            continue
+        if txt(n.child_by_field_name("operator")) not in ("<", "<=", ">", ">=", "=="):
+            continue
+        if is_nan_constant(n.child_by_field_name("left")) or is_nan_constant(n.child_by_field_name("right")):
+            yield n
+
+
 def enclosing_type_and_member(fn):
     names = []
     n = fn
@@ -545,9 +592,9 @@ def scan_file(path, max_examples):
     } | EXTERNAL_ENUMS
     type_fields = {}
     counts = Counter()
-    examples = {"a": [], "b": [], "c": [], "d": [], "e": [], "benign": []}
+    examples = {"a": [], "b": [], "c": [], "d": [], "e": [], "g": [], "benign": []}
     by_type = {"a": Counter(), "b": Counter(), "benign": Counter()}
-    methods = {"a": set(), "b": set(), "c": set(), "d": set(), "e": set()}
+    methods = {"a": set(), "b": set(), "c": set(), "d": set(), "e": set(), "g": set()}
 
     def note(shape, fn, line, text, typ=None):
         counts[shape] += 1
@@ -638,6 +685,8 @@ def scan_file(path, max_examples):
             note("d", fn, site.start_point.row + 1, text)
         for site in scan_wide_shifts(body, local_types):
             note("e", fn, site.start_point.row + 1, txt(site).strip())
+        for site in scan_nan_compares(body):
+            note("g", fn, site.start_point.row + 1, txt(site).strip())
 
         ret_node = fn.child_by_field_name("returns") or fn.child_by_field_name("type")
         if fn.type == "accessor_declaration" and any(c.type == "get" for c in fn.children):
@@ -729,15 +778,17 @@ def main():
             total["f"] += stubs["sites"]
             f_count = stubs["sites"]
         print(f"{name}: a={s.get('a', 0)} b={s.get('b', 0)} c={s.get('c', 0)} "
-              f"d={s.get('d', 0)} e={s.get('e', 0)} f={f_count} benign={s.get('benign', 0)}")
-        for shape in ("a", "b", "c", "d", "e"):
+              f"d={s.get('d', 0)} e={s.get('e', 0)} f={f_count} g={s.get('g', 0)} "
+              f"benign={s.get('benign', 0)}")
+        for shape in ("a", "b", "c", "d", "e", "g"):
             for ex in r["examples"][shape]:
                 print(f"  ({shape}) {ex['method']}:{ex['line']}  {ex['text']}")
         for ex in r.get("readable", {}).get("examples", []):
             print(f"  (f) {readable}:{ex['line']}  {ex['text']}")
     print(f"TOTAL sites: a={total['a']} b={total['b']} c={total['c']} d={total['d']} "
-          f"e={total['e']} f={total['f']} benign={total['benign']}  methods: a={total_m['a']} "
-          f"b={total_m['b']} c={total_m['c']} d={total_m['d']} e={total_m['e']}")
+          f"e={total['e']} f={total['f']} g={total['g']} benign={total['benign']}  methods: "
+          f"a={total_m['a']} b={total_m['b']} c={total_m['c']} d={total_m['d']} e={total_m['e']} "
+          f"g={total_m['g']}")
     if args.json:
         args.json.write_text(json.dumps({"total": dict(total), "total_methods": dict(total_m),
                                          "games": report}, indent=2) + "\n")

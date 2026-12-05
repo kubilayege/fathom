@@ -179,6 +179,15 @@ metadata says how:
   precision). Calls to `libm` through ELF `.plt` stubs (`fmod`/`fmodf`,
   trig, `pow`, `atan2`, `exp`, `log`, `log10`, `modf`/`modff`,
   `sincos`/`sincosf`) become CIL `rem` and `System.Math` calls.
+- A float moved to an integer register or the other way (`fmov w0, s0`,
+  a float loaded from an integer's place, a register merged from both) is
+  its bits, never a numeric conversion, which the code makes with its own
+  instructions: `BitConverter.SingleToInt32Bits`, `Int32BitsToSingle` and
+  the 64-bit pair, which the metadata has when the source called them (a
+  bit cast by pointer or union without them fails). Integer operations on
+  a float (a sign test, an exponent mask) read its bits, and an argument
+  of the other kind of number is passed, not taken for one the caller
+  left unset.
 - 64-bit atomic compare-exchange helpers (outline `__aarch64_cas8_acq_rel`
   discovered from `Interlocked.CompareExchange`, inline LL/SC
   `ldaxr`/`stlxr`, and LSE `casal`) lift to `Interlocked.CompareExchange`,
@@ -339,7 +348,7 @@ guesses.
 Android IL2CPP player with Unity, lifts them back, and compares what the
 recompiled C# prints with the original.
 
-Status on December 4, 2026:
+Status on December 5, 2026:
 
 - **`Basics.cs`**, **`Objects.cs`** (type tests, casts, `out` parameters),
   **`Delegates.cs`**, **`Generics.cs`** (generic methods lifted from shared
@@ -398,9 +407,12 @@ Status on December 4, 2026:
   **`Division.cs`** (`smulh` division by constants), **`TypeOf.cs`**,
   **`ArrayLoops.cs`**, **`CastOrder.cs`**, **`NullCheckOrder.cs`** (casts,
   null and bounds checks that fail before later side effects),
-  **`InterfaceResultArgs.cs`** and **`TryBounds.cs`** (a `try` covering only
-  its call-site ranges): all 38 recompiled programs print the same as the
-  originals.
+  **`InterfaceResultArgs.cs`**, **`TryBounds.cs`** (a `try` covering only
+  its call-site ranges), **`SingleMath.cs`** (single-precision libm calls)
+  and **`BitCasts.cs`** (bit casts both ways, 32 and 64 bit, from
+  parameters, locals, fields, array elements, a union and a pointer, and
+  integer tests of a float's bits): all 40 recompiled programs print the
+  same as the originals.
 - **`Assembly-CSharp` of ten games** (five version 31, five version 39;
   `tools/corpus` lifts and checks them): the lifted C# compiles with Roslyn
   against Unity 6000.0's reference assemblies. The one exception is 2
@@ -410,17 +422,17 @@ Status on December 4, 2026:
 
   | Game | Version | Methods lifted | Of |
   | --- | ---: | ---: | ---: |
-  | Bee Colony | 31 | 4,550 | 5,007 |
+  | Bee Colony | 31 | 4,553 | 5,007 |
   | Gift Sort | 31 | 8,280 | 8,940 |
-  | Color Grass | 31 | 13,780 | 16,143 |
-  | Cat Block Jam | 31 | 31,460 | 32,536 |
+  | Color Grass | 31 | 13,795 | 16,143 |
+  | Cat Block Jam | 31 | 31,459 | 32,536 |
   | Tap Arrow | 31 | 215 | 237 |
-  | Cube Blast | 39 | 5,875 | 6,333 |
-  | Pile Pop | 39 | 3,030 | 4,638 |
+  | Cube Blast | 39 | 5,879 | 6,333 |
+  | Pile Pop | 39 | 3,031 | 4,638 |
   | Can Knockdown 3 | 39 | 1,761 | 2,836 |
   | Tidy Up | 39 | 591 | 724 |
   | Block Order | 39 | 46 | 54 |
-  | **Total** | | **69,588** | **77,448** |
+  | **Total** | | **69,610** | **77,448** |
 
   That is 89.9% of all methods. 3,559 of the methods that do not lift use
   metadata usages that PairIP encrypts (Color Grass, Pile Pop, Can

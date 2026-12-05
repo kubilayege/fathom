@@ -512,6 +512,41 @@ impl Translator<'_, '_, '_, '_> {
         Ok(None)
     }
 
+    /// Bytes `offset..offset + size` of a struct kept whole in a variable
+    /// (a local or a by-value parameter of the struct's type) as a field
+    /// of that variable.
+    pub(super) fn struct_var_part(
+        &mut self,
+        v: VarnodeId,
+        offset: i64,
+        size: i64,
+    ) -> R<Option<Part>> {
+        let st = match self.ty(v)? {
+            Some(t) if self.is_struct(&t) => t,
+            _ => return Ok(None),
+        };
+        if self.size_of(&st) != i64::from(self.f.vn(v).get_size()) {
+            return Ok(None);
+        }
+        let outer = match self.holder_of(v)? {
+            Holder::Local(l) if self.local_types.get(&l) == Some(&st) => Place::Local {
+                local: l,
+                ty: st.clone(),
+            },
+            Holder::Arg(a)
+                if !self.sig.params[usize::from(a)].ty.by_ref
+                    && self.sig.params[usize::from(a)].ty.ty == st =>
+            {
+                Place::Pointee {
+                    arg: a,
+                    ty: st.clone(),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(self.leaf(outer, &st, offset, size))
+    }
+
     /// Whether a `Sem::Packed` varnode resolves cleanly to a single scalar
     /// field (full width or zero-extended), without referencing any varnode
     /// currently in `self.in_progress`.
@@ -686,6 +721,11 @@ impl Translator<'_, '_, '_, '_> {
         if let (Some(w), Some(t)) = (want, actual)
             && float(w) != float(&t)
         {
+            // A field of one kind of number read as the other: its bits.
+            if let Some(bits) = super::values::bit_cast(&t, w) {
+                self.emit_part(part, Some(&t))?;
+                return self.bit_cast(bits);
+            }
             fail!("a float's bits read as an integer or the other way");
         }
         match part {
