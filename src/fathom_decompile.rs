@@ -161,7 +161,7 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
         (None, _) => Some(default_output(&options.inputs)),
     };
     if let Some(directory) = &output {
-        prepare_output(directory)?;
+        prepare_output(directory, "code")?;
     }
 
     let fathom_input::Game { library, metadata } = game;
@@ -302,6 +302,13 @@ fn engine(
 /// How long [`pseudocode`] lets one body take, in seconds.
 const PSEUDOCODE_METHOD_SECONDS: u64 = 600;
 
+/// Lets every body [`pseudocode_in`] decompiles take as long as
+/// [`pseudocode`] does: however busy the machine is (the limit is
+/// wall-clock time), two runs write the same.
+pub(crate) fn set_pseudocode_timeout() {
+    crate::deep_pool::set_method_timeout(PSEUDOCODE_METHOD_SECONDS);
+}
+
 /// A managed method to write as pseudocode.
 pub struct PseudocodeRequest {
     /// Its native body, when the caller knows it; otherwise the method's
@@ -330,9 +337,20 @@ pub fn pseudocode(
 ) -> std::result::Result<Vec<std::result::Result<String, String>>, Box<dyn std::error::Error>> {
     // Every body gets its pseudocode however busy the machine is (the
     // limit is wall-clock time), so two runs write the same.
-    crate::deep_pool::set_method_timeout(PSEUDOCODE_METHOD_SECONDS);
+    set_pseudocode_timeout();
     let game = fathom_input::load(inputs)?;
     let index = Index::build(&game.library.bytes, &game.metadata.bytes)?;
+    pseudocode_in(game, &index, requests)
+}
+
+/// [`pseudocode`] for a build already loaded and indexed. Each body may
+/// take up to [`PSEUDOCODE_METHOD_SECONDS`], when the caller set that
+/// limit (see [`set_pseudocode_timeout`]).
+pub(crate) fn pseudocode_in(
+    game: fathom_input::Game,
+    index: &Index,
+    requests: &[PseudocodeRequest],
+) -> std::result::Result<Vec<std::result::Result<String, String>>, Box<dyn std::error::Error>> {
     let mut by_token: HashMap<(&str, u32), u32> = HashMap::new();
     for (number, method) in index.methods.iter().enumerate() {
         let assembly = &index.assemblies[index.types[method.owner as usize].assembly].name;
@@ -407,6 +425,7 @@ pub fn pseudocode(
             raw: false,
             evidence: false,
             quiet: true,
+            csharp: false,
         };
         let rendered = render_all(&index, &targets, &lines, &options)?;
         for (body, row) in targets.iter().zip(rendered) {
@@ -433,7 +452,7 @@ fn primary<'a>(index: &'a Index, body: &'a Body) -> (&'a MethodInfo, Option<&'a 
     )
 }
 
-fn default_output(inputs: &[PathBuf]) -> PathBuf {
+pub(crate) fn default_output(inputs: &[PathBuf]) -> PathBuf {
     let stem = inputs
         .first()
         .and_then(|input| {
@@ -450,7 +469,8 @@ fn default_output(inputs: &[PathBuf]) -> PathBuf {
 }
 
 /// A fresh directory, or a previous run's: anything else is left alone.
-fn prepare_output(directory: &Path) -> Result<()> {
+/// An earlier run's listings (`code`, `cs`) go; `folder` is made.
+pub(crate) fn prepare_output(directory: &Path, folder: &str) -> Result<()> {
     if directory.exists() {
         let empty = std::fs::read_dir(directory)?.next().is_none();
         let ours = std::fs::read_to_string(directory.join("summary.json"))
@@ -462,12 +482,14 @@ fn prepare_output(directory: &Path) -> Result<()> {
             )
             .into());
         }
-        let code = directory.join("code");
-        if ours && code.is_dir() {
-            std::fs::remove_dir_all(code)?;
+        for listing in ["code", "cs"] {
+            let path = directory.join(listing);
+            if ours && path.is_dir() {
+                std::fs::remove_dir_all(path)?;
+            }
         }
     }
-    std::fs::create_dir_all(directory.join("code"))?;
+    std::fs::create_dir_all(directory.join(folder))?;
     Ok(())
 }
 
@@ -929,7 +951,7 @@ fn handler_note(flow: &EngineFlow) -> Option<String> {
     Some(note)
 }
 
-fn file_name(full_name: &str, taken: &mut HashSet<String>) -> String {
+pub(crate) fn file_name(full_name: &str, taken: &mut HashSet<String>, extension: &str) -> String {
     let mut name: String = full_name
         .chars()
         .map(|character| match character {
@@ -948,7 +970,7 @@ fn file_name(full_name: &str, taken: &mut HashSet<String>) -> String {
         candidate = format!("{name}~{copy}");
         copy += 1;
     }
-    format!("{candidate}.c")
+    format!("{candidate}.{extension}")
 }
 
 /// Writes the listings and the row file; returns how many types got a listing.
@@ -1068,7 +1090,7 @@ fn write_output(
             let _ = std::fs::create_dir_all(&folder);
             HashSet::new()
         });
-        let path = folder.join(file_name(&info.full_name, names));
+        let path = folder.join(file_name(&info.full_name, names, "c"));
         std::fs::write(path, type_header(index, info, assembly) + &text)?;
         written += 1;
     }
@@ -1327,10 +1349,10 @@ mod tests {
     #[test]
     fn listing_names_stay_distinct_on_case_folding_file_systems() {
         let mut taken = HashSet::new();
-        assert_eq!(file_name("Game.Bee", &mut taken), "Game.Bee.c");
-        assert_eq!(file_name("Game.bee", &mut taken), "Game.bee~2.c");
+        assert_eq!(file_name("Game.Bee", &mut taken, "c"), "Game.Bee.c");
+        assert_eq!(file_name("Game.bee", &mut taken, "cs"), "Game.bee~2.cs");
         assert_eq!(
-            file_name("Bootstrap.<Run>d__4", &mut taken),
+            file_name("Bootstrap.<Run>d__4", &mut taken, "c"),
             "Bootstrap._Run_d__4.c"
         );
     }

@@ -230,6 +230,8 @@ pub(crate) struct Options {
     pub(crate) raw: bool,
     pub(crate) evidence: bool,
     pub(crate) quiet: bool,
+    /// decompile: C# instead of pseudocode listings.
+    pub(crate) csharp: bool,
 }
 
 pub(crate) const OPTIONS_HELP: &str = "Options:
@@ -241,6 +243,7 @@ pub(crate) const OPTIONS_HELP: &str = "Options:
       --json            methods, types, info: JSON Lines instead of text
       --raw             decompile: also keep the unformatted pseudocode
       --evidence        decompile: also keep line anchors, control flow and proven calls
+      --csharp          decompile: C# under DIR/cs, native pseudocode where a body does not lift
   -q, --quiet           No progress on stderr";
 
 pub(crate) fn parse_options(args: impl Iterator<Item = OsString>) -> Result<Options> {
@@ -252,6 +255,7 @@ pub(crate) fn parse_options(args: impl Iterator<Item = OsString>) -> Result<Opti
         raw: false,
         evidence: false,
         quiet: false,
+        csharp: false,
     };
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -279,6 +283,7 @@ pub(crate) fn parse_options(args: impl Iterator<Item = OsString>) -> Result<Opti
             "--json" => options.json = true,
             "--raw" => options.raw = true,
             "--evidence" => options.evidence = true,
+            "--csharp" => options.csharp = true,
             "-q" | "--quiet" => options.quiet = true,
             _ if text.starts_with('-') && text.len() > 1 => {
                 return Err(format!("Unknown option {text}").into());
@@ -732,6 +737,7 @@ mod tests {
                 "-a",
                 "Game.dll",
                 "--raw",
+                "--csharp",
                 "split.apk",
             ]
             .into_iter()
@@ -746,6 +752,7 @@ mod tests {
         assert_eq!(options.selection.types, ["Game.*", "Loose"]);
         assert_eq!(options.selection.assemblies, ["Game"]);
         assert!(options.raw && !options.evidence && options.selection.narrowed());
+        assert!(options.csharp);
         assert!(parse_options(["--nope"].into_iter().map(OsString::from)).is_err());
         assert!(parse_options(["-o"].into_iter().map(OsString::from)).is_err());
     }

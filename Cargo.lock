@@ -22,6 +22,7 @@ name = "binary-inspector"
 version = "0.1.0"
 dependencies = [
  "capstone",
+ "fathom-il2cpp",
  "fathom-readable",
  "ghidra-decompiler",
  "object 0.41.0",

@@ -15,6 +15,7 @@ mod il2cpp_index;
 mod il2cpp_meta;
 mod inspect;
 mod fathom;
+mod fathom_cs;
 mod fathom_decompile;
 pub use fathom_decompile::{PseudocodeRequest, pseudocode};
 mod fathom_input;
@@ -37,9 +38,12 @@ INPUT is an APK (the base plus its arm64 split), a folder or XAPK/APKS bundle of
 them, or libil2cpp.so together with its global-metadata.dat.
 
 decompile writes one listing per type under DIR/code, every method as a row of
-DIR/methods.jsonl and a DIR/summary.json. With --type or --method and no -o it
-prints the selected methods instead. Without options it takes the studio's own
-code: every assembly except the runtime and the engine, minus bundled libraries.
+DIR/methods.jsonl and a DIR/summary.json. With --csharp it writes C# instead,
+one file per type under DIR/cs: each method lifted from its ARM64 code, or its
+pseudocode in a comment where it does not lift. With --type or --method and no
+-o it prints the selected methods instead. Without options it takes the
+studio's own code: every assembly except the runtime and the engine, minus
+bundled libraries.
 ";
 
 const BINARY_HELP: &str = "
@@ -105,9 +109,16 @@ fn run(program: &'static str, out: &mut impl Write) -> inspect::Result<()> {
             writeln!(out, "{program} {}", env!("CARGO_PKG_VERSION"))?;
             Ok(())
         }
-        Some("decompile") if !function_form => {
-            game(|options, out| fathom_decompile::run(options, out), out)
-        }
+        Some("decompile") if !function_form => game(
+            |options, out| {
+                if options.csharp {
+                    fathom_cs::run(options, out)
+                } else {
+                    fathom_decompile::run(options, out)
+                }
+            },
+            out,
+        ),
         Some("info") => game(|options, out| fathom::info(options, out), out),
         Some("methods") => game(|options, out| fathom::methods(options, out), out),
         Some("types") => game(|options, out| fathom::types(options, out), out),
