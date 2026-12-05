@@ -839,6 +839,9 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let mut printed = Vec::new();
         structure::print(&stmts, 0, &mut printed);
         crate::tidy::fold_temporaries(&mut stmts, &printed.join("\n"));
+        let mut printed = Vec::new();
+        structure::print(&stmts, 0, &mut printed);
+        crate::tidy::math_calls(&mut stmts, &printed.join("\n"), self.mathf());
         crate::tidy::implicit_local_casts(&mut stmts);
         // Falling off the end of a void method returns implicitly.
         if matches!(stmts.last(), Some(Stmt::Line(line)) if line == "return;") {
@@ -5549,6 +5552,21 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     && types.is_some_and(|types| types.iter().any(|t| *t != string))
             }
             _ => false,
+        }
+    }
+
+    /// The `UnityEngine.Mathf` methods [`crate::tidy::math_calls`] may
+    /// write, where the loaded modules have them.
+    fn mathf(&self) -> crate::tidy::Mathf {
+        let Some(id) = self.universe.find_type(None, "UnityEngine", &["Mathf"]) else {
+            return crate::tidy::Mathf::default();
+        };
+        // Both overloads (float and int) of each, the source's types.
+        crate::tidy::Mathf {
+            clamp: self.methods_named(id, "Clamp") >= 2,
+            clamp01: self.methods_named(id, "Clamp01") >= 1,
+            min: self.methods_named(id, "Min") >= 2,
+            max: self.methods_named(id, "Max") >= 2,
         }
     }
 

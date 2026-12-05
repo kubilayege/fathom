@@ -165,6 +165,204 @@ pub fn fold_temporaries(stmts: &mut Vec<Stmt>, whole: &str) {
     }
 }
 
+/// The `UnityEngine.Mathf` methods the loaded modules have, for
+/// [`math_calls`].
+#[derive(Clone, Copy, Default)]
+pub struct Mathf {
+    pub clamp: bool,
+    pub clamp01: bool,
+    pub min: bool,
+    pub max: bool,
+}
+
+/// A name or a numeric literal: what reads the same each time and runs
+/// nothing.
+fn plain_operand(text: &str) -> bool {
+    is_ident(text)
+        || (text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b".-fLuUE+".contains(&b))
+            && text.bytes().any(|b| b.is_ascii_digit()))
+        || text
+            .strip_prefix("(-")
+            .and_then(|t| t.strip_suffix(')'))
+            .is_some_and(|t| t.bytes().all(|b| b.is_ascii_digit() || b".f".contains(&b)))
+}
+
+/// `Mathf.Clamp(v, min, max)` where the code inlined it, Unity's body
+/// exactly (`if (value < min) value = min; else if (value > max) value =
+/// max;`, a NaN falling through both):
+///
+/// ```text
+/// float a = max; if (!(v > max)) { a = v; }
+/// float b = min; if (!(min > v)) { b = a; }
+/// ```
+///
+/// is `float b = Mathf.Clamp(v, min, max);` (`Clamp01(v)` for 0 and 1),
+/// when `a` is used nowhere else and `v`, `min` and `max` are variables or
+/// literals, so reading them once reads the same.
+pub fn math_calls(stmts: &mut Vec<Stmt>, whole: &str, mathf: Mathf) {
+    let mut index = 0;
+    while index + 3 < stmts.len() {
+        if let Some(call) = clamp_at(&stmts[index..index + 4], whole, mathf) {
+            stmts.splice(index..index + 4, [Stmt::Line(call)]);
+        }
+        index += 1;
+    }
+    let mut index = 0;
+    while index + 1 < stmts.len() {
+        if let Some(call) = min_max_at(&stmts[index..index + 2], mathf) {
+            stmts.splice(index..index + 2, [Stmt::Line(call)]);
+        }
+        index += 1;
+    }
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                math_calls(then, whole, mathf);
+                math_calls(otherwise, whole, mathf);
+            }
+            Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => math_calls(body, whole, mathf),
+            Stmt::Switch { cases, .. } => {
+                for (_, body) in cases {
+                    math_calls(body, whole, mathf);
+                }
+            }
+            Stmt::Try { body, handlers, .. } => {
+                math_calls(body, whole, mathf);
+                for (_, body) in handlers {
+                    math_calls(body, whole, mathf);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `Mathf.Min` and `Mathf.Max` where the code inlined them, Unity's bodies
+/// exactly (`a < b ? a : b`, `a > b ? a : b`, a NaN `b` coming through):
+/// `x = b; if (!(a > b)) { x = a; }` is `x = Mathf.Min(b, a);` and
+/// `x = b; if (!(b > a)) { x = a; }` is `x = Mathf.Max(b, a);`, for
+/// variables and literals `a`, `b` of type float or int.
+fn min_max_at(stmts: &[Stmt], mathf: Mathf) -> Option<String> {
+    let [first, test] = stmts else {
+        return None;
+    };
+    let (left, b) = line(first)?.strip_suffix(';')?.split_once(" = ")?;
+    let x = match left.split_once(' ') {
+        Some((ty, x)) if matches!(ty, "float" | "int") => x,
+        Some(_) => return None,
+        None => left,
+    };
+    if !is_ident(x) || !plain_operand(b) || b == x {
+        return None;
+    }
+    let Stmt::If {
+        cond,
+        then,
+        otherwise,
+    } = test
+    else {
+        return None;
+    };
+    let [assign] = then.as_slice() else {
+        return None;
+    };
+    let a = line(assign)?
+        .strip_prefix(x)?
+        .strip_prefix(" = ")?
+        .strip_suffix(';')?;
+    if !otherwise.is_empty() || !plain_operand(a) || a == x || a == b {
+        return None;
+    }
+    let call = if *cond == format!("!({a} > {b})") && mathf.min {
+        "Min"
+    } else if *cond == format!("!({b} > {a})") && mathf.max {
+        "Max"
+    } else {
+        return None;
+    };
+    // The type must be one Unity's overloads take: a declared local says
+    // it; an assigned one keeps the original.
+    if !left.contains(' ') {
+        return None;
+    }
+    Some(format!(
+        "{left} = global::UnityEngine.Mathf.{call}({b}, {a});"
+    ))
+}
+
+fn clamp_at(stmts: &[Stmt], whole: &str, mathf: Mathf) -> Option<String> {
+    let [first, upper, second, lower] = stmts else {
+        return None;
+    };
+    // `T a = max;`
+    let (left, max) = line(first)?.strip_suffix(';')?.split_once(" = ")?;
+    let (ty, a) = left.split_once(' ')?;
+    if !matches!(ty, "float" | "int") || !is_ident(a) || !plain_operand(max) {
+        return None;
+    }
+    // `if (!(v > max)) { a = v; }`
+    let Stmt::If {
+        cond,
+        then,
+        otherwise,
+    } = upper
+    else {
+        return None;
+    };
+    let v = cond
+        .strip_prefix("!(")?
+        .strip_suffix(&format!(" > {max})"))?;
+    if !otherwise.is_empty() || !is_ident(v) || v == a {
+        return None;
+    }
+    let [assign] = then.as_slice() else {
+        return None;
+    };
+    if line(assign)? != format!("{a} = {v};") {
+        return None;
+    }
+    // `T b = min;` (or `b = min;` for a declared `b`)
+    let (left2, min) = line(second)?.strip_suffix(';')?.split_once(" = ")?;
+    let b = match left2.split_once(' ') {
+        Some((ty2, b)) if ty2 == ty => b,
+        Some(_) => return None,
+        None => left2,
+    };
+    if !is_ident(b) || b == a || b == v || !plain_operand(min) {
+        return None;
+    }
+    // `if (!(min > v)) { b = a; }`
+    let Stmt::If {
+        cond,
+        then,
+        otherwise,
+    } = lower
+    else {
+        return None;
+    };
+    if *cond != format!("!({min} > {v})") || !otherwise.is_empty() {
+        return None;
+    }
+    let [assign] = then.as_slice() else {
+        return None;
+    };
+    if line(assign)? != format!("{b} = {a};") || occurrences(whole, a).len() != 3 {
+        return None;
+    }
+    let call = if ty == "float" && min == "0.0f" && max == "1.0f" && mathf.clamp01 {
+        format!("global::UnityEngine.Mathf.Clamp01({v})")
+    } else if mathf.clamp {
+        format!("global::UnityEngine.Mathf.Clamp({v}, {min}, {max})")
+    } else {
+        return None;
+    };
+    Some(format!("{left2} = {call};"))
+}
+
 /// Assignments to a local of a value cast to object (boxing or a reference
 /// conversion, the only casts to object C# has) or of a typed null, after
 /// folding: an assignment converts implicitly, so the cast says nothing.
@@ -581,6 +779,68 @@ mod tests {
         let whole = printed(&stmts);
         fold_temporaries(&mut stmts, &whole);
         assert_eq!(stmts.len(), 3);
+    }
+
+    #[test]
+    fn inlined_clamps() {
+        let mathf = Mathf {
+            clamp: true,
+            clamp01: true,
+            min: true,
+            max: true,
+        };
+        let text = "float num2 = 1.0f;\nif (!(num > 1.0f))\n{\nnum2 = num;\n}\nfloat num3 = 0.0f;\nif (!(0.0f > num))\n{\nnum3 = num2;\n}\nm = num3;";
+        let mut stmts = vec![
+            Stmt::Line("float num2 = 1.0f;".into()),
+            Stmt::If {
+                cond: "!(num > 1.0f)".into(),
+                then: vec![Stmt::Line("num2 = num;".into())],
+                otherwise: vec![],
+            },
+            Stmt::Line("float num3 = 0.0f;".into()),
+            Stmt::If {
+                cond: "!(0.0f > num)".into(),
+                then: vec![Stmt::Line("num3 = num2;".into())],
+                otherwise: vec![],
+            },
+            Stmt::Line("m = num3;".into()),
+        ];
+        math_calls(&mut stmts, text, mathf);
+        assert_eq!(
+            printed(&stmts),
+            "float num3 = global::UnityEngine.Mathf.Clamp01(num);\nm = num3;"
+        );
+        // The other order is not Unity's: with min > max it picks max.
+        let mut stmts = vec![
+            Stmt::Line("int a = lo;".into()),
+            Stmt::If {
+                cond: "!(lo > v)".into(),
+                then: vec![Stmt::Line("a = v;".into())],
+                otherwise: vec![],
+            },
+            Stmt::Line("int b = hi;".into()),
+            Stmt::If {
+                cond: "!(v > hi)".into(),
+                then: vec![Stmt::Line("b = a;".into())],
+                otherwise: vec![],
+            },
+        ];
+        math_calls(&mut stmts, "int a = lo; a = v; b = a;", mathf);
+        // (The second pair is a Min on its own.)
+        assert_eq!(stmts.len(), 3);
+        let mut stmts = vec![
+            Stmt::Line("float num = limit;".into()),
+            Stmt::If {
+                cond: "!(speed > limit)".into(),
+                then: vec![Stmt::Line("num = speed;".into())],
+                otherwise: vec![],
+            },
+        ];
+        math_calls(&mut stmts, "", mathf);
+        assert_eq!(
+            printed(&stmts),
+            "float num = global::UnityEngine.Mathf.Min(limit, speed);"
+        );
     }
 
     #[test]
