@@ -107,6 +107,15 @@ fn prim(p: Primitive) -> TypeSig {
     TypeSig::Primitive(p)
 }
 
+/// Whether `name` (a primitive's IL name) is a number C# converts
+/// implicitly to or from another.
+fn numeric(name: &str) -> bool {
+    matches!(
+        name,
+        "char" | "i1" | "u1" | "i2" | "u2" | "i4" | "u4" | "i8" | "u8" | "r4" | "r8" | "i" | "u"
+    )
+}
+
 fn unmodified(sig: &TypeSig) -> &TypeSig {
     match sig {
         TypeSig::Modified { ty, .. } | TypeSig::Pinned(ty) => unmodified(ty),
@@ -3885,15 +3894,67 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
     }
 
     /// Whether `token` is a reference type none of whose classes declares
-    /// `op_Equality` or `op_Inequality`.
+    /// `op_Equality` or `op_Inequality` (in the full framework assemblies
+    /// for a framework class: IL2CPP strips the operators a game does not
+    /// call, and the C# compiles against all of them).
     fn without_equality(&self, token: Token) -> bool {
         let Some(chain) = self.class_chain(token) else {
             return false;
         };
         chain.iter().all(|&id| {
-            self.methods_named(id, "op_Equality") == 0
+            self.framework(id).flatten().is_none_or(|m| !m.equality)
+                && self.methods_named(id, "op_Equality") == 0
                 && self.methods_named(id, "op_Inequality") == 0
         })
+    }
+
+    /// What the full framework assemblies declare in `id` when it is one of
+    /// their types ([`crate::framework`]): `Some(None)` for one declaring
+    /// none of what they list.
+    fn framework(&self, id: TypeDefId) -> Option<Option<&'static crate::framework::Members>> {
+        let (namespace, names) = self
+            .universe
+            .full_name(id.module, Token::new(TableId::TypeDef, id.rid))?;
+        let namespace = String::from_utf8_lossy(namespace);
+        if !crate::framework::is_framework(&namespace, &String::from_utf8_lossy(names.first()?)) {
+            return None;
+        }
+        let names: Vec<_> = names.iter().map(|n| String::from_utf8_lossy(n)).collect();
+        Some(crate::framework::members(&namespace, &names.join("/")))
+    }
+
+    /// Whether `id` is a class a game's class may derive from: not sealed,
+    /// not an interface or a value type.
+    fn open_class(&self, id: TypeDefId) -> bool {
+        TypeDefRow::read(&self.universe.module(id.module).metadata().tables, id.rid)
+            .is_ok_and(|row| row.flags & (0x20 | 0x100) == 0)
+            && !self.universe.is_value_type(id).unwrap_or(true)
+    }
+
+    /// Whether a lookup of methods named `name` in `id` may find more than
+    /// the metadata has: `id` is a framework type that declares more of
+    /// them in the full assemblies (a class a game's class may derive from
+    /// has its list), or one whose methods are not listed (a sealed class,
+    /// a struct, an interface: the owner of the call, whose other overloads
+    /// may be stripped). Every type's constructors are listed.
+    fn may_have_more(&self, id: TypeDefId, name: &str) -> bool {
+        let Some(members) = self.framework(id) else {
+            return false;
+        };
+        // A delegate type has its one `Invoke`.
+        if name == "Invoke"
+            && let Ok(Some(base)) = self.universe.base_type(id)
+            && self.universe.type_name(base) == "System.MulticastDelegate"
+        {
+            return false;
+        }
+        let open_class = self.open_class(id);
+        let more = members.is_some_and(|m| m.count(name) > self.methods_named(id, name));
+        if name == ".ctor" {
+            more
+        } else {
+            !open_class || more
+        }
     }
 
     /// A reference type and its base classes, most derived first; `None`
@@ -3952,7 +4013,8 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             return false;
         };
         if kind == CallKind::NewObj {
-            return self.methods_named(owner_chain[0], ".ctor") == 1;
+            return !self.may_have_more(owner_chain[0], ".ctor")
+                && self.methods_named(owner_chain[0], ".ctor") == 1;
         }
         let mut types: Vec<TypeDefId> = owner_chain;
         if let Some(receiver) = receiver {
@@ -3976,6 +4038,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 .is_ok_and(|row| row.flags & 0x20 != 0)
         });
         !interface
+            && !types.iter().any(|&id| self.may_have_more(id, name))
             && types
                 .iter()
                 .map(|&id| self.methods_named(id, name))
@@ -4056,6 +4119,16 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         types.dedup();
         let mut candidates = 0;
         for id in types {
+            // A framework class may have lost overloads that take this many
+            // arguments: the full assemblies' count, checked below.
+            let full = match self.framework(id) {
+                Some(members) if name == ".ctor" || self.open_class(id) => {
+                    Some(members.map_or(0, |m| m.taking(name, count)))
+                }
+                Some(_) => return false,
+                None => None,
+            };
+            let mut taking = 0;
             let module = self.universe.module(id.module);
             let metadata = module.metadata();
             let tables = &metadata.tables;
@@ -4105,11 +4178,15 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     && (count..n).all(|i| {
                         flags_of(i).is_some_and(|(_, flags, _)| flags & (0x1000 | 0x10) != 0)
                     });
-                if (n == count || optional_rest || (params_array && n - 1 <= count))
-                    && !excluded(id.module, &sig)
-                {
-                    candidates += 1;
+                if n == count || optional_rest || (params_array && n - 1 <= count) {
+                    taking += 1;
+                    if !excluded(id.module, &sig) {
+                        candidates += 1;
+                    }
                 }
+            }
+            if full.is_some_and(|full| full > taking) {
+                return false;
             }
         }
         candidates == 1
@@ -4224,9 +4301,10 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
     /// signatures). Only identity, boxing, reference conversions to base
     /// classes and interfaces, and user-defined operators convert such a
     /// value: so it is not taken by another primitive or enum unless `ours`
-    /// declares an implicit conversion from itself, nor by another struct
-    /// or a class `ours` does not derive from unless one of the two
-    /// declares an implicit conversion at all. Object, interfaces, generic
+    /// or a base class of it declares an implicit conversion from itself,
+    /// nor by another struct or a class `ours` does not derive from unless
+    /// one of them declares an implicit conversion at all. A framework
+    /// type's conversions are the full assemblies' ([`crate::framework`]). Object, interfaces, generic
     /// parameters, arrays and constructed types may take it.
     fn cannot_take(
         &self,
@@ -4245,15 +4323,49 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 .map_or(true, |row| row.flags & 0x20 != 0)
         };
         let ours_id = type_id(our_module, ours);
+        // A framework type's conversions as the full assemblies have them.
+        let framework_converts =
+            |id: TypeDefId| self.framework(id).flatten().is_some_and(|m| m.implicit);
         // `ours` declares `implicit operator X(ours)`.
         let ours_converts =
             ours_id.is_some_and(|id| !is_enum(id) && self.implicit_conversions(id, true));
         if ours_converts || ours_id.is_some_and(is_interface) {
             return false;
         }
+        // A base class of ours declares `implicit operator X(base)`, which
+        // converts ours too (`UnityEngine.Object`'s `bool` serves every
+        // component). For a framework class the full assemblies say what X
+        // is; `to` is the primitive parameter, None for any other.
+        let inherited = |to: Option<Primitive>| {
+            let mut class = ours_id.filter(|&id| !is_enum(id));
+            for _ in 0..64 {
+                let Some(id) = class else { break };
+                let converts = match self.framework(id) {
+                    Some(members) => members.is_some_and(|m| {
+                        m.implicit_to.iter().any(|t| match to {
+                            Some(p) => {
+                                t == "*" || t == p.name() || (numeric(t) && numeric(p.name()))
+                            }
+                            None => t == "*",
+                        })
+                    }),
+                    None => self.implicit_conversions(id, true),
+                };
+                if converts {
+                    return true;
+                }
+                class = match self.universe.base_type(id) {
+                    Ok(next) => next,
+                    Err(_) => return true,
+                };
+            }
+            false
+        };
         match unmodified(theirs) {
             TypeSig::Primitive(p) => {
-                !matches!(p, Primitive::Object) && unmodified(ours) != unmodified(theirs)
+                !matches!(p, Primitive::Object)
+                    && unmodified(ours) != unmodified(theirs)
+                    && !inherited(Some(*p))
             }
             TypeSig::Type(_, _) => {
                 let Some(id) = type_id(module, theirs) else {
@@ -4274,7 +4386,10 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                         Err(_) => return false,
                     };
                 }
-                is_enum(id) || !self.implicit_conversions(id, false)
+                is_enum(id)
+                    || !(inherited(None)
+                        || framework_converts(id)
+                        || self.implicit_conversions(id, false))
             }
             _ => false,
         }

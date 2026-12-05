@@ -31,8 +31,8 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 /// The public top-level types of netstandard 2.1 and Unity 6000.0's engine
-/// assemblies (`examples/typenames.rs`), by namespace.
-const FRAMEWORK_TYPES: &str = include_str!("framework_types.txt");
+/// assemblies, by namespace.
+const FRAMEWORK_TYPES: &str = crate::framework::TYPES;
 
 /// The bit of a line's scope that marks a namespace's block (see `shorten`).
 pub const NAMESPACE_SCOPE: u32 = 0x8000_0000;
