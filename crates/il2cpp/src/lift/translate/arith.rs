@@ -603,7 +603,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             .filter(|t| !self.is_struct(t) && !is_ref(t))
                             .map(|t| self.size_of(t));
                         let width = typed.into_iter().chain(held).min();
-                        if width.is_some_and(|w| (shift as i64) * 8 >= w) {
+                        if width.is_some_and(|w| shift as i64 >= w) {
                             fail!("bytes past the width of the value they come from");
                         }
                     }
@@ -616,7 +616,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             .and_then(|h| self.local_of.get(&h))
                             .and_then(|l| self.local_types.get(l))
                             .filter(|t| !self.is_struct(t) && !is_ref(t))
-                            .is_some_and(|t| (shift as i64) * 8 >= self.size_of(t))
+                            .is_some_and(|t| shift as i64 >= self.size_of(t))
                     {
                         fail!("bytes past the width of the variable the value is kept in");
                     }

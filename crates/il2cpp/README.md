@@ -417,6 +417,8 @@ Status on December 5, 2026:
   indirect structs), **`ClassMergesAndCasts.cs`** (reference-type merges
   across base classes, interfaces, and sibling/unrelated classes; `x as T`,
   `this as T`, and `x is T` depth-guard fail-arms and tail-duplicated returns),
+  **`UpperHalves.cs`** (the upper 32 bits of a long, a ulong, a double's
+  bits and an 8-byte slot a call writes through `out`),
   **`Switches.cs`** (ARM64 jump-table switches on dense integers, enums,
   negative bases, and non-zero offsets), **`EmptyStructs.cs`** (empty
   value types such as `UniTaskVoid`-like tokens, `ValueTuple`, empty struct
@@ -450,7 +452,7 @@ Status on December 5, 2026:
   parameters, locals, fields, array elements, a union and a pointer, and
   integer tests of a float's bits) and **`StructMergeShifts.cs`** (an
   `int?`, a pair of ints and a pair of floats merged across branches and
-  read field by field): all 43 recompiled programs print the same as the
+  read field by field): all 44 recompiled programs print the same as the
   originals.
 - **`Assembly-CSharp` of ten games** (five version 31, five version 39;
   `tools/corpus` lifts and checks them): the lifted C# compiles with Roslyn
