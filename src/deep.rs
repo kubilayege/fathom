@@ -325,6 +325,7 @@ pub fn decompile_offset(
         }
         _ => DispatchResolution::default(),
     };
+    let managed = managed_code(&elf.file);
     let mut program = program(input)?;
     install_aux_symbols(&mut program, &plt_stubs, &helpers, Some(address))?;
     let symbol = install_name(&mut program, address, name)?;
@@ -362,6 +363,7 @@ pub fn decompile_offset(
             known_entries: entries,
             executable_ranges,
             noreturn: &noreturn,
+            managed_code: managed,
         };
         deep_control_flow::analyze(
             program.architecture(),
@@ -376,6 +378,46 @@ pub fn decompile_offset(
     attach_dispatch(&mut row, dispatch, &noreturn, flow.as_ref());
     row.control_flow = flow;
     write_json(out, &row)
+}
+
+/// The address range of the section IL2CPP puts the managed methods' code
+/// in (`il2cpp`); the runtime's code is elsewhere (`.text`).
+fn managed_code(file: &object::File<'_>) -> Option<std::ops::Range<u64>> {
+    use object::{Object, ObjectSection};
+    let section = file.section_by_name("il2cpp")?;
+    Some(section.address()..section.address().checked_add(section.size())?)
+}
+
+/// How many landing pads inside the method the `.gcc_except_table` entry
+/// of each method `(address, length)` lists, for the methods that have
+/// any. A method counts only when its own FDE starts at its address.
+fn landing_pad_counts(
+    input: &[u8],
+    methods: impl Iterator<Item = (u64, u64)>,
+) -> BTreeMap<u64, usize> {
+    let Ok(image) = fathom_il2cpp::image::Image::parse(input) else {
+        return BTreeMap::new();
+    };
+    let mut counts = BTreeMap::new();
+    for (address, length) in methods {
+        let Some(info) = image.eh_info(address) else {
+            continue;
+        };
+        if info.pc_begin != address {
+            continue;
+        }
+        let extent = address..address.saturating_add(length);
+        let pads: BTreeSet<u64> = info
+            .sites
+            .iter()
+            .map(|site| site.landing_pad)
+            .filter(|pad| extent.contains(pad))
+            .collect();
+        if !pads.is_empty() {
+            counts.insert(address, pads.len());
+        }
+    }
+    counts
 }
 
 fn attach_dispatch(
@@ -672,7 +714,14 @@ pub fn decompile_worker(
     let mut known_entries: BTreeSet<_> = call_targets.keys().copied().collect();
     known_entries.extend(call_entries);
     let executable_ranges = elf.executable_ranges();
+    let managed_code = managed_code(&elf.file);
     drop(elf);
+    let landing_pads = landing_pad_counts(
+        &input,
+        targets
+            .iter()
+            .filter_map(|method| Some((method.address?, method.length))),
+    );
     let mut program = named_program(input, &methods, &plt_stubs, &helpers)?;
     crate::deep_flow::mark_noreturn(program.architecture(), &noreturn)?;
     let flow_context = AnalysisContext {
@@ -680,6 +729,7 @@ pub fn decompile_worker(
         known_entries: &known_entries,
         executable_ranges: &executable_ranges,
         noreturn: &noreturn,
+        managed_code,
     };
     let parameters = metadata.map(|_| deep_parameters::ParameterCapture::install(&mut program));
     writeln!(out, "READY")?;
@@ -710,13 +760,15 @@ pub fn decompile_worker(
             .as_ref()
             .map_or(&[][..], |d| d.calls.as_slice());
         let flow = method.address.and_then(|address| {
-            deep_control_flow::analyze(
+            let mut flow = deep_control_flow::analyze(
                 program.architecture(),
                 address,
                 method.length,
                 &flow_context,
                 dispatch_calls,
-            )
+            )?;
+            flow.set_landing_pads(landing_pads.get(&address).copied().unwrap_or(0));
+            Some(flow)
         });
         if let Some(dispatch) = method_dispatch {
             attach_dispatch(&mut record, dispatch, &noreturn, flow.as_ref());

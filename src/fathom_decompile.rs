@@ -46,8 +46,17 @@ struct EngineRow {
 
 #[derive(Deserialize)]
 struct EngineFlow {
+    #[serde(default)]
+    incomplete: bool,
     #[serde(default, rename = "unreachedCalls")]
     unreached_calls: Vec<UnreachedCall>,
+    /// Calls and jumps out of unreached code that may reach managed code
+    /// and that `unreached_calls` does not name.
+    #[serde(default, rename = "unreachedOtherCalls")]
+    unreached_other_calls: usize,
+    /// The landing pads the method's exception table lists.
+    #[serde(default, rename = "landingPads")]
+    landing_pads: usize,
 }
 
 #[derive(Deserialize)]
@@ -925,18 +934,38 @@ fn handler_note(flow: &EngineFlow) -> Option<String> {
         .iter()
         .filter_map(|call| call.name.as_deref())
         .collect();
-    let handler = names
+    // Each catch or finally handler starts by taking the exception.
+    let handlers = names
         .iter()
-        .any(|name| name.starts_with("__cxa_begin_catch"));
+        .filter(|name| name.starts_with("__cxa_begin_catch"))
+        .count();
+    let handler = handlers > 0;
     let mut calls: Vec<&str> = Vec::new();
     for name in names {
         if !PLUMBING.iter().any(|prefix| name.starts_with(prefix)) && !calls.contains(&name) {
             calls.push(name);
         }
     }
-    // A handler that only rethrows says nothing about the method.
     if calls.is_empty() {
-        return None;
+        // Handlers whose own code calls no managed method (a `catch` that
+        // swallows the exception, the entry of a `finally`), when the
+        // exception table has landing pads and every call and jump out of
+        // the code no path reaches is runtime code.
+        let proven =
+            handler && flow.landing_pads > 0 && !flow.incomplete && flow.unreached_other_calls == 0;
+        if !proven {
+            return None;
+        }
+        return Some(if handlers == 1 {
+            "\n\n// Not shown above: an exception handler (catch or finally) that calls no managed \
+             method. It may go on into code shown above."
+                .to_owned()
+        } else {
+            format!(
+                "\n\n// Not shown above: {handlers} exception handlers (catch or finally) that call \
+                 no managed method. Each may go on into code shown above."
+            )
+        });
     }
     // IL2CPP compiles `finally` as a catch-all that rethrows, so the two look alike here.
     let what = if handler {
@@ -1335,9 +1364,38 @@ mod tests {
             note,
             "\n\n// Not shown above: an exception handler (catch or finally). In address order it calls:\n//   UnityEngine_Debug__LogError\n//   Game_Events_LevelFailedEvent__LevelFailedEvent"
         );
-        // Runtime plumbing alone is not worth a line.
+        // Runtime plumbing alone is not worth a line, unless the exception
+        // table proves handlers are there.
         assert!(handler_note(&flow(&["il2cpp_codegen_raise_null_reference_exception"])).is_none());
         assert!(handler_note(&flow(&["__cxa_begin_catch@plt", "__cxa_end_catch@plt"])).is_none());
+        let with = |catches: usize, pads: usize, other: usize, incomplete: bool| -> EngineFlow {
+            let mut calls = Vec::new();
+            for _ in 0..catches {
+                calls.push(serde_json::json!({"name": "__cxa_begin_catch@plt"}));
+                calls.push(serde_json::json!({"name": "__cxa_end_catch@plt"}));
+            }
+            serde_json::from_value(serde_json::json!({
+                "incomplete": incomplete,
+                "unreachedCalls": calls,
+                "unreachedOtherCalls": other,
+                "landingPads": pads,
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            handler_note(&with(1, 2, 0, false)).unwrap(),
+            "\n\n// Not shown above: an exception handler (catch or finally) that calls no managed method. It may go on into code shown above."
+        );
+        assert!(
+            handler_note(&with(3, 22, 0, false))
+                .unwrap()
+                .starts_with("\n\n// Not shown above: 3 exception handlers (catch or finally) that call no managed method.")
+        );
+        // Not proven: no landing pad in the exception table, a call or
+        // jump that may reach managed code, or a flow left incomplete.
+        assert!(handler_note(&with(1, 0, 0, false)).is_none());
+        assert!(handler_note(&with(1, 2, 1, false)).is_none());
+        assert!(handler_note(&with(1, 2, 0, true)).is_none());
         assert!(
             handler_note(&flow(&["System_IDisposable__Dispose"]))
                 .unwrap()

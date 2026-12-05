@@ -28,6 +28,9 @@ pub(crate) struct AnalysisContext<'a> {
     pub(crate) known_entries: &'a BTreeSet<u64>,
     pub(crate) executable_ranges: &'a [Range<u64>],
     pub(crate) noreturn: &'a BTreeSet<u64>,
+    /// The section that holds the managed methods' code (`il2cpp`), when
+    /// the library has one: code outside it is the runtime's.
+    pub(crate) managed_code: Option<Range<u64>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -44,6 +47,21 @@ pub(crate) struct ControlFlow {
     /// handlers, which the pseudocode leaves out.
     #[serde(rename = "unreachedCalls", skip_serializing_if = "Vec::is_empty")]
     unreached_calls: Vec<UnreachedCall>,
+    /// Transfers out of those bytes that may reach managed code and that
+    /// `unreached_calls` does not name: a `bl` or a `b` out of the method
+    /// to a function no table names, unless it is outside the managed
+    /// code's section (the runtime's), `blr`, `br`, or a call past the
+    /// limit on `unreached_calls`.
+    #[serde(rename = "unreachedOtherCalls", skip_serializing_if = "is_zero")]
+    unreached_other_calls: usize,
+    /// The landing pads inside the method that its `.gcc_except_table`
+    /// entry lists.
+    #[serde(rename = "landingPads", skip_serializing_if = "is_zero")]
+    landing_pads: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Serialize)]
@@ -57,6 +75,11 @@ struct UnreachedCall {
 impl ControlFlow {
     pub(crate) fn is_reachable_indirect_call(&self, address: u64) -> bool {
         self.reachable_indirect_calls.contains(&address)
+    }
+
+    /// Records how many landing pads the method's exception table lists.
+    pub(crate) fn set_landing_pads(&mut self, landing_pads: usize) {
+        self.landing_pads = landing_pads;
     }
 }
 
@@ -173,6 +196,8 @@ pub(crate) fn analyze(
         limitations: BTreeSet::new(),
         reachable_indirect_calls: BTreeSet::new(),
         unreached_calls: Vec::new(),
+        unreached_other_calls: 0,
+        landing_pads: 0,
     };
     let scan_length = length.min(MAX_INSTRUCTIONS as u64 * WORD_BYTES);
     let mut bytes = vec![0u8; scan_length as usize];
@@ -326,21 +351,46 @@ impl ControlFlow {
         // only counts when it is a call to a function the method table or the PLT names.
         if !self.incomplete {
             for (index, word) in words.iter().copied().enumerate() {
-                if visited[index].is_some()
-                    || word & 0xfc00_0000 != 0x9400_0000
-                    || self.unreached_calls.len() == MAX_UNREACHED_CALLS
-                {
+                if visited[index].is_some() {
                     continue;
                 }
                 let pc = pc_at(index);
-                if let Some(target) = direct_branch_target(word, pc)
-                    && let Some(known) = context.targets.get(&target)
-                {
-                    self.unreached_calls.push(UnreachedCall {
-                        address: hex(pc),
-                        target: hex(target),
-                        name: known.name.as_deref().map(str::to_owned),
-                    });
+                // Code a table names is a call worth naming; other code
+                // outside the managed code's section is the runtime's.
+                let runtime = |target: u64| {
+                    !context.targets.contains_key(&target)
+                        && context
+                            .managed_code
+                            .as_ref()
+                            .is_some_and(|managed| !managed.contains(&target))
+                };
+                if word & 0xffff_fc1f == 0xd63f_0000 || word & 0xffff_fc1f == 0xd61f_0000 {
+                    // `blr`, `br`
+                    self.unreached_other_calls += 1;
+                    continue;
+                }
+                if word & 0xfc00_0000 == 0x1400_0000 {
+                    // `b` out of the method
+                    match direct_branch_target(word, pc) {
+                        Some(target) if extent.contains(&target) || runtime(target) => {}
+                        _ => self.unreached_other_calls += 1,
+                    }
+                    continue;
+                }
+                if word & 0xfc00_0000 != 0x9400_0000 {
+                    continue;
+                }
+                let target = direct_branch_target(word, pc);
+                match target.and_then(|target| Some((target, context.targets.get(&target)?))) {
+                    Some((target, known)) if self.unreached_calls.len() < MAX_UNREACHED_CALLS => {
+                        self.unreached_calls.push(UnreachedCall {
+                            address: hex(pc),
+                            target: hex(target),
+                            name: known.name.as_deref().map(str::to_owned),
+                        });
+                    }
+                    None if target.is_some_and(runtime) => {}
+                    _ => self.unreached_other_calls += 1,
                 }
             }
         }
@@ -588,6 +638,8 @@ mod tests {
             limitations: BTreeSet::new(),
             reachable_indirect_calls: BTreeSet::new(),
             unreached_calls: Vec::new(),
+            unreached_other_calls: 0,
+            landing_pads: 0,
         };
         graph.walk(&bytes, &extent, context, None, dispatch_sites);
         graph
@@ -617,6 +669,7 @@ mod tests {
             known_entries: &entries,
             executable_ranges: &[],
             noreturn: &BTreeSet::new(),
+            managed_code: None,
         };
 
         let graph = walk(&words, &context, &BTreeSet::new());
@@ -670,6 +723,7 @@ mod tests {
             known_entries: &entries,
             executable_ranges: &[],
             noreturn: &entries,
+            managed_code: None,
         };
         let graph = walk(&[0x3400_0040, 0x9400_000f, 0xd65f_03c0], &context, &entries);
         assert!(!graph.incomplete);
@@ -701,6 +755,7 @@ mod tests {
             known_entries: &entries,
             executable_ranges: &[],
             noreturn: &BTreeSet::new(),
+            managed_code: None,
         };
         // ret ; bl 0x2000 (a landing pad) ; bl 0x3000 (not a known function) ; ret
         let graph = walk(
@@ -710,7 +765,26 @@ mod tests {
         );
         assert!(!graph.incomplete);
         assert!(graph.calls.is_empty());
+        assert_eq!(graph.unreached_other_calls, 1);
         assert_eq!(graph.unreached_calls.len(), 1);
+        // The same call into code outside the managed code's section is
+        // the runtime's; `blr x8` may reach anything.
+        let runtime = AnalysisContext {
+            managed_code: Some(0x1000..0x2000),
+            ..context
+        };
+        let graph = walk(
+            &[0xd65f_03c0, 0x9400_03ff, 0x9400_07fe, 0xd65f_03c0],
+            &runtime,
+            &BTreeSet::new(),
+        );
+        assert_eq!(graph.unreached_other_calls, 0);
+        let graph = walk(
+            &[0xd65f_03c0, 0x9400_03ff, 0xd63f_0100, 0xd65f_03c0],
+            &runtime,
+            &BTreeSet::new(),
+        );
+        assert_eq!(graph.unreached_other_calls, 1);
         assert_eq!(graph.unreached_calls[0].address, "0x1004");
         assert_eq!(
             graph.unreached_calls[0].name.as_deref(),
@@ -727,6 +801,7 @@ mod tests {
             known_entries: &entries,
             executable_ranges: &[],
             noreturn: &entries,
+            managed_code: None,
         };
         // ldr x30, [sp], #0x20 ; br x2
         let graph = walk(&[0xf842_07fe, 0xd61f_0040], &context, &entries);
