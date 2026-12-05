@@ -1,4 +1,4 @@
-//! Branches that go nowhere.
+//! Branches that go nowhere, and stores nothing reads.
 //!
 //! A branch whose two edges reach the same block, through blocks that only
 //! jump on, does the same thing whichever way it goes: only computing its
@@ -9,6 +9,7 @@
 //! by operations that cannot throw, and nothing else reads those values, the
 //! branch becomes a jump and the condition goes.
 
+use fathom_cil::Token;
 use fathom_cil::det::HashSet;
 use fathom_cil::ir::*;
 
@@ -102,6 +103,94 @@ pub fn drop_empty(f: &Function) -> Option<Function> {
     if !changed {
         return None;
     }
+    for (b, block) in out.blocks.iter_mut().enumerate() {
+        let mut index = 0;
+        block.insts.retain(|_| {
+            let keep = !removed.contains(&(b, index));
+            index += 1;
+            keep
+        });
+    }
+    redefine(&mut out);
+    Some(out)
+}
+
+/// The function without stores to locals no instruction reads or takes
+/// the address of, or None when it has none. Native code computes values
+/// it then drops (the unused half of a register holding a packed pair);
+/// lifted, each is a local set and never read. A store goes when the value
+/// it stores is computed in its block, used nowhere else, by instructions
+/// that cannot throw (`pure_call` names calls that cannot either, such as
+/// `BitConverter.SingleToInt32Bits`). Pinned locals keep their stores: a
+/// store pins.
+pub fn drop_dead_stores(f: &Function, pure_call: &dyn Fn(Token) -> bool) -> Option<Function> {
+    let mut read: HashSet<u16> = HashSet::default();
+    let mut uses = vec![0u32; f.values.len()];
+    for block in &f.blocks {
+        for inst in &block.insts {
+            if let Op::LdLoc(n) | Op::LdLocA(n) = inst.op {
+                read.insert(n);
+            }
+            for arg in &inst.args {
+                uses[arg.0 as usize] += 1;
+            }
+        }
+        for value in block.terminator.operands() {
+            uses[value.0 as usize] += 1;
+        }
+        for edge in block.terminator.edges() {
+            for arg in &edge.args {
+                uses[arg.0 as usize] += 1;
+            }
+        }
+    }
+    let dead = |n: u16| {
+        !read.contains(&n)
+            && f.locals
+                .get(n as usize)
+                .is_some_and(|l| !l.sig.as_ref().is_some_and(fathom_cil::import::is_pinned))
+    };
+    let mut removed: HashSet<(usize, usize)> = HashSet::default();
+    for (b, block) in f.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            let Op::StLoc(n) = inst.op else { continue };
+            if !dead(n) {
+                continue;
+            }
+            let mut tree = vec![i];
+            let mut work = inst.args.clone();
+            let mut pure = true;
+            while let Some(value) = work.pop() {
+                let ValueDef::Inst { block: at, index } = f.value(value).def else {
+                    pure = false;
+                    break;
+                };
+                match block.insts.get(index as usize) {
+                    Some(def)
+                        if at.0 as usize == b
+                            && uses[value.0 as usize] == 1
+                            && def.result == Some(value)
+                            && (cannot_throw(f, def)
+                                || matches!(def.op, Op::Call { method, .. } if pure_call(method))) =>
+                    {
+                        tree.push(index as usize);
+                        work.extend(def.args.iter().copied());
+                    }
+                    _ => {
+                        pure = false;
+                        break;
+                    }
+                }
+            }
+            if pure {
+                removed.extend(tree.into_iter().map(|i| (b, i)));
+            }
+        }
+    }
+    if removed.is_empty() {
+        return None;
+    }
+    let mut out = f.clone();
     for (b, block) in out.blocks.iter_mut().enumerate() {
         let mut index = 0;
         block.insts.retain(|_| {
@@ -253,5 +342,34 @@ mod tests {
             method: Token(0x0600_0002),
         };
         assert!(drop_empty(&function(call)).is_none());
+    }
+
+    #[test]
+    fn stores_nothing_reads_go() {
+        // l0 = arg0 * 8L; never read. l1 = arg0; read by the return.
+        let mut f = function(Op::LdArg(1));
+        f.locals = vec![Ty::kind(StackKind::I8), Ty::kind(StackKind::I8)];
+        let mut next = |f: &mut Function, index: u32| value(f, 3, index);
+        let (a, k, m) = (next(&mut f, 0), next(&mut f, 1), next(&mut f, 2));
+        let (b, c) = (next(&mut f, 4), next(&mut f, 6));
+        f.blocks[3].insts = vec![
+            inst(Op::LdArg(0), Vec::new(), Some(a)),
+            inst(Op::Const(Constant::I8(8)), Vec::new(), Some(k)),
+            inst(Op::Binary(BinaryOp::Mul), vec![a, k], Some(m)),
+            inst(Op::StLoc(0), vec![m], None),
+            inst(Op::LdArg(0), Vec::new(), Some(b)),
+            inst(Op::StLoc(1), vec![b], None),
+            inst(Op::LdLoc(1), Vec::new(), Some(c)),
+        ];
+        f.blocks[3].terminator = Terminator::Return(Some(c));
+        let out = drop_dead_stores(&f, &|_| false).expect("dropped");
+        let ops: Vec<&Op> = out.blocks[3].insts.iter().map(|i| &i.op).collect();
+        assert_eq!(ops, [&Op::LdArg(0), &Op::StLoc(1), &Op::LdLoc(1)]);
+        // A store whose value calls stays.
+        f.blocks[3].insts[2].op = Op::Call {
+            kind: CallKind::Call,
+            method: Token(0x0600_0003),
+        };
+        assert!(drop_dead_stores(&f, &|_| false).is_none());
     }
 }

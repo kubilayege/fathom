@@ -527,9 +527,18 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         cx: &'c MethodContext,
         function: &'c Function,
     ) -> Result<Translated, Unsupported> {
+        // Stores nothing reads go first: a branch they leave empty goes next.
+        let probe = BodyWriter::new(universe, cx, function, HashMap::default());
+        let pure_call = |token: Token| probe.is_bit_cast(token);
+        let stored = crate::branches::drop_dead_stores(function, &pure_call);
+        let function = stored.as_ref().unwrap_or(function);
         let jumped = crate::branches::drop_empty(function);
         let function = jumped.as_ref().unwrap_or(function);
-        let plain = BodyWriter::new(universe, cx, function, HashMap::default());
+        let plain = if stored.is_some() || jumped.is_some() {
+            BodyWriter::new(universe, cx, function, HashMap::default())
+        } else {
+            probe
+        };
         let pins_string = |token: Token| {
             plain.method_ref(token).is_ok_and(|(name, _, _, _, owner)| {
                 name == "GetPinnableReference"
@@ -598,6 +607,25 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
     fn with_string_cases(mut self, cases: HashMap<BlockId, Vec<String>>) -> Self {
         self.string_cases = cases;
         self
+    }
+
+    /// Whether a method token is one of `BitConverter`'s bit casts between
+    /// floats and integers of a size, which read their argument only.
+    fn is_bit_cast(&self, token: Token) -> bool {
+        self.method_ref(token).is_ok_and(|(name, owner, _, _, _)| {
+            owner.is_some_and(|o| o.ends_with("System.BitConverter"))
+                && matches!(
+                    name.as_str(),
+                    "SingleToInt32Bits"
+                        | "Int32BitsToSingle"
+                        | "DoubleToInt64Bits"
+                        | "Int64BitsToDouble"
+                        | "SingleToUInt32Bits"
+                        | "UInt32BitsToSingle"
+                        | "DoubleToUInt64Bits"
+                        | "UInt64BitsToDouble"
+                )
+        })
     }
 
     /// What a method token does to a string a switch dispatches on.
