@@ -634,9 +634,17 @@ fn is_lambda_name(raw: &str) -> bool {
     raw.starts_with('<') && (raw.contains(">b__") || raw.contains(">g__"))
 }
 
-/// Which output lines declare generated members nothing refers to.
+/// Which output lines declare generated members nothing refers to. A
+/// member with a body marked for the caller to fill in (see
+/// `crate::decompile_module_marked`) stays: an async method's state
+/// machine whose `MoveNext` did not lift, say, holds the method's code.
 fn unused_lines(out: &[String], generated: &[Generated]) -> Vec<bool> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '@';
+    let marked = |member: &Generated| {
+        out[member.start..member.end]
+            .iter()
+            .any(|line| line.trim_start().starts_with(crate::FALLBACK_MARK))
+    };
     let wanted: HashSet<&str> = generated.iter().map(|g| g.name.as_str()).collect();
     let mut mentions: HashMap<&str, Vec<usize>> = HashMap::default();
     for (index, line) in out.iter().enumerate() {
@@ -673,7 +681,7 @@ fn unused_lines(out: &[String], generated: &[Generated]) -> Vec<bool> {
                         && refers(&out[line], member)
                 })
             });
-            if !used {
+            if !used && !marked(member) {
                 gone[index] = true;
                 removed[member.start..member.end].fill(true);
                 changed = true;
