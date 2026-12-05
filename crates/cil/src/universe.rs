@@ -167,6 +167,8 @@ pub struct Universe<'a> {
     by_name: HashMap<String, ModuleId>,
     /// The resolution of every TypeRef row, per module.
     type_refs: Vec<Vec<Option<TypeDefId>>>,
+    /// This universe's number, never another's in the process.
+    id: u64,
 }
 
 impl<'a> Universe<'a> {
@@ -190,10 +192,12 @@ impl<'a> Universe<'a> {
                 })
                 .or_insert(id);
         }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut universe = Self {
             modules,
             by_name,
             type_refs: Vec::new(),
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
         let type_refs = (0..universe.modules.len())
             .map(|index| {
@@ -206,6 +210,12 @@ impl<'a> Universe<'a> {
             .collect();
         universe.type_refs = type_refs;
         universe
+    }
+
+    /// A number no other universe of the process has: a key for what is
+    /// worked out from one universe (an address can be another's later).
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn modules(&self) -> impl Iterator<Item = (ModuleId, &Module<'a>)> {
@@ -787,5 +797,20 @@ impl<'a> Universe<'a> {
             },
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_universe_has_its_own_id() {
+        let first = Universe::new(&[]);
+        let id = first.id();
+        drop(first);
+        // Made where the first one was, it is still another universe.
+        let second = Universe::new(&[]);
+        assert_ne!(second.id(), id);
     }
 }

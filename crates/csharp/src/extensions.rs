@@ -72,21 +72,18 @@ pub type Index = HashMap<String, Vec<Extension>>;
 
 thread_local! {
     /// [`methods_by_name`] of the last universe asked about, by its
-    /// address and module count.
-    static INDEX: RefCell<Option<(usize, usize, Rc<Index>)>> = const { RefCell::new(None) };
+    /// [`Universe::id`].
+    static INDEX: RefCell<Option<(u64, Rc<Index>)>> = const { RefCell::new(None) };
 }
 
 /// The extension methods of all loaded modules, by name.
 pub fn methods_by_name(universe: &Universe) -> Rc<Index> {
-    let key = (
-        universe as *const Universe as usize,
-        universe.modules().count(),
-    );
+    let key = universe.id();
     if let Some(index) = INDEX.with(|i| {
         i.borrow()
             .as_ref()
-            .filter(|(a, n, _)| (*a, *n) == key)
-            .map(|(_, _, index)| index.clone())
+            .filter(|(id, _)| *id == key)
+            .map(|(_, index)| index.clone())
     }) {
         return index;
     }
@@ -131,7 +128,7 @@ pub fn methods_by_name(universe: &Universe) -> Rc<Index> {
         }
     }
     let index = Rc::new(index);
-    INDEX.with(|i| *i.borrow_mut() = Some((key.0, key.1, index.clone())));
+    INDEX.with(|i| *i.borrow_mut() = Some((key, index.clone())));
     index
 }
 
