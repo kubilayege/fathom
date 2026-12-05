@@ -205,10 +205,9 @@ impl<'a> Lifter<'a> {
             .and_then(|(_, a)| runtime.arch.static_fields_offset(image, a))
             .unwrap_or(0xb8);
         let vtable = runtime.vtable_offset().unwrap_or(0x138);
-        let mut patched = library.to_vec();
-        runtime.arch.unpatch_veneers(image, &mut patched);
+        let session = Self::session(&runtime, library)?;
         Ok(Self {
-            session: Session::new(patched)?,
+            session,
             runtime,
             defined: HashSet::default(),
             layout: ClassLayout {
@@ -224,6 +223,27 @@ impl<'a> Lifter<'a> {
             outlined_busy: false,
             outlined_tried: HashSet::default(),
         })
+    }
+
+    /// A decompiler session over `library`, its linker veneers undone.
+    fn session(runtime: &Runtime<'a>, library: &[u8]) -> crate::Result<Session> {
+        let mut patched = library.to_vec();
+        runtime.arch.unpatch_veneers(runtime.image, &mut patched);
+        Ok(Session::new(patched)?)
+    }
+
+    /// After a panic in a body: a new decompiler session, and none of the
+    /// state a body in progress leaves for the next one. The panic may have
+    /// come between a change to the session (a function defined with
+    /// another prototype for a Tier-2 match, say) and its undoing, which
+    /// later bodies would analyse with.
+    fn discard_session(&mut self) {
+        self.outlined_busy = false;
+        if let Ok(session) = Self::session(&self.runtime, self.runtime.image.data()) {
+            self.session = session;
+            self.defined.clear();
+            self.shared.clear();
+        }
     }
 
     fn signature(&self, method: u32) -> Option<Signature> {
@@ -1150,6 +1170,9 @@ impl<'a> Lifter<'a> {
 
     /// [`Self::try_body`], with a panic in it a failure of this method
     /// only: one method the lifter does not model must not stop the rest.
+    /// The emitter is as a failed body leaves it (rows a body added before
+    /// failing are unused, and its IL is never written); the decompiler
+    /// session is discarded.
     fn try_body_contained(&mut self, e: &mut Emitter, method: u32) -> Result<Body, String> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.try_body(e, method)))
             .unwrap_or_else(|panic| {
@@ -1158,6 +1181,7 @@ impl<'a> Lifter<'a> {
                     .map(|s| s.to_string())
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_default();
+                self.discard_session();
                 Err(format!("the lifter failed: {what}"))
             })
     }

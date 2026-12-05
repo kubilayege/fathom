@@ -72,6 +72,11 @@ pub struct Image<'a> {
 }
 
 impl<'a> Image<'a> {
+    /// The library's bytes.
+    pub fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
     pub fn parse(data: &'a [u8]) -> Result<Self> {
         let u16_at = |at: usize| Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?));
         let u32_at = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
