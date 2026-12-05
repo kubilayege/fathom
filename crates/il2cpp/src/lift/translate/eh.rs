@@ -777,73 +777,103 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
 
-        let compute_try_blocks = |seeds: &HashSet<i32>, handler: &HandlerKind| -> R<HashSet<i32>> {
-            if seeds.is_empty() {
-                eh_fail!("step18");
+        // Which regions lie inside which, through any depth: (outer, inner).
+        let mut inside: HashSet<(i32, i32)> = nested_edges.iter().copied().collect();
+        loop {
+            let more: Vec<(i32, i32)> = inside
+                .iter()
+                .flat_map(|&(a, b)| {
+                    inside
+                        .iter()
+                        .filter(move |&&(c, _)| c == b)
+                        .map(move |&(_, d)| (a, d))
+                })
+                .filter(|pair| !inside.contains(pair))
+                .collect();
+            if more.is_empty() {
+                break;
             }
-            let handler_blocks: HashSet<i32> = match handler {
-                HandlerKind::Catches(arms) => {
-                    arms.iter().flat_map(|a| a.blocks.iter().copied()).collect()
-                }
-                HandlerKind::Finally(fin) => fin.blocks.clone(),
-            };
-            // Verify no try seed is inside its own handler.
-            if seeds.iter().any(|s| handler_blocks.contains(s)) {
-                eh_fail!("step19");
-            }
-            // Start with seeds plus any live block whose ops lie in a call-site
-            // targeting this landing pad (not in its handler).
-            let mut region_try: HashSet<i32> = seeds.clone();
-            let stop_set: HashSet<i32> = match handler {
-                HandlerKind::Finally(fin) => {
-                    let mut s = fin.blocks.clone();
-                    s.insert(fin.continuation);
-                    s
-                }
-                HandlerKind::Catches(_) => handler_blocks.clone(),
-            };
-            // Forward reachability from seeds without crossing `stop_set` or `excluded`.
-            let mut fwd: HashSet<i32> = HashSet::default();
-            let mut q: VecDeque<i32> = seeds.iter().copied().collect();
-            while let Some(b) = q.pop_front() {
-                if stop_set.contains(&b)
-                    || excluded_blocks.contains(&b)
-                    || !live_blocks.contains(&b)
-                    || !fwd.insert(b)
-                {
-                    continue;
-                }
-                for &s in successors.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
-                    q.push_back(s);
-                }
-            }
-            // Backward reachability to seeds (and to `finally.entry` for finally)
-            // within `fwd`: captures internal control-flow blocks inside `try`
-            // (loops, if/else without calls).
-            let mut rev_preds: HashMap<i32, Vec<i32>> = HashMap::default();
-            for &b in &fwd {
-                for &s in successors.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
-                    rev_preds.entry(s).or_default().push(b);
-                }
-            }
-            let mut bwd: HashSet<i32> = HashSet::default();
-            let mut bq: VecDeque<i32> = seeds.iter().copied().collect();
-            if let HandlerKind::Finally(fin) = handler {
-                for &p in rev_preds.get(&fin.entry).map(Vec::as_slice).unwrap_or(&[]) {
-                    bq.push_back(p);
-                }
-            }
-            while let Some(b) = bq.pop_front() {
-                if !fwd.contains(&b) || !bwd.insert(b) {
-                    continue;
-                }
-                for &p in rev_preds.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
-                    bq.push_back(p);
-                }
-            }
-            region_try.extend(bwd);
-            Ok(region_try)
+            inside.extend(more);
+        }
+        // A block whose call throws to another handler, not one of a `try`
+        // inside this one: the `try` does not reach through it (it sits in
+        // a loop with the `try`, before or after it). Only a call's own
+        // exception edge says so: a check's raiser may be one Clang shares
+        // between checks of different `try`s.
+        let elsewhere = |lp: i32, b: i32| {
+            eh_seed_lps
+                .get(&b)
+                .is_some_and(|&other| other != lp && !inside.contains(&(lp, other)))
         };
+        let compute_try_blocks =
+            |lp: i32, seeds: &HashSet<i32>, handler: &HandlerKind| -> R<HashSet<i32>> {
+                if seeds.is_empty() {
+                    eh_fail!("step18");
+                }
+                let handler_blocks: HashSet<i32> = match handler {
+                    HandlerKind::Catches(arms) => {
+                        arms.iter().flat_map(|a| a.blocks.iter().copied()).collect()
+                    }
+                    HandlerKind::Finally(fin) => fin.blocks.clone(),
+                };
+                // Verify no try seed is inside its own handler.
+                if seeds.iter().any(|s| handler_blocks.contains(s)) {
+                    eh_fail!("step19");
+                }
+                // Start with seeds plus any live block whose ops lie in a call-site
+                // targeting this landing pad (not in its handler).
+                let mut region_try: HashSet<i32> = seeds.clone();
+                let stop_set: HashSet<i32> = match handler {
+                    HandlerKind::Finally(fin) => {
+                        let mut s = fin.blocks.clone();
+                        s.insert(fin.continuation);
+                        s
+                    }
+                    HandlerKind::Catches(_) => handler_blocks.clone(),
+                };
+                // Forward reachability from seeds without crossing `stop_set` or `excluded`.
+                let mut fwd: HashSet<i32> = HashSet::default();
+                let mut q: VecDeque<i32> = seeds.iter().copied().collect();
+                while let Some(b) = q.pop_front() {
+                    if stop_set.contains(&b)
+                        || excluded_blocks.contains(&b)
+                        || !live_blocks.contains(&b)
+                        || (!seeds.contains(&b) && elsewhere(lp, b))
+                        || !fwd.insert(b)
+                    {
+                        continue;
+                    }
+                    for &s in successors.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+                        q.push_back(s);
+                    }
+                }
+                // Backward reachability to seeds (and to `finally.entry` for finally)
+                // within `fwd`: captures internal control-flow blocks inside `try`
+                // (loops, if/else without calls).
+                let mut rev_preds: HashMap<i32, Vec<i32>> = HashMap::default();
+                for &b in &fwd {
+                    for &s in successors.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+                        rev_preds.entry(s).or_default().push(b);
+                    }
+                }
+                let mut bwd: HashSet<i32> = HashSet::default();
+                let mut bq: VecDeque<i32> = seeds.iter().copied().collect();
+                if let HandlerKind::Finally(fin) = handler {
+                    for &p in rev_preds.get(&fin.entry).map(Vec::as_slice).unwrap_or(&[]) {
+                        bq.push_back(p);
+                    }
+                }
+                while let Some(b) = bq.pop_front() {
+                    if !fwd.contains(&b) || !bwd.insert(b) {
+                        continue;
+                    }
+                    for &p in rev_preds.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+                        bq.push_back(p);
+                    }
+                }
+                region_try.extend(bwd);
+                Ok(region_try)
+            };
 
         // Initial `try_blocks` computation from each region's own seeds.
         // An outer region whose entire body is an inner `try/catch` may have no
@@ -852,7 +882,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if let Some(seeds) = try_seeds.get(lp)
                 && !seeds.is_empty()
             {
-                *try_blocks = compute_try_blocks(seeds, handler)?;
+                *try_blocks = compute_try_blocks(*lp, seeds, handler)?;
             }
         }
 
@@ -895,7 +925,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let before = seeds.len();
                 seeds.extend(inner_all);
                 if seeds.len() > before || parsed_regions[outer_idx].1.is_empty() {
-                    let updated = compute_try_blocks(seeds, &parsed_regions[outer_idx].2)?;
+                    let updated =
+                        compute_try_blocks(outer_lp, seeds, &parsed_regions[outer_idx].2)?;
                     parsed_regions[outer_idx].1 = updated;
                     changed = true;
                 }
@@ -1796,6 +1827,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // A block whose call throws to the handler of a `try` around this
+        // one, put in this `try` any other way, would throw into this
+        // `try`'s handler here: fail.
+        for r in &regions {
+            for &b in &r.try_blocks {
+                if elsewhere(r.lp, b)
+                    && !regions.iter().any(|q| {
+                        Some(&q.lp) == eh_seed_lps.get(&b) && q.try_blocks.is_subset(&r.try_blocks)
+                    })
+                {
+                    eh_fail!(format!(
+                        "try block {b} throws to the handler of a try around it"
+                    ));
                 }
             }
         }

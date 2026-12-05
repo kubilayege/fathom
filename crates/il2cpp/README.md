@@ -338,8 +338,10 @@ and `try`/`finally` clauses (`leave`, `endfinally`, `rethrow`, and
 clang-duplicated `finally` cleanup), failing closed whenever an exception
 handler cannot be modelled soundly. A `try` holds only what its call-site
 ranges cover: calls that start its first block before the range stay
-before it, and a call or raiser in it that the ranges list with no handler
-(a call in no range does not throw) fails closed.
+before it, a block whose call throws to the handler of a `try` around it
+stays out of it (in a loop, the inner `try`'s blocks reach it and it
+reaches them back), and a call or raiser in it that the ranges list with
+no handler (a call in no range does not throw) fails closed.
 
 Values are written as expressions where the compiled code computes them
 for one later use in the same block: the value stays on the IL stack, as
@@ -442,12 +444,13 @@ Status on December 5, 2026:
   through another object or array checked after it, and checks of index
   0),
   **`InterfaceResultArgs.cs`**, **`TryBounds.cs`** (a `try` covering only
-  its call-site ranges), **`SingleMath.cs`** (single-precision libm calls)
+  its call-site ranges), **`NestedTry.cs`** (a call only an outer `try`
+  covers, in a loop with an inner `try`), **`SingleMath.cs`** (single-precision libm calls)
   and **`BitCasts.cs`** (bit casts both ways, 32 and 64 bit, from
   parameters, locals, fields, array elements, a union and a pointer, and
   integer tests of a float's bits) and **`StructMergeShifts.cs`** (an
   `int?`, a pair of ints and a pair of floats merged across branches and
-  read field by field): all 42 recompiled programs print the same as the
+  read field by field): all 43 recompiled programs print the same as the
   originals.
 - **`Assembly-CSharp` of ten games** (five version 31, five version 39;
   `tools/corpus` lifts and checks them): the lifted C# compiles with Roslyn
