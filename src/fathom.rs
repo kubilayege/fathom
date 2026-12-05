@@ -585,6 +585,7 @@ pub(crate) fn symbol(type_name: &str, method: &str) -> String {
 }
 
 /// One native function and the managed methods compiled into it.
+#[derive(Clone)]
 pub(crate) struct Body {
     pub(crate) address: u64,
     pub(crate) length: u64,
@@ -593,6 +594,7 @@ pub(crate) struct Body {
     pub(crate) selected: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct BodyOwner {
     pub(crate) method: u32,
     pub(crate) instance: Option<String>,

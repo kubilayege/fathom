@@ -373,8 +373,9 @@ pub(crate) fn pseudocode_in(
     for body in bodies.values_mut() {
         body.selected = false;
     }
-    // Each request's body, read as the requested method.
-    let mut chosen: Vec<std::result::Result<u64, String>> = Vec::with_capacity(requests.len());
+    // Each request's body and method.
+    let mut chosen: Vec<std::result::Result<(u64, u32), String>> =
+        Vec::with_capacity(requests.len());
     for request in requests {
         let Some(&number) = by_token.get(&(request.assembly.as_str(), request.token)) else {
             chosen.push(Err("the metadata has no such method".to_owned()));
@@ -409,10 +410,10 @@ pub(crate) fn pseudocode_in(
             let owner = body.owners.remove(at);
             body.owners.insert(0, owner);
         }
-        chosen.push(Ok(body.address));
+        chosen.push(Ok((body.address, number)));
     }
     let targets: Vec<&Body> = bodies.values().filter(|body| body.selected).collect();
-    let mut found: HashMap<u64, std::result::Result<String, String>> = HashMap::new();
+    let mut found: HashMap<(u64, u32), std::result::Result<String, String>> = HashMap::new();
     if !targets.is_empty() {
         let symbols = symbols(&index, &bodies);
         let fathom_input::Game { library, metadata } = game;
@@ -436,10 +437,34 @@ pub(crate) fn pseudocode_in(
             quiet: true,
             csharp: false,
         };
-        let rendered = render_all(&index, &targets, &lines, &options)?;
-        for (body, row) in targets.iter().zip(rendered) {
+        // Each requested method is rendered as its body's first owner: two
+        // methods may share code (folded, or shared generic code), and the
+        // rendering takes the method's signature and names from that owner.
+        let line_at: HashMap<u64, &[u8]> = targets
+            .iter()
+            .map(|body| body.address)
+            .zip(lines.iter().copied())
+            .collect();
+        let mut wanted: Vec<(u64, u32)> = chosen.iter().filter_map(|c| c.clone().ok()).collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let views: Vec<Body> = wanted
+            .iter()
+            .map(|&(address, number)| {
+                let mut body = bodies[&address].clone();
+                if let Some(at) = body.owners.iter().position(|owner| owner.method == number) {
+                    let owner = body.owners.remove(at);
+                    body.owners.insert(0, owner);
+                }
+                body
+            })
+            .collect();
+        let view_refs: Vec<&Body> = views.iter().collect();
+        let view_lines: Vec<&[u8]> = wanted.iter().map(|(address, _)| line_at[address]).collect();
+        let rendered = render_all(&index, &view_refs, &view_lines, &options)?;
+        for (&key, row) in wanted.iter().zip(rendered) {
             found.insert(
-                body.address,
+                key,
                 match (row.code, row.error) {
                     (Some(code), _) => Ok(code),
                     (None, error) => Err(error.unwrap_or_else(|| "no method body".to_owned())),
@@ -449,7 +474,7 @@ pub(crate) fn pseudocode_in(
     }
     Ok(chosen
         .into_iter()
-        .map(|address| address.and_then(|address| found[&address].clone()))
+        .map(|key| key.and_then(|key| found[&key].clone()))
         .collect())
 }
 
