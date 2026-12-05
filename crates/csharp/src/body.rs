@@ -3786,11 +3786,17 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
     /// A reference type and its base classes, most derived first; `None`
     /// for a value type or a type that does not resolve.
     fn class_chain(&self, token: Token) -> Option<Vec<TypeDefId>> {
+        self.type_chain(token, false)
+    }
+
+    /// As [`Self::class_chain`], for a struct too with `structs` (its chain
+    /// is the struct, `ValueType` and `object`).
+    fn type_chain(&self, token: Token, structs: bool) -> Option<Vec<TypeDefId>> {
         let mut id = self
             .universe
             .resolve_type_token(self.cx.universe_module, token)
             .ok()?;
-        if self.universe.is_value_type(id).unwrap_or(true) {
+        if !structs && self.universe.is_value_type(id).unwrap_or(true) {
             return None;
         }
         let mut chain = vec![id];
@@ -3876,6 +3882,21 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         receiver: Option<&Expr>,
         count: usize,
     ) -> bool {
+        self.one_applicable(kind, name, owner, receiver, count, &|_, _| false)
+    }
+
+    /// As [`Self::one_with_arity`], not counting the methods `excluded`
+    /// (given each one's module and signature) shows no call with these
+    /// arguments can bind to.
+    fn one_applicable(
+        &self,
+        kind: CallKind,
+        name: &str,
+        owner: Option<&TypeSig>,
+        receiver: Option<&Expr>,
+        count: usize,
+        excluded: &dyn Fn(ModuleId, &MethodSig) -> bool,
+    ) -> bool {
         let class = |sig: &TypeSig| match unmodified(sig) {
             TypeSig::Type(_, token) => Some(*token),
             TypeSig::GenericInst(generic, _) => match &**generic {
@@ -3884,7 +3905,12 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             },
             _ => None,
         };
-        let Some(owner_chain) = owner.and_then(class).and_then(|o| self.class_chain(o)) else {
+        // A static method of a struct is looked up in the struct.
+        let structs = receiver.is_none() && kind != CallKind::NewObj;
+        let Some(owner_chain) = owner
+            .and_then(class)
+            .and_then(|o| self.type_chain(o, structs))
+        else {
             return false;
         };
         let name = if kind == CallKind::NewObj {
@@ -3966,12 +3992,216 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     && (count..n).all(|i| {
                         flags_of(i).is_some_and(|(_, flags, _)| flags & (0x1000 | 0x10) != 0)
                     });
-                if n == count || optional_rest || (params_array && n - 1 <= count) {
+                if (n == count || optional_rest || (params_array && n - 1 <= count))
+                    && !excluded(id.module, &sig)
+                {
                     candidates += 1;
                 }
             }
         }
         candidates == 1
+    }
+
+    /// How many of the last arguments of a call to `method` (`values`, its
+    /// parameters' arguments) are the constants their parameters declare
+    /// as default values, which C# passes for an argument left out. Not
+    /// for a parameter whose left-out argument C# fills otherwise (caller
+    /// information) or a `params` array.
+    fn default_tail(&self, method: Token, values: &[ValueId]) -> usize {
+        let Some(id) = self.resolve_method(method) else {
+            return 0;
+        };
+        let module = self.universe.module(id.module);
+        let metadata = module.metadata();
+        let tables = &metadata.tables;
+        let params: Vec<(u16, u16, u32)> = metadata
+            .method_params(id.rid)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|rid| {
+                let p = ParamRow::read(tables, rid).ok()?;
+                Some((p.sequence, p.flags, rid))
+            })
+            .collect();
+        let mut count = 0;
+        for (index, &value) in values.iter().enumerate().rev() {
+            let Some(&(_, flags, rid)) = params
+                .iter()
+                .find(|(sequence, _, _)| usize::from(*sequence) == index + 1)
+            else {
+                break;
+            };
+            let token = Token::new(TableId::Param, rid);
+            if flags & 0x1000 == 0
+                || [
+                    "CallerMemberNameAttribute",
+                    "CallerFilePathAttribute",
+                    "CallerLineNumberAttribute",
+                    "CallerArgumentExpressionAttribute",
+                    "ParamArrayAttribute",
+                ]
+                .iter()
+                .any(|a| self.has_attribute_on(id.module, token, a))
+            {
+                break;
+            }
+            let Some(constant) = module
+                .relations
+                .constant
+                .get(&token)
+                .and_then(|&c| ConstantRow::read(tables, c).ok())
+            else {
+                break;
+            };
+            let Ok(blob) = metadata.blobs.get(constant.value.0) else {
+                break;
+            };
+            let ValueDef::Inst { block, index } = self.function.value(value).def else {
+                break;
+            };
+            let inst = &self.function.block(block).insts[index as usize];
+            let Op::Const(argument) = inst.op else {
+                break;
+            };
+            let bits = |n: usize| -> Option<u64> {
+                let bytes = blob.get(..n)?;
+                (blob.len() == n).then(|| {
+                    bytes
+                        .iter()
+                        .rev()
+                        .fold(0u64, |v, b| (v << 8) | u64::from(*b))
+                })
+            };
+            let same = match (argument, constant.kind) {
+                (Constant::I4(k), 0x02..=0x09) => {
+                    crate::decl::constant_integer(constant.kind, blob)
+                        .is_some_and(|c| c.rem_euclid(1 << 32) == i128::from(k).rem_euclid(1 << 32))
+                }
+                (Constant::I8(k), 0x0a | 0x0b) => {
+                    crate::decl::constant_integer(constant.kind, blob)
+                        .is_some_and(|c| c.rem_euclid(1 << 64) == i128::from(k).rem_euclid(1 << 64))
+                }
+                (Constant::R4(k), 0x0c) => bits(4) == Some(u64::from(k)),
+                (Constant::R8(k), 0x0d) => bits(8) == Some(k),
+                (Constant::Null, 0x12) => bits(4) == Some(0),
+                (Constant::String(token), 0x0e) => {
+                    let units: Vec<u16> = blob
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    self.universe
+                        .module(self.cx.universe_module)
+                        .metadata()
+                        .user_strings
+                        .get(token.rid())
+                        .is_ok_and(|s| s == units)
+                }
+                _ => false,
+            };
+            if !same || inst.result != Some(value) {
+                break;
+            }
+            count += 1;
+        }
+        count
+    }
+
+    /// Whether a parameter of type `theirs` (a signature of `module`) takes
+    /// no value of `ours` (a bool, enum, struct or class of `our_module`'s
+    /// signatures). Only identity, boxing, reference conversions to base
+    /// classes and interfaces, and user-defined operators convert such a
+    /// value: so it is not taken by another primitive or enum unless `ours`
+    /// declares an implicit conversion from itself, nor by another struct
+    /// or a class `ours` does not derive from unless one of the two
+    /// declares an implicit conversion at all. Object, interfaces, generic
+    /// parameters, arrays and constructed types may take it.
+    fn cannot_take(
+        &self,
+        our_module: ModuleId,
+        ours: &TypeSig,
+        module: ModuleId,
+        theirs: &TypeSig,
+    ) -> bool {
+        let type_id = |m: ModuleId, sig: &TypeSig| match unmodified(sig) {
+            TypeSig::Type(_, token) => self.universe.resolve_type_token(m, *token).ok(),
+            _ => None,
+        };
+        let is_enum = |id: TypeDefId| self.universe.enum_underlying(id).ok().flatten().is_some();
+        let is_interface = |id: TypeDefId| {
+            TypeDefRow::read(&self.universe.module(id.module).metadata().tables, id.rid)
+                .map_or(true, |row| row.flags & 0x20 != 0)
+        };
+        let ours_id = type_id(our_module, ours);
+        // `ours` declares `implicit operator X(ours)`.
+        let ours_converts =
+            ours_id.is_some_and(|id| !is_enum(id) && self.implicit_conversions(id, true));
+        if ours_converts || ours_id.is_some_and(is_interface) {
+            return false;
+        }
+        match unmodified(theirs) {
+            TypeSig::Primitive(p) => {
+                !matches!(p, Primitive::Object) && unmodified(ours) != unmodified(theirs)
+            }
+            TypeSig::Type(_, _) => {
+                let Some(id) = type_id(module, theirs) else {
+                    return false;
+                };
+                if Some(id) == ours_id || is_interface(id) {
+                    return false;
+                }
+                // A base class of ours takes it.
+                let mut base = ours_id;
+                for _ in 0..64 {
+                    let Some(at) = base else { break };
+                    if at == id {
+                        return false;
+                    }
+                    base = match self.universe.base_type(at) {
+                        Ok(next) => next,
+                        Err(_) => return false,
+                    };
+                }
+                is_enum(id) || !self.implicit_conversions(id, false)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether type `id` declares an implicit conversion operator: any, or
+    /// with `from_itself` one taking a value of `id`.
+    fn implicit_conversions(&self, id: TypeDefId, from_itself: bool) -> bool {
+        let module = self.universe.module(id.module);
+        let metadata = module.metadata();
+        metadata
+            .type_methods(id.rid)
+            .unwrap_or_default()
+            .into_iter()
+            .any(|m| {
+                let Ok(row) = MethodDefRow::read(&metadata.tables, m) else {
+                    return true;
+                };
+                if metadata.strings.get(row.name.0).ok().as_deref() != Some("op_Implicit") {
+                    return false;
+                }
+                if !from_itself {
+                    return true;
+                }
+                let Some(sig) = metadata
+                    .blobs
+                    .get(row.signature.0)
+                    .ok()
+                    .and_then(|blob| sig::method(blob).ok())
+                else {
+                    return true;
+                };
+                sig.params.first().is_none_or(|p| match unmodified(p) {
+                    TypeSig::Type(_, token) => self
+                        .universe
+                        .resolve_type_token(id.module, *token)
+                        .is_ok_and(|t| t == id),
+                    _ => false,
+                })
+            })
     }
 
     /// How many methods `id` declares with the name `name`.
@@ -5308,6 +5538,61 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     }
                 }
             }
+        }
+
+        // Trailing arguments that are their parameters' default values go,
+        // where the shorter call still binds to this method.
+        if !vararg
+            && callee.property.is_none()
+            && callee.event.is_none()
+            && callee.operator.is_none()
+            && texts.len() == signature.params.len()
+        {
+            let first = usize::from(has_this && kind != CallKind::NewObj);
+            let values = &inst.args[first..];
+            let mut drop = self.default_tail(method, values);
+            // The kept arguments whose C# type is exactly their parameter's,
+            // an enum or bool (a variable of it, a member or a literal),
+            // rule out another method taking a different type there.
+            let exact: Vec<Option<TypeSig>> = rest
+                .iter()
+                .zip(&signature.params)
+                .zip(&texts)
+                .map(|((arg, param), text)| {
+                    let param = self.canonical(param);
+                    let typed = arg.ty.as_ref().map(|t| self.canonical(t)) == Some(param.clone())
+                        || text == "true"
+                        || text == "false"
+                        || self.ty(&param).is_ok_and(|t| {
+                            text.strip_prefix(&format!("{t}.")).is_some_and(|m| {
+                                m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            })
+                        });
+                    let simple = matches!(param, TypeSig::Primitive(Primitive::Bool))
+                        || matches!(param, TypeSig::Type(..));
+                    (typed && simple).then_some(param)
+                })
+                .collect();
+            let our_module = self.cx.universe_module;
+            while drop > 0 {
+                let kept = texts.len() - drop;
+                let excluded = |module: ModuleId, sig: &MethodSig| {
+                    exact
+                        .iter()
+                        .zip(&sig.params)
+                        .take(kept)
+                        .any(|(ours, theirs)| {
+                            ours.as_ref().is_some_and(|ours| {
+                                self.cannot_take(our_module, ours, module, theirs)
+                            })
+                        })
+                };
+                if self.one_applicable(kind, &name, owner_sig.as_ref(), receiver, kept, &excluded) {
+                    break;
+                }
+                drop -= 1;
+            }
+            texts.truncate(texts.len() - drop);
         }
 
         let ret = unmodified(&signature.ret).clone();

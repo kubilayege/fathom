@@ -246,7 +246,36 @@ fn from_value(value: &str) -> Option<String> {
     } else {
         value
     };
-    let head = head.split('<').next().unwrap_or(head);
+    // A member read off any receiver (`F<T>(x).Data`) names what it reads;
+    // a callee's type arguments are not its name.
+    let last = head.rsplit('.').next().unwrap_or(head);
+    // Off a receiver that is one primary expression: no operator outside
+    // brackets, spaces only after the commas of type arguments.
+    let mut depth = 0i32;
+    let mut previous = ' ';
+    let primary = head.chars().all(|c| {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        let ok = depth > 0
+            || (c == ' ' && previous == ',')
+            || !(c.is_whitespace() || "+-*/%&|^!?=".contains(c));
+        previous = c;
+        ok
+    });
+    let read_off = !call && primary && head.len() > last.len();
+    let head = if read_off
+        && !last.is_empty()
+        && last
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'@')
+    {
+        last
+    } else {
+        head.split('<').next().unwrap_or(head)
+    };
     if head.contains(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | ':' | '@'))) {
         return None;
     }
@@ -271,7 +300,7 @@ fn from_value(value: &str) -> Option<String> {
             return None;
         }
         // A plain variable copied says nothing the type would not.
-        if head == member {
+        if head == member && !read_off {
             return None;
         }
         bare
@@ -446,6 +475,18 @@ mod tests {
         assert_eq!(
             out[0],
             "int num = 0;\nglobal::System.Collections.Generic.List<int> list = new global::System.Collections.Generic.List<int>();\nfor (int i = 0; i < 3; i++)\n{\n    list.Add(i + num);\n}\nstring text = list.Count.ToString();\nint length = x.GetLength(0);\ntry { } catch (global::System.Exception ex) { throw ex; }"
+        );
+    }
+
+    #[test]
+    fn names_from_reads_off_calls() {
+        // A member read off a generic call's result; a sum ending in a read
+        // names by its type.
+        let text = "global::G.SaveData l0 = global::E.Resolve<global::G.ISave>(c).Data;\ndouble l1 = (a.Area) + b.Area;";
+        let out = name_variables(&[text], &HashSet::default());
+        assert_eq!(
+            out[0],
+            "global::G.SaveData data = global::E.Resolve<global::G.ISave>(c).Data;\ndouble num = (a.Area) + b.Area;"
         );
     }
 
