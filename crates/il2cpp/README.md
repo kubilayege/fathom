@@ -491,7 +491,14 @@ Status on December 5, 2026:
   - Independent audits judge a uniform random sample of lifted methods from
     the other games against the native code. Every method an audit found
     wrong has been fixed at its root cause, with a round-trip test where C#
-    can express the shape; `tools/corpus/bugshapes.py` looks for known
+    can express the shape, but one, which is lifted as its source wrote
+    it: Audit 7's Color Grass `HoleSpinFx.Yaw`, whose `atan2f` differs in
+    the last bit from the rounded double `atan2` for some inputs. The
+    build's metadata has no `MathF.Atan2`, and IL2CPP keeps the metadata
+    of every method the IL calls, so the source called `(float)Math.Atan2`
+    on widened floats (as `UnityEngine.Mathf` does) and Clang narrowed it
+    to `atan2f`; the lift is that `(float)Math.Atan2`, which on .NET
+    rounds the double result. `tools/corpus/bugshapes.py` looks for known
     wrong shapes in the output.
 
 ## Limits
