@@ -32,6 +32,12 @@ $FATHOM_CORPUS/<group>/<package>/in/
 - `compile-il2cs.sh OUT_DIR NAME [UNITY_CONTENTS]` — compiles
   `OUT_DIR/cs/NAME.cs` with Roslyn (`csc.dll`) against Unity reference
   assemblies and `OUT_DIR/dll/*.dll`.
+- `compile-cli-cs.sh FATHOM_OUT ASSEMBLY DLL_DIR [UNITY_CONTENTS]` — compiles
+  the per-type files `fathom decompile --csharp` wrote for ASSEMBLY
+  (`FATHOM_OUT/cs/ASSEMBLY/*.cs`) together with Roslyn, against the same
+  references as `compile-il2cs.sh` (DLL_DIR is the build's assemblies, such
+  as `<game>/lift/dll` from `run.sh`). Each not-lifted body (a comment) gets a
+  `throw null;` back first, in a copy under `FATHOM_OUT/build`.
 - `diff-cs.py` — compares lifted `Assembly-CSharp.cs` method bodies against a
   previous snapshot directory (`--corpus`, `--prev`, `--show`, `--list`,
   `--games`).

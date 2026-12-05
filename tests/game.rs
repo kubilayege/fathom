@@ -77,3 +77,135 @@ fn lists_every_selected_method_with_an_address_and_a_signature() {
     }
     assert!(bodies > 0);
 }
+
+/// Every file under `root`, by path relative to it, with its bytes.
+fn tree(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let name = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                found.insert(name, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// The C# of the game's `Assembly-CSharp` (FATHOM_ASSEMBLY to pick
+/// another), written twice: the same bytes, no `throw null`, a file for
+/// every method's type, and, next to a `tools/corpus` run of the same game
+/// (`<game>/../lift.log`), the lifter's counts of that run.
+#[test]
+#[ignore = "needs FATHOM_GAME"]
+fn writes_csharp_the_same_way_twice() {
+    let game = game();
+    let assembly = std::env::var("FATHOM_ASSEMBLY").unwrap_or_else(|_| "Assembly-CSharp".into());
+    let root = std::env::temp_dir().join(format!("fathom-cs-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut runs = Vec::new();
+    for run in ["first", "second"] {
+        let output = root.join(run);
+        fathom(&[
+            "decompile".as_ref(),
+            game.as_os_str(),
+            "--csharp".as_ref(),
+            "-a".as_ref(),
+            assembly.as_ref(),
+            "-o".as_ref(),
+            output.as_os_str(),
+            "-q".as_ref(),
+        ]);
+        runs.push(output);
+    }
+    let first = tree(&runs[0].join("cs"));
+    assert!(
+        first == tree(&runs[1].join("cs")),
+        "two runs wrote different C#"
+    );
+    let rows = std::fs::read(runs[0].join("methods.jsonl")).unwrap();
+    assert!(
+        rows == std::fs::read(runs[1].join("methods.jsonl")).unwrap(),
+        "two runs wrote different methods.jsonl"
+    );
+    let summary: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(runs[0].join("summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["language"], "csharp");
+    assert_eq!(summary["types"].as_u64().unwrap() as usize, first.len());
+
+    for (path, bytes) in &first {
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(path.ends_with(".cs"), "{path}");
+        assert!(!text.contains("throw null"), "{path} has a throw null");
+        assert!(
+            !text.contains("throw (global::System.Exception)(null)"),
+            "{path} has a throw null"
+        );
+        assert!(
+            !text.contains("//@fathom-fallback"),
+            "{path} keeps a marker"
+        );
+    }
+    let (mut lifted, mut not_lifted, mut writer) = (0, 0, 0);
+    for line in rows
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let row: serde_json::Value = serde_json::from_slice(line).unwrap();
+        let file = row["file"].as_str().expect("every method has a file");
+        let relative = file.strip_prefix("cs/").unwrap();
+        assert!(first.contains_key(relative), "{row}");
+        // A type lives in the file of its outermost declaring type.
+        let stem = relative.rsplit('/').next().unwrap().trim_end_matches(".cs");
+        let stem = stem.split('~').next().unwrap();
+        let sanitized: String = row["type"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .map(|c| if "<>|:\"/\\?*".contains(c) { '_' } else { c })
+            .collect();
+        assert!(sanitized.starts_with(stem), "{row}");
+        match row["csharp"].as_str().unwrap() {
+            "lifted" => lifted += 1,
+            "not_lifted" => {
+                not_lifted += 1;
+                let reason = row["reason"].as_str().unwrap();
+                if reason.starts_with("the C# writer cannot write it") {
+                    writer += 1;
+                }
+            }
+            other => panic!("csharp is {other}"),
+        }
+    }
+    assert_eq!(summary["lifted"], lifted);
+    assert_eq!(summary["notLifted"], not_lifted);
+
+    // The corpus runner's counts, when it ran on this game.
+    if let Ok(log) = std::fs::read_to_string(game.join("../lift.log"))
+        && assembly == "Assembly-CSharp"
+        && let Some(line) = log.lines().find(|line| line.starts_with("lifted "))
+    {
+        let numbers: Vec<u64> = line
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|word| word.parse().ok())
+            .collect();
+        let [corpus_lifted, failed, uncompiled] = numbers[..] else {
+            panic!("{line}");
+        };
+        assert_eq!(lifted + writer, corpus_lifted, "{line}");
+        assert_eq!(
+            lifted + not_lifted,
+            corpus_lifted + failed + uncompiled,
+            "{line}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
