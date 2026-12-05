@@ -57,6 +57,20 @@ in worker processes of `il2cs` itself. Such bodies do not compile, so
 
 The assemblies in `out/dll` keep a stub (`throw null`) in IL either way.
 
+A compiler-generated class (an async state machine, a closure class) stays in
+the readable C# when a body in it shows pseudocode, even if nothing else
+refers to it: when an async method's `MoveNext` does not lift, that is where
+the method's code is.
+
+`il2cs` is a thin wrapper over the library entry point `fathom_il2cpp::csharp`:
+`csharp::build` rebuilds the assemblies and lifts the chosen bodies (whole
+images, or every method of chosen top-level types with their nested types),
+and `Build::csharp` writes the C#, one file per assembly or one per top-level
+type, with the pseudocode of the bodies that do not lift from an engine the
+caller passes in. `fathom decompile --csharp` uses the same entry point with
+`binary-inspector`'s pseudocode engine; the root [README](../../README.md#c-output)
+describes its output.
+
 ## Checked
 
 `FATHOM_IL2CPP=<folder with both files> cargo test -p fathom-il2cpp --release -- --ignored`
@@ -473,7 +487,7 @@ Status on December 5, 2026:
   The files do not contain the keys. Methods that need the encrypted usages
   fail closed (`metadata usage encrypted by PairIP`) and are shown as native
   pseudocode; Fathom does not try to decrypt them.
-- Method bodies are lifted only on request (`FATHOM_LIFT`), and only
+- Method bodies are lifted only on request (`FATHOM_LIFT`, or `fathom decompile --csharp`), and only
   where the lifter models everything the method does.
 - Attributes on generic parameters and return values are not written yet.
   Marshalling information is not in the metadata.

@@ -1,6 +1,6 @@
 # Fathom
 
-A command-line decompiler for Unity IL2CPP games. Point it at an APK and it writes readable ARM64 pseudocode for the game's own methods, with managed names for methods, fields, enum values and arguments. It is one self-contained Rust binary: it reads the APK, builds the method and type index from `global-metadata.dat` and `libil2cpp.so` itself, decompiles with the [Ghidra decompiler Rust port](https://crates.io/crates/ghidra-decompiler), and formats the result. It needs no Cpp2IL, Il2CppDumper, Ghidra or Java.
+A command-line decompiler for Unity IL2CPP games. Point it at an APK and it writes readable ARM64 pseudocode for the game's own methods, with managed names for methods, fields, enum values and arguments, or, with `--csharp`, C# lifted from the machine code with pseudocode for the methods that do not lift. It is one self-contained Rust binary: it reads the APK, builds the method and type index from `global-metadata.dat` and `libil2cpp.so` itself, decompiles with the [Ghidra decompiler Rust port](https://crates.io/crates/ghidra-decompiler), and formats the result. It needs no Cpp2IL, Il2CppDumper, Ghidra or Java.
 
 ```sh
 cargo install --locked --path .
@@ -15,6 +15,7 @@ The install adds two commands with the same program behind them: `fathom`, and `
 fathom info INPUT...                       # what the build holds and what would be decompiled
 fathom decompile INPUT... -o out           # the studio's own code, one listing per type
 fathom decompile INPUT... -m Bee.Tick      # print the matching methods instead
+fathom decompile INPUT... --csharp -o out  # C#, one file per type (see "C# output")
 fathom methods INPUT... [--json]           # address, length, type, method and signature
 fathom types INPUT... --json               # fields with offsets, enum values, base class
 ```
@@ -94,6 +95,62 @@ To rerun the end-to-end checks on a game of your own:
 ```sh
 FATHOM_GAME=/path/to/apk-folder cargo test --release --test game -- --ignored
 ```
+
+## C# output
+
+```sh
+fathom decompile INPUT... --csharp -o out                # the studio's own code as C#, one file per type
+fathom decompile INPUT... --csharp -m Bee.AdvancePhase   # print the C# of the matching methods
+fathom decompile INPUT... --csharp -t Game.Colony.Bee    # print the C# files of the matching types
+```
+
+With `--csharp`, `decompile` rebuilds the build's .NET assemblies from `global-metadata.dat` and lifts each selected method's body from its ARM64 code to C#. [crates/il2cpp/README.md](crates/il2cpp/README.md) explains how lifting works and what it models. It needs only the inputs: no Unity install, no reference assemblies and no environment variables. Two runs on the same machine write the same bytes.
+
+A method the lifter does not model keeps its C# signature and gets a body of comments: `// fathom: not lifted: <reason>`, then its native pseudocode in a `/* ... */` block. That is the same text the pseudocode listing has for it. No body in the output is a `throw null` stub. Where lifted code needs a `throw` only to end a path after a call that never returns, the line reads `// fathom: not reached (the code before it never returns)`.
+
+It takes the same selection as the listing (default studio code, `-a`, `-t`, `-m`, `--all`). Lifting is per top-level type: every method of a selected type is lifted, nested types included, so a lambda, a local function or an async or iterator state machine is written back into the method it belongs to. With `-m`, only the types that hold a matching method are lifted. A single method therefore takes a few seconds, not the time of a whole assembly.
+
+| Path | Contents |
+| --- | --- |
+| `cs/<Assembly>/<Namespace.Type>.cs` | One top-level type per file, with its nested types inside it. Each file has the `#define` lines the assembly needs, the `using` directives this file needs, then the type in its namespace: attributes, fields, properties, events and methods. File names follow the listing's rules (`<`, `>` and the like become `_`, and `~2` keeps two names apart on a case-insensitive file system). |
+| `cs/<Assembly>/__FathomRuntime.cs` | A small helper class that code reading static field data calls, when the assembly needs it |
+| `methods.jsonl` | One JSON row per method with a body: `assembly`, `type`, `method`, `signature`, `token`, and `address`, `fileOffset` and `length` when it has a native body of its own. Then `file` and `line` (where its member starts, from 1), and `csharp`: `lifted` or `not_lifted`. A method that is not lifted also has `reason` and `pseudocode` (whether its pseudocode is shown). |
+| `summary.json` | Inputs, `"language": "csharp"`, the assemblies, counts (`types` for files, `methods`, `lifted`, `notLifted`, `pseudocode`), `reasons` (each not-lifted reason's first 60 characters with its count), and the stage timings in `seconds` (`index`, `lift`, `csharp`, `pseudocode`, `write`, `total`) |
+
+A lambda, local function or state machine method that lifted is written inside its method, so its row has no `line`. With `-m` or `-t` and no `-o`, the C# is printed instead. For `-m` that is the member (method, property or event) each match is written in, and for `-t` the whole files. With `-m` and `-o`, the files of the types holding the matches are written, and `methods.jsonl` has rows only for the matches.
+
+The files of an assembly compile together once each not-lifted body gets a `throw null;` back. `tools/corpus/compile-cli-cs.sh` does that and runs Roslyn against Unity 6000.0's reference assemblies and the build's other assemblies. Bee Colony's `Assembly-CSharp` (680 files) compiles with no errors.
+
+### What "not lifted" means
+
+The lifter reads a method's ARM64 code back as typed IL. Where it meets something it does not model, it stops for that method instead of guessing, and the method falls back to pseudocode. The reason is in the comment, in `methods.jsonl` and, counted, in `summary.json`. The most common reasons are inlined base-library code that uses private fields of another assembly, loads and stores through addresses the lifter cannot type, structs whose bytes are merged or packed, and exception handlers. Three other cases say so in their reason:
+
+- `the C# writer cannot write it: ...`: the body lifted, but the C# writer has no C# for a shape in it.
+- `metadata usage encrypted by PairIP`: see Limits.
+- `no code: the build never compiled this generic definition`: a generic method or type that the build never instantiated. It has no native code, so it has no pseudocode either.
+
+A lifter failure on one method, a panic included, affects only that method. If the lifter cannot start on a build at all, every method says why and shows its pseudocode, and `summary.json` has `liftError`.
+
+### Limits
+
+- Everything in the listing's Limits applies. The C# writer needs the same metadata versions, 31 and 39.
+- In builds protected by Google Play PairIP, the metadata usages a method reads (string literals, classes, fields) are encrypted on disk. Those methods are not lifted and show pseudocode with the usages unnamed. In the ten-game corpus this covers 3,559 methods in four games.
+- Lifting is the slow part. It runs in parallel on all cores, and which bodies lift is decided per worker thread, so a machine with a different core count can lift a different handful of methods.
+- Exception handlers are lifted to `try`/`catch`/`finally` only where their landing pads have a shape the lifter models. Other methods with handlers fall back to pseudocode (`exception handling not supported`).
+
+### Measured
+
+On an Apple M5 with 24 GiB (10 cores), December 5, 2026, from the extracted APKs, default selection (the studio's own code):
+
+| Game | Assemblies | Files | Methods | Lifted | Not lifted (with pseudocode) | Wall time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bee Colony 1.0.4 | 6 | 765 | 6,819 | 5,559 (81.5%) | 1,260 (1,260) | 53.2 s, 53.4 s |
+| Gift Sort | 284 | 3,622 | 25,322 | 22,868 (90.3%) | 2,454 (2,441) | 171 s |
+| Cat Block Jam | 9 | 3,075 | 32,996 | 31,864 (96.6%) | 1,132 (1,126) | 508 s |
+
+Lifting takes most of the time: 43 s of Bee Colony's 53 s, and 471 s of Cat Block Jam's 508 s. Writing the C# takes 2 to 10 s and the pseudocode for the methods that do not lift 8 to 29 s. Bee Colony's default selection includes PrimeTween, whose struct-heavy code accounts for 750 of its 1,260 methods that do not lift. Its `Assembly-CSharp` alone (`-a Assembly-CSharp`) lifts 4,549 of 5,007 methods (90.9%).
+
+A single method (`-m`) takes 2.9 s for `Game.Colony.Simulation.Bee.AdvancePhase` in Bee Colony, and 1.7 s and 3.6 s for one method each in Gift Sort and Cat Block Jam. Two runs write byte-identical `cs` folders and `methods.jsonl`: checked for Bee Colony's default selection, and for the `Assembly-CSharp` of Bee Colony and Pile Pop. For `Assembly-CSharp`, the lifter's counts equal those of `tools/corpus/run.sh` on the same game. `FATHOM_GAME=... cargo test --release --test game -- --ignored` checks this, and passes on Bee Colony (version 31) and Pile Pop (version 39, PairIP).
 
 ## Binary-level commands
 
