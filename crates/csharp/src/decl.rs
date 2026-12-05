@@ -1892,10 +1892,38 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         if row.flags & 0x10 != 0 {
             modifiers.push("static".into());
         }
-        // `readonly` is left out: IL may legally write such a field outside a
-        // constructor, and every copy C# would make is already explicit here.
-        // A readonly struct needs it on its instance fields.
-        if readonly_struct && row.flags & 0x10 == 0 {
+        // `readonly` is left out of a struct-typed field: C# would copy the
+        // struct where the IL calls a method on the field in place, and every
+        // copy C# would make is already explicit here. A readonly struct needs
+        // it on its instance fields. A class's initonly field of a reference
+        // type gets it: there it only says the field is set in constructors
+        // (IL2CPP lifts clear the flag on fields written elsewhere).
+        let owner_is_class = self
+            .universe
+            .module(self.module)
+            .relations
+            .field_owner
+            .get(&rid)
+            .is_some_and(|&owner| {
+                !self
+                    .universe
+                    .is_value_type(TypeDefId {
+                        module: self.module,
+                        rid: owner,
+                    })
+                    .unwrap_or(true)
+            });
+        let reference_typed = match unmodified(&field_sig) {
+            TypeSig::Primitive(Primitive::String | Primitive::Object) => true,
+            TypeSig::SzArray(_) | TypeSig::Array(..) | TypeSig::Type(TypeKind::Class, _) => true,
+            TypeSig::GenericInst(generic, _) => {
+                matches!(**generic, TypeSig::Type(TypeKind::Class, _))
+            }
+            _ => false,
+        };
+        if (readonly_struct && row.flags & 0x10 == 0)
+            || (row.flags & 0x20 != 0 && owner_is_class && reference_typed && !volatile)
+        {
             modifiers.push("readonly".into());
         }
         if volatile {

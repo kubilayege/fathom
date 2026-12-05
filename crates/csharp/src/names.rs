@@ -355,19 +355,77 @@ pub fn char_literal(unit: u16) -> Option<String> {
     })
 }
 
-/// A C# string literal for UTF-16 code units.
+/// A C# string literal for UTF-16 code units. Printable characters are
+/// written as they are; quotes, backslashes, the usual control characters
+/// and anything invisible or ambiguous (other controls, format characters,
+/// spaces other than the space, line separators, private use, unpaired
+/// surrogates) as escapes.
 pub fn string_literal(units: &[u16]) -> String {
     let mut out = String::from("\"");
-    for &unit in units {
-        match unit {
-            0x22 => out.push_str("\\\""),
-            0x5c => out.push_str("\\\\"),
-            0x20..=0x7e => out.push(unit as u8 as char),
-            _ => out.push_str(&format!("\\u{unit:04x}")),
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        match decoded {
+            Ok('"') => out.push_str("\\\""),
+            Ok('\\') => out.push_str("\\\\"),
+            Ok('\n') => out.push_str("\\n"),
+            Ok('\r') => out.push_str("\\r"),
+            Ok('\t') => out.push_str("\\t"),
+            Ok('\0') => out.push_str("\\0"),
+            Ok(c) if printable(c) => out.push(c),
+            Ok(c) => {
+                let mut buffer = [0u16; 2];
+                for unit in c.encode_utf16(&mut buffer) {
+                    out.push_str(&format!("\\u{:04x}", unit));
+                }
+            }
+            Err(error) => out.push_str(&format!("\\u{:04x}", error.unpaired_surrogate())),
         }
     }
     out.push('"');
     out
+}
+
+/// Whether a character shows as itself in source: not a control, format
+/// character (zero-width and direction marks among them), space other than
+/// U+0020, line or paragraph separator, private use or noncharacter, and in
+/// the planes with assigned characters.
+fn printable(c: char) -> bool {
+    let code = c as u32;
+    if c == ' ' {
+        return true;
+    }
+    if c.is_control() || c.is_whitespace() {
+        return false;
+    }
+    let format = matches!(
+        code,
+        0x00ad
+            | 0x0600..=0x0605
+            | 0x061c
+            | 0x06dd
+            | 0x070f
+            | 0x0890..=0x0891
+            | 0x08e2
+            | 0x115f..=0x1160
+            | 0x17b4..=0x17b5
+            | 0x180b..=0x180f
+            | 0x200b..=0x200f
+            | 0x202a..=0x202e
+            | 0x2060..=0x206f
+            | 0x3164
+            | 0xfe00..=0xfe0f
+            | 0xfeff
+            | 0xffa0
+            | 0xfff0..=0xfffb
+            | 0x110bd
+            | 0x110cd
+            | 0x13430..=0x1343f
+            | 0x1bca0..=0x1bca3
+            | 0x1d173..=0x1d17a
+    );
+    let private_or_none = matches!(code, 0xe000..=0xf8ff | 0xfdd0..=0xfdef)
+        || code & 0xfffe == 0xfffe
+        || code >= 0xe0000;
+    !format && !private_or_none
 }
 
 #[cfg(test)]
@@ -395,8 +453,19 @@ mod tests {
     }
 
     #[test]
-    fn string_literals_escape_quotes_and_non_ascii() {
-        let units: Vec<u16> = "a\"b\\\n\u{e9}".encode_utf16().collect();
-        assert_eq!(string_literal(&units), "\"a\\\"b\\\\\\u000a\\u00e9\"");
+    fn string_literals() {
+        let units: Vec<u16> = "a\"b\\\n\u{e9}\u{2014}A\u{e7}\u{131}ld\u{131}! \u{1f600}"
+            .encode_utf16()
+            .collect();
+        assert_eq!(
+            string_literal(&units),
+            "\"a\\\"b\\\\\\n\u{e9}\u{2014}A\u{e7}\u{131}ld\u{131}! \u{1f600}\""
+        );
+        // Invisible and line-breaking characters, and broken surrogates.
+        let units: Vec<u16> = vec![0x200b, 0x2028, 0xa0, 0x85, 0xd800, 0x41];
+        assert_eq!(
+            string_literal(&units),
+            "\"\\u200b\\u2028\\u00a0\\u0085\\ud800A\""
+        );
     }
 }

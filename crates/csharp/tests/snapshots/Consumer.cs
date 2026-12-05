@@ -6,7 +6,7 @@ using Fixture;
 namespace Consumer
 {
 
-    public unsafe class Deeper : Outer.Middle<int>
+    public class Deeper : Outer.Middle<int>
     {
         protected global::Fixture.Outer.Middle<int>.Inner Deep = new global::Fixture.Outer.Middle<int>.Inner();
 
@@ -15,12 +15,12 @@ namespace Consumer
             return this.Deep.Values.Length;
         }
 
-        public Deeper() : base()
+        public Deeper()
         {
         }
     }
 
-    public unsafe class Uses : Square<Uses>
+    public class Uses : Square<Uses>
     {
         public global::Fixture.Kind Role = global::Fixture.Kind.Drone;
         public global::Fixture.Overlay Layout;
@@ -62,7 +62,7 @@ namespace Consumer
             return (global::Fixture.Native.Deref(5)) + (global::Fixture.Native.CallVarargs());
         }
 
-        public Uses() : base()
+        public Uses()
         {
         }
     }

@@ -743,7 +743,13 @@ impl<'u, 'a> Shortener<'u, 'a> {
 
     /// Rewrites the names in `line` where `scope` is. `attributes` holds
     /// the offsets of attribute names.
-    fn rewrite(&self, line: &str, scope: &Scope, attributes: &HashSet<usize>) -> String {
+    fn rewrite(
+        &self,
+        line: &str,
+        scope: &Scope,
+        member: &HashSet<String>,
+        attributes: &HashSet<usize>,
+    ) -> String {
         const GLOBAL: &str = "global::";
         let bytes = line.as_bytes();
         let mut out = String::with_capacity(line.len());
@@ -761,6 +767,17 @@ impl<'u, 'a> Shortener<'u, 'a> {
                 break;
             }
             let preceded_by_word = line[..i].chars().next_back().is_some_and(is_ident_char);
+            // `this.Member` is `Member` where nothing nearer has the name.
+            if line[i..].starts_with("this.")
+                && !preceded_by_word
+                // `@this` is a variable named this.
+                && !line[..i].ends_with(['.', '@'])
+                && let Some(name) = ident_at(line, i + "this.".len())
+                && self.this_member(scope, member, name)
+            {
+                i += "this.".len();
+                continue;
+            }
             if !line[i..].starts_with(GLOBAL) || preceded_by_word {
                 let c = line[i..].chars().next().unwrap_or(' ');
                 out.push(c);
@@ -812,7 +829,12 @@ impl<'u, 'a> Shortener<'u, 'a> {
                 && !line[..i].trim_end().ends_with(" is")
                 && !line[..i].trim_end().ends_with(" as")
             {
-                let inner = self.rewrite(&line[end + 1..args_end - 1], scope, &HashSet::default());
+                let inner = self.rewrite(
+                    &line[end + 1..args_end - 1],
+                    scope,
+                    member,
+                    &HashSet::default(),
+                );
                 out.push_str(&inner);
                 out.push('?');
                 i = args_end;
@@ -835,6 +857,23 @@ impl<'u, 'a> Shortener<'u, 'a> {
             i = type_end;
         }
         out
+    }
+
+    /// Whether `this.member` may be written `member` where `scope` is: the
+    /// innermost type (whose instance `this` is) has a member of that name,
+    /// which simple name lookup finds first, as no local, parameter or
+    /// label of the member the line is in (`names`) has it.
+    fn this_member(&self, scope: &Scope, names: &HashSet<String>, member: &str) -> bool {
+        let Some(&innermost) = scope.chain.first() else {
+            return false;
+        };
+        let level = self.level(innermost);
+        // In accessors `field` is the property's own backing field and
+        // `value` the new value.
+        !matches!(member, "field" | "value")
+            && !level.unknown
+            && matches!(level.names.get(member), Some(Kind::Static | Kind::Other))
+            && !names.contains(member)
     }
 
     /// How to write the attribute `short` that names the top-level type
@@ -985,6 +1024,7 @@ pub fn shorten(
         by_scope.entry(scope).or_default().push(index);
     }
     let mut contexts: HashMap<u32, Scope> = HashMap::default();
+    let mut member_names: Vec<Option<Rc<HashSet<String>>>> = vec![None; lines.len()];
     for (&rid, indices) in &by_scope {
         let (namespace, chain, own) = if rid == 0 {
             (Vec::new(), Vec::new(), String::new())
@@ -1018,6 +1058,42 @@ pub fn shorten(
             None => HashSet::default(),
         };
         let bare = bare_names(indices.iter().map(|&i| lines[i].as_str()), &own, &members);
+        // Each member's lines: a member starts at a least indented line
+        // (its attributes or declaration) after the end of the last one.
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        let member_indent = indices
+            .iter()
+            .filter(|&&i| !lines[i].trim().is_empty())
+            .map(|&i| indent(&lines[i]))
+            .min()
+            .unwrap_or(0);
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut open = false;
+        for &i in indices {
+            let text = lines[i].trim();
+            if text.is_empty() {
+                continue;
+            }
+            if indent(&lines[i]) == member_indent {
+                if groups.is_empty() || (!open && text != "{" && text != "}") {
+                    groups.push(Vec::new());
+                }
+                open = !(text == "}" || text.ends_with(';'));
+            }
+            if let Some(group) = groups.last_mut() {
+                group.push(i);
+            }
+        }
+        for group in groups {
+            let names = Rc::new(bare_names(
+                group.iter().map(|&i| lines[i].as_str()),
+                &own,
+                &members,
+            ));
+            for i in group {
+                member_names[i] = Some(names.clone());
+            }
+        }
         contexts.insert(
             rid,
             Scope {
@@ -1036,15 +1112,31 @@ pub fn shorten(
     let mut out: Vec<String> = lines
         .iter()
         .zip(scopes)
-        .map(|(line, scope)| {
+        .enumerate()
+        .map(|(index, (line, scope))| {
             let trimmed = line.trim_start();
-            if !line.contains("global::") || trimmed == STUB || trimmed.starts_with('#') {
+            if !(line.contains("global::") || line.contains("this."))
+                || trimmed == STUB
+                || trimmed.starts_with('#')
+            {
                 return line.clone();
             }
             let scope = contexts.get(scope).unwrap_or(&empty);
-            shortener.rewrite(line, scope, &attribute_names(line))
+            // A line outside members checks the whole type's names.
+            let names = member_names[index].as_deref().unwrap_or(&scope.bare);
+            shortener.rewrite(line, scope, names, &attribute_names(line))
         })
+        .map(|line| {
+            // A constructor calls the parameterless base constructor
+            // without saying so.
+            match line.strip_suffix(" : base()") {
+                Some(declaration) if declaration.ends_with(')') => declaration.to_string(),
+                _ => line,
+            }
+        })
+        .map(|line| without_discard(&line).unwrap_or(line))
         .collect();
+    safe_types(universe, module, &mut out, scopes, &by_scope);
 
     let used = shortener.used.into_inner();
     if !used.is_empty() {
@@ -1066,6 +1158,204 @@ pub fn shorten(
         out.splice(at..at, block);
     }
     out
+}
+
+/// `_ = f(x);` as `f(x);`: a method or delegate invocation is a statement
+/// of its own, its result dropped either way. A cast (`_ = (T)x;`, a
+/// check), an object creation, a property read, `?.` or an operator stays.
+fn without_discard(line: &str) -> Option<String> {
+    let indent = &line[..line.len() - line.trim_start().len()];
+    let call = line.trim().strip_prefix("_ = ")?.strip_suffix(';')?;
+    if !call.ends_with(')')
+        || call.starts_with('(')
+        || call.starts_with("new ")
+        || call.contains("?.")
+        || !call.starts_with(is_ident_start)
+    {
+        return None;
+    }
+    // Nothing outside brackets but names, dots and type arguments, and the
+    // last parentheses are the arguments of what comes before them.
+    let bytes = call.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    let mut last_open = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                i = literal_end(bytes, i);
+                continue;
+            }
+            b'(' | b'[' | b'{' | b'<' => {
+                if depth == 0 && bytes[i] == b'(' {
+                    last_open = Some(i);
+                }
+                depth += 1;
+            }
+            b')' | b']' | b'}' | b'>' => depth = depth.checked_sub(1)?,
+            b' ' if depth == 0 => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    let open = last_open?;
+    let callee_end = call[..open].chars().next_back()?;
+    if depth != 0 || !(is_ident_char(callee_end) || callee_end == '>') {
+        return None;
+    }
+    // The invocation is the whole expression: its `(` closes at the end.
+    let mut depth = 0usize;
+    let mut at = open;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' | b'\'' => {
+                at = literal_end(bytes, at);
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 && at + 1 != call.len() {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    Some(format!("{indent}{call};"))
+}
+
+/// Whether `line` needs an unsafe context: pointer syntax outside literals
+/// and comments (a `*` or `&` that is not a binary operator, which stand
+/// between spaces here, `->`, `fixed`, `stackalloc`, `sizeof`), or a ref
+/// local, ref return or `scoped` variable, whose escape errors an unsafe
+/// context turns into warnings (`ref` other than an argument's).
+fn uses_pointers(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                i = literal_end(bytes, i);
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => return false,
+            b'*' => {
+                let spaced =
+                    i > 0 && bytes[i - 1] == b' ' && matches!(bytes.get(i + 1), Some(b' ' | b'='));
+                if !spaced {
+                    return true;
+                }
+            }
+            b'&' => {
+                let next = bytes.get(i + 1).copied();
+                if next == Some(b'&') {
+                    i += 2;
+                    continue;
+                }
+                let spaced = i > 0 && bytes[i - 1] == b' ' && matches!(next, Some(b' ' | b'='));
+                if !spaced {
+                    return true;
+                }
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'>') => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    words(line).iter().any(|&(at, word)| match word {
+        "fixed" | "stackalloc" | "sizeof" | "scoped" => true,
+        "ref" => {
+            let before = line[..at].trim_end();
+            !(before.ends_with('(') || before.ends_with(','))
+        }
+        _ => false,
+    })
+}
+
+/// Leaves out `unsafe` from the declaration of each type none of whose
+/// code (its nested types' included) uses pointers, and from its members'
+/// declarations.
+fn safe_types(
+    universe: &Universe,
+    module: ModuleId,
+    out: &mut [String],
+    scopes: &[u32],
+    by_scope: &HashMap<u32, Vec<usize>>,
+) {
+    let relations = &universe.module(module).relations;
+    let mut unsafe_code: HashSet<u32> = HashSet::default();
+    for (&rid, indices) in by_scope {
+        if rid == 0 || rid & NAMESPACE_SCOPE != 0 {
+            continue;
+        }
+        if indices.iter().any(|&i| uses_pointers(&out[i])) {
+            // Its enclosing types contain its code too.
+            let mut current = rid;
+            unsafe_code.insert(current);
+            while let Some(&outer) = relations.enclosing_type.get(&current) {
+                unsafe_code.insert(outer);
+                current = outer;
+            }
+        }
+    }
+    let drop_unsafe = |line: &mut String| {
+        let text = std::mem::take(line);
+        *line = match text.find("unsafe ") {
+            Some(at)
+                if words(&text)
+                    .iter()
+                    .any(|&(w_at, w)| w_at == at && w == "unsafe") =>
+            {
+                format!("{}{}", &text[..at], &text[at + "unsafe ".len()..])
+            }
+            _ => text,
+        };
+    };
+    for (&rid, indices) in by_scope {
+        if rid == 0 || rid & NAMESPACE_SCOPE != 0 || unsafe_code.contains(&rid) {
+            continue;
+        }
+        let Some(&first) = indices.first() else {
+            continue;
+        };
+        // Its declaration: before its `{` and any constraint lines.
+        let mut at = first;
+        let mut header = None;
+        while at > 0 {
+            at -= 1;
+            let text = out[at].trim();
+            if text == "{" || text.starts_with("where ") {
+                continue;
+            }
+            if scopes[at] != rid
+                && words(text).iter().any(|&(_, w)| {
+                    matches!(w, "class" | "struct" | "interface" | "enum" | "record")
+                })
+            {
+                header = Some(at);
+            }
+            break;
+        }
+        let Some(header) = header else {
+            continue;
+        };
+        drop_unsafe(&mut out[header]);
+        // Member declarations: the type's least indented lines.
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        let member_indent = indices
+            .iter()
+            .filter(|&&i| !out[i].trim().is_empty())
+            .map(|&i| indent(&out[i]))
+            .min()
+            .unwrap_or(0);
+        for &i in indices {
+            if indent(&out[i]) == member_indent {
+                drop_unsafe(&mut out[i]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1107,6 +1397,60 @@ mod tests {
         let parameter = "void M([global::A.B] int x, int[] y)";
         assert!(attribute_names(parameter).contains(&parameter.find("global::").unwrap()));
         assert!(attribute_names("x = a[global::A.B.C];").is_empty());
+    }
+
+    #[test]
+    fn this_prefix_of_an_escaped_name_stays() {
+        let universe = Universe::new(&[]);
+        let shortener = Shortener::new(&universe);
+        let scope = Scope {
+            namespace: Vec::new(),
+            chain: Vec::new(),
+            bare: HashSet::default(),
+        };
+        let line = "@this.Stop(); x.this.y;";
+        assert_eq!(
+            shortener.rewrite(line, &scope, &HashSet::default(), &HashSet::default()),
+            line
+        );
+    }
+
+    #[test]
+    fn discards() {
+        assert_eq!(
+            without_discard("    _ = builder.Append(',');").as_deref(),
+            Some("    builder.Append(',');")
+        );
+        assert_eq!(
+            without_discard("_ = M<int, string>(a, (b));").as_deref(),
+            Some("M<int, string>(a, (b));")
+        );
+        assert_eq!(without_discard("_ = (T)x;"), None);
+        assert_eq!(without_discard("_ = x.Count;"), None);
+        assert_eq!(without_discard("_ = new T();"), None);
+        assert_eq!(without_discard("_ = a?.M();"), None);
+        assert_eq!(without_discard("_ = a.M() + b.N();"), None);
+        assert_eq!(without_discard("_ = M()[0];"), None);
+        assert_eq!(
+            without_discard("_ = M(\") x (\");").as_deref(),
+            Some("M(\") x (\");")
+        );
+    }
+
+    #[test]
+    fn pointer_syntax() {
+        assert!(uses_pointers("int* p = &x;"));
+        assert!(uses_pointers("*(int*)(ptr) = 1;"));
+        assert!(uses_pointers("p->x = 1;"));
+        assert!(uses_pointers("fixed (byte* b = a)"));
+        assert!(uses_pointers("ref object o = ref x;"));
+        assert!(uses_pointers("o2 = ref o3;"));
+        assert!(uses_pointers("public ref int Get()"));
+        assert!(uses_pointers("scoped Span<int> s = default;"));
+        assert!(!uses_pointers("M(ref x, ref y);"));
+        assert!(!uses_pointers("a = b * c & d;"));
+        assert!(!uses_pointers("a *= 2; b &= c && d;"));
+        assert!(!uses_pointers("s = \"*&->\"; // x*y"));
     }
 
     #[test]

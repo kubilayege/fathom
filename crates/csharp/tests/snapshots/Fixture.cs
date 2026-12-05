@@ -9,11 +9,11 @@ using System.Runtime.InteropServices;
 namespace Fixture
 {
 
-    public unsafe sealed class NoteAttribute : Attribute
+    public sealed class NoteAttribute : Attribute
     {
         public global::Fixture.Kind Named;
 
-        public NoteAttribute(string text, int level, global::System.Type type, params object[] extra) : base()
+        public NoteAttribute(string text, int level, global::System.Type type, params object[] extra)
         {
             this.Text = text;
         }
@@ -30,7 +30,7 @@ namespace Fixture
         Queen = unchecked((ushort)((ushort)32768)),
     }
 
-    public unsafe interface IShape<T>
+    public interface IShape<T>
         where T : struct
     {
 
@@ -45,7 +45,7 @@ namespace Fixture
     }
 
     [StructLayout(LayoutKind.Explicit, Pack = 4, Size = 16)]
-    public unsafe struct Overlay
+    public struct Overlay
     {
         [global::System.Runtime.InteropServices.FieldOffset(0)]
         public long Whole;
@@ -62,20 +62,20 @@ namespace Fixture
         public delegate*<ref int, ref string, ref double, int*> Managed;
 
         [global::System.Runtime.InteropServices.StructLayout(global::System.Runtime.InteropServices.LayoutKind.Sequential, Size = 12)]
-        public unsafe struct ___Bytes_e__FixedBuffer
+        public struct ___Bytes_e__FixedBuffer
         {
             public byte FixedElementField;
         }
     }
 
-    [Note("square \u00e9\u4e16\ud83d\ude00", -3, typeof(Dictionary<,>), new object[] { (object)1, "two", (object)(Kind)(ushort)32768 }, Named = (Kind)(ushort)2)]
+    [Note("square é世😀", -3, typeof(Dictionary<,>), new object[] { (object)1, "two", (object)(Kind)(ushort)32768 }, Named = (Kind)(ushort)2)]
     public class Square<T> : IShape<double>, IDisposable
         where T : class, new()
     {
         public const double Pi = unchecked((double)((3.14159d)));
-        public const string Name = "sq\"uare\u000a";
+        public const string Name = "sq\"uare\n";
         public const long Big = -9000000000L;
-        public unsafe static byte[] Table;
+        public unsafe static readonly byte[] Table;
         private unsafe double _side;
         private unsafe T _tag = global::System.Activator.CreateInstance<T>();
         private unsafe int[,] _grid = new int[3, 4];
@@ -310,7 +310,7 @@ namespace Fixture
             return global::System.Decimal.op_Multiply(global::System.Decimal.op_Implicit(count), price);
         }
 
-        public unsafe Square() : base()
+        public unsafe Square()
         {
         }
 
@@ -373,7 +373,7 @@ namespace Fixture
         }
     }
 
-    public unsafe static class Native
+    public static class Native
     {
 
         public static int Sum(__arglist)
@@ -404,25 +404,25 @@ namespace Fixture
         public static extern bool Beep(uint frequency, uint duration);
     }
 
-    public unsafe class Outer
+    public class Outer
     {
 
-        public Outer() : base()
+        public Outer()
         {
         }
 
-        public unsafe class Middle<TM>
+        public class Middle<TM>
         {
 
-            public Middle() : base()
+            public Middle()
             {
             }
 
-            protected internal unsafe class Inner : global::Fixture.Outer.Middle<TM[]>
+            protected internal class Inner : global::Fixture.Outer.Middle<TM[]>
             {
                 public TM[] Values;
 
-                public Inner() : base()
+                public Inner()
                 {
                 }
             }

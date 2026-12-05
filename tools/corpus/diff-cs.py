@@ -54,7 +54,9 @@ def unnullable(text):
 def key_text(signature):
     """A method's signature with types by their last name, so the same
     method matches across runs that qualify names differently."""
-    return unnullable(QUALIFIED_RE.sub("", signature.replace("global::", "")))
+    text = signature.replace("global::", "").replace("unsafe ", "")
+    text = re.sub(r" : base\(\)$", "", text)
+    return unnullable(QUALIFIED_RE.sub("", text))
 
 
 def namespaces_of(path):
