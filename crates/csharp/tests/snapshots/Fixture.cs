@@ -272,8 +272,7 @@ namespace Fixture
         public unsafe static int Pointers(int* p, global::Fixture.Buffer* b, void** slots)
         {
             int* ptr = default;
-            int[] array = new int[1];
-            array[0] = (*(int*)(p)) + ((int)(global::System.Runtime.CompilerServices.Unsafe.AddByteOffset<byte>(ref (*(global::Fixture.Buffer*)(b)).Bytes.FixedElementField, ((nint)3))));
+            int[] array = new int[] { (*(int*)(p)) + ((int)(global::System.Runtime.CompilerServices.Unsafe.AddByteOffset<byte>(ref (*(global::Fixture.Buffer*)(b)).Bytes.FixedElementField, ((nint)3)))) };
             int[] array2 = array;
             int[] array3 = (int[])(array);
             fixed (byte* __pin0 = &global::__FathomRuntime.PinTarget(array2))

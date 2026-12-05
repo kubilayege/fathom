@@ -6287,16 +6287,32 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             && let Some(elements) = self.decode_elements(element, bytes)
         {
             let element_text = self.ty(element)?;
-            let suffix = format!(
-                " {} = new {element_text}[{}];",
-                args[0].text,
-                elements.len()
-            );
-            if let Some(line) = self.lines.iter_mut().rev().find(|l| l.ends_with(&suffix)) {
-                let keep = line.len() - suffix.len();
+            // `T[] v = new T[n];`, or a local set (the length maybe a long).
+            let creations = [
+                format!(
+                    " {} = new {element_text}[{}];",
+                    args[0].text,
+                    elements.len()
+                ),
+                format!(
+                    " {} = new {element_text}[{}L];",
+                    args[0].text,
+                    elements.len()
+                ),
+            ];
+            if let Some((line, suffix)) = self.lines.iter_mut().rev().find_map(|l| {
+                let padded = format!(" {l}");
+                let suffix = creations.iter().find(|c| padded.ends_with(c.as_str()))?;
+                Some((l, suffix.clone()))
+            }) {
+                // The text before the name and the space in front of it
+                // (none for a line that starts with the name).
+                let head = match line.len().checked_sub(suffix.len()) {
+                    Some(keep) => format!("{} ", &line[..keep]),
+                    None => String::new(),
+                };
                 *line = format!(
-                    "{} {} = new {element_text}[] {{ {} }};",
-                    &line[..keep],
+                    "{head}{} = new {element_text}[] {{ {} }};",
                     args[0].text,
                     elements.join(", ")
                 );
@@ -6369,7 +6385,17 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 _ => return None,
             };
             out.push(match &enum_text {
-                Some(name) => format!("({name})({text})"),
+                Some(name) => {
+                    let value = match primitive {
+                        Primitive::I1 => i128::from(bits as u8 as i8),
+                        Primitive::I2 => i128::from(bits as u16 as i16),
+                        Primitive::I4 => i128::from(bits as u32 as i32),
+                        Primitive::I8 => i128::from(bits as i64),
+                        _ => i128::from(bits),
+                    };
+                    self.enum_member_text(element, value, false)
+                        .unwrap_or_else(|| format!("({name})({text})"))
+                }
                 None => text,
             });
         }

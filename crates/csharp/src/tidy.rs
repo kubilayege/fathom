@@ -30,11 +30,109 @@ fn is_temporary(name: &str) -> bool {
     false
 }
 
+/// Whether `name` is a local's name before naming (`l3`).
+fn is_local(name: &str) -> bool {
+    name.strip_prefix('l')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn is_ident(text: &str) -> bool {
     !text.is_empty()
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'@')
+}
+
+/// `a = new T[N]; a[0] = x0; ...; a[N - 1] = xN-1;` as `a = new T[] {
+/// x0, ..., xN-1 };`, and
+/// into the one statement using it when it has one. The elements are
+/// computed and stored in the same order; nothing else mentions the array
+/// before the last store, so nothing sees it partly filled.
+fn array_initializers(stmts: &mut Vec<Stmt>, whole: &str) {
+    let mut index = 0;
+    while index < stmts.len() {
+        let Some((head, name, element, length)) =
+            stmts.get(index).and_then(line).and_then(new_array)
+        else {
+            index += 1;
+            continue;
+        };
+        let (head, name, element) = (head.to_string(), name.to_string(), element.to_string());
+        if !(is_temporary(&name) || is_local(&name)) {
+            index += 1;
+            continue;
+        }
+        let mut items = Vec::new();
+        let mut next = index + 1;
+        while items.len() < length
+            && let Some(text) = stmts.get(next).and_then(line)
+            && let Some(value) = text
+                .strip_prefix(&format!("{name}[{}] = ", items.len()))
+                .and_then(|v| v.strip_suffix(';'))
+            && occurrences(value, &name).is_empty()
+        {
+            items.push(structure::strip_parens(value).to_string());
+            next += 1;
+        }
+        // An element that throws would leave the array half filled in
+        // the variable; only this method's handlers could see that.
+        let handled = whole.lines().any(|l| {
+            let l = l.trim();
+            l == "finally" || l == "catch" || l.starts_with("catch (")
+        });
+        let cannot_throw = |item: &String| {
+            is_ident(item)
+                || item == "null"
+                || item
+                    .trim_start_matches('-')
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+                || item.starts_with('"') && item.ends_with('"')
+        };
+        if length == 0 || items.len() != length || (handled && !items.iter().all(cannot_throw)) {
+            index += 1;
+            continue;
+        }
+        let value = format!("new {element}[] {{ {} }}", items.join(", "));
+        let stored = next - index - 1;
+        let mentions = occurrences(whole, &name).len();
+        // Into its one use, as an object initializer goes.
+        if mentions == stored + 2
+            && let Some(use_text) = stmts.get(next).and_then(line)
+            && let Some(replaced) = substitute(use_text, &name, &value)
+        {
+            stmts.splice(index..=next, [Stmt::Line(replaced)]);
+            index += 1;
+            continue;
+        }
+        stmts.splice(index..next, [Stmt::Line(format!("{head}{value};"))]);
+        index += 1;
+    }
+}
+
+/// `[T[] ]a = new T[N];` (N an integer literal, maybe `L`): the text
+/// before the creation, the array's name, its element type and length.
+fn new_array(text: &str) -> Option<(&str, &str, &str, usize)> {
+    let (left, value) = crate::ctor::assignment(text)?;
+    let name = left.rsplit(' ').next()?;
+    if !is_ident(name) || left.starts_with("ref ") {
+        return None;
+    }
+    let inner = value.strip_prefix("new ")?.strip_suffix(']')?;
+    let (element, length) = inner.rsplit_once('[')?;
+    if element.is_empty()
+        || element.contains(['[', '('])
+        || (element.contains(' ') && !element.contains('<'))
+    {
+        return None;
+    }
+    let length = length.strip_suffix('L').unwrap_or(length);
+    let length: usize = length.parse().ok()?;
+    if length > 4096 {
+        return None;
+    }
+    let head_end = text.find(value)?;
+    Some((&text[..head_end], name, element, length))
 }
 
 /// `T name = value;` split into name and value.
@@ -112,7 +210,18 @@ pub(crate) fn runs_nothing_before(before: &str) -> bool {
         rest = r;
     } else if let Some(at) = rest.find(" = ") {
         let left = &rest[..at];
-        if left.contains('(') || left.contains('[') {
+        // `a[i] = `, a local array and a local or literal index: C# reads
+        // both before the value, IL after it, and neither can change in
+        // between (a bad index or a null array throws at the store either
+        // way).
+        let element = left
+            .strip_suffix(']')
+            .and_then(|l| l.split_once('['))
+            .is_some_and(|(array, index)| {
+                (is_local(array) || is_temporary(array))
+                    && (is_ident(index) || index.bytes().all(|b| b.is_ascii_digit()))
+            });
+        if (left.contains('(') || left.contains('[')) && !element {
             return false;
         }
         rest = &rest[at + 3..];
@@ -140,6 +249,7 @@ pub(crate) fn runs_nothing_before(before: &str) -> bool {
 pub fn fold_temporaries(stmts: &mut Vec<Stmt>, whole: &str) {
     initializers(stmts, whole);
     copies(stmts, whole);
+    array_initializers(stmts, whole);
     for stmt in stmts.iter_mut() {
         match stmt {
             Stmt::If {
@@ -459,7 +569,11 @@ fn substitute(text: &str, name: &str, value: &str) -> Option<String> {
 fn initializers(stmts: &mut Vec<Stmt>, whole: &str) {
     let mut index = 0;
     while index < stmts.len() {
-        let Some((name, creation)) = stmts.get(index).and_then(line).and_then(declaration) else {
+        // A temporary's declaration, or a local's (declared or assigned:
+        // a local declared at the top of the body).
+        let Some((name, creation)) = stmts.get(index).and_then(line).and_then(|text| {
+            declaration(text).or_else(|| crate::ctor::assignment(text).filter(|(n, _)| is_local(n)))
+        }) else {
             index += 1;
             continue;
         };
@@ -469,7 +583,7 @@ fn initializers(stmts: &mut Vec<Stmt>, whole: &str) {
             .strip_prefix("new ")
             .and_then(|c| c.strip_suffix("()"))
             .is_some_and(crate::closures::is_closure_class);
-        if !is_temporary(&name)
+        if !(is_temporary(&name) || is_local(&name))
             || !creation.starts_with("new ")
             || !creation.ends_with(')')
             || closure
@@ -495,6 +609,10 @@ fn initializers(stmts: &mut Vec<Stmt>, whole: &str) {
                 });
             } else if let Some((member, value)) = crate::ctor::assignment(rest)
                 && is_ident(member)
+                // An auto-property's backing field reads as the property
+                // only through a member access (`v.F`), which the class
+                // writer rewrites.
+                && !member.ends_with("k__BackingField")
                 && occurrences(value, &name).is_empty()
                 && adds.is_empty()
             {
@@ -758,6 +876,53 @@ mod tests {
         let whole = printed(&stmts);
         fold_temporaries(&mut stmts, &whole);
         assert_eq!(printed(&stmts), "P l0 = new P(1) { A = 2, B = x + 1 };");
+    }
+
+    #[test]
+    fn locals_and_arrays_initialized_in_place() {
+        // A local filled for one use, its element value computed between.
+        let mut stmts = lines(&[
+            "l0 = new object[3L];",
+            "l0[0] = a;",
+            "string v2 = F(b);",
+            "l0[1] = v2;",
+            "l0[2] = (c + 1);",
+            "Log(l0);",
+        ]);
+        let whole = printed(&stmts);
+        fold_temporaries(&mut stmts, &whole);
+        assert_eq!(printed(&stmts), "Log(new object[] { a, F(b), c + 1 });");
+        // A local kept, set by an object initializer.
+        let mut stmts = lines(&["l3 = new P();", "l3.A = G();", "return l3;"]);
+        let whole = printed(&stmts);
+        fold_temporaries(&mut stmts, &whole);
+        assert_eq!(printed(&stmts), "return new P() { A = G() };");
+        // A missing element, or an element reading the array: kept.
+        let kept = [
+            "l0 = new int[2L];",
+            "l0[0] = 1;",
+            "l0[1] = l0.Length;",
+            "Use(l0);",
+        ];
+        let mut stmts = lines(&kept);
+        let whole = printed(&stmts);
+        fold_temporaries(&mut stmts, &whole);
+        assert_eq!(printed(&stmts), kept.join("\n"));
+        // An array read later stays a variable, initialized where it was
+        // made; under a handler only with elements that cannot throw.
+        let mut stmts = lines(&[
+            "l0 = new int[2L];",
+            "l0[0] = 1;",
+            "l0[1] = n;",
+            "Use(l0);",
+            "Use(l0);",
+        ]);
+        let whole = printed(&stmts);
+        fold_temporaries(&mut stmts, &whole);
+        assert_eq!(
+            printed(&stmts),
+            "l0 = new int[] { 1, n };\nUse(l0);\nUse(l0);"
+        );
     }
 
     #[test]

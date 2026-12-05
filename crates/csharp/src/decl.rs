@@ -1585,15 +1585,23 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     let receiver = before
                         .trim_end_matches(|c: char| c.is_alphanumeric() || "_@.:".contains(c));
                     let rtrim = receiver.trim_end();
-                    let by_reference = [" ref", "(ref", " out", "(out", " in"]
+                    // `in` passes by reference as an argument (`(in x`,
+                    // `, in x`), not as a foreach's collection.
+                    let in_argument = |text: &str| {
+                        text.strip_suffix("in")
+                            .map(str::trim_end)
+                            .is_some_and(|rest| rest.ends_with('(') || rest.ends_with(','))
+                    };
+                    let by_reference = [" ref", "(ref", " out", "(out"]
                         .iter()
                         .any(|k| rtrim.ends_with(k))
+                        || in_argument(rtrim)
                         || (rtrim.ends_with('&') && !rtrim.ends_with("&&"))
                         || before.ends_with(" ref")
                         || before.ends_with("(ref")
                         || before.ends_with(" out")
                         || before.ends_with("(out")
-                        || before.ends_with(" in")
+                        || in_argument(before)
                         || (before.ends_with('&') && !before.ends_with("&&"));
                     let writes = (after.starts_with('=') && !after.starts_with("=="))
                         || [

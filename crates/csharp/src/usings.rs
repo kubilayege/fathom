@@ -231,6 +231,15 @@ fn bare_names<'l>(
             if before.ends_with('.') || before.ends_with("::") {
                 continue;
             }
+            // A member an object initializer sets (`new T() { A = x, B = y
+            // }`) is looked up in the created type, not in scope.
+            let after = &line[at + word.len()..];
+            if (before.ends_with('{') || before.ends_with(','))
+                && before.contains("new ")
+                && after.starts_with(" = ")
+            {
+                continue;
+            }
             if declares && members.contains(word) && depth == 0 {
                 continue;
             }
