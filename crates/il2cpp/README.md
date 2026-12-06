@@ -290,7 +290,11 @@ ABI: value-type arguments for generic parameters are read through their
 passed-by-address pointers while reference-type arguments pass directly,
 and generic return values are stored into the `il2cppRetVal` output
 buffer placed immediately before `MethodInfo*` (widening reused return
-stack slots across reference types).
+stack slots across reference types). A generic struct goes through a
+pointer only when its size depends on a type parameter, through one of
+its instance fields (libil2cpp's `HasVariableRuntimeSizeWhenFullyShared`);
+`TaskAwaiter<T>` (a `Task<T>`) or a struct of a `List<T>` and an int is
+passed and returned in registers like any struct.
 
 Interface calls are dispatched inline: the code walks the object's class
 for the interface's offset and asks the runtime when it finds none. The
@@ -378,7 +382,15 @@ guesses.
 
 `roundtrip/roundtrip.sh` builds the programs in `roundtrip/tests` into an
 Android IL2CPP player with Unity, lifts them back, and compares what the
-recompiled C# prints with the original.
+recompiled C# prints with the original. The programs in a test folder's
+`lib` are libraries every test there references, each its own assembly,
+so a test can await types IL2CPP inlines across an assembly boundary;
+they run unlifted. `roundtrip/tests-shared` holds a `codegen` file asking
+for IL2CPP's full generic sharing ("Faster (smaller) builds"), for the
+code of generic value-type instances a build shares:
+**`SharedStructAbi.cs`** (`TaskAwaiter<T>` from a fully shared
+`GetAwaiter`, structs over a list or an array of `T` returned and passed
+in registers, structs holding a `T` through the return buffer) passes.
 
 Status on December 5, 2026:
 

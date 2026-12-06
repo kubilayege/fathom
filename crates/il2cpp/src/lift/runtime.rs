@@ -589,9 +589,17 @@ impl<'a> Runtime<'a> {
 
     /// Whether `ty` (after substituting a fully shared body's placeholder args)
     /// is passed/returned via a `void*` buffer under IL2CPP's full generic
-    /// sharing ABI (`__Il2CppFullySharedGeneric*` or a generic value type
-    /// instantiated with one).
+    /// sharing ABI: a `__Il2CppFullySharedGeneric*` placeholder, or a
+    /// generic value type whose size depends on one, because one of its
+    /// instance fields is such a type (libil2cpp's
+    /// `Type::HasVariableRuntimeSizeWhenFullyShared`). A struct of fixed
+    /// size over a placeholder (`TaskAwaiter<T>`, a `Task<T>` reference)
+    /// is passed and returned in registers like any other.
     pub fn is_fully_shared_type(&self, ty: &Ty) -> bool {
+        self.variable_size(ty, 0)
+    }
+
+    fn variable_size(&self, ty: &Ty, depth: u32) -> bool {
         match ty {
             Ty::Def { def, .. } => self.placeholders.contains(def),
             Ty::GenericInst {
@@ -599,8 +607,41 @@ impl<'a> Runtime<'a> {
                 value_type: true,
                 args,
             } => {
-                self.placeholders.contains(def) || args.iter().any(|a| self.is_fully_shared_type(a))
+                if self.placeholders.contains(def) {
+                    return true;
+                }
+                if !args.iter().any(|a| self.mentions_placeholder(a)) {
+                    return false;
+                }
+                // What cannot be read keeps the size variable, as every
+                // instance over a placeholder was taken to be before.
+                let Some(d) = self.metadata.type_def(*def) else {
+                    return true;
+                };
+                if depth > 16 {
+                    return true;
+                }
+                (0..u32::from(d.field_count)).any(|i| {
+                    let Some(f) = self.metadata.field(d.field_start + i) else {
+                        return true;
+                    };
+                    let use_ = self.registration.type_use(f.type_index);
+                    use_.attrs & 0x10 == 0
+                        && self.variable_size(&super::layout::subst(&use_.ty, args, &[]), depth + 1)
+                })
             }
+            _ => false,
+        }
+    }
+
+    fn mentions_placeholder(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Def { def, .. } => self.placeholders.contains(def),
+            Ty::GenericInst { def, args, .. } => {
+                self.placeholders.contains(def) || args.iter().any(|a| self.mentions_placeholder(a))
+            }
+            Ty::SzArray(e) | Ty::Ptr(e) => self.mentions_placeholder(e),
+            Ty::Array(e, _) => self.mentions_placeholder(e),
             _ => false,
         }
     }

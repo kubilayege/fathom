@@ -13,6 +13,9 @@ public static class Builder
         PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android, ScriptingImplementation.IL2CPP);
         PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
         PlayerSettings.SetManagedStrippingLevel(NamedBuildTarget.Android, ManagedStrippingLevel.Minimal);
+        // roundtrip.sh asks for full generic sharing with TESTS_DIR/codegen.
+        if (System.Environment.GetEnvironmentVariable("FATHOM_IL2CPP_CODEGEN") == "OptimizeSize")
+            PlayerSettings.SetIl2CppCodeGeneration(NamedBuildTarget.Android, Il2CppCodeGeneration.OptimizeSize);
         PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Android, "com.fathom.tests");
         EditorUserBuildSettings.buildAppBundle = false;
         var options = new BuildPlayerOptions
