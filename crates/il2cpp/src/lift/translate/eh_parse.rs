@@ -1011,6 +1011,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     let count = self.stack_slot_read(op.get_in(1));
                     return Some((base, count));
                 }
+                // The same with the scale folded into the index, and part of
+                // the base with it: `sp + b + (count * 8 + k)`.
+                OpCode::Ptradd if self.constant(op.get_in(2)) == Some(1) => {
+                    let base = self.stack_ptr_offset(op.get_in(0))?;
+                    let index = self.def(op.get_in(1))?;
+                    let (scaled, k) = match index.code() {
+                        OpCode::IntAdd => (index.get_in(0), self.constant(index.get_in(1))?),
+                        OpCode::IntMult => (op.get_in(1), 0),
+                        _ => return None,
+                    };
+                    let mult = self.def(scaled)?;
+                    if mult.code() != OpCode::IntMult || self.constant(mult.get_in(1)) != Some(8) {
+                        return None;
+                    }
+                    let count = self.stack_slot_read(mult.get_in(0));
+                    return Some((base.wrapping_add(k), count));
+                }
                 OpCode::IntAdd => {
                     // `sp + base` directly when count is constant 0.
                     let base = self.stack_ptr_offset(a)?;
