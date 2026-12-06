@@ -1385,16 +1385,26 @@ impl Translator<'_, '_, '_, '_> {
                                 }
                             }
                         }
-                        // Reading from the run's stack target ends the run.
+                        // Reading bytes the run has written ends the run: the
+                        // whole write is made at the run's last op, so before
+                        // it those bytes still hold what they held. Bytes it
+                        // has not written yet are read as they are either
+                        // way (a copy finished from the struct after part of
+                        // it was zeroed).
                         if alive {
                             if let Some((ts, te)) = run.target_stack_range {
+                                let written = |s: i64, e: i64| {
+                                    (s.max(ts)..e.min(te)).any(|b| {
+                                        run.covered.get((b - ts) as usize).copied().unwrap_or(true)
+                                    })
+                                };
                                 for i in 0..op.num_input() {
                                     let iv = op.get_in(i);
                                     if self.space(iv) == "stack" {
                                         let n = self.f.vn(iv);
                                         let is = n.get_offset() as i64;
                                         let ie = is.wrapping_add(i64::from(n.get_size()));
-                                        if is < te && ts < ie {
+                                        if written(is, ie) {
                                             alive = false;
                                             break;
                                         }
@@ -1402,8 +1412,7 @@ impl Translator<'_, '_, '_, '_> {
                                 }
                                 if alive
                                     && let Some((ls, le)) = load_stack
-                                    && ls < te
-                                    && ts < le
+                                    && written(ls, le)
                                 {
                                     alive = false;
                                 }
