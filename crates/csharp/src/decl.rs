@@ -3826,11 +3826,12 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             .iter()
             .chain(receiver.iter())
             .filter_map(|variable| {
+                // Its declaration, whatever it starts as (a copy of another
+                // closure variable among them).
                 text_lines.iter().position(|l| {
-                    let t = l.trim();
-                    t.ends_with(&format!(" {variable} = default;"))
-                        || t.split_once(" = new ")
-                            .is_some_and(|(left, _)| left.ends_with(&format!(" {variable}")))
+                    l.trim()
+                        .split_once(" = ")
+                        .is_some_and(|(left, _)| left.ends_with(&format!(" {variable}")))
                 })
             })
             .max_by_key(|&at| indent_of(text_lines[at]));
