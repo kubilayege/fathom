@@ -1801,7 +1801,7 @@ fn dispatch_walk(
                     | Op::StLoc(_)
                     | Op::Const(_)
                     | Op::Binary(_)
-                    | Op::Compare(CompareOp::Eq)
+                    | Op::Compare(_)
             ) || matches!(i.op, Op::LdFld(t) if is_state(t))
                 || resuming.is_some_and(|stable| match i.op {
                     Op::LdLocA(_) | Op::InitObj(_) => true,
@@ -1830,9 +1830,19 @@ fn dispatch_walk(
                 Op::LdLoc(n) => locals.get(n).copied(),
                 Op::Binary(BinaryOp::Sub) => Some(known(&inst.args[0])? - known(&inst.args[1])?),
                 Op::Binary(BinaryOp::Add) => Some(known(&inst.args[0])? + known(&inst.args[1])?),
-                Op::Compare(CompareOp::Eq) => known(&inst.args[0])
+                // Comparisons of the 32-bit state: `(uint)state < 2u` tests
+                // two states at once.
+                Op::Compare(c) => known(&inst.args[0])
                     .zip(known(&inst.args[1]))
-                    .map(|(a, b)| (a == b) as i64),
+                    .map(|(a, b)| {
+                        (match c {
+                            CompareOp::Eq => a == b,
+                            CompareOp::Gt => a > b,
+                            CompareOp::Lt => a < b,
+                            CompareOp::GtUn => (a as u32) > (b as u32),
+                            CompareOp::LtUn => (a as u32) < (b as u32),
+                        }) as i64
+                    }),
                 Op::StLoc(n) => {
                     match known(&inst.args[0]) {
                         Some(v) => locals.insert(*n, v),
@@ -1935,5 +1945,136 @@ pub fn element_type(ret: &TypeSig, names: &dyn Fn(&TypeSig) -> Option<String>) -
             (name == "System.Collections.IEnumerable" || name == "System.Collections.IEnumerator")
                 .then_some(TypeSig::Primitive(fathom_cil::sig::Primitive::Object))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STATE: Token = Token(0x0400_0001);
+
+    /// A state machine's dispatch that tests two states at once with
+    /// `(uint)state < 2u` computed as a value (`clt.un`), as lifted IL2CPP
+    /// code does: block 1 tells states 0 and 1 apart, blocks 3 and 4 resume
+    /// them and block 2 starts the body.
+    fn unsigned_dispatch() -> Function {
+        let mut f = Function {
+            method: Token(0x0600_0001),
+            args: Vec::new(),
+            locals: Vec::new(),
+            init_locals: true,
+            ret: None,
+            blocks: Vec::new(),
+            values: Vec::new(),
+            regions: Vec::new(),
+            max_stack: 2,
+            unreachable_bytes: 0,
+            diagnostics: Vec::new(),
+        };
+        let mut value = |f: &mut Function, block: u32, index: u32| {
+            f.values.push(Value {
+                ty: Ty::kind(StackKind::I4),
+                def: ValueDef::Inst {
+                    block: BlockId(block),
+                    index,
+                },
+            });
+            ValueId(f.values.len() as u32 - 1)
+        };
+        let inst = |op: Op, args: Vec<ValueId>, result: Option<ValueId>| Inst {
+            il_offset: 0,
+            op,
+            args,
+            result,
+            prefixes: Default::default(),
+        };
+        let edge = |b: u32| Edge {
+            target: BlockId(b),
+            args: Vec::new(),
+        };
+        let block = |insts, terminator| Block {
+            il_start: 0,
+            il_end: 0,
+            region: None,
+            params: Vec::new(),
+            insts,
+            terminator,
+        };
+        let (this0, s0, two, lt) = (
+            value(&mut f, 0, 0),
+            value(&mut f, 0, 1),
+            value(&mut f, 0, 2),
+            value(&mut f, 0, 3),
+        );
+        let (this1, s1, zero, eq) = (
+            value(&mut f, 1, 0),
+            value(&mut f, 1, 1),
+            value(&mut f, 1, 2),
+            value(&mut f, 1, 3),
+        );
+        let resume = |f: &mut Function, b: u32| {
+            let (this, minus) = (value(f, b, 0), value(f, b, 1));
+            block(
+                vec![
+                    inst(Op::LdArg(0), Vec::new(), Some(this)),
+                    inst(Op::Const(Constant::I4(-1)), Vec::new(), Some(minus)),
+                    inst(Op::StFld(STATE), vec![this, minus], None),
+                ],
+                Terminator::Return(None),
+            )
+        };
+        let (b3, b4) = (resume(&mut f, 3), resume(&mut f, 4));
+        let call = Op::Call {
+            kind: CallKind::Call,
+            method: Token(0x0600_0002),
+        };
+        f.blocks = vec![
+            block(
+                vec![
+                    inst(Op::LdArg(0), Vec::new(), Some(this0)),
+                    inst(Op::LdFld(STATE), vec![this0], Some(s0)),
+                    inst(Op::Const(Constant::I4(2)), Vec::new(), Some(two)),
+                    inst(Op::Compare(CompareOp::LtUn), vec![s0, two], Some(lt)),
+                ],
+                Terminator::Branch {
+                    condition: Condition::True,
+                    operands: vec![lt],
+                    taken: edge(1),
+                    fallthrough: edge(2),
+                },
+            ),
+            block(
+                vec![
+                    inst(Op::LdArg(0), Vec::new(), Some(this1)),
+                    inst(Op::LdFld(STATE), vec![this1], Some(s1)),
+                    inst(Op::Const(Constant::I4(0)), Vec::new(), Some(zero)),
+                    inst(Op::Compare(CompareOp::Eq), vec![s1, zero], Some(eq)),
+                ],
+                Terminator::Branch {
+                    condition: Condition::True,
+                    operands: vec![eq],
+                    taken: edge(3),
+                    fallthrough: edge(4),
+                },
+            ),
+            block(vec![inst(call, Vec::new(), None)], Terminator::Return(None)),
+            b3,
+            b4,
+        ];
+        f
+    }
+
+    #[test]
+    fn unsigned_range_dispatch_is_followed() {
+        let f = unsigned_dispatch();
+        let is_state = |t: Token| t == STATE;
+        assert_eq!(dispatch(&f, -1, &is_state), Some(BlockId(2)));
+        assert_eq!(dispatch(&f, 0, &is_state), Some(BlockId(3)));
+        assert_eq!(dispatch(&f, 1, &is_state), Some(BlockId(4)));
+        // 2 is not below 2u, and -1 is above it as a uint.
+        assert_eq!(dispatch(&f, 2, &is_state), Some(BlockId(2)));
+        let stable = |_: Token| false;
+        assert_eq!(dispatch_resume(&f, 1, &is_state, &stable), Some(BlockId(4)));
     }
 }
