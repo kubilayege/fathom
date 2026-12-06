@@ -2225,7 +2225,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             // A register clobbered by an earlier call (or merged
                             // with one on an init path): the callee never reads it.
                             Sem::Ignore => true,
-                            Sem::Value | Sem::Uninit(_) => !self.arg_fits_param(arg, param)?,
+                            // A register holding a value of another type was
+                            // left as it was. A value the code reads from a
+                            // stack slot for the call is passed on purpose
+                            // (a slot reused for results of several types).
+                            Sem::Value | Sem::Uninit(_) => {
+                                self.space(self.root(arg)) != "stack"
+                                    && !self.arg_fits_param(arg, param)?
+                            }
                             _ => false,
                         }
                     };
