@@ -743,7 +743,7 @@ impl<'a> Runtime<'a> {
 
     /// Follows thin wrappers: `b X`, or `str x30, [sp, #-16]!` with at
     /// most two plain instructions (argument setup) before `bl X`.
-    fn unwrap(&self, address: u64) -> u64 {
+    pub(super) fn unwrap(&self, address: u64) -> u64 {
         self.arch.unwrap(self.image, address)
     }
 

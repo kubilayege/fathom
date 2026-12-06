@@ -10,6 +10,22 @@
 
 use super::*;
 
+/// The function's alive ops by block, in order, where each op is, and each
+/// block's predecessors.
+pub(super) struct BlockOps {
+    by_block: std::collections::BTreeMap<i32, Vec<OpId>>,
+    at: HashMap<OpId, (i32, usize)>,
+    preds: HashMap<i32, Vec<i32>>,
+    entry: i32,
+}
+
+impl BlockOps {
+    /// The block and position of op `o`.
+    pub(super) fn at(&self, o: OpId) -> Option<(i32, usize)> {
+        self.at.get(&o).copied()
+    }
+}
+
 /// What some bytes of a value are.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Part {
@@ -216,6 +232,11 @@ impl Translator<'_, '_, '_, '_> {
         if self.space(v) == "stack"
             && let Some((start, ty)) = self.struct_slot_for_vn(v)
         {
+            // The slot's bytes are read where the current op is: they must
+            // still be the ones `v` was when a copy of them is what is used.
+            if !self.slot_still_holds(v, start, &ty)? {
+                return Ok(None);
+            }
             let rel = (n.get_offset().wrapping_sub(start)) as i64 + offset;
             return Ok(self.leaf(
                 Place::Slot {
@@ -291,6 +312,275 @@ impl Translator<'_, '_, '_, '_> {
             return Ok(None);
         };
         self.part_of_op(op, offset, size)
+    }
+
+    pub(super) fn block_ops(&self) -> std::rc::Rc<BlockOps> {
+        self.block_ops
+            .get_or_init(|| {
+                let by_block = crate::lift::dump::ops_by_block(self.f);
+                let mut at = HashMap::default();
+                for (&b, ops) in &by_block {
+                    for (i, &o) in ops.iter().enumerate() {
+                        at.insert(o, (b, i));
+                    }
+                }
+                let mut preds: HashMap<i32, Vec<i32>> = HashMap::default();
+                let graph = self.f.block(self.f.get_basic_blocks());
+                let entry = self.f.block(graph.get_block(0)).get_index();
+                for idx in 0..graph.get_size() {
+                    let fb = self.f.block(graph.get_block(idx));
+                    let bi = fb.get_index();
+                    preds.entry(bi).or_default();
+                    for k in 0..fb.size_out() {
+                        let si = self.f.block(fb.get_out(k)).get_index();
+                        let ps = preds.entry(si).or_default();
+                        if !ps.contains(&bi) {
+                            ps.push(bi);
+                        }
+                    }
+                }
+                std::rc::Rc::new(BlockOps {
+                    by_block,
+                    at,
+                    preds,
+                    entry,
+                })
+            })
+            .clone()
+    }
+
+    /// Whether stack varnode `v` of the struct kept at `start` is still what
+    /// the slot holds at the current op. The current op reading `v` itself
+    /// reads the slot's latest bytes (SSA); a copy of `v` used later (a
+    /// register the code loaded the struct into, then stored) is the slot
+    /// only when nothing on the way may have written it since `v`: a write
+    /// of its bytes, or a call given its address.
+    pub(super) fn slot_still_holds(&mut self, v: VarnodeId, start: u64, ty: &Ty) -> R<bool> {
+        let Some(cur) = self.current else {
+            return Ok(true);
+        };
+        let cur_op = self.op(cur);
+        if (0..cur_op.num_input()).any(|i| cur_op.get_in(i) == v) {
+            return Ok(true);
+        }
+        // The bytes `v` is: an op of the code writes just the bytes it
+        // writes (a coalesced write, its whole struct, is judged as such).
+        let _ = (start, ty);
+        let lo = self.f.vn(v).get_offset() as i64;
+        let hi = lo.wrapping_add(i64::from(self.f.vn(v).get_size()));
+        let index = self.block_ops();
+        let Some(&(cb, cpos)) = index.at.get(&cur) else {
+            return Ok(false);
+        };
+        let (db, from) = match self.f.vn(v).get_def() {
+            Some(d) => {
+                // What a call left in the slot is there from after the call,
+                // which Ghidra orders after the pass-through.
+                let mut d = d;
+                let dop = self.f.op(d);
+                if dop.code() == OpCode::Indirect && self.space(dop.get_in(1)) == "iop" {
+                    let call = PcodeOp::get_op_from_const(self.f.vn(dop.get_in(1)).get_addr());
+                    if index.at.get(&call).map(|c| c.0) == index.at.get(&d).map(|c| c.0) {
+                        d = call;
+                    }
+                }
+                let Some(&(db, dpos)) = index.at.get(&d) else {
+                    return Ok(false);
+                };
+                (db, dpos + 1)
+            }
+            // The bytes the method was entered with.
+            None => match index.by_block.keys().next() {
+                Some(&entry) => (entry, 0),
+                None => return Ok(false),
+            },
+        };
+        let mut window: Vec<OpId> = Vec::new();
+        let ops = |b: i32| index.by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]);
+        if db == cb {
+            if from > cpos {
+                return Ok(false);
+            }
+            window.extend_from_slice(&ops(cb)[from..cpos]);
+        } else {
+            // Every block on a path from `db` to `cb`; a path from the
+            // entry that misses `db` leaves the read unproven.
+            let mut between: HashSet<i32> = HashSet::default();
+            let mut work = vec![cb];
+            while let Some(b) = work.pop() {
+                if b == index.entry {
+                    return Ok(false);
+                }
+                // A block nothing enters (a landing pad Ghidra did not
+                // connect) is on no path from the entry.
+                let Some(ps) = index.preds.get(&b).filter(|ps| !ps.is_empty()) else {
+                    continue;
+                };
+                for &p in ps {
+                    if p != db && p != cb && between.insert(p) {
+                        if between.len() > 4096 {
+                            return Ok(false);
+                        }
+                        work.push(p);
+                    }
+                }
+            }
+            window.extend_from_slice(ops(db).get(from..).unwrap_or(&[]));
+            for b in between {
+                window.extend_from_slice(ops(b));
+            }
+            window.extend_from_slice(&ops(cb)[..cpos]);
+        }
+        let saved = self.current;
+        let mut holds = true;
+        let mut open = Vec::new();
+        for o in window {
+            if self.open_run_ops.contains(&o) {
+                open.push(o);
+                continue;
+            }
+            if self.may_write_stack(o, lo, hi)? {
+                holds = false;
+                break;
+            }
+        }
+        self.current = saved;
+        if holds {
+            for o in open {
+                if self.may_write_stack(o, lo, hi)? {
+                    self.open_run_reads.push((o, cur));
+                }
+            }
+            self.current = saved;
+        }
+        Ok(holds)
+    }
+
+    /// Whether op `o` may write stack bytes `lo..hi`: its output is some of
+    /// them (a merge is not a write, nor a call's pass-through unless the
+    /// call may be what writes), it stores to them, or it is a call given
+    /// their address.
+    fn may_write_stack(&mut self, o: OpId, lo: i64, hi: i64) -> R<bool> {
+        let op = self.op(o);
+        let code = op.code();
+        let overlaps = |s: i64, e: i64| s < hi && lo < e;
+        // Ghidra's views of the same bytes change none of them.
+        if self.is_stack_self_view(op) {
+            return Ok(false);
+        }
+        // Where the IL writes: not at all for a dropped op, at a coalesced
+        // write's last op (the whole struct), at a zeroing's first.
+        if self.dropped.contains(&o) {
+            return Ok(false);
+        }
+        if let Some(w) = self.struct_writes.get(&o) {
+            let Some(w) = w else {
+                return Ok(false);
+            };
+            if let Some((s, e)) = self.place_stack_range(&w.place) {
+                return Ok(overlaps(s, e));
+            }
+            let mut root = &w.place;
+            while let Place::Inner { outer, .. } = root {
+                root = outer;
+            }
+            return Ok(matches!(root, Place::Slot { .. } | Place::Stack(_)));
+        }
+        if let Some(z) = self.zeroings.get(&o) {
+            return Ok(match z {
+                None => false,
+                Some((start, ty)) => {
+                    let s = *start as i64;
+                    overlaps(s, s.wrapping_add(self.size_of(ty)))
+                }
+            });
+        }
+        if code == OpCode::Multiequal {
+            return Ok(false);
+        }
+        if let Some(out) = op.get_out()
+            && self.space(out) == "stack"
+            && code != OpCode::Indirect
+        {
+            let s = self.f.vn(out).get_offset() as i64;
+            if overlaps(s, s.wrapping_add(i64::from(self.f.vn(out).get_size()))) {
+                return Ok(true);
+            }
+        }
+        if code == OpCode::Indirect {
+            // A store Ghidra folded into the pass-through is a write; the
+            // call itself is judged where it is.
+            if let Some(out) = op.get_out()
+                && self.space(out) == "stack"
+                && self.folded_stack_store(op)
+            {
+                let s = self.f.vn(out).get_offset() as i64;
+                return Ok(overlaps(
+                    s,
+                    s.wrapping_add(i64::from(self.f.vn(out).get_size())),
+                ));
+            }
+            return Ok(false);
+        }
+        self.current = Some(o);
+        if code == OpCode::Store {
+            let size = i64::from(self.f.vn(op.get_in(2)).get_size());
+            return Ok(match self.addr_of(op.get_in(1))? {
+                Some(Addr {
+                    base: Base::Stack(slot),
+                    offset,
+                    index: None,
+                }) => {
+                    let s = slot.wrapping_add(offset as u64) as i64;
+                    overlaps(s, s.wrapping_add(size))
+                }
+                Some(Addr {
+                    base: Base::Stack(_),
+                    ..
+                }) => true,
+                // An object, a static, what a `ref` parameter points to (the
+                // caller's memory) or runtime data: not this frame.
+                Some(_) => false,
+                None => true,
+            });
+        }
+        // A callee whose code only returns writes nothing (an empty
+        // `Dispose` of a struct enumerator).
+        if code == OpCode::Call
+            && self.rt.image.u32_at(self.rt.unwrap(self.target(op))) == Some(0xd65f_03c0)
+        {
+            return Ok(false);
+        }
+        if matches!(code, OpCode::Call | OpCode::Callind) {
+            for i in 1..op.num_input() {
+                if let Some(a) = self.addr_of(op.get_in(i))?
+                    && let Base::Stack(slot) = a.base
+                {
+                    if a.index.is_some() {
+                        return Ok(true);
+                    }
+                    // The callee gets a `ref` to what is kept there: the
+                    // struct the address is in, or the value of the type
+                    // kept at it, and writes only that.
+                    let at = slot.wrapping_add(a.offset as u64);
+                    let (s, e) = match self.struct_slot_at(at) {
+                        Some((start, ty)) => {
+                            let s = start as i64;
+                            (s, s.wrapping_add(self.size_of(&ty)))
+                        }
+                        None => {
+                            let s = at as i64;
+                            let size = self.stack_types.get(&at).map_or(1, |t| self.size_of(t));
+                            (s, s.wrapping_add(size.max(1)))
+                        }
+                    };
+                    if overlaps(s, e) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// What bytes `offset..offset + size` of what `op` computes are.

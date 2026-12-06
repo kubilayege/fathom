@@ -1122,10 +1122,14 @@ impl Translator<'_, '_, '_, '_> {
         };
         let commit_run = |run: Run,
                           struct_writes: &mut HashMap<OpId, Option<CoalescedWrite>>,
+                          struct_write_at: &mut HashMap<OpId, OpId>,
                           kind: CoalescedKind| {
             let last = run.ops.last().unwrap().0;
             for &(wop, ..) in &run.ops[..run.ops.len() - 1] {
                 struct_writes.insert(wop, None);
+            }
+            for &(wop, ..) in &run.ops {
+                struct_write_at.insert(wop, last);
             }
             struct_writes.insert(
                 last,
@@ -1140,7 +1144,8 @@ impl Translator<'_, '_, '_, '_> {
             |dropped: Vec<Run>,
              alive: &[Run],
              deferred_pending: &mut Vec<Run>,
-             struct_writes: &mut HashMap<OpId, Option<CoalescedWrite>>| {
+             struct_writes: &mut HashMap<OpId, Option<CoalescedWrite>>,
+             struct_write_at: &mut HashMap<OpId, OpId>| {
                 let mut ready: Vec<Run> = Vec::new();
                 let mut still_waiting: Vec<Run> = Vec::new();
                 for r in dropped.into_iter().chain(deferred_pending.drain(..)) {
@@ -1173,7 +1178,7 @@ impl Translator<'_, '_, '_, '_> {
                         continue;
                     }
                     if let Some(kind) = r.pending.take() {
-                        commit_run(r, struct_writes, kind);
+                        commit_run(r, struct_writes, struct_write_at, kind);
                     }
                 }
             };
@@ -1248,6 +1253,7 @@ impl Translator<'_, '_, '_, '_> {
                             &[],
                             &mut deferred_pending,
                             &mut self.struct_writes,
+                            &mut self.struct_write_at,
                         );
                         mem_writes.push((pos, None));
                     }
@@ -1269,6 +1275,7 @@ impl Translator<'_, '_, '_, '_> {
                         &[],
                         &mut deferred_pending,
                         &mut self.struct_writes,
+                        &mut self.struct_write_at,
                     );
                     mem_writes.push((pos, None));
                     continue;
@@ -1427,6 +1434,7 @@ impl Translator<'_, '_, '_, '_> {
                             &runs,
                             &mut deferred_pending,
                             &mut self.struct_writes,
+                            &mut self.struct_write_at,
                         );
                     }
                 }
@@ -1510,6 +1518,14 @@ impl Translator<'_, '_, '_, '_> {
                     }
                 }
 
+                // Writes of open runs are made when the run completes, so a
+                // part read before then may take their bytes as unwritten
+                // (checked once every run is settled).
+                self.open_run_ops = runs
+                    .iter()
+                    .chain(deferred_pending.iter())
+                    .flat_map(|r| r.ops.iter().map(|&(wop, ..)| wop))
+                    .collect();
                 // Check completed runs, preferring the outermost non-settable struct.
                 // Defer committing an inner run while an enclosing run sharing ops
                 // with it is still live.
@@ -1621,16 +1637,43 @@ impl Translator<'_, '_, '_, '_> {
                 if let Some((ri, kind)) = completed_idx {
                     let run = runs.remove(ri);
                     let claimed: HashSet<OpId> = run.ops.iter().map(|&(wop, ..)| wop).collect();
-                    commit_run(run, &mut self.struct_writes, kind);
+                    commit_run(
+                        run,
+                        &mut self.struct_writes,
+                        &mut self.struct_write_at,
+                        kind,
+                    );
                     runs.retain(|r| !r.ops.iter().any(|(wop, ..)| claimed.contains(wop)));
                 }
                 if code == OpCode::Store {
                     mem_writes.push((pos, Some((store_addr_opt, wsize))));
                 }
             }
-            flush_pending(runs, &[], &mut deferred_pending, &mut self.struct_writes);
+            flush_pending(
+                runs,
+                &[],
+                &mut deferred_pending,
+                &mut self.struct_writes,
+                &mut self.struct_write_at,
+            );
         }
         self.current = None;
+        self.open_run_ops.clear();
+        // A read that took an open run's bytes as unwritten is right only
+        // if that run was written, at or after the read.
+        let index = self.block_ops();
+        for (w, r) in std::mem::take(&mut self.open_run_reads) {
+            let ok =
+                self.struct_write_at
+                    .get(&w)
+                    .is_some_and(|c| match (index.at(*c), index.at(r)) {
+                        (Some((cb, cp)), Some((rb, rp))) => cb == rb && cp >= rp,
+                        _ => false,
+                    });
+            if !ok {
+                fail!("a struct read after a write that was not made where it was read");
+            }
+        }
         Ok(())
     }
 

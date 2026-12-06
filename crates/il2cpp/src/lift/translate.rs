@@ -648,6 +648,9 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     op_struct_slots: HashMap<OpId, std::collections::BTreeMap<u64, Ty>>,
     /// Per-varnode active struct slot for stack varnodes in contested ranges.
     vn_struct_slots: HashMap<VarnodeId, (u64, Ty)>,
+    /// The function's alive ops by block, their positions and the blocks'
+    /// predecessors, made when first asked for ([`Self::block_ops`]).
+    block_ops: std::cell::OnceCell<std::rc::Rc<parts::BlockOps>>,
     /// Contested-range stack varnodes proven to be pure scalar register spills
     /// (never feeding an overlapping struct-slot call or pointer read).
     contested_spills: HashSet<VarnodeId>,
@@ -663,6 +666,15 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     /// whole-struct copy, or leaf-constructor construction): the last op in
     /// the run emits `Some(...)`, earlier ops in the run emit nothing (`None`).
     struct_writes: HashMap<OpId, Option<coalesce::CoalescedWrite>>,
+    /// The op each coalesced write's ops are written at (its last op).
+    struct_write_at: HashMap<OpId, OpId>,
+    /// While [`Self::find_struct_writes`] runs: the ops of the runs still
+    /// open, whose writes are made at their run's last op if it completes.
+    open_run_ops: HashSet<OpId>,
+    /// Reads of a stack struct taken as unchanged because the only writes
+    /// before them were ops of open runs: (that op, the reading op). Each
+    /// such run must complete, and be written after the read.
+    open_run_reads: Vec<(OpId, OpId)>,
     /// Non-stack varnodes whose only uses were consumed by `struct_writes`
     /// and are no longer read by the coalesced replacement.
     coalesced_dead: HashSet<VarnodeId>,
@@ -852,11 +864,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             contested_ranges: Vec::new(),
             op_struct_slots: HashMap::default(),
             vn_struct_slots: HashMap::default(),
+            block_ops: std::cell::OnceCell::new(),
             contested_spills: HashSet::default(),
             struct_slot_locals: HashMap::default(),
             result_local: None,
             zeroings: HashMap::default(),
             struct_writes: HashMap::default(),
+            struct_write_at: HashMap::default(),
+            open_run_ops: HashSet::default(),
+            open_run_reads: Vec::new(),
             coalesced_dead: HashSet::default(),
             packed_merge_stores: HashMap::default(),
             dead_args: HashSet::default(),
