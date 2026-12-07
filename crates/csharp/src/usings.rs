@@ -955,6 +955,18 @@ impl<'u, 'a> Shortener<'u, 'a> {
         path: &[(usize, &str)],
     ) -> Option<usize> {
         for (depth, &t) in scope.chain.iter().enumerate() {
+            // `path` has no `<...>` type arguments on any segment, so it names
+            // a non-generic type — never a generic enclosing type like `Foo<T>`.
+            if self
+                .universe
+                .module(t.module)
+                .relations
+                .generic_params
+                .get(&Token::new(TableId::TypeDef, t.rid))
+                .is_some_and(|params| !params.is_empty())
+            {
+                continue;
+            }
             let (t_namespace, t_names) = self.path(t);
             if t_namespace != namespace
                 || path.len() <= t_names.len()
