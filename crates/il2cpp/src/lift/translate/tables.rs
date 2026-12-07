@@ -939,6 +939,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             Ty::Def {
                 def,
                 value_type: true,
+            }
+            | Ty::GenericInst {
+                def,
+                value_type: true,
+                ..
             } => self
                 .rt
                 .metadata

@@ -752,7 +752,7 @@ impl Translator<'_, '_, '_, '_> {
                 | kind::I8
                 | kind::U8,
             )) => true,
-            Some(Ty::Def { def, .. }) => {
+            Some(Ty::Def { def, .. } | Ty::GenericInst { def, .. }) => {
                 self.rt.metadata.type_def(*def).is_some_and(|d| d.is_enum())
             }
             _ => false,

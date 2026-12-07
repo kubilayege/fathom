@@ -619,14 +619,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             Ty::Def {
                 def,
                 value_type: true,
+            }
+            | Ty::GenericInst {
+                def,
+                value_type: true,
+                ..
             } => self
                 .rt
                 .metadata
                 .type_def(*def)
                 .is_some_and(|d| !d.is_enum()),
-            Ty::GenericInst {
-                value_type: true, ..
-            } => true,
             _ => false,
         }
     }
@@ -1477,6 +1479,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             Ty::Def {
                 def,
                 value_type: true,
+            }
+            | Ty::GenericInst {
+                def,
+                value_type: true,
+                ..
             } if self.rt.metadata.type_def(*def).is_some_and(|d| d.is_enum())
         )
     }

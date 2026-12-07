@@ -159,6 +159,11 @@ impl<'a> Layouts<'a> {
             Ty::Def {
                 def,
                 value_type: true,
+            }
+            | Ty::GenericInst {
+                def,
+                value_type: true,
+                ..
             } if self.metadata.type_def(*def)?.is_enum() => {
                 let d = self.metadata.type_def(*def)?;
                 self.size_align(&self.registration.ty(d.element_type))?

@@ -129,6 +129,16 @@ pub fn slot(layouts: &Layouts, t: &TypeUse) -> Slot {
             def,
             ..
         } => {
+            if let Some(d) = layouts.metadata.type_def(*def)
+                && d.is_enum()
+            {
+                let underlying = TypeUse {
+                    ty: layouts.registration.ty(d.element_type),
+                    by_ref: false,
+                    attrs: 0,
+                };
+                return slot(layouts, &underlying);
+            }
             // Instances of one definition differ by their arguments.
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
