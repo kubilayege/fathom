@@ -175,12 +175,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     self.asm.ldnull();
                 }
-                // Zero of a type parameter: default(T). `initobj` works for
-                // both reference and value types, whereas `ldnull; unbox.any T`
-                // throws NullReferenceException when T is a value type.
-                Some(t @ (Ty::Var(_) | Ty::MVar(_))) => {
+                // Zero of a type parameter or struct: default(T). `initobj`
+                // works for both reference and value types, whereas
+                // `ldnull; unbox.any T` throws NullReferenceException when T is
+                // a value type and `ldc.i8 0` produces an invalid struct cast.
+                Some(t) if matches!(t, Ty::Var(_) | Ty::MVar(_)) || self.is_struct(t) => {
                     if value != 0 {
-                        fail!("a non-null constant of a type parameter");
+                        fail!("a non-zero constant of a struct or type parameter");
                     }
                     let tmp = self.temp(t);
                     self.asm.ldloca(tmp);

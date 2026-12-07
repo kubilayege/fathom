@@ -348,6 +348,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let slot = self.f.vn(v).get_offset();
                 let mut want = self.ty(value)?;
                 let local = self.stack_local(slot, want.as_ref())?;
+                if want.is_none() {
+                    want = self.local_types.get(&local).cloned();
+                }
                 // A float kept in an integer's slot, or the other way: its bits.
                 if let (Some(have), Some(lt)) = (&want, self.local_types.get(&local))
                     && super::values::bit_cast(have, lt).is_some()
@@ -394,9 +397,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 {
                     return Ok(false);
                 }
-                let want = match self.ty(v)? {
-                    Some(t) => Some(t),
-                    None => self.use_type(v, 0)?,
+                let holder_ty = match self.holder_of(v).ok() {
+                    Some(Holder::Local(l)) => self.local_types.get(&l).cloned(),
+                    Some(Holder::Arg(a)) => {
+                        let p = &self.sig.params[usize::from(a)].ty;
+                        (!p.by_ref).then(|| p.ty.clone())
+                    }
+                    None => None,
+                };
+                let want = if self.f.vn(src).is_constant()
+                    && let Some(ht) = holder_ty.as_ref()
+                    && (self.is_struct(ht) || matches!(ht, Ty::Var(_) | Ty::MVar(_)) || is_ref(ht))
+                {
+                    Some(ht.clone())
+                } else {
+                    match self.ty(v)? {
+                        Some(t) => Some(t),
+                        None => self.use_type(v, 0)?.or(holder_ty),
+                    }
                 };
                 if !self.f.vn(src).is_constant()
                     && !self.deferred_vn.contains_key(&src)
@@ -407,9 +425,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     return Ok(false);
                 }
                 match want {
-                    // A struct variable given the bytes of a struct.
+                    // A struct variable given the bytes of a struct (constants go
+                    // through `load`, which emits `initobj` for zero).
                     Some(t)
-                        if self.is_struct(&t) && self.struct_value(src)?.as_ref() != Some(&t) =>
+                        if !self.f.vn(src).is_constant()
+                            && self.is_struct(&t)
+                            && self.struct_value(src)?.as_ref() != Some(&t) =>
                     {
                         let target = self.holder_of(v)?;
                         let self_copy = match self.struct_of(src, &t)? {
@@ -545,8 +566,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 match place {
                     Some(Place::Stack(slot)) => {
-                        let want = self.ty(value)?;
+                        let mut want = self.ty(value)?;
                         let local = self.stack_local(slot, want.as_ref())?;
+                        if want.is_none() {
+                            want = self.local_types.get(&local).cloned();
+                        }
                         self.load(value, want.as_ref())?;
                         self.asm.stloc(local);
                     }
