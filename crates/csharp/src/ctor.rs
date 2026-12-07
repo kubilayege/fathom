@@ -34,8 +34,13 @@ pub struct Lifted {
 /// What the method's variables are called, to tell them apart in text.
 pub struct Names<'a> {
     pub args: &'a [String],
+    /// By-value parameters (not `ref`, `out`, or `in`).
+    pub value_args: &'a [String],
     /// Locals by name, with their declared type.
     pub locals: &'a HashMap<String, String>,
+    /// Instance field names of non-explicit-layout structs referenced by locals,
+    /// keyed by the type's C# spelling.
+    pub struct_fields: &'a HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -55,6 +60,7 @@ enum Item {
     Effect(Option<String>, String),
 }
 
+#[derive(Clone)]
 struct StructFieldInit {
     ty: String,
     leaves: Vec<(String, String)>,
@@ -75,6 +81,19 @@ impl StructFieldInit {
         Some(cur)
     }
 
+    fn set_leaf(&mut self, member: &str, right: String, err_line: &str) -> Result<(), String> {
+        if let Some(prev_idx) = self.leaves.iter().position(|(m, _)| m == member) {
+            if !is_order_independent_init(&self.leaves[prev_idx].1) {
+                return Err(format!(
+                    "statement before the base constructor call: {err_line}"
+                ));
+            }
+            self.leaves.remove(prev_idx);
+        }
+        self.leaves.push((member.to_string(), right));
+        Ok(())
+    }
+
     fn rename_ident(&mut self, from: &str, to: &str) {
         for (_, v) in &mut self.leaves {
             for at in occurrences(v, from).into_iter().rev() {
@@ -93,16 +112,231 @@ impl StructFieldInit {
             || self.nested.iter().any(|(_, sub)| sub.mentions(name))
     }
 
-    fn format_expr(&self) -> String {
+    /// When every instance field of a non-explicit-layout struct is copied
+    /// 1:1 from the same local of that exact struct type (`f = l4.f`), the
+    /// whole struct initializer is semantically just `l4`.
+    fn collapse_full_copy(&self, names: &Names) -> Option<String> {
+        if !self.nested.is_empty() || self.leaves.is_empty() {
+            return None;
+        }
+        let expected = names.struct_fields.get(&self.ty)?;
+        if self.leaves.len() != expected.len() {
+            return None;
+        }
+        let (first_field, first_val) = &self.leaves[0];
+        let src = first_val.strip_suffix(&format!(".{first_field}"))?;
+        if !is_ident(src) || names.locals.get(src).map(String::as_str) != Some(self.ty.as_str()) {
+            return None;
+        }
+        if !self
+            .leaves
+            .iter()
+            .all(|(f, v)| v.as_str() == format!("{src}.{f}"))
+        {
+            return None;
+        }
+        if !expected
+            .iter()
+            .all(|f| self.leaves.iter().any(|(lf, _)| lf == f))
+        {
+            return None;
+        }
+        Some(src.to_string())
+    }
+
+    fn format_expr(&self, names: &Names) -> String {
+        if let Some(copy) = self.collapse_full_copy(names) {
+            return copy;
+        }
         let mut parts = Vec::with_capacity(self.leaves.len() + self.nested.len());
         for (name, val) in &self.leaves {
             parts.push(format!("{name} = {val}"));
         }
         for (name, sub) in &self.nested {
-            parts.push(format!("{name} = {}", sub.format_expr()));
+            parts.push(format!("{name} = {}", sub.format_expr(names)));
         }
         format!("new {} {{ {} }}", self.ty, parts.join(", "))
     }
+}
+
+#[derive(Clone, Debug)]
+enum RefRoot {
+    ThisField(String),
+    ArrayElem {
+        array: String,
+        index: usize,
+        ty: String,
+    },
+}
+
+enum ArraySlot {
+    Expr(String),
+    Struct(StructFieldInit),
+}
+
+struct ArrayInit {
+    slots: Vec<Option<ArraySlot>>,
+    max_effect_index: Option<usize>,
+}
+
+impl ArrayInit {
+    fn new(length: usize) -> Self {
+        let mut slots = Vec::with_capacity(length);
+        slots.resize_with(length, || None);
+        Self {
+            slots,
+            max_effect_index: None,
+        }
+    }
+
+    fn check_effect_order(&mut self, index: usize, value: &str) -> bool {
+        if !is_order_independent_init(value) || may_read_mutable_static(value) {
+            if self.max_effect_index.is_some_and(|prev| index < prev) {
+                return false;
+            }
+            self.max_effect_index = Some(index);
+        }
+        true
+    }
+
+    fn rename_ident(&mut self, from: &str, to: &str) {
+        for slot in self.slots.iter_mut().flatten() {
+            match slot {
+                ArraySlot::Expr(e) => {
+                    for at in occurrences(e, from).into_iter().rev() {
+                        *e = replace_at(e, at, from.len(), to);
+                    }
+                }
+                ArraySlot::Struct(sf) => sf.rename_ident(from, to),
+            }
+        }
+    }
+
+    fn mentions(&self, name: &str) -> bool {
+        self.slots.iter().flatten().any(|slot| match slot {
+            ArraySlot::Expr(e) => !occurrences(e, name).is_empty(),
+            ArraySlot::Struct(sf) => sf.mentions(name),
+        })
+    }
+}
+
+struct LocalStruct {
+    source_field: Option<String>,
+    init: StructFieldInit,
+}
+
+fn is_default_expr(expr: &str) -> bool {
+    let e = expr.trim();
+    e == "default"
+        || (e.starts_with("default(") && e.ends_with(')') && balanced(&e["default".len()..]))
+}
+
+/// Whether `expr` can be safely evaluated right after `base(...)` instead of
+/// before it: a constant literal / `default` or a by-value constructor
+/// parameter that the prologue does not mutate.
+fn is_deferrable_local_value(expr: &str, names: &Names, prologue_text: &str) -> bool {
+    let mut e = expr.trim();
+    loop {
+        let unwrapped = without_wrapper(e).trim();
+        if unwrapped.len() < e.len() {
+            e = unwrapped;
+            continue;
+        }
+        // Strip leading cast `(T)x`.
+        if e.starts_with('(')
+            && let Some(close) = matching_close(e, b'(', b')')
+            && close + 1 < e.len()
+        {
+            let rest = e[close + 1..].trim();
+            if !rest.is_empty()
+                && !matches!(
+                    rest.as_bytes()[0],
+                    b'+' | b'-'
+                        | b'*'
+                        | b'/'
+                        | b'%'
+                        | b'&'
+                        | b'|'
+                        | b'^'
+                        | b'='
+                        | b'!'
+                        | b'<'
+                        | b'>'
+                        | b'?'
+                        | b':'
+                )
+            {
+                e = rest;
+                continue;
+            }
+        }
+        break;
+    }
+    if matches!(e, "null" | "true" | "false") || is_default_expr(e) {
+        return true;
+    }
+    // Numeric literal (int, float, hex, optional leading `-`).
+    let num = e.strip_prefix('-').unwrap_or(e);
+    let num_core = num.trim_end_matches(['f', 'F', 'd', 'D', 'm', 'M', 'u', 'U', 'l', 'L']);
+    if !num_core.is_empty()
+        && (num_core.parse::<f64>().is_ok()
+            || num_core
+                .strip_prefix("0x")
+                .or_else(|| num_core.strip_prefix("0X"))
+                .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit())))
+    {
+        return true;
+    }
+    // Single string or char literal.
+    if (e.starts_with('"') && e.ends_with('"') && e.len() >= 2)
+        || (e.starts_with('\'') && e.ends_with('\'') && e.len() >= 3)
+    {
+        let quote = e.as_bytes()[0];
+        let mut i = 1;
+        let bytes = e.as_bytes();
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == quote {
+                return false;
+            }
+            i += 1;
+        }
+        return i + 1 == bytes.len();
+    }
+    // By-value constructor parameter not mutated or passed by ref/out in the prologue.
+    if is_ident(e) && names.value_args.iter().any(|a| a == e) {
+        let ends_with_kw = |s: &str, kw: &str| {
+            s.strip_suffix(kw).is_some_and(|prefix| {
+                !prefix
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '@')
+            })
+        };
+        for pos in occurrences(prologue_text, e) {
+            let before = prologue_text[..pos].trim_end();
+            let after = prologue_text[pos + e.len()..].trim_start();
+            let by_ref = ends_with_kw(before, "ref")
+                || ends_with_kw(before, "out")
+                || (before.ends_with('&') && !before.ends_with("&&"));
+            let written = (after.starts_with('=') && !after.starts_with("=="))
+                || [
+                    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "??=", "++", "--",
+                ]
+                .iter()
+                .any(|op| after.starts_with(op))
+                || before.ends_with("++")
+                || before.ends_with("--");
+            if by_ref || written {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
 }
 
 /// What a run of prologue statements does: the items in order, and the
@@ -493,7 +727,7 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
     }
 
     // Field stores come first, as C# runs field initializers first.
-    let mut fields = Vec::new();
+    let mut fields: Vec<(String, String)> = Vec::new();
     let mut values: Vec<(String, String)> = Vec::new();
     let mut guards: Vec<(usize, String, String)> = Vec::new();
     // Objects and arrays being filled after their creation, by name: they
@@ -502,7 +736,7 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
     let mut renamed_locals: HashSet<String> = HashSet::default();
     let mut members: HashMap<String, Vec<String>> = HashMap::default();
     let mut adds: HashMap<String, Vec<String>> = HashMap::default();
-    let mut elements: HashMap<String, Vec<String>> = HashMap::default();
+    let mut elements: HashMap<String, ArrayInit> = HashMap::default();
     let bound = |values: &[(String, String)], name: &str| -> Option<usize> {
         values.iter().rposition(|(n, _)| n == name)
     };
@@ -519,9 +753,11 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
     };
     let is_this = |values: &[(String, String)], name: &str| resolve(values, name) == "this";
     let mut struct_closure: Vec<(String, String)> = Vec::new();
-    let mut field_refs: HashMap<String, (String, Vec<String>)> = HashMap::default();
+    let mut field_refs: HashMap<String, (RefRoot, Vec<String>)> = HashMap::default();
     let mut all_ref_aliases: Vec<String> = Vec::new();
     let mut struct_fields: Vec<(String, StructFieldInit)> = Vec::new();
+    let mut local_structs: HashMap<String, LocalStruct> = HashMap::default();
+    let mut consumed_struct_locals: Vec<String> = Vec::new();
     for item in flow.items {
         match item {
             Item::Field(name, value) => {
@@ -529,6 +765,36 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
                     return Err(
                         "field initializer after a check before the base constructor call".into(),
                     );
+                }
+                if is_ident(&value)
+                    && local_structs
+                        .get(&value)
+                        .is_some_and(|ls| ls.source_field.as_deref() == Some(name.as_str()))
+                {
+                    let ls = local_structs.remove(&value).expect("checked");
+                    if let Some((_, existing)) = struct_fields.iter_mut().find(|(f, _)| f == &name)
+                    {
+                        *existing = ls.init;
+                    } else {
+                        if let Some(prev_idx) = fields.iter().position(|(f, _)| f == &name) {
+                            if is_default_expr(&fields[prev_idx].1) {
+                                fields.remove(prev_idx);
+                            } else {
+                                return Err(format!(
+                                    "field {name} written both directly and through ref before the base constructor call"
+                                ));
+                            }
+                        }
+                        fields.push((name.clone(), String::new()));
+                        struct_fields.push((name, ls.init));
+                    }
+                    if let Some(at) = bound(&values, &value) {
+                        values[at].1 = "default".into();
+                    }
+                    if !consumed_struct_locals.contains(&value) {
+                        consumed_struct_locals.push(value);
+                    }
+                    continue;
                 }
                 if struct_fields.iter().any(|(f, _)| f == &name) {
                     return Err(format!(
@@ -538,15 +804,45 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
                 fields.push((name, value));
             }
             Item::FieldRef { alias, ty, target } => {
-                if !guards.is_empty() {
-                    return Err(
-                        "field initializer after a check before the base constructor call".into(),
-                    );
-                }
                 if !(is_made_up(&alias) || names.locals.contains_key(&alias)) {
                     return Err(format!(
                         "statement before the base constructor call: ref {ty} {alias} = ref {target};"
                     ));
+                }
+                // `ref T alias = ref array[index];` on a newly created array.
+                if let Some((arr, idx_str)) =
+                    target.strip_suffix(']').and_then(|t| t.split_once('['))
+                    && is_ident(arr)
+                    && (is_made_up(arr) || names.locals.contains_key(arr))
+                    && let array = resolve(&values, arr)
+                    && let Some(at) = bound(&values, &array)
+                    && let Some(length) = array_length(&values[at].1)
+                    && let Ok(index) = idx_str.parse::<usize>()
+                    && index < length
+                {
+                    let arr_init = elements
+                        .entry(array.clone())
+                        .or_insert_with(|| ArrayInit::new(length));
+                    match &arr_init.slots[index] {
+                        None => {}
+                        Some(ArraySlot::Struct(existing)) if existing.ty == ty => {}
+                        Some(ArraySlot::Expr(prev)) if is_default_expr(prev) => {
+                            arr_init.slots[index] = None;
+                        }
+                        _ => {
+                            return Err(format!(
+                                "statement before the base constructor call: ref {ty} {alias} = ref {target};"
+                            ));
+                        }
+                    }
+                    field_refs.insert(
+                        alias.clone(),
+                        (RefRoot::ArrayElem { array, index, ty }, Vec::new()),
+                    );
+                    if !all_ref_aliases.contains(&alias) {
+                        all_ref_aliases.push(alias);
+                    }
+                    continue;
                 }
                 let Some((recv, member)) = target.rsplit_once('.') else {
                     return Err(format!(
@@ -559,6 +855,12 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
                     ));
                 }
                 if is_this(&values, recv) {
+                    if !guards.is_empty() {
+                        return Err(
+                            "field initializer after a check before the base constructor call"
+                                .into(),
+                        );
+                    }
                     if let Some((_, existing)) = struct_fields.iter().find(|(f, _)| f == member) {
                         if existing.ty != ty {
                             return Err(format!(
@@ -567,10 +869,7 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
                         }
                     } else {
                         if let Some(prev_idx) = fields.iter().position(|(f, _)| f == member) {
-                            let prev_rhs = fields[prev_idx].1.trim();
-                            if prev_rhs == "default"
-                                || (prev_rhs.starts_with("default(") && prev_rhs.ends_with(')'))
-                            {
+                            if is_default_expr(&fields[prev_idx].1) {
                                 fields.remove(prev_idx);
                             } else {
                                 return Err(format!(
@@ -588,19 +887,58 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
                             },
                         ));
                     }
-                    field_refs.insert(alias.clone(), (member.to_string(), Vec::new()));
+                    field_refs.insert(
+                        alias.clone(),
+                        (RefRoot::ThisField(member.to_string()), Vec::new()),
+                    );
                     if !all_ref_aliases.contains(&alias) {
                         all_ref_aliases.push(alias);
                     }
                     continue;
                 }
-                if let Some((root_field, mut path)) = field_refs.get(recv).cloned() {
-                    let Some((_, root_init)) =
-                        struct_fields.iter_mut().find(|(f, _)| f == &root_field)
-                    else {
-                        return Err(format!(
-                            "statement before the base constructor call: ref {ty} {alias} = ref {target};"
-                        ));
+                if let Some((root, mut path)) = field_refs.get(recv).cloned() {
+                    let root_init = match &root {
+                        RefRoot::ThisField(root_field) => {
+                            if !guards.is_empty() {
+                                return Err(
+                                    "field initializer after a check before the base constructor call"
+                                        .into(),
+                                );
+                            }
+                            let Some((_, init)) =
+                                struct_fields.iter_mut().find(|(f, _)| f == root_field)
+                            else {
+                                return Err(format!(
+                                    "statement before the base constructor call: ref {ty} {alias} = ref {target};"
+                                ));
+                            };
+                            init
+                        }
+                        RefRoot::ArrayElem {
+                            array,
+                            index,
+                            ty: elem_ty,
+                        } => {
+                            let Some(arr_init) = elements.get_mut(array) else {
+                                return Err(format!(
+                                    "statement before the base constructor call: ref {ty} {alias} = ref {target};"
+                                ));
+                            };
+                            if arr_init.slots[*index].is_none() {
+                                arr_init.slots[*index] = Some(ArraySlot::Struct(StructFieldInit {
+                                    ty: elem_ty.clone(),
+                                    leaves: Vec::new(),
+                                    nested: Vec::new(),
+                                }));
+                            }
+                            let Some(ArraySlot::Struct(init)) = arr_init.slots[*index].as_mut()
+                            else {
+                                return Err(format!(
+                                    "statement before the base constructor call: ref {ty} {alias} = ref {target};"
+                                ));
+                            };
+                            init
+                        }
                     };
                     let Some(parent_init) = root_init.navigate_mut(&path) else {
                         return Err(format!(
@@ -626,7 +964,7 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
                         ));
                     }
                     path.push(member.to_string());
-                    field_refs.insert(alias.clone(), (root_field, path));
+                    field_refs.insert(alias.clone(), (root, path));
                     if !all_ref_aliases.contains(&alias) {
                         all_ref_aliases.push(alias);
                     }
@@ -637,7 +975,28 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
                 ));
             }
             Item::Bind(name, mut value) => {
-                if field_refs.contains_key(&name) {
+                if let Some((root, path)) = field_refs.get(&name).cloned() {
+                    if let RefRoot::ArrayElem { array, index, .. } = root
+                        && path.is_empty()
+                        && let Some(arr_init) = elements.get_mut(&array)
+                    {
+                        if !arr_init.check_effect_order(index, &value) {
+                            return Err(format!(
+                                "statement before the base constructor call: {name} = {value};"
+                            ));
+                        }
+                        match &arr_init.slots[index] {
+                            None => {}
+                            Some(ArraySlot::Expr(prev)) if is_order_independent_init(prev) => {}
+                            _ => {
+                                return Err(format!(
+                                    "statement before the base constructor call: {name} = {value};"
+                                ));
+                            }
+                        }
+                        arr_init.slots[index] = Some(ArraySlot::Expr(value));
+                        continue;
+                    }
                     return Err(format!(
                         "statement before the base constructor call: {name} = {value};"
                     ));
@@ -666,20 +1025,40 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
                     for (_, sf) in struct_fields.iter_mut() {
                         sf.rename_ident(&name, &fresh);
                     }
-                    for list in members
-                        .values_mut()
-                        .chain(adds.values_mut())
-                        .chain(elements.values_mut())
-                    {
+                    for ls in local_structs.values_mut() {
+                        ls.init.rename_ident(&name, &fresh);
+                    }
+                    if let Some(ls) = local_structs.remove(&name) {
+                        local_structs.insert(fresh.clone(), ls);
+                    }
+                    for consumed in consumed_struct_locals.iter_mut() {
+                        if *consumed == name {
+                            *consumed = fresh.clone();
+                        }
+                    }
+                    for list in members.values_mut().chain(adds.values_mut()) {
                         list.iter_mut().for_each(rename);
+                    }
+                    for arr_init in elements.values_mut() {
+                        arr_init.rename_ident(&name, &fresh);
                     }
                     for (_, c, v) in guards.iter_mut() {
                         rename(c);
                         rename(v);
                     }
-                    for map in [&mut members, &mut adds, &mut elements] {
+                    for map in [&mut members, &mut adds] {
                         if let Some(list) = map.remove(&name) {
                             map.insert(fresh.clone(), list);
+                        }
+                    }
+                    if let Some(arr_init) = elements.remove(&name) {
+                        elements.insert(fresh.clone(), arr_init);
+                    }
+                    for (root, _) in field_refs.values_mut() {
+                        if let RefRoot::ArrayElem { array, .. } = root
+                            && *array == name
+                        {
+                            *array = fresh.clone();
                         }
                     }
                     rename(&mut value);
@@ -688,7 +1067,8 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
             }
             Item::Guard(cond, value) => guards.push((values.len(), cond, value)),
             Item::Effect(Some(left), right) => {
-                // `x.member = value` on this, on a field ref, or on an object just created.
+                // `x.member = value` on this, on a field ref, on a local struct,
+                // or on an object just created.
                 if let Some((target, member)) = left.rsplit_once('.')
                     && is_ident(member)
                     && is_ident(target)
@@ -700,6 +1080,38 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
                                     .into(),
                             );
                         }
+                        if is_ident(&right)
+                            && local_structs
+                                .get(&right)
+                                .is_some_and(|ls| ls.source_field.as_deref() == Some(member))
+                        {
+                            let ls = local_structs.remove(&right).expect("checked");
+                            if let Some((_, existing)) =
+                                struct_fields.iter_mut().find(|(f, _)| f == member)
+                            {
+                                *existing = ls.init;
+                            } else {
+                                if let Some(prev_idx) = fields.iter().position(|(f, _)| f == member)
+                                {
+                                    if is_default_expr(&fields[prev_idx].1) {
+                                        fields.remove(prev_idx);
+                                    } else {
+                                        return Err(format!(
+                                            "field {member} written both directly and through ref before the base constructor call"
+                                        ));
+                                    }
+                                }
+                                fields.push((member.to_string(), String::new()));
+                                struct_fields.push((member.to_string(), ls.init));
+                            }
+                            if let Some(at) = bound(&values, &right) {
+                                values[at].1 = "default".into();
+                            }
+                            if !consumed_struct_locals.contains(&right) {
+                                consumed_struct_locals.push(right);
+                            }
+                            continue;
+                        }
                         if struct_fields.iter().any(|(f, _)| f == member) {
                             return Err(format!(
                                 "field {member} written both through ref and directly before the base constructor call"
@@ -708,45 +1120,154 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
                         fields.push((member.to_string(), right));
                         continue;
                     }
-                    if let Some((root_field, path)) = field_refs.get(target).cloned() {
-                        if !guards.is_empty() {
-                            return Err(
-                                "field initializer after a check before the base constructor call"
-                                    .into(),
-                            );
-                        }
-                        let Some((_, root_init)) =
-                            struct_fields.iter_mut().find(|(f, _)| f == &root_field)
-                        else {
-                            return Err(format!(
-                                "statement before the base constructor call: {left} = {right};"
-                            ));
+                    if let Some((root, path)) = field_refs.get(target).cloned() {
+                        let err_line = format!("{left} = {right};");
+                        let root_init = match &root {
+                            RefRoot::ThisField(root_field) => {
+                                if !guards.is_empty() {
+                                    return Err(
+                                        "field initializer after a check before the base constructor call"
+                                            .into(),
+                                    );
+                                }
+                                let Some((_, init)) =
+                                    struct_fields.iter_mut().find(|(f, _)| f == root_field)
+                                else {
+                                    return Err(format!(
+                                        "statement before the base constructor call: {err_line}"
+                                    ));
+                                };
+                                init
+                            }
+                            RefRoot::ArrayElem {
+                                array,
+                                index,
+                                ty: elem_ty,
+                            } => {
+                                let Some(arr_init) = elements.get_mut(array) else {
+                                    return Err(format!(
+                                        "statement before the base constructor call: {err_line}"
+                                    ));
+                                };
+                                if !arr_init.check_effect_order(*index, &right) {
+                                    return Err(format!(
+                                        "statement before the base constructor call: {err_line}"
+                                    ));
+                                }
+                                if arr_init.slots[*index].is_none() {
+                                    arr_init.slots[*index] =
+                                        Some(ArraySlot::Struct(StructFieldInit {
+                                            ty: elem_ty.clone(),
+                                            leaves: Vec::new(),
+                                            nested: Vec::new(),
+                                        }));
+                                }
+                                let Some(ArraySlot::Struct(init)) = arr_init.slots[*index].as_mut()
+                                else {
+                                    return Err(format!(
+                                        "statement before the base constructor call: {err_line}"
+                                    ));
+                                };
+                                init
+                            }
                         };
                         let Some(node) = root_init.navigate_mut(&path) else {
                             return Err(format!(
-                                "statement before the base constructor call: {left} = {right};"
+                                "statement before the base constructor call: {err_line}"
                             ));
                         };
-                        if let Some(prev_idx) = node.leaves.iter().position(|(m, _)| m == member) {
-                            if !is_order_independent_init(&node.leaves[prev_idx].1) {
-                                return Err(format!(
-                                    "statement before the base constructor call: {left} = {right};"
-                                ));
-                            }
-                            node.leaves.remove(prev_idx);
-                        }
-                        node.leaves.push((member.to_string(), right));
+                        node.set_leaf(member, right, &err_line)?;
                         continue;
                     }
-                    let target = resolve(&values, target);
-                    if bound(&values, &target).is_some_and(|i| is_creation(&values[i].1))
-                        && !adds.contains_key(&target)
+                    if let Some(ls) = local_structs.get_mut(target) {
+                        let err_line = format!("{left} = {right};");
+                        ls.init.set_leaf(member, right, &err_line)?;
+                        continue;
+                    }
+                    let resolved_target = resolve(&values, target);
+                    if bound(&values, &resolved_target).is_some_and(|i| is_creation(&values[i].1))
+                        && !adds.contains_key(&resolved_target)
                     {
                         members
-                            .entry(target)
+                            .entry(resolved_target)
                             .or_default()
                             .push(format!("{member} = {right}"));
                         continue;
+                    }
+                    // Value-type local initialized field-by-field: either a
+                    // read-modify-writeback of `this.<field>` (`l0 = this.F; l0.b = 0.12f; this.F = l0;`)
+                    // or a default-initialized struct local (`l0 = default(T); l0.x = 1f;`).
+                    // Skip compiler display-class struct closures, which are deferred
+                    // into the constructor body below.
+                    if let Some(ty) = names.locals.get(target)
+                        && !ty.contains("DisplayClass")
+                        && !members.contains_key(target)
+                        && !adds.contains_key(target)
+                        && !elements.contains_key(target)
+                    {
+                        let err_line = format!("{left} = {right};");
+                        let promoted = match bound(&values, target) {
+                            Some(at) => {
+                                let rhs = values[at].1.trim().to_string();
+                                if let Some(field) = rhs.strip_prefix("this.")
+                                    && is_ident(field)
+                                    && guards.is_empty()
+                                {
+                                    let existing_init = if let Some((_, sf)) =
+                                        struct_fields.iter().find(|(f, _)| f == field)
+                                    {
+                                        (sf.ty == *ty).then(|| sf.clone())
+                                    } else if let Some(prev_idx) =
+                                        fields.iter().position(|(f, _)| f == field)
+                                    {
+                                        is_default_expr(&fields[prev_idx].1).then(|| {
+                                            StructFieldInit {
+                                                ty: ty.clone(),
+                                                leaves: Vec::new(),
+                                                nested: Vec::new(),
+                                            }
+                                        })
+                                    } else {
+                                        Some(StructFieldInit {
+                                            ty: ty.clone(),
+                                            leaves: Vec::new(),
+                                            nested: Vec::new(),
+                                        })
+                                    };
+                                    existing_init.map(|init| LocalStruct {
+                                        source_field: Some(field.to_string()),
+                                        init,
+                                    })
+                                } else if is_default_expr(&rhs) {
+                                    Some(LocalStruct {
+                                        source_field: None,
+                                        init: StructFieldInit {
+                                            ty: ty.clone(),
+                                            leaves: Vec::new(),
+                                            nested: Vec::new(),
+                                        },
+                                    })
+                                } else {
+                                    None
+                                }
+                            }
+                            None => {
+                                values.push((target.to_string(), "default".into()));
+                                Some(LocalStruct {
+                                    source_field: None,
+                                    init: StructFieldInit {
+                                        ty: ty.clone(),
+                                        leaves: Vec::new(),
+                                        nested: Vec::new(),
+                                    },
+                                })
+                            }
+                        };
+                        if let Some(mut ls) = promoted {
+                            ls.init.set_leaf(member, right, &err_line)?;
+                            local_structs.insert(target.to_string(), ls);
+                            continue;
+                        }
                     }
                 }
                 // `x[key] = value` on an object just created: an index
@@ -764,7 +1285,8 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
                         .push(format!("[{index}] = {right}"));
                     continue;
                 }
-                // `array[i] = value` filling a new array in order.
+                // `array[i] = value` filling a new array (possibly sparse when
+                // default-valued zero elements were elided by the optimizer).
                 if let Some((target, index)) =
                     left.strip_suffix(']').and_then(|l| l.split_once('['))
                     && is_ident(target)
@@ -773,10 +1295,18 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
                     && let Some(at) = bound(&values, &target)
                     && let Some(length) = array_length(&values[at].1)
                     && let Ok(index) = index.parse::<usize>()
+                    && index < length
                 {
-                    let list = elements.entry(target).or_default();
-                    if index == list.len() && index < length {
-                        list.push(right);
+                    let arr_init = elements
+                        .entry(target)
+                        .or_insert_with(|| ArrayInit::new(length));
+                    let slot_ok = match &arr_init.slots[index] {
+                        None => true,
+                        Some(ArraySlot::Expr(prev)) => is_order_independent_init(prev),
+                        Some(ArraySlot::Struct(_)) => false,
+                    };
+                    if slot_ok && arr_init.check_effect_order(index, &right) {
+                        arr_init.slots[index] = Some(ArraySlot::Expr(right));
                         continue;
                     }
                 }
@@ -863,47 +1393,91 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
     let mut rest_lines = Vec::new();
     crate::structure::print(stmts, 0, &mut rest_lines);
     let rest = rest_lines.join("\n");
-    // Verify no `ref` alias to a struct field escaped anywhere, then fold each
-    // initialized struct field into `new T { ... }` at its placeholder slot.
-    if !all_ref_aliases.is_empty() {
-        for alias in &all_ref_aliases {
-            let escaped = !occurrences(&initializer, alias).is_empty()
-                || !occurrences(&rest, alias).is_empty()
-                || values
-                    .iter()
-                    .any(|(_, e)| !occurrences(e, alias).is_empty())
-                || fields
-                    .iter()
-                    .any(|(_, v)| !occurrences(v, alias).is_empty())
-                || struct_fields.iter().any(|(_, sf)| sf.mentions(alias))
-                || members
-                    .values()
-                    .chain(adds.values())
-                    .chain(elements.values())
-                    .flatten()
-                    .any(|e| !occurrences(e, alias).is_empty())
-                || guards.iter().any(|(_, c, v)| {
-                    !occurrences(c, alias).is_empty() || !occurrences(v, alias).is_empty()
-                });
-            if escaped {
-                return Err(format!(
-                    "ref {alias} to field escapes before the base constructor call"
-                ));
-            }
+    let mentions_anywhere = |alias: &str,
+                             initializer: &str,
+                             rest: &str,
+                             values: &[(String, String)],
+                             fields: &[(String, String)],
+                             struct_fields: &[(String, StructFieldInit)],
+                             local_structs: &HashMap<String, LocalStruct>,
+                             members: &HashMap<String, Vec<String>>,
+                             adds: &HashMap<String, Vec<String>>,
+                             elements: &HashMap<String, ArrayInit>,
+                             guards: &[(usize, String, String)]| {
+        !occurrences(initializer, alias).is_empty()
+            || !occurrences(rest, alias).is_empty()
+            || values
+                .iter()
+                .any(|(_, e)| !occurrences(e, alias).is_empty())
+            || fields
+                .iter()
+                .any(|(_, v)| !occurrences(v, alias).is_empty())
+            || struct_fields.iter().any(|(_, sf)| sf.mentions(alias))
+            || local_structs.values().any(|ls| ls.init.mentions(alias))
+            || members
+                .values()
+                .chain(adds.values())
+                .flatten()
+                .any(|e| !occurrences(e, alias).is_empty())
+            || elements.values().any(|arr| arr.mentions(alias))
+            || guards.iter().any(|(_, c, v)| {
+                !occurrences(c, alias).is_empty() || !occurrences(v, alias).is_empty()
+            })
+    };
+    // Verify no `ref` alias to a struct field or array element escaped anywhere.
+    for alias in &all_ref_aliases {
+        if mentions_anywhere(
+            alias,
+            &initializer,
+            &rest,
+            &values,
+            &fields,
+            &struct_fields,
+            &local_structs,
+            &members,
+            &adds,
+            &elements,
+            &guards,
+        ) {
+            return Err(format!(
+                "ref {alias} to field escapes before the base constructor call"
+            ));
         }
-        for (field, sf) in &struct_fields {
-            if sf.is_empty() {
-                return Err(format!(
-                    "ref to field {field} has no sub-field writes before the base constructor call"
-                ));
-            }
-            let formatted = sf.format_expr();
-            let slot = fields
-                .iter_mut()
-                .find(|(f, v)| f == field && v.is_empty())
-                .ok_or_else(|| format!("missing placeholder for struct field {field}"))?;
-            slot.1 = formatted;
+    }
+    // Verify no struct local folded back into `this.<field>` escaped anywhere.
+    for consumed in &consumed_struct_locals {
+        if mentions_anywhere(
+            consumed,
+            &initializer,
+            &rest,
+            &values,
+            &fields,
+            &struct_fields,
+            &local_structs,
+            &members,
+            &adds,
+            &elements,
+            &guards,
+        ) {
+            return Err(format!(
+                "statement before the base constructor call: {consumed} escapes"
+            ));
         }
+    }
+    // Fold each initialized struct field into `new T { ... }` (or a full copy
+    // local when all instance fields were copied 1:1) at its placeholder slot.
+    for (field, sf) in &struct_fields {
+        if sf.is_empty() {
+            return Err(format!(
+                "ref to field {field} has no sub-field writes before the base constructor call"
+            ));
+        }
+        let formatted = sf.format_expr(names);
+        let slot = fields
+            .iter_mut()
+            .find(|(f, v)| f == field && v.is_empty())
+            .ok_or_else(|| format!("missing placeholder for struct field {field}"))?;
+        slot.1 = formatted;
     }
     // A closure's display class gets the constructor's parameters before
     // the base call, and the initializer reads them back from it (`seed`
@@ -973,12 +1547,40 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
         if let Some(list) = list {
             *expr = format!("{expr} {{ {} }}", list.join(", "));
             containers.push(name.clone());
-        } else if let Some(list) = elements.remove(name.as_str()) {
-            if array_length(expr) != Some(list.len()) {
+        } else if let Some(arr_init) = elements.remove(name.as_str()) {
+            if array_length(expr) != Some(arr_init.slots.len()) {
+                return Err("array partly filled before the base constructor call".into());
+            }
+            let holes = arr_init.slots.iter().filter(|s| s.is_none()).count();
+            if holes > 64 {
                 return Err("array partly filled before the base constructor call".into());
             }
             let open = expr.rfind('[').ok_or("array creation expected")?;
-            *expr = format!("{}[] {{ {} }}", &expr[..open], list.join(", "));
+            let mut items = Vec::with_capacity(arr_init.slots.len());
+            for slot in arr_init.slots {
+                match slot {
+                    Some(ArraySlot::Expr(e)) => items.push(e),
+                    Some(ArraySlot::Struct(sf)) => {
+                        if sf.is_empty() {
+                            return Err(
+                                "array partly filled before the base constructor call".into()
+                            );
+                        }
+                        items.push(sf.format_expr(names));
+                    }
+                    None => items.push("default".to_string()),
+                }
+            }
+            *expr = format!("{}[] {{ {} }}", &expr[..open], items.join(", "));
+            containers.push(name.clone());
+        } else if let Some(ls) = local_structs.remove(name.as_str()) {
+            let formatted = ls.init.format_expr(names);
+            if ls.source_field.is_some() && !is_order_independent_init(&formatted) {
+                return Err(format!(
+                    "statement before the base constructor call: {name} copied from field"
+                ));
+            }
+            *expr = formatted;
             containers.push(name.clone());
         }
     }
@@ -1162,18 +1764,25 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
         last = index;
     }
 
+    let prologue_text = text.clone();
     let mut parts: Vec<String> = text.split(SEPARATOR).map(str::to_string).collect();
     let mut text = parts.pop().expect("the initializer");
     for ((_, value), part) in fields.iter_mut().zip(parts) {
         *value = part;
     }
     // Locals given their value here must not be read by the body, which
-    // runs after the base constructor.
-    for (name, _) in &values {
+    // runs after the base constructor, unless the initializer is a constant,
+    // `default`, or an unmutated by-value parameter that can safely run right
+    // after the base constructor call.
+    for (name, expr) in &values {
         let moved = deferred
             .iter()
             .any(|d| d.starts_with(&format!("{name} = ")));
         if names.locals.contains_key(name) && !moved && !occurrences(&rest, name).is_empty() {
+            if is_deferrable_local_value(expr, names, &prologue_text) {
+                deferred.push(format!("{name} = {expr};"));
+                continue;
+            }
             return Err(format!(
                 "local {name} is set before the base constructor call and read after it"
             ));
@@ -1979,9 +2588,12 @@ mod tests {
             Stmt::Line(format!("{MARKER}base();")),
         ];
         let locals = HashMap::default();
+        let struct_fields = HashMap::default();
         let names = Names {
             args: &[],
+            value_args: &[],
             locals: &locals,
+            struct_fields: &struct_fields,
         };
         let lifted = lift(&mut stmts, &names).expect("ref struct field folds");
         assert_eq!(lifted.initializer, "base()");
@@ -2003,9 +2615,12 @@ mod tests {
             Stmt::Line(format!("{MARKER}base();")),
         ];
         let locals = HashMap::default();
+        let struct_fields = HashMap::default();
         let names = Names {
             args: &[],
+            value_args: &[],
             locals: &locals,
+            struct_fields: &struct_fields,
         };
         let lifted = lift(&mut stmts, &names).expect("nested ref folds");
         assert_eq!(
@@ -2027,9 +2642,12 @@ mod tests {
             Stmt::Line(format!("{MARKER}base();")),
         ];
         let locals = HashMap::default();
+        let struct_fields = HashMap::default();
         let names = Names {
             args: &[],
+            value_args: &[],
             locals: &locals,
+            struct_fields: &struct_fields,
         };
         assert!(lift(&mut stmts, &names).is_err());
     }
@@ -2046,9 +2664,12 @@ mod tests {
         ];
         let locals =
             HashMap::from_iter([("l0".into(), "int[]".into()), ("l1".into(), "int".into())]);
+        let struct_fields = HashMap::default();
         let names = Names {
             args: &[],
+            value_args: &[],
             locals: &locals,
+            struct_fields: &struct_fields,
         };
         let lifted = lift(&mut stmts, &names).expect("named local array folds");
         assert_eq!(
@@ -2077,9 +2698,12 @@ mod tests {
             ),
             ("l1".into(), "int".into()),
         ]);
+        let struct_fields = HashMap::default();
         let names = Names {
             args: &[],
+            value_args: &[],
             locals: &locals,
+            struct_fields: &struct_fields,
         };
         let lifted = lift(&mut stmts, &names).expect("reassigned local folds into list");
         assert_eq!(
@@ -2089,5 +2713,301 @@ mod tests {
                 "(new global::System.Collections.Generic.List<int>() { 1, 2, 3 })".into()
             )]
         );
+    }
+
+    #[test]
+    fn folds_read_modify_writeback_struct_field_initializers() {
+        let mut stmts = vec![
+            Stmt::Line("l0 = this._color;".into()),
+            Stmt::Line("l0.b = 0.12f;".into()),
+            Stmt::Line("this._color = l0;".into()),
+            Stmt::Line("l1 = this._color;".into()),
+            Stmt::Line("l1.a = 1.0f;".into()),
+            Stmt::Line("this._color = l1;".into()),
+            Stmt::Line("l2 = this._color;".into()),
+            Stmt::Line("l2.r = 1.0f;".into()),
+            Stmt::Line("this._color = l2;".into()),
+            Stmt::Line("l3 = this._color;".into()),
+            Stmt::Line("l3.g = 0.65f;".into()),
+            Stmt::Line("this._color = l3;".into()),
+            Stmt::Line(format!("{MARKER}base();")),
+        ];
+        let locals = HashMap::from_iter([
+            ("l0".into(), "global::UnityEngine.Color".into()),
+            ("l1".into(), "global::UnityEngine.Color".into()),
+            ("l2".into(), "global::UnityEngine.Color".into()),
+            ("l3".into(), "global::UnityEngine.Color".into()),
+        ]);
+        let struct_fields = HashMap::default();
+        let names = Names {
+            args: &[],
+            value_args: &[],
+            locals: &locals,
+            struct_fields: &struct_fields,
+        };
+        let lifted = lift(&mut stmts, &names).expect("read-modify-writeback folds");
+        assert_eq!(lifted.initializer, "base()");
+        assert_eq!(
+            lifted.fields,
+            vec![(
+                "_color".into(),
+                "new global::UnityEngine.Color { b = 0.12f, a = 1.0f, r = 1.0f, g = 0.65f }".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn rejects_escaping_read_modify_writeback_struct_local() {
+        let mut stmts = vec![
+            Stmt::Line("l0 = this._color;".into()),
+            Stmt::Line("l0.b = 0.12f;".into()),
+            Stmt::Line("this._color = l0;".into()),
+            Stmt::Line(format!("{MARKER}base();")),
+            Stmt::Line("Use(l0);".into()),
+        ];
+        let locals = HashMap::from_iter([("l0".into(), "global::UnityEngine.Color".into())]);
+        let struct_fields = HashMap::default();
+        let names = Names {
+            args: &[],
+            value_args: &[],
+            locals: &locals,
+            struct_fields: &struct_fields,
+        };
+        assert!(lift(&mut stmts, &names).is_err());
+    }
+
+    #[test]
+    fn collapses_full_struct_copy_from_call_local() {
+        let mut stmts = vec![
+            Stmt::Line("l0 = global::ConsentMapper.Map();".into()),
+            Stmt::Line("l1 = this._current;".into()),
+            Stmt::Line("l1.A = l0.A;".into()),
+            Stmt::Line("this._current = l1;".into()),
+            Stmt::Line("l2 = this._current;".into()),
+            Stmt::Line("l2.B = l0.B;".into()),
+            Stmt::Line("this._current = l2;".into()),
+            Stmt::Line(format!("{MARKER}base();")),
+        ];
+        let locals = HashMap::from_iter([
+            ("l0".into(), "global::Snap".into()),
+            ("l1".into(), "global::Snap".into()),
+            ("l2".into(), "global::Snap".into()),
+        ]);
+        let struct_fields =
+            HashMap::from_iter([("global::Snap".into(), vec!["A".into(), "B".into()])]);
+        let names = Names {
+            args: &[],
+            value_args: &[],
+            locals: &locals,
+            struct_fields: &struct_fields,
+        };
+        let lifted = lift(&mut stmts, &names).expect("full struct copy collapses");
+        assert_eq!(
+            lifted.fields,
+            vec![("_current".into(), "(global::ConsentMapper.Map())".into())]
+        );
+
+        // Partial copy (missing field B) must NOT collapse to `l0`.
+        let mut partial = vec![
+            Stmt::Line("l0 = global::ConsentMapper.Map();".into()),
+            Stmt::Line("l1 = this._current;".into()),
+            Stmt::Line("l1.A = l0.A;".into()),
+            Stmt::Line("this._current = l1;".into()),
+            Stmt::Line(format!("{MARKER}base();")),
+        ];
+        let lifted_partial = lift(&mut partial, &names).expect("partial copy keeps initializer");
+        assert_eq!(
+            lifted_partial.fields,
+            vec![(
+                "_current".into(),
+                "new global::Snap { A = (global::ConsentMapper.Map()).A }".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn folds_array_element_ref_ctor_and_field_initializers() {
+        // Constructor call through element ref (`WavePrice`).
+        let mut ctor_stmts = vec![
+            Stmt::Line("l0 = new global::WavePrice[2L];".into()),
+            Stmt::Line("ref global::WavePrice v1 = ref l0[0];".into()),
+            Stmt::Line("v1 = new global::WavePrice(20);".into()),
+            Stmt::Line("ref global::WavePrice v2 = ref l0[1];".into()),
+            Stmt::Line("v2 = new global::WavePrice(30);".into()),
+            Stmt::Line("this._prices = l0;".into()),
+            Stmt::Line(format!("{MARKER}base();")),
+        ];
+        let locals = HashMap::from_iter([("l0".into(), "global::WavePrice[]".into())]);
+        let struct_fields = HashMap::default();
+        let names = Names {
+            args: &[],
+            value_args: &[],
+            locals: &locals,
+            struct_fields: &struct_fields,
+        };
+        let lifted = lift(&mut ctor_stmts, &names).expect("array elem ctor ref folds");
+        assert_eq!(
+            lifted.fields,
+            vec![(
+                "_prices".into(),
+                "(new global::WavePrice[] { new global::WavePrice(20), new global::WavePrice(30) })"
+                    .into()
+            )]
+        );
+
+        // Field-by-field writes through element ref (`FeedSlot`).
+        let mut field_stmts = vec![
+            Stmt::Line("l0 = new global::FeedSlot[2L];".into()),
+            Stmt::Line("ref global::FeedSlot v1 = ref l0[0];".into()),
+            Stmt::Line("v1.Y = 0.0f;".into()),
+            Stmt::Line("ref global::FeedSlot v2 = ref l0[0];".into()),
+            Stmt::Line("v2.Alpha = 1.0f;".into()),
+            Stmt::Line("ref global::FeedSlot v3 = ref l0[1];".into()),
+            Stmt::Line("v3.Y = -14.0f;".into()),
+            Stmt::Line("this._slots = l0;".into()),
+            Stmt::Line(format!("{MARKER}base();")),
+        ];
+        let slot_locals = HashMap::from_iter([("l0".into(), "global::FeedSlot[]".into())]);
+        let slot_names = Names {
+            args: &[],
+            value_args: &[],
+            locals: &slot_locals,
+            struct_fields: &struct_fields,
+        };
+        let lifted_slots = lift(&mut field_stmts, &slot_names).expect("array elem field ref folds");
+        assert_eq!(
+            lifted_slots.fields,
+            vec![(
+                "_slots".into(),
+                "(new global::FeedSlot[] { new global::FeedSlot { Y = 0.0f, Alpha = 1.0f }, new global::FeedSlot { Y = -14.0f } })".into()
+            )]
+        );
+
+        // Escaping ref to array element must be rejected.
+        let mut escaping = vec![
+            Stmt::Line("l0 = new global::FeedSlot[1L];".into()),
+            Stmt::Line("ref global::FeedSlot v1 = ref l0[0];".into()),
+            Stmt::Line("v1.Y = 1.0f;".into()),
+            Stmt::Line("float v2 = v1.Y;".into()),
+            Stmt::Line("this._slots = l0;".into()),
+            Stmt::Line(format!("{MARKER}base(v2);")),
+        ];
+        assert!(lift(&mut escaping, &slot_names).is_err());
+    }
+
+    #[test]
+    fn folds_sparse_array_initializer_with_default_holes_and_preserves_order() {
+        let mut trailing_holes = vec![
+            Stmt::Line("l0 = new global::Rarity[4L];".into()),
+            Stmt::Line("l0[0] = global::Rarity.Rare;".into()),
+            Stmt::Line("this._rarities = l0;".into()),
+            Stmt::Line(format!("{MARKER}base();")),
+        ];
+        let locals = HashMap::from_iter([("l0".into(), "global::Rarity[]".into())]);
+        let struct_fields = HashMap::default();
+        let names = Names {
+            args: &[],
+            value_args: &[],
+            locals: &locals,
+            struct_fields: &struct_fields,
+        };
+        let lifted = lift(&mut trailing_holes, &names).expect("trailing default holes fold");
+        assert_eq!(
+            lifted.fields,
+            vec![(
+                "_rarities".into(),
+                "(new global::Rarity[] { global::Rarity.Rare, default, default, default })".into()
+            )]
+        );
+
+        let mut leading_hole = vec![
+            Stmt::Line("l0 = new global::Currency[3L];".into()),
+            Stmt::Line("l0[1] = global::Currency.Ticket;".into()),
+            Stmt::Line("l0[2] = global::Currency.Gold;".into()),
+            Stmt::Line("this._visible = l0;".into()),
+            Stmt::Line(format!("{MARKER}base();")),
+        ];
+        let lifted_lead = lift(&mut leading_hole, &names).expect("leading default hole folds");
+        assert_eq!(
+            lifted_lead.fields,
+            vec![(
+                "_visible".into(),
+                "(new global::Currency[] { default, global::Currency.Ticket, global::Currency.Gold })".into()
+            )]
+        );
+
+        // Out-of-order side-effecting element writes must be rejected.
+        let mut reversed_effects = vec![
+            Stmt::Line("l0 = new int[2L];".into()),
+            Stmt::Line("l0[1] = MakeA();".into()),
+            Stmt::Line("l0[0] = MakeB();".into()),
+            Stmt::Line("this._arr = l0;".into()),
+            Stmt::Line(format!("{MARKER}base();")),
+        ];
+        assert!(lift(&mut reversed_effects, &names).is_err());
+    }
+
+    #[test]
+    fn defers_pure_and_byval_param_locals_read_after_base_ctor() {
+        let mut stmts = vec![
+            Stmt::Line("l0 = default(global::System.Guid);".into()),
+            Stmt::Line("l1 = null;".into()),
+            Stmt::Line("l2 = index;".into()),
+            Stmt::Line("this._items = new int[2L];".into()),
+            Stmt::Line(format!("{MARKER}base();")),
+            Stmt::Line("Use(l0, l1, l2);".into()),
+        ];
+        let args = vec!["index".to_string()];
+        let value_args = vec!["index".to_string()];
+        let locals = HashMap::from_iter([
+            ("l0".into(), "global::System.Guid".into()),
+            ("l1".into(), "object".into()),
+            ("l2".into(), "int".into()),
+        ]);
+        let struct_fields = HashMap::default();
+        let names = Names {
+            args: &args,
+            value_args: &value_args,
+            locals: &locals,
+            struct_fields: &struct_fields,
+        };
+        let lifted = lift(&mut stmts, &names).expect("pure and by-value param locals defer");
+        assert_eq!(
+            lifted.deferred,
+            vec![
+                "l0 = default(global::System.Guid);",
+                "l1 = null;",
+                "l2 = index;",
+            ]
+        );
+
+        // A ref/out parameter (absent from value_args) must NOT be deferred.
+        let ref_names = Names {
+            args: &args,
+            value_args: &[],
+            locals: &locals,
+            struct_fields: &struct_fields,
+        };
+        let mut ref_stmts = vec![
+            Stmt::Line("l2 = index;".into()),
+            Stmt::Line(format!("{MARKER}base();")),
+            Stmt::Line("Use(l2);".into()),
+        ];
+        assert!(lift(&mut ref_stmts, &ref_names).is_err());
+
+        // A side-effecting call or static read must NOT be deferred.
+        let mut call_stmts = vec![
+            Stmt::Line("l1 = MakeObj();".into()),
+            Stmt::Line(format!("{MARKER}base();")),
+            Stmt::Line("Use(l1);".into()),
+        ];
+        assert!(lift(&mut call_stmts, &names).is_err());
+
+        let mut static_stmts = vec![
+            Stmt::Line("l2 = global::State.Counter;".into()),
+            Stmt::Line(format!("{MARKER}base();")),
+            Stmt::Line("Use(l2);".into()),
+        ];
+        assert!(lift(&mut static_stmts, &names).is_err());
     }
 }

@@ -1219,20 +1219,72 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             .is_some_and(|name| name.starts_with('<') && name.contains(">b__"))
     }
 
+    /// Instance field names of a non-explicit-layout value type, in metadata
+    /// order, when `sig` names a struct whose layout is known.
+    fn sequential_struct_fields(&self, sig: &TypeSig) -> Option<Vec<String>> {
+        let token = match unmodified(sig) {
+            TypeSig::Type(_, token) => *token,
+            TypeSig::GenericInst(base, _) => match unmodified(base) {
+                TypeSig::Type(_, token) => *token,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let id = self
+            .universe
+            .resolve_type_token(self.cx.universe_module, token)
+            .ok()?;
+        if !self.universe.is_value_type(id).unwrap_or(false) {
+            return None;
+        }
+        let metadata = self.universe.module(id.module).metadata();
+        let row = TypeDefRow::read(&metadata.tables, id.rid).ok()?;
+        // Skip ExplicitLayout structs, whose fields may overlap (unions).
+        if row.flags & 0x18 == 0x10 {
+            return None;
+        }
+        let mut fields = Vec::new();
+        for f in metadata.type_fields(id.rid).ok()? {
+            let frow = FieldRow::read(&metadata.tables, f).ok()?;
+            // Non-static fields only (`Static = 0x10`).
+            if frow.flags & 0x10 == 0 {
+                fields.push(crate::decl::field_name(self.universe, id.module, f));
+            }
+        }
+        (!fields.is_empty()).then_some(fields)
+    }
+
     /// Moves the constructor's prologue into its initializer and field
     /// initializers.
     fn lift_initializer(&mut self, stmts: &mut Vec<Stmt>) -> Result<(), Unsupported> {
         let mut locals = HashMap::default();
+        let mut struct_fields: HashMap<String, Vec<String>> = HashMap::default();
         for (index, local) in self.function.locals.iter().enumerate() {
             if let Some(sig) = &local.sig
                 && !matches!(unmodified(sig), TypeSig::ByRef(_))
             {
-                locals.insert(format!("l{index}"), self.ty(sig)?);
+                let ty = self.ty(sig)?;
+                if !struct_fields.contains_key(&ty)
+                    && let Some(fields) = self.sequential_struct_fields(sig)
+                {
+                    struct_fields.insert(ty.clone(), fields);
+                }
+                locals.insert(format!("l{index}"), ty);
             }
         }
+        let value_args: Vec<String> = self
+            .cx
+            .arg_names
+            .iter()
+            .zip(&self.cx.arg_modes)
+            .filter(|(_, mode)| mode.is_empty())
+            .map(|(name, _)| name.clone())
+            .collect();
         let names = crate::ctor::Names {
             args: &self.cx.arg_names,
+            value_args: &value_args,
             locals: &locals,
+            struct_fields: &struct_fields,
         };
         let lifted = crate::ctor::lift(stmts, &names)?;
         if lifted.initializer.starts_with("this(") && !lifted.fields.is_empty() {

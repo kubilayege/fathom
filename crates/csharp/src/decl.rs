@@ -622,6 +622,9 @@ pub struct ModuleWriter<'u, 'a> {
     backing_uses: HashMap<u32, Vec<BackingFieldUse>>,
     /// Number of `<Name>k__BackingField` fields in this module with each C# identifier.
     backing_name_counts: HashMap<String, usize>,
+    /// For each `(caller_method, backing_cs_name)`, the distinct backing field rows
+    /// accessed by that method (`Some(rid)` in this module, `None` in another module).
+    method_backing_fields: HashMap<(u32, String), Vec<Option<u32>>>,
     /// The type being written has async methods, which cannot be in an
     /// unsafe context: its other members are marked unsafe one by one.
     safe_type: bool,
@@ -871,7 +874,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         for list in nested.values_mut() {
             list.sort_unstable();
         }
-        let (backing_uses, backing_name_counts) = Self::scan_backing_fields(universe, module);
+        let (backing_uses, backing_name_counts, method_backing_fields) =
+            Self::scan_backing_fields(universe, module);
         Self {
             universe,
             module,
@@ -891,6 +895,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             collapsed: Vec::new(),
             backing_uses,
             backing_name_counts,
+            method_backing_fields,
             field_initializers: HashMap::default(),
             closure_fields: Default::default(),
             generated: Vec::new(),
@@ -909,30 +914,37 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         &self.universe.module(self.module).metadata().tables
     }
 
+    #[allow(clippy::type_complexity)]
     fn scan_backing_fields(
         universe: &Universe<'a>,
         module: ModuleId,
-    ) -> (HashMap<u32, Vec<BackingFieldUse>>, HashMap<String, usize>) {
+    ) -> (
+        HashMap<u32, Vec<BackingFieldUse>>,
+        HashMap<String, usize>,
+        HashMap<(u32, String), Vec<Option<u32>>>,
+    ) {
         let loaded = universe.module(module);
         let metadata = loaded.metadata();
         let tables = &metadata.tables;
-        let mut backing_fields = HashSet::default();
+        let mut backing_fields: HashMap<u32, String> = HashMap::default();
         let mut backing_name_counts: HashMap<String, usize> = HashMap::default();
         for rid in 1..=tables.row_count(TableId::Field) {
             let Ok(row) = FieldRow::read(tables, rid) else {
                 continue;
             };
             if string(universe, module, row.name).ends_with("k__BackingField") {
-                backing_fields.insert(rid);
-                *backing_name_counts
-                    .entry(field_name(universe, module, rid))
-                    .or_insert(0) += 1;
+                let cs_name = field_name(universe, module, rid);
+                *backing_name_counts.entry(cs_name.clone()).or_insert(0) += 1;
+                backing_fields.insert(rid, cs_name);
             }
         }
         let mut uses: HashMap<u32, Vec<BackingFieldUse>> = HashMap::default();
+        let mut method_backing_fields: HashMap<(u32, String), Vec<Option<u32>>> =
+            HashMap::default();
         if backing_fields.is_empty() {
-            return (uses, backing_name_counts);
+            return (uses, backing_name_counts, method_backing_fields);
         }
+        let mut external_names: HashSet<String> = HashSet::default();
         for method_rid in 1..=tables.row_count(TableId::MethodDef) {
             let Ok(row) = MethodDefRow::read(tables, method_rid) else {
                 continue;
@@ -966,30 +978,56 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 let fathom_cil::opcodes::Operand::Token(token) = inst.operand else {
                     continue;
                 };
-                let field_rid = match token.table_id() {
-                    Some(TableId::Field) => Some(token.rid()),
+                let resolved = match token.table_id() {
+                    Some(TableId::Field) => backing_fields
+                        .get(&token.rid())
+                        .map(|name| (Some(token.rid()), name.clone())),
                     Some(TableId::MemberRef) => {
                         match universe.resolve_member_ref(module, token.rid()) {
                             Ok(MemberTarget::Member(MemberDef::Field(f))) if f.module == module => {
-                                Some(f.rid)
+                                backing_fields
+                                    .get(&f.rid)
+                                    .map(|name| (Some(f.rid), name.clone()))
                             }
-                            _ => None,
+                            Ok(MemberTarget::Member(MemberDef::Field(f))) => {
+                                let ext_tables = &universe.module(f.module).metadata().tables;
+                                FieldRow::read(ext_tables, f.rid)
+                                    .ok()
+                                    .filter(|r| {
+                                        string(universe, f.module, r.name)
+                                            .ends_with("k__BackingField")
+                                    })
+                                    .map(|_| (None, field_name(universe, f.module, f.rid)))
+                            }
+                            _ => MemberRefRow::read(tables, token.rid())
+                                .ok()
+                                .map(|r| string(universe, module, r.name))
+                                .filter(|raw| raw.ends_with("k__BackingField"))
+                                .map(|raw| (None, ident(&raw))),
                         }
                     }
                     _ => None,
                 };
-                if let Some(field_rid) = field_rid
-                    && backing_fields.contains(&field_rid)
-                {
-                    uses.entry(field_rid).or_default().push(BackingFieldUse {
-                        caller_method: method_rid,
-                        caller_owner,
-                        kind,
-                    });
+                if let Some((field_rid, cs_name)) = resolved {
+                    if let Some(rid) = field_rid {
+                        uses.entry(rid).or_default().push(BackingFieldUse {
+                            caller_method: method_rid,
+                            caller_owner,
+                            kind,
+                        });
+                    } else if external_names.insert(cs_name.clone()) {
+                        *backing_name_counts.entry(cs_name.clone()).or_insert(0) += 1;
+                    }
+                    let entry = method_backing_fields
+                        .entry((method_rid, cs_name))
+                        .or_default();
+                    if !entry.contains(&field_rid) {
+                        entry.push(field_rid);
+                    }
                 }
             }
         }
-        (uses, backing_name_counts)
+        (uses, backing_name_counts, method_backing_fields)
     }
 
     fn is_nested_in(&self, mut inner: u32, outer: u32) -> bool {
@@ -1058,10 +1096,14 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         }
     }
 
-    fn is_ctor_method(&self, method_rid: u32) -> bool {
+    fn is_matching_ctor(&self, method_rid: u32, is_static: bool) -> bool {
         MethodDefRow::read(self.tables(), method_rid).is_ok_and(|row| {
             let name = self.string(row.name);
-            name == ".ctor" || name == ".cctor"
+            if is_static {
+                name == ".cctor"
+            } else {
+                name == ".ctor"
+            }
         })
     }
 
@@ -2037,7 +2079,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         }
         let properties = metadata.type_properties(rid).unwrap_or_default();
         let events = metadata.type_events(rid).unwrap_or_default();
-        let mut ctor_spans: Vec<(usize, usize)> = Vec::new();
+        let mut ctor_spans: Vec<(usize, usize, bool)> = Vec::new();
         for method in metadata.type_methods(rid).unwrap_or_default() {
             if self.accessors.contains(&method)
                 || self.primary.as_ref().is_some_and(|(m, _, _)| *m == method)
@@ -2052,7 +2094,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 .map(|row| self.string(row.name))
                 .unwrap_or_default();
             if raw == ".ctor" || raw == ".cctor" {
-                ctor_spans.push((start, self.out.len()));
+                ctor_spans.push((start, self.out.len(), raw == ".cctor"));
             }
             if is_lambda_name(&raw) {
                 self.generated.push(Generated {
@@ -2147,17 +2189,44 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         start: usize,
         autos: Vec<AutoProperty>,
         field_lines: &HashMap<String, usize>,
-        ctor_spans: &[(usize, usize)],
+        ctor_spans: &[(usize, usize, bool)],
         nested_spans: &[(usize, usize)],
     ) {
         let end = self.out.len();
         let own = |line: usize| !nested_spans.iter().any(|(s, e)| (*s..*e).contains(&line));
-        let in_ctor = |line: usize| ctor_spans.iter().any(|(s, e)| (*s..*e).contains(&line));
+        let in_ctor = |line: usize, is_static: bool| {
+            ctor_spans
+                .iter()
+                .any(|&(s, e, stat)| stat == is_static && (s..e).contains(&line))
+        };
         let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '@';
+        let is_this_receiver = |before: &str| {
+            let Some(prefix) = before.strip_suffix("this") else {
+                return false;
+            };
+            !prefix
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '@' || c == '.')
+        };
+        // Collect this type's own member spans (`start..end`, outside nested types)
+        // along with the IL methods (direct + inlined) that produced each span.
+        let own_member_methods: Vec<(usize, usize, Vec<u32>)> = self
+            .member_spans
+            .iter()
+            .zip(&self.member_inlined)
+            .filter(|&((_, s, e), _)| *s >= start && *e <= end && own(*s))
+            .map(|((methods, s, e), inside)| {
+                let mut all = methods.clone();
+                all.extend(inside.iter().copied());
+                (*s, *e, all)
+            })
+            .collect();
         for auto in autos {
             let Some(&field_line) = field_lines.get(&auto.backing) else {
                 continue;
             };
+            let is_static = auto.head.contains(" static ");
             let access = format!(".{}", auto.backing);
             let mut safe = true;
             let mut has_external_use = false;
@@ -2177,7 +2246,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                         BackingAccessKind::Write => {
                             if !auto.has_setter || auto.is_init {
                                 if u.caller_owner != auto.owner_rid
-                                    || !self.is_ctor_method(u.caller_method)
+                                    || !self.is_matching_ctor(u.caller_method, is_static)
                                 {
                                     safe = false;
                                 }
@@ -2222,12 +2291,69 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             if !safe {
                 continue;
             }
-            let mut uses = Vec::new();
+            // Constructors of this type (plus any methods inlined into them),
+            // used to attribute field-declaration initializer lines.
+            let mut owner_ctors: Vec<u32> = Vec::new();
+            for m in self
+                .universe
+                .module(self.module)
+                .metadata()
+                .type_methods(auto.owner_rid)
+                .unwrap_or_default()
+            {
+                if MethodDefRow::read(self.tables(), m).is_ok_and(|r| {
+                    let n = self.string(r.name);
+                    n == ".ctor" || n == ".cctor"
+                }) {
+                    owner_ctors.push(m);
+                    if let Some(inlined) = self.body_inlined.get(&m) {
+                        owner_ctors.extend(inlined.iter().copied());
+                    }
+                }
+            }
+            let mut rewrites: Vec<(usize, Vec<usize>)> = Vec::new();
             for line in (start..end).filter(|&l| own(l) && l != field_line) {
                 if (auto.start..auto.end).contains(&line) {
                     continue;
                 }
                 let text = &self.out[line];
+                if !text.contains(&access) {
+                    continue;
+                }
+                // Determine from IL whether the member producing this line actually
+                // accesses THIS type's backing field, another type's same-named
+                // backing field, or both.
+                let line_methods: &[u32] = own_member_methods
+                    .iter()
+                    .find(|(s, e, _)| (*s..*e).contains(&line))
+                    .map(|(_, _, ms)| ms.as_slice())
+                    .unwrap_or(&owner_ctors);
+                let (uses_own, uses_other) = if let Some(field_rid) = auto.field_rid {
+                    let mut own_hit = false;
+                    let mut other_hit = false;
+                    for &m in line_methods {
+                        if let Some(fids) =
+                            self.method_backing_fields.get(&(m, auto.backing.clone()))
+                        {
+                            for &fid in fids {
+                                if fid == Some(field_rid) {
+                                    own_hit = true;
+                                } else {
+                                    other_hit = true;
+                                }
+                            }
+                        }
+                    }
+                    (own_hit, other_hit)
+                } else {
+                    (true, true)
+                };
+                if !uses_own {
+                    // Every `.{backing}` on this line belongs to another type's
+                    // backing field (e.g. a struct field on a local), not ours.
+                    continue;
+                }
+                let mut line_positions = Vec::new();
                 for (at, _) in text.match_indices(&access) {
                     let after_at = at + access.len();
                     if text[after_at..].starts_with(is_word) {
@@ -2235,6 +2361,15 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     }
                     let before = text[..at].trim_end();
                     let after = text[after_at..].trim_start();
+                    let is_this = is_this_receiver(before);
+                    if uses_other && (is_static || !is_this) {
+                        // This method touches both our backing field and another
+                        // type's same-named backing field, and this receiver is not
+                        // unambiguously `this`: refuse to collapse rather than risk
+                        // rewriting the other type's backing field.
+                        safe = false;
+                        continue;
+                    }
                     // What comes before the whole access (`ref this.X`).
                     let receiver = before
                         .trim_end_matches(|c: char| c.is_alphanumeric() || "_@.:".contains(c));
@@ -2266,15 +2401,20 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                         .any(|op| after.starts_with(op))
                         || before.ends_with("++")
                         || before.ends_with("--");
-                    // A get-only property is set only in a constructor,
-                    // through `this` (or its type, when static).
-                    let receiver_ok = before.ends_with("this") || auto.head.contains(" static ");
+                    // A get-only or init-only property is set only in a matching
+                    // constructor, through `this` (or its type, when static).
+                    let receiver_ok = is_this || is_static;
                     if by_reference
-                        || writes && !auto.has_setter && (!in_ctor(line) || !receiver_ok)
+                        || writes
+                            && (!auto.has_setter || auto.is_init)
+                            && (!in_ctor(line, is_static) || !receiver_ok)
                     {
                         safe = false;
                     }
-                    uses.push(line);
+                    line_positions.push(at);
+                }
+                if !line_positions.is_empty() {
+                    rewrites.push((line, line_positions));
                 }
             }
             if !safe {
@@ -2317,18 +2457,14 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             if has_external_use {
                 self.collapsed.push((access.clone(), renamed.clone()));
             }
-            for line in uses {
+            for (line, positions) in rewrites {
                 let text = std::mem::take(&mut self.out[line]);
                 let mut out = String::with_capacity(text.len());
                 let mut last = 0;
-                for (at, _) in text.match_indices(&access) {
-                    let after_at = at + access.len();
-                    if text[after_at..].starts_with(is_word) {
-                        continue;
-                    }
+                for at in positions {
                     out.push_str(&text[last..at]);
                     out.push_str(&renamed);
-                    last = after_at;
+                    last = at + access.len();
                 }
                 out.push_str(&text[last..]);
                 self.out[line] = out;
@@ -6076,6 +6212,213 @@ while (!(flag));";
         assert!(
             code.contains("public int Clean { get; set; }"),
             "clean auto-property should still collapse:\n{code}"
+        );
+    }
+
+    #[test]
+    fn auto_property_collapse_does_not_rewrite_other_type_same_name_backing_field() {
+        use fathom_cil::write::{Body, Builder};
+
+        let mut b = Builder::new();
+        let mod_name = b.string("Test.dll");
+        let guid = b.guid([3; 16]);
+        b.add(TableId::Module, &[0, mod_name, guid, 0, 0]);
+        let asm_name = b.string("Test");
+        let empty = b.string("");
+        b.add(
+            TableId::Assembly,
+            &[0x8004, 1, 0, 0, 0, 0, 0, asm_name, empty],
+        );
+        let corlib = b.string("mscorlib");
+        let asm_ref = b.add(TableId::AssemblyRef, &[4, 0, 0, 0, 0, 0, corlib, empty, 0]);
+        let sys_ns = b.string("System");
+        let obj_name = b.string("Object");
+        let obj_ref = b.add(TableId::TypeRef, &[asm_ref.0, obj_name, sys_ns]);
+        let cg_ns = b.string("System.Runtime.CompilerServices");
+        let cg_name = b.string("CompilerGeneratedAttribute");
+        let cg_ref = b.add(TableId::TypeRef, &[asm_ref.0, cg_name, cg_ns]);
+        let void_sig = b.blob(&[0x20, 0x00, 0x01]);
+        let cg_ctor_name = b.string(".ctor");
+        let cg_ctor = b.add(TableId::MemberRef, &[cg_ref.0, cg_ctor_name, void_sig]);
+        let empty_attr = b.blob(&[0x01, 0x00, 0x00, 0x00]);
+
+        let module_name = b.string("<Module>");
+        b.add(TableId::TypeDef, &[0, module_name, empty, 0, 1, 1]);
+
+        let i4_field = b.blob(&[0x06, 0x08]);
+        let get_i4_sig = b.blob(&[0x20, 0x00, 0x08]);
+        let set_i4_sig = b.blob(&[0x20, 0x01, 0x01, 0x08]);
+        let prop_i4_sig = b.blob(&[0x28, 0x00, 0x08]);
+        let ns = b.string("Demo");
+        let backing_name = b.string("<Mastery>k__BackingField");
+        let get_name = b.string("get_Mastery");
+        let set_name = b.string("set_Mastery");
+        let prop_name = b.string("Mastery");
+
+        let getter_body = |field: Token| -> Body {
+            let mut code = vec![0x02, 0x7b]; // ldarg.0; ldfld
+            code.extend_from_slice(&field.0.to_le_bytes());
+            code.push(0x2a);
+            Body {
+                code,
+                max_stack: 2,
+                locals: 0,
+                init_locals: false,
+                clauses: Vec::new(),
+            }
+        };
+        let setter_body = |field: Token| -> Body {
+            let mut code = vec![0x02, 0x03, 0x7d]; // ldarg.0; ldarg.1; stfld
+            code.extend_from_slice(&field.0.to_le_bytes());
+            code.push(0x2a);
+            Body {
+                code,
+                max_stack: 2,
+                locals: 0,
+                init_locals: false,
+                clauses: Vec::new(),
+            }
+        };
+
+        // Holder: get-only auto-property Mastery (field 1, method 1).
+        let holder_name = b.string("Holder");
+        let type_holder = b.add(
+            TableId::TypeDef,
+            &[0x0010_0001, holder_name, ns, obj_ref.0, 1, 1],
+        );
+        let f_holder = b.add(TableId::Field, &[0x0003, backing_name, i4_field]); // internal
+        let rva_h_get = b.body(&getter_body(f_holder));
+        let m_h_get = b.add(
+            TableId::MethodDef,
+            &[rva_h_get, 0, 0x0806, get_name, get_i4_sig, 1],
+        );
+        b.add(
+            TableId::CustomAttribute,
+            &[m_h_get.0, cg_ctor.0, empty_attr],
+        );
+        b.add(TableId::PropertyMap, &[type_holder.rid(), 1]);
+        let p_holder = b.add(TableId::Property, &[0, prop_name, prop_i4_sig]);
+        b.add(TableId::MethodSemantics, &[0x2, m_h_get.rid(), p_holder.0]);
+
+        let mut sig_write_holder = vec![0x20, 0x01, 0x01, 0x12]; // instance void(class Holder)
+        fathom_cil::write::compressed_u32(type_holder.rid() << 2, &mut sig_write_holder);
+        let sig_write_holder_blob = b.blob(&sig_write_holder);
+
+        // ConsumerOnlyOther: has its own Mastery { get; private set; } (field 2, methods 2..=4),
+        // and a method WriteOther(Holder h) that ONLY writes h.<Mastery>k__BackingField = 1.
+        let c1_name = b.string("ConsumerOnlyOther");
+        let type_c1 = b.add(
+            TableId::TypeDef,
+            &[0x0010_0001, c1_name, ns, obj_ref.0, 2, 2],
+        );
+        let f_c1 = b.add(TableId::Field, &[0x0001, backing_name, i4_field]);
+        let rva_c1_get = b.body(&getter_body(f_c1));
+        let m_c1_get = b.add(
+            TableId::MethodDef,
+            &[rva_c1_get, 0, 0x0806, get_name, get_i4_sig, 1],
+        );
+        let rva_c1_set = b.body(&setter_body(f_c1));
+        let m_c1_set = b.add(
+            TableId::MethodDef,
+            &[rva_c1_set, 0, 0x0801, set_name, set_i4_sig, 1],
+        );
+        let mut c1_code = vec![0x03, 0x17, 0x7d]; // ldarg.1 (Holder); ldc.i4.1; stfld Holder.<Mastery>k__BackingField
+        c1_code.extend_from_slice(&f_holder.0.to_le_bytes());
+        c1_code.push(0x2a);
+        let rva_c1_use = b.body(&Body {
+            code: c1_code,
+            max_stack: 3,
+            locals: 0,
+            init_locals: false,
+            clauses: Vec::new(),
+        });
+        let m_write_other_name = b.string("WriteOther");
+        b.add(
+            TableId::MethodDef,
+            &[
+                rva_c1_use,
+                0,
+                0x0006,
+                m_write_other_name,
+                sig_write_holder_blob,
+                1,
+            ],
+        );
+        for m in [m_c1_get, m_c1_set] {
+            b.add(TableId::CustomAttribute, &[m.0, cg_ctor.0, empty_attr]);
+        }
+        b.add(TableId::PropertyMap, &[type_c1.rid(), 2]);
+        let p_c1 = b.add(TableId::Property, &[0, prop_name, prop_i4_sig]);
+        b.add(TableId::MethodSemantics, &[0x2, m_c1_get.rid(), p_c1.0]);
+        b.add(TableId::MethodSemantics, &[0x1, m_c1_set.rid(), p_c1.0]);
+
+        // ConsumerBoth: has its own Mastery { get; private set; } (field 3, methods 5..=7),
+        // and a method CopyOwnToHolder(Holder h) that reads this.<Mastery>k__BackingField
+        // AND writes h.<Mastery>k__BackingField in the SAME method.
+        let c2_name = b.string("ConsumerBoth");
+        let type_c2 = b.add(
+            TableId::TypeDef,
+            &[0x0010_0001, c2_name, ns, obj_ref.0, 3, 5],
+        );
+        let f_c2 = b.add(TableId::Field, &[0x0001, backing_name, i4_field]);
+        let rva_c2_get = b.body(&getter_body(f_c2));
+        let m_c2_get = b.add(
+            TableId::MethodDef,
+            &[rva_c2_get, 0, 0x0806, get_name, get_i4_sig, 1],
+        );
+        let rva_c2_set = b.body(&setter_body(f_c2));
+        let m_c2_set = b.add(
+            TableId::MethodDef,
+            &[rva_c2_set, 0, 0x0801, set_name, set_i4_sig, 1],
+        );
+        let mut c2_code = vec![0x03, 0x02, 0x7b]; // ldarg.1 (Holder); ldarg.0 (this); ldfld ConsumerBoth.<Mastery>k__BackingField
+        c2_code.extend_from_slice(&f_c2.0.to_le_bytes());
+        c2_code.push(0x7d); // stfld Holder.<Mastery>k__BackingField
+        c2_code.extend_from_slice(&f_holder.0.to_le_bytes());
+        c2_code.push(0x2a);
+        let rva_c2_use = b.body(&Body {
+            code: c2_code,
+            max_stack: 3,
+            locals: 0,
+            init_locals: false,
+            clauses: Vec::new(),
+        });
+        let m_copy_name = b.string("CopyOwnToHolder");
+        b.add(
+            TableId::MethodDef,
+            &[rva_c2_use, 0, 0x0006, m_copy_name, sig_write_holder_blob, 1],
+        );
+        for m in [m_c2_get, m_c2_set] {
+            b.add(TableId::CustomAttribute, &[m.0, cg_ctor.0, empty_attr]);
+        }
+        b.add(TableId::PropertyMap, &[type_c2.rid(), 3]);
+        let p_c2 = b.add(TableId::Property, &[0, prop_name, prop_i4_sig]);
+        b.add(TableId::MethodSemantics, &[0x2, m_c2_get.rid(), p_c2.0]);
+        b.add(TableId::MethodSemantics, &[0x1, m_c2_set.rid(), p_c2.0]);
+
+        let bytes = b.finish(Token(0));
+        let files = vec![fathom_cil::LoadedFile {
+            path: std::path::PathBuf::from("Test.dll"),
+            bytes,
+        }];
+        let universe = Universe::new(&files);
+        let (code, _) = ModuleWriter::new(&universe, ModuleId(0)).write();
+        assert!(
+            !code.contains(".Mastery ="),
+            "must never rewrite Holder's get-only backing field write to .Mastery =:\n{code}"
+        );
+        assert!(
+            code.contains("public int Mastery { get; private set; }"),
+            "ConsumerOnlyOther.Mastery should still collapse when its own methods don't mix receivers:\n{code}"
+        );
+        assert!(
+            code.contains(".___Mastery_k__BackingField = 1;"),
+            "ConsumerOnlyOther.WriteOther must preserve Holder's backing field write:\n{code}"
+        );
+        assert!(
+            code.contains(".___Mastery_k__BackingField = ___Mastery_k__BackingField;")
+                || code.contains(".___Mastery_k__BackingField = this.___Mastery_k__BackingField;"),
+            "ConsumerBoth.CopyOwnToHolder must preserve Holder's backing field write:\n{code}"
         );
     }
 
