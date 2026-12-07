@@ -5913,7 +5913,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             };
             let base_access = (kind == CallKind::Call || !callee.is_virtual)
                 && receiver.is_some_and(|r| r.text == "this")
-                && owner.as_deref() != Some(&self.declaring_type_text()?);
+                && self.is_base_class(owner_sig.as_ref());
             let target = if base_access {
                 "base".to_string()
             } else {
@@ -5957,7 +5957,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             // reaches it when this class hides the name.
             let base_access = (kind == CallKind::Call || !callee.is_virtual)
                 && receiver.is_some_and(|r| r.text == "this")
-                && owner.as_deref() != Some(&self.declaring_type_text()?);
+                && self.is_base_class(owner_sig.as_ref());
             let target = if base_access {
                 "base".to_string()
             } else {
@@ -6093,7 +6093,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 // even when this class hides or overrides the name.
                 let base_call = (kind == CallKind::Call || !callee.is_virtual)
                     && receiver.text == "this"
-                    && owner.as_deref() != Some(&self.declaring_type_text()?)
+                    && self.is_base_class(owner_sig.as_ref())
                     && !self.cx.is_value_type;
                 if base_call {
                     format!("base.{name}{generic}({})", texts.join(", "))
@@ -6744,6 +6744,20 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         false
     }
 
+    fn is_base_class(&self, owner: Option<&TypeSig>) -> bool {
+        let Some(owner) = owner else {
+            return false;
+        };
+        let Some(owner_id) = self.class_definition(owner) else {
+            return false;
+        };
+        if owner_id == self.cx.declaring {
+            return false;
+        }
+        self.class_chain(Token::new(TableId::TypeDef, self.cx.declaring.rid))
+            .is_some_and(|chain| chain.into_iter().skip(1).any(|id| id == owner_id))
+    }
+
     fn call_receiver(
         &self,
         receiver: &Expr,
@@ -6781,7 +6795,12 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 self.ty(owner)?,
                 self.as_object(receiver)?
             )),
-            _ if receiver.text == "this" => Ok("this".into()),
+            _ if receiver.text == "this"
+                && (self.class_definition(owner) == Some(self.cx.declaring)
+                    || self.is_base_class(Some(owner))) =>
+            {
+                Ok("this".into())
+            }
             Some(ty) if self.derives_without_hiding(ty, owner, name, params) => {
                 Ok(paren(&receiver.text))
             }
