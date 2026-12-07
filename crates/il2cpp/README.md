@@ -16,8 +16,9 @@ per assembly with `fathom_cil::write`:
 - methods with parameters, default values and P/Invoke rows
 - properties and events, including the ones the Unity linker stripped while it
   kept their accessors
-- custom attributes, decoded from IL2CPP's own encoding (metadata version 29
-  and later)
+- custom attributes, decoded from IL2CPP's own encoding on metadata version 29
+  and later, and recovered from `attributesInfo`/`attributeTypes` + ARM64
+  `customAttributeGenerators` callbacks on versions 24 and 27
 - explicit interface implementations, recovered from the vtable and, for
   interfaces, from the `Namespace.IFace.Method` names the compiler gives them
 - `modreq(InAttribute)` on the `in` parameters of virtual methods, which IL2CPP
@@ -515,13 +516,13 @@ Status on December 5, 2026:
 
 ## Limits
 
-- Metadata versions 24 (24.0–24.5), 27 (27.0–27.2), 29 (29.0–29.1), 31, and 39.
-  - Versions 29, 31, and 39 are verified against real ARM64 Android builds.
-  - Versions 24 (24.0–24.5) and 27 (27.0–27.2) support metadata parsing, binary
-    registration, and lifting (including flat `methodPointers`, `metadataUsages`,
-    pre-v27.2 `Il2CppType` bitfields, and pre-v29 `MethodInfo` / default-value
-    layouts); custom attributes are omitted below v29 because IL2CPP stored
-    them in compiled C++ generator callbacks rather than `attributeData` blobs.
+- Metadata versions 24 (24.0–24.5), 27 (27.0–27.2), 29 (29.0–29.1), 31, and 39,
+  all verified against real ARM64 Android builds.
+  - On versions 24 and 27, custom attributes are recovered from metadata
+    attribute-type tables and ARM64 `customAttributeGenerators` callbacks (fixed
+    arguments, named fields/properties, and parameterless constructors; complex
+    generator expressions that cannot be decoded statically are skipped rather
+    than fabricated).
 - In some builds of both versions, Google Play PairIP adds a dependency on
   `libpairipcore.so`. It encrypts `0xc7b0` bytes of metadata usage variables
   on disk. A `DT_INIT` stub calls PairIP to decrypt them at load time.
