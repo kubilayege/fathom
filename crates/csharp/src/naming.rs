@@ -361,7 +361,7 @@ pub fn name_variables(texts: &[&str], reserved: &HashSet<String>) -> Vec<String>
     let mut taken: HashSet<String> = reserved.clone();
     let mut variables: Vec<(usize, String)> = Vec::new();
     crate::lambda::identifiers(&joined, |at, word| {
-        if is_variable(word) {
+        if is_variable(word) && !reserved.contains(word) {
             if !variables.iter().any(|(_, w)| w == word) {
                 variables.push((at, word.to_string()));
             }
@@ -505,5 +505,13 @@ mod tests {
         let text = "int l0 = 1;\nint l1 = 2;\nint num = 3;";
         let out = name_variables(&[text], &HashSet::default());
         assert_eq!(out[0], "int num2 = 1;\nint num3 = 2;\nint num = 3;");
+    }
+
+    #[test]
+    fn reserved_parameter_looking_like_generated_variable_is_not_renamed() {
+        let text = "return s1_0.CompareTo(s2_1);";
+        let reserved = HashSet::from_iter(["s1_0".to_string(), "s2_1".to_string()]);
+        let out = name_variables(&[text], &reserved);
+        assert_eq!(out[0], "return s1_0.CompareTo(s2_1);");
     }
 }
