@@ -80,8 +80,8 @@ impl ResolvedCall {
     }
 }
 
-/// Matches the Unity 6000 ARM64 interface-offset search, including its fallback,
-/// before asking the matching v31 or v39 metadata to resolve the slot.
+/// Matches the IL2CPP ARM64 interface-offset search, including its fallback,
+/// before asking the matching v27, v29, v31, or v39 metadata to resolve the slot.
 pub(crate) fn resolve(
     file: &object::File<'_>,
     code_bytes: &[u8],
@@ -151,12 +151,12 @@ pub(crate) fn resolve_batch<'a>(
 fn dispatch_sites(
     file: &object::File<'_>,
     code: &Code,
-    helpers: &mut BTreeMap<u64, bool>,
+    helpers: &mut BTreeMap<u64, Option<u32>>,
 ) -> Vec<DispatchSite> {
     scan(code, |address| {
         *helpers
             .entry(address)
-            .or_insert_with(|| slow_path(file, address))
+            .or_insert_with(|| slow_path_count_offset(file, address))
     })
 }
 
@@ -261,7 +261,18 @@ fn words(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-fn scan(code: &Code, mut is_slow_path: impl FnMut(u64) -> bool) -> Vec<DispatchSite> {
+const INTERFACE_OFFSETS_COUNT_V29_0: u32 = 0x12a;
+const INTERFACE_OFFSETS_COUNT_V29_1: u32 = 0x12e;
+
+fn interface_offsets_count(word: u32) -> Option<u32> {
+    match word & 0xfffffc00 {
+        0x79425400 => Some(INTERFACE_OFFSETS_COUNT_V29_0), // LDRH wR, [xC, #0x12a] (v27 / v29.0)
+        0x79425c00 => Some(INTERFACE_OFFSETS_COUNT_V29_1), // LDRH wR, [xC, #0x12e] (v29.1 / v31 / v39)
+        _ => None,
+    }
+}
+
+fn scan(code: &Code, mut slow_path_count: impl FnMut(u64) -> Option<u32>) -> Vec<DispatchSite> {
     // Most methods have no interface dispatch. Only index branch edges when
     // a window has the required ADRP, class count load and two fallback branches.
     let candidates: Vec<_> = code
@@ -270,7 +281,7 @@ fn scan(code: &Code, mut is_slow_path: impl FnMut(u64) -> bool) -> Vec<DispatchS
         .enumerate()
         .filter_map(|(index, row)| {
             (row[0] & 0x9f000000 == 0x90000000
-                && row[3] & 0xfffffc00 == (0x79400000 | ((0x12e / 2) << 10))
+                && interface_offsets_count(row[3]).is_some()
                 && row[16] & 0xfc000000 == 0x94000000
                 && row[17] & 0xfc000000 == 0x14000000)
                 .then_some(index)
@@ -287,7 +298,7 @@ fn scan(code: &Code, mut is_slow_path: impl FnMut(u64) -> bool) -> Vec<DispatchS
     }
     let mut sites: Vec<_> = candidates
         .into_iter()
-        .filter_map(|index| dispatch_at(code, index, &incoming, &mut is_slow_path))
+        .filter_map(|index| dispatch_at(code, index, &incoming, &mut slow_path_count))
         .collect();
     sites.sort_unstable_by_key(|site| site.call);
     // One dispatch must have one unambiguous type/slot.
@@ -453,11 +464,12 @@ fn dispatch_at(
     code: &Code,
     start: usize,
     incoming: &BTreeMap<usize, Vec<usize>>,
-    is_slow_path: &mut impl FnMut(u64) -> bool,
+    slow_path_count: &mut impl FnMut(u64) -> Option<u32>,
 ) -> Option<DispatchSite> {
     let row = code
         .instructions
         .get(start..start + MIN_LOOKUP_INSTRUCTIONS)?;
+    let count_offset = interface_offsets_count(row[3])?;
     let (got_reg, receiver, class, count, cursor, candidate) = (
         rd(row[0]),
         rn(row[1]),
@@ -475,7 +487,7 @@ fn dispatch_at(
         || [class, count, 1, cursor].contains(&candidate)
         || !unsigned_load_with_immediate(row[1], 0xf9400000, class, receiver, 0)
         || row[2] & 0xffc003ff != (0xf9400000 | got_reg << 5 | got_reg)
-        || !unsigned_load_with_immediate(row[3], 0x79400000, count, class, 0x12e / 2)
+        || !unsigned_load_with_immediate(row[3], 0x79400000, count, class, count_offset / 2)
         || !unsigned_load_with_immediate(row[4], 0xf9400000, 1, got_reg, 0)
         || row[5] & 0xff00001f != (0xb4000000 | count)
         || code.target(start + 5)? != code.address(start + 14)
@@ -488,7 +500,6 @@ fn dispatch_at(
         || row[12] != add_x_imm(cursor, cursor, 0x10)
         || row[13] & 0xff00001f != 0x54000001 // B.NE loop
         || code.target(start + 13)? != code.address(start + 8)
-        || row[14] != mov_x(0, receiver)
         || row[16] & 0xfc000000 != 0x94000000 // BL slow path
         || row[17] & 0xfc000000 != 0x14000000
     // B common invoke
@@ -497,10 +508,19 @@ fn dispatch_at(
     }
     let got =
         adrp(row[0], code.address(start))?.checked_add(u64::from((row[2] >> 10) & 0xfff) * 8)?;
-    let slot = match row[15] {
-        0x2a1f03e2 => 0, // MOV w2, wzr
-        word if word & 0xffe0001f == 0x52800002 => ((word >> 5) & 0xffff) as u16,
-        _ => return None,
+    let parse_slot = |word: u32| match word {
+        0x2a1f03e2 => Some(0), // MOV w2, wzr
+        word if word & 0xffe0001f == 0x52800002 => Some(((word >> 5) & 0xffff) as u16),
+        _ => None,
+    };
+    // Older NDK Clang (Unity 2021.3 / 2022.3) often schedules `MOV w2, #slot`
+    // before `MOV x0, receiver` on the slow-path fallback.
+    let slot = if row[14] == mov_x(0, receiver) {
+        parse_slot(row[15])?
+    } else if row[15] == mov_x(0, receiver) {
+        parse_slot(row[14])?
+    } else {
+        return None;
     };
 
     let fast = code.index(code.target(start + 10)?)?;
@@ -530,7 +550,7 @@ fn dispatch_at(
             }
         }
     }
-    if !is_slow_path(code.target(start + 16)?) {
+    if slow_path_count(code.target(start + 16)?) != Some(count_offset) {
         return None;
     }
     Some(DispatchSite {
@@ -586,21 +606,20 @@ fn invoke_at(code: &Code, start: usize, receiver: u32) -> Option<Invocation> {
         return None; // LDP function, method metadata, [x0]
     }
     let (function, method) = (rd(pair), (pair >> 10) & 31);
-    if !(1..=18).contains(&function)
-        || !(1..=7).contains(&method)
-        || function == method
-        || code.instructions.get(start + 1) != Some(&mov_x(0, receiver))
-    {
+    if !(1..=18).contains(&function) || !(1..=7).contains(&method) || function == method {
         return None;
     }
+    let mut set_receiver = false;
     let mut restored_link = false;
+    let mut restored_sp = false;
     let mut restored_callee = false;
+    let mut restored_regs: u32 = 0;
     let mut arg_mask: Option<u8> = Some(0);
-    for index in start + 2..start + 12 {
+    for index in start + 1..start + 12 {
         let word = *code.instructions.get(index)?;
         let tail_transfer = word == (0xd61f0000 | function << 5);
         if tail_transfer || word == (0xd63f0000 | function << 5) {
-            if restored_link != tail_transfer {
+            if !set_receiver || restored_link != tail_transfer || restored_sp != tail_transfer {
                 return None;
             }
             // A direct call display needs x0 = receiver, contiguous x1..xN user args,
@@ -618,9 +637,17 @@ fn invoke_at(code: &Code, start: usize, receiver: u32) -> Option<Invocation> {
                 integer_argument_count,
             });
         }
+        if !set_receiver
+            && !restored_sp
+            && (restored_regs & (1 << receiver)) == 0
+            && word == mov_x(0, receiver)
+        {
+            set_receiver = true;
+            continue;
+        }
         let destination = rd(word);
         let source = (word >> 16) & 31;
-        if !restored_link
+        if !restored_sp
             && word == mov_x(destination, source)
             && (1..=7).contains(&destination)
             && destination != method
@@ -636,22 +663,58 @@ fn invoke_at(code: &Code, start: usize, receiver: u32) -> Option<Invocation> {
             continue;
         }
         // A tail call can restore pairs of callee-saved registers, then link register and SP.
+        // Older NDK Clang (Unity 2021.3 / v29.0) restores x30 in an offset pair
+        // (e.g. `ldp x19, x30, [sp, #0x10]`) before popping SP with a final post-indexed
+        // callee-saved load (`ldp x21, x20, [sp], #0x20` or `ldr x20, [sp], #0x20`).
         let second = (word >> 10) & 31;
-        if word & 0xffc003e0 == 0xa94003e0
-            && (19..=29).contains(&destination)
-            && (19..=29).contains(&second)
-            && !restored_link
-        {
-            restored_callee = true;
-            continue;
+        if word & 0xffc003e0 == 0xa94003e0 && !restored_sp {
+            if (19..=29).contains(&destination) && (19..=29).contains(&second) {
+                restored_callee = true;
+                restored_regs |= (1 << destination) | (1 << second);
+                continue;
+            }
+            if !restored_link
+                && ((destination == 30 && (19..=29).contains(&second))
+                    || (second == 30 && (19..=29).contains(&destination)))
+            {
+                restored_callee = true;
+                restored_link = true;
+                restored_regs |= (1 << destination) | (1 << second);
+                continue;
+            }
         }
-        // ldp x30, xR, [sp], #imm  OR  ldr x30, [sp], #imm
-        let restores_lr_pair = word & 0xffc003ff == 0xa8c003fe && (19..=29).contains(&second);
-        let restores_lr_single = word & 0xffe00fff == 0xf84007fe;
-        if (!restores_lr_pair && !restores_lr_single) || restored_link {
+        if restored_sp {
             return None;
         }
-        restored_link = true;
+        let pair_pop_imm = (word >> 15) & 0x7f;
+        let single_pop_imm = (word >> 12) & 0x1ff;
+        let pops_lr_pair = word & 0xffc003e0 == 0xa8c003e0
+            && matches!(pair_pop_imm, 1..=63)
+            && ((destination == 30 && (19..=29).contains(&second))
+                || (second == 30 && (19..=29).contains(&destination)));
+        let pops_lr_single = word & 0xffe00fff == 0xf84007fe && matches!(single_pop_imm, 1..=255);
+        if !restored_link && (pops_lr_pair || pops_lr_single) {
+            restored_link = true;
+            restored_sp = true;
+            continue;
+        }
+        let pops_callee_pair = word & 0xffc003e0 == 0xa8c003e0
+            && matches!(pair_pop_imm, 1..=63)
+            && (19..=29).contains(&destination)
+            && (19..=29).contains(&second);
+        let pops_callee_single = word & 0xffe00fe0 == 0xf84007e0
+            && matches!(single_pop_imm, 1..=255)
+            && (19..=29).contains(&destination);
+        if restored_link && (pops_callee_pair || pops_callee_single) {
+            restored_callee = true;
+            restored_sp = true;
+            restored_regs |= 1 << destination;
+            if pops_callee_pair {
+                restored_regs |= 1 << second;
+            }
+            continue;
+        }
+        return None;
     }
     None
 }
@@ -723,12 +786,24 @@ fn executable_words(file: &object::File<'_>, address: u64, count: usize) -> Opti
     (result.len() == count && sections.next().is_none()).then_some(result)
 }
 
-/// Fingerprint the stock v31 slow-path wrapper. Position-dependent direct calls
-/// are validated as executable; the first helper must contain the stock
-/// variance lookup ending in the same vtable entry calculation.
+/// Fingerprint the stock IL2CPP slow-path wrapper (v27, v29, v31, or v39).
+/// Position-dependent direct calls are validated as executable; the first helper
+/// must contain the matching variance lookup ending in the same vtable entry calculation.
 pub(crate) fn slow_path(file: &object::File<'_>, address: u64) -> bool {
+    slow_path_count_offset(file, address).is_some()
+}
+
+fn slow_path_count_offset(file: &object::File<'_>, address: u64) -> Option<u32> {
+    if slow_path_v31(file, address) {
+        return Some(INTERFACE_OFFSETS_COUNT_V29_1);
+    }
+    slow_path_v29(file, address)
+}
+
+fn slow_path_v31(file: &object::File<'_>, address: u64) -> bool {
     // Save receiver, interface and slot; look up class, then test the optional
-    // COM path. All internal branches must retain their exact destinations.
+    // COM path (v31/v39 bitfield at +0x135 bit 12). All internal branches must
+    // retain their exact destinations.
     const BODY: [u32; 34] = [
         0xa9bd5ffe, 0xa90157f6, 0xa9024ff4, 0xf9400015, 0xaa0003f6, 0x2a0203f3, 0xaa0103f4,
         0xaa1503e0, 0x94000000, 0xaa0003f7, 0xb50001e0, 0x9104d6a8, 0x79400108, 0x36600228,
@@ -741,21 +816,111 @@ pub(crate) fn slow_path(file: &object::File<'_>, address: u64) -> bool {
     };
     fingerprint(file, address, &body, &BODY)
         && branch_target(body[8], address + 8 * 4)
-            .is_some_and(|lookup| variance_lookup(file, lookup))
+            .is_some_and(|lookup| variance_lookup(file, lookup, INTERFACE_OFFSETS_COUNT_V29_1))
 }
 
-fn variance_lookup(file: &object::File<'_>, address: u64) -> bool {
-    // Stock generic-variance table scan, with its slot and vtable calculation.
-    const BODY: [u32; 38] = [
-        0xf9403028, 0xb4000328, 0xf81c0ffe, 0xa9015ff8, 0xa90257f6, 0xa9034ff4, 0x79425c08,
+fn slow_path_v29(file: &object::File<'_>, address: u64) -> Option<u32> {
+    // Stock v27/v29 slow-path wrapper: identical to v31 except the COM flag is
+    // loaded with a single `ldrb w8, [x21, #0x136]` (v29.1, count at +0x12e) or
+    // `ldrb w8, [x21, #0x133]` (v27/v29.0, count at +0x12a) followed by `tbz w8, #4`,
+    // and older NDK Clang pairs callee-saved registers in reverse stack order.
+    const PROLOGUE_NEW: [u32; 3] = [0xa9bd5ffe, 0xa90157f6, 0xa9024ff4];
+    const EPILOGUE_NEW: [u32; 5] = [0xa9424ff4, 0xa94157f6, 0xaa1703e0, 0xa8c35ffe, 0xd65f03c0];
+    const EPILOGUE_NEW_ALT: [u32; 5] = [0xa9424ff4, 0xaa1703e0, 0xa94157f6, 0xa8c35ffe, 0xd65f03c0];
+    const PROLOGUE_OLD: [u32; 3] = [0xa9bd5bf7, 0xa90153f5, 0xa9027bf3];
+    const EPILOGUE_OLD: [u32; 5] = [0xa9427bf3, 0xa94153f5, 0xaa1703e0, 0xa8c35bf7, 0xd65f03c0];
+    const HEAD: [u32; 8] = [
+        0xf9400015, 0xaa0003f6, 0x2a0203f3, 0xaa0103f4, 0xaa1503e0, 0x94000000, 0xaa0003f7,
+        0xb50001c0,
+    ];
+    const MID: [u32; 12] = [
+        0x36200228, 0xf9400ac8, 0xb40001e8, 0xaa1603e0, 0xaa1403e1, 0x2a1303e2, 0x94000000,
+        0xb4000140, 0xf9400408, 0xaa0003f7, 0xf9401100, 0x94000000,
+    ];
+    const TAIL: [u32; 4] = [0xaa1503e0, 0xaa1403e1, 0x2a1303e2, 0x94000000];
+
+    let body = executable_words(file, address, 33)?;
+    let frame_matches = (body[0..3] == PROLOGUE_NEW
+        && (body[24..29] == EPILOGUE_NEW || body[24..29] == EPILOGUE_NEW_ALT))
+        || (body[0..3] == PROLOGUE_OLD && body[24..29] == EPILOGUE_OLD);
+    if !frame_matches {
+        return None;
+    }
+    let count_offset = match body[11] {
+        0x3944daa8 => INTERFACE_OFFSETS_COUNT_V29_1, // ldrb w8, [x21, #0x136]
+        0x3944cea8 => INTERFACE_OFFSETS_COUNT_V29_0, // ldrb w8, [x21, #0x133]
+        _ => return None,
+    };
+    if !fingerprint(file, address + 3 * 4, &body[3..11], &HEAD)
+        || !fingerprint(file, address + 12 * 4, &body[12..24], &MID)
+        || !fingerprint(file, address + 29 * 4, &body[29..33], &TAIL)
+    {
+        return None;
+    }
+    let lookup = branch_target(body[8], address + 8 * 4)?;
+    variance_lookup(file, lookup, count_offset).then_some(count_offset)
+}
+
+fn variance_lookup(file: &object::File<'_>, address: u64, count_offset: u32) -> bool {
+    let ldrh_x0 = 0x79400008 | ((count_offset / 2) << 10);
+    let ldrh_x20 = 0x79400288 | ((count_offset / 2) << 10);
+
+    // Stock shrink-wrapped generic-variance table scan (v31/v39 and newer NDK Clang).
+    let body_v31: [u32; 38] = [
+        0xf9403028, 0xb4000328, 0xf81c0ffe, 0xa9015ff8, 0xa90257f6, 0xa9034ff4, ldrh_x0,
         0xaa0003f4, 0x34000208, 0x2a0203f3, 0xaa0103f5, 0xaa1f03f6, 0xaa1f03f7, 0xf9405a98,
-        0xaa1503e0, 0xaa1403e2, 0xf8766b01, 0x94000000, 0x37000140, 0x79425e88, 0x910006f7,
+        0xaa1503e0, 0xaa1403e2, 0xf8766b01, 0x94000000, 0x37000140, ldrh_x20, 0x910006f7,
         0x910042d6, 0xeb0802ff, 0x54fffec3, 0xaa1f03e0, 0x14000008, 0xaa1f03e0, 0xd65f03c0,
         0x8b160308, 0xb9400908, 0x0b332108, 0x8b28d288, 0x9104e100, 0xa9434ff4, 0xa94257f6,
         0xa9415ff8, 0xf84407fe, 0xd65f03c0,
     ];
-    executable_words(file, address, BODY.len())
-        .is_some_and(|body| fingerprint(file, address, &body, &BODY))
+    if executable_words(file, address, body_v31.len())
+        .is_some_and(|body| fingerprint(file, address, &body, &body_v31))
+    {
+        return true;
+    }
+
+    // Stock non-shrink-wrapped generic-variance table scan (Unity 2022.3 / v29.1).
+    let body_v29: [u32; 36] = [
+        0xf81c0ffe, 0xa9015ff8, 0xa90257f6, 0xa9034ff4, 0xf9403028, 0xb4000268, ldrh_x0,
+        0xaa0003f4, 0x34000208, 0x2a0203f3, 0xaa0103f5, 0xaa1f03f6, 0xaa1f03f7, 0xf9405a98,
+        0xaa1503e0, 0xaa1403e2, 0xf8766b01, 0x94000000, 0x37000180, ldrh_x20, 0x910006f7,
+        0x910042d6, 0xeb0802ff, 0x54fffec3, 0xaa1f03e0, 0xa9434ff4, 0xa94257f6, 0xa9415ff8,
+        0xf84407fe, 0xd65f03c0, 0x8b160308, 0xb9400908, 0x0b332108, 0x8b28d288, 0x9104e100,
+        0x17fffff6,
+    ];
+    if executable_words(file, address, body_v29.len())
+        .is_some_and(|body| fingerprint(file, address, &body, &body_v29))
+    {
+        return true;
+    }
+
+    // Stock inlined generic-variance table scan (Unity 2021.3 / v29.0, count at +0x12a).
+    if count_offset == INTERFACE_OFFSETS_COUNT_V29_0 {
+        const BODY_V29_12A_INLINED: [u32; 98] = [
+            0xd101c3ff, 0xa9016ffc, 0xa90267fa, 0xa9035ff8, 0xa90457f6, 0xa9054ff4, 0xa9067bfd,
+            0xaa0103f5, 0xf9403021, 0xb4000921, 0xaa0003f4, 0xf94002a0, 0x2a0203f3, 0x94000000,
+            0x79425688, 0x34000868, 0xaa0003f6, 0xaa1f03fa, 0xf90007f5, 0xb90007f3, 0xf9405a9b,
+            0xd37cef48, 0xf8686b68, 0xf9403113, 0xb40006d3, 0xf94007e8, 0xf9400260, 0xf9403115,
+            0xf94002a1, 0x94000000, 0x36000600, 0xaa1603e0, 0x94000000, 0x7100041f, 0x5400064b,
+            0xf940067c, 0xf94006bd, 0xaa1f03f7, 0x2a0003f3, 0xaa1603e0, 0x2a1703e1, 0x94000000,
+            0x94000000, 0xf94007a8, 0x12000415, 0x52800021, 0xf8777908, 0xaa0803e0, 0x94000000,
+            0xf9400788, 0xaa0003f8, 0x52800021, 0xf8777908, 0xaa0803e0, 0x94000000, 0xaa0003f9,
+            0x340000f5, 0xaa1803e0, 0x94000000, 0x37000080, 0xaa1903e0, 0x94000000, 0x360000e0,
+            0xeb19031f, 0x540001c1, 0x910006f7, 0xeb17027f, 0x54fffc81, 0x14000010, 0x710006bf,
+            0x54000081, 0xaa1803e0, 0xaa1903e1, 0x14000003, 0xaa1903e0, 0xaa1803e1, 0x94000000,
+            0x3707fe80, 0x79425688, 0x9100075a, 0xeb08035f, 0x54fff863, 0xaa1f03e0, 0x14000007,
+            0x8b1a1368, 0xb9400908, 0xb94007e9, 0x0b292108, 0x8b28d288, 0x9104e100, 0xa9467bfd,
+            0xa9454ff4, 0xa94457f6, 0xa9435ff8, 0xa94267fa, 0xa9416ffc, 0x9101c3ff, 0xd65f03c0,
+        ];
+        if executable_words(file, address, BODY_V29_12A_INLINED.len())
+            .is_some_and(|body| fingerprint(file, address, &body, &BODY_V29_12A_INLINED))
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn fingerprint(file: &object::File<'_>, address: u64, body: &[u32], profile: &[u32]) -> bool {
@@ -829,14 +994,18 @@ mod tests {
         instructions
     }
 
-    fn sites(instructions: &[u32], slow: bool) -> Vec<DispatchSite> {
+    fn sites_with_count(instructions: &[u32], slow: Option<u32>) -> Vec<DispatchSite> {
         let code: Vec<u8> = instructions
             .iter()
             .flat_map(|word| word.to_le_bytes())
             .collect();
         scan(&Code::new(BASE, &code).unwrap(), |address| {
-            slow && address == SLOW
+            (address == SLOW).then_some(slow).flatten()
         })
+    }
+
+    fn sites(instructions: &[u32], slow: bool) -> Vec<DispatchSite> {
+        sites_with_count(instructions, slow.then_some(INTERFACE_OFFSETS_COUNT_V29_1))
     }
 
     fn phase_fixture() -> Vec<u32> {
@@ -887,7 +1056,9 @@ mod tests {
             start: BASE,
             instructions: instructions.to_vec(),
         };
-        let sites = scan(&code, |address| address == SLOW);
+        let sites = scan(&code, |address| {
+            (address == SLOW).then_some(INTERFACE_OFFSETS_COUNT_V29_1)
+        });
         phase_switch(
             &code,
             &sites,
@@ -1004,5 +1175,345 @@ mod tests {
         let mut code = fixture(0);
         code.push(0x17fffffc); // another edge into the common invoke block at index 21
         assert!(sites(&code, true).is_empty());
+    }
+
+    #[test]
+    fn matches_v29_count_offset_swapped_fallback_and_older_clang_epilogues() {
+        // v29.0 (0x12a) with swapped `mov w2, #5; mov x0, x20` and older NDK Clang
+        // tail-call epilogue: `ldp x19, x30, [sp, #0x10]; ldp x21, x20, [sp], #0x20; br x3`.
+        let mut code = fixture(5);
+        code[3] = 0x79425509; // LDRH w9, [x8, #0x12a]
+        code.swap(14, 15); // MOV w2, #5 before MOV x0, x20
+        code[25] = 0xa9417bf3; // LDP x19, x30, [sp, #0x10]
+        code[26] = 0xa8c253f5; // LDP x21, x20, [sp], #0x20
+        assert_eq!(
+            sites_with_count(&code, Some(INTERFACE_OFFSETS_COUNT_V29_0)),
+            [DispatchSite {
+                lookup: 0,
+                fast: 18,
+                block: BASE + 22 * 4,
+                call: BASE + 27 * 4,
+                got: BASE + 0x3e0,
+                slot: 5,
+                integer_argument_count: Some(1),
+            }]
+        );
+        // Mismatched slow-path count offset must be rejected.
+        assert!(sites_with_count(&code, Some(INTERFACE_OFFSETS_COUNT_V29_1)).is_empty());
+
+        // Older NDK Clang interleaving `mov x0, x20` after `ldp x19, x30, [sp, #0x10]`
+        // and before `ldr x20, [sp], #0x20`.
+        let mut interleaved = code.clone();
+        interleaved[23] = mov_x(1, 19);
+        interleaved[24] = 0xa9417bf3; // LDP x19, x30, [sp, #0x10]
+        interleaved[25] = mov_x(0, 20);
+        interleaved[26] = 0xf84207f4; // LDR x20, [sp], #0x20
+        assert_eq!(
+            sites_with_count(&interleaved, Some(INTERFACE_OFFSETS_COUNT_V29_0)),
+            [DispatchSite {
+                lookup: 0,
+                fast: 18,
+                block: BASE + 22 * 4,
+                call: BASE + 27 * 4,
+                got: BASE + 0x3e0,
+                slot: 5,
+                integer_argument_count: Some(1),
+            }]
+        );
+
+        // Single-pair older Clang tail-call epilogue: `ldp x19, x30, [sp], #0x10`.
+        let mut single_pair = fixture(5);
+        single_pair[3] = 0x79425509;
+        single_pair.swap(14, 15);
+        single_pair.splice(25..27, [0xa8c17bf3]); // LDP x19, x30, [sp], #0x10
+        assert_eq!(
+            sites_with_count(&single_pair, Some(INTERFACE_OFFSETS_COUNT_V29_0)),
+            [DispatchSite {
+                lookup: 0,
+                fast: 18,
+                block: BASE + 22 * 4,
+                call: BASE + 26 * 4,
+                got: BASE + 0x3e0,
+                slot: 5,
+                integer_argument_count: Some(1),
+            }]
+        );
+
+        // Reject `mov x0, receiver` after receiver (x20) has already been restored from stack.
+        let mut clobbered_receiver = interleaved.clone();
+        clobbered_receiver[24] = 0xa9417bf4; // LDP x20, x30, [sp, #0x10]
+        assert!(
+            sites_with_count(&clobbered_receiver, Some(INTERFACE_OFFSETS_COUNT_V29_0)).is_empty()
+        );
+
+        // Reject tail-call `br` when x30 was restored without popping SP.
+        let mut missing_sp_pop = code.clone();
+        missing_sp_pop.remove(26);
+        assert!(sites_with_count(&missing_sp_pop, Some(INTERFACE_OFFSETS_COUNT_V29_0)).is_empty());
+
+        // Reject non-tail `blr` if x30 was restored.
+        let mut blr_with_lr_restore = missing_sp_pop;
+        blr_with_lr_restore[26] = 0xd63f0060; // BLR x3
+        assert!(
+            sites_with_count(&blr_with_lr_restore, Some(INTERFACE_OFFSETS_COUNT_V29_0)).is_empty()
+        );
+
+        // Reject v29.1 (0x12e) site if slow path reports v29.0 (0x12a).
+        assert!(sites_with_count(&fixture(0), Some(INTERFACE_OFFSETS_COUNT_V29_0)).is_empty());
+    }
+
+    fn minimal_aarch64_elf(text_va: u64, text_words: &[u32]) -> Vec<u8> {
+        let mut code = Vec::with_capacity(text_words.len() * 4);
+        for word in text_words {
+            code.extend_from_slice(&word.to_le_bytes());
+        }
+        let shstrtab: &[u8] = b"\0.text\0.shstrtab\0";
+        let ehdr_size = 64usize;
+        let text_off = ehdr_size;
+        let shstr_off = text_off + code.len();
+        let sh_off = (shstr_off + shstrtab.len() + 7) & !7;
+        let mut bytes = vec![0u8; sh_off + 3 * 64];
+        // ELF64 header (little-endian AArch64 ET_DYN)
+        bytes[0..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2; // ELFCLASS64
+        bytes[5] = 1; // ELFDATA2LSB
+        bytes[6] = 1; // EV_CURRENT
+        bytes[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        bytes[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        bytes[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        bytes[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes()); // e_shoff
+        bytes[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        bytes[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        bytes[60..62].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+        bytes[62..64].copy_from_slice(&2u16.to_le_bytes()); // e_shstrndx
+        bytes[text_off..text_off + code.len()].copy_from_slice(&code);
+        bytes[shstr_off..shstr_off + shstrtab.len()].copy_from_slice(shstrtab);
+        let write_shdr = |buf: &mut [u8],
+                          idx: usize,
+                          name: u32,
+                          kind: u32,
+                          flags: u64,
+                          addr: u64,
+                          off: u64,
+                          size: u64| {
+            let base = sh_off + idx * 64;
+            buf[base..base + 4].copy_from_slice(&name.to_le_bytes());
+            buf[base + 4..base + 8].copy_from_slice(&kind.to_le_bytes());
+            buf[base + 8..base + 16].copy_from_slice(&flags.to_le_bytes());
+            buf[base + 16..base + 24].copy_from_slice(&addr.to_le_bytes());
+            buf[base + 24..base + 32].copy_from_slice(&off.to_le_bytes());
+            buf[base + 32..base + 40].copy_from_slice(&size.to_le_bytes());
+        };
+        write_shdr(
+            &mut bytes,
+            1,
+            1,
+            1,
+            0x6,
+            text_va,
+            text_off as u64,
+            code.len() as u64,
+        );
+        write_shdr(
+            &mut bytes,
+            2,
+            7,
+            3,
+            0,
+            0,
+            shstr_off as u64,
+            shstrtab.len() as u64,
+        );
+        bytes
+    }
+
+    #[test]
+    fn fingerprints_v29_and_v31_slow_paths_with_matching_variance_lookups() {
+        let bl = |from: usize, to: usize| {
+            let delta = (to as i64 - from as i64) as u32 & 0x03ff_ffff;
+            0x9400_0000 | delta
+        };
+
+        let make_v29_slow = |prologue: [u32; 3],
+                             ldrb: u32,
+                             epilogue: [u32; 5],
+                             var_idx: usize,
+                             stub_idx: usize,
+                             slow_idx: usize| {
+            let mut w = Vec::with_capacity(33);
+            w.extend_from_slice(&prologue);
+            w.extend_from_slice(&[
+                0xf9400015,
+                0xaa0003f6,
+                0x2a0203f3,
+                0xaa0103f4,
+                0xaa1503e0,
+                bl(slow_idx + 8, var_idx),
+                0xaa0003f7,
+                0xb50001c0,
+                ldrb,
+                0x36200228,
+                0xf9400ac8,
+                0xb40001e8,
+                0xaa1603e0,
+                0xaa1403e1,
+                0x2a1303e2,
+                bl(slow_idx + 18, stub_idx),
+                0xb4000140,
+                0xf9400408,
+                0xaa0003f7,
+                0xf9401100,
+                bl(slow_idx + 23, stub_idx),
+            ]);
+            w.extend_from_slice(&epilogue);
+            w.extend_from_slice(&[
+                0xaa1503e0,
+                0xaa1403e1,
+                0x2a1303e2,
+                bl(slow_idx + 32, stub_idx),
+            ]);
+            w
+        };
+
+        let make_v29_var = |count_offset: u32, stub_idx: usize, var_idx: usize| -> Vec<u32> {
+            let ldrh_x0 = 0x79400008 | ((count_offset / 2) << 10);
+            let ldrh_x20 = 0x79400288 | ((count_offset / 2) << 10);
+            vec![
+                0xf81c0ffe,
+                0xa9015ff8,
+                0xa90257f6,
+                0xa9034ff4,
+                0xf9403028,
+                0xb4000268,
+                ldrh_x0,
+                0xaa0003f4,
+                0x34000208,
+                0x2a0203f3,
+                0xaa0103f5,
+                0xaa1f03f6,
+                0xaa1f03f7,
+                0xf9405a98,
+                0xaa1503e0,
+                0xaa1403e2,
+                0xf8766b01,
+                bl(var_idx + 17, stub_idx),
+                0x37000180,
+                ldrh_x20,
+                0x910006f7,
+                0x910042d6,
+                0xeb0802ff,
+                0x54fffec3,
+                0xaa1f03e0,
+                0xa9434ff4,
+                0xa94257f6,
+                0xa9415ff8,
+                0xf84407fe,
+                0xd65f03c0,
+                0x8b160308,
+                0xb9400908,
+                0x0b332108,
+                0x8b28d288,
+                0x9104e100,
+                0x17fffff6,
+            ]
+        };
+
+        // Build one ELF containing:
+        // [0]: stub `ret`
+        // [1..37]: v29.1 variance_lookup (0x12e)
+        // [37..70]: v29.1 slow_path (mahjong layout: 0x136 + EPILOGUE_NEW)
+        // [70..168]: v29.0 inlined variance_lookup (beecolony layout: 0x12a)
+        // [168..201]: v29.0 slow_path (beecolony layout: 0x133 + PROLOGUE_OLD/EPILOGUE_OLD)
+        // [201..234]: mismatched v29.0 slow_path (0x133) calling 0x12e variance_lookup -> must reject!
+        // [234..267]: mismatched prologue/epilogue -> must reject!
+        let mut text = vec![0xd65f03c0u32]; // [0] stub
+        let var_12e_idx = text.len();
+        text.extend(make_v29_var(INTERFACE_OFFSETS_COUNT_V29_1, 0, var_12e_idx));
+
+        let slow_v29_1_idx = text.len();
+        text.extend(make_v29_slow(
+            [0xa9bd5ffe, 0xa90157f6, 0xa9024ff4],
+            0x3944daa8,
+            [0xa9424ff4, 0xa94157f6, 0xaa1703e0, 0xa8c35ffe, 0xd65f03c0],
+            var_12e_idx,
+            0,
+            slow_v29_1_idx,
+        ));
+
+        let var_12a_inlined_idx = text.len();
+        let mut inlined = vec![
+            0xd101c3ff, 0xa9016ffc, 0xa90267fa, 0xa9035ff8, 0xa90457f6, 0xa9054ff4, 0xa9067bfd,
+            0xaa0103f5, 0xf9403021, 0xb4000921, 0xaa0003f4, 0xf94002a0, 0x2a0203f3, 0x94000000,
+            0x79425688, 0x34000868, 0xaa0003f6, 0xaa1f03fa, 0xf90007f5, 0xb90007f3, 0xf9405a9b,
+            0xd37cef48, 0xf8686b68, 0xf9403113, 0xb40006d3, 0xf94007e8, 0xf9400260, 0xf9403115,
+            0xf94002a1, 0x94000000, 0x36000600, 0xaa1603e0, 0x94000000, 0x7100041f, 0x5400064b,
+            0xf940067c, 0xf94006bd, 0xaa1f03f7, 0x2a0003f3, 0xaa1603e0, 0x2a1703e1, 0x94000000,
+            0x94000000, 0xf94007a8, 0x12000415, 0x52800021, 0xf8777908, 0xaa0803e0, 0x94000000,
+            0xf9400788, 0xaa0003f8, 0x52800021, 0xf8777908, 0xaa0803e0, 0x94000000, 0xaa0003f9,
+            0x340000f5, 0xaa1803e0, 0x94000000, 0x37000080, 0xaa1903e0, 0x94000000, 0x360000e0,
+            0xeb19031f, 0x540001c1, 0x910006f7, 0xeb17027f, 0x54fffc81, 0x14000010, 0x710006bf,
+            0x54000081, 0xaa1803e0, 0xaa1903e1, 0x14000003, 0xaa1903e0, 0xaa1803e1, 0x94000000,
+            0x3707fe80, 0x79425688, 0x9100075a, 0xeb08035f, 0x54fff863, 0xaa1f03e0, 0x14000007,
+            0x8b1a1368, 0xb9400908, 0xb94007e9, 0x0b292108, 0x8b28d288, 0x9104e100, 0xa9467bfd,
+            0xa9454ff4, 0xa94457f6, 0xa9435ff8, 0xa94267fa, 0xa9416ffc, 0x9101c3ff, 0xd65f03c0,
+        ];
+        for (offset, word) in inlined.iter_mut().enumerate() {
+            if *word == 0x94000000 {
+                *word = bl(var_12a_inlined_idx + offset, 0);
+            }
+        }
+        text.extend(inlined);
+
+        let slow_v29_0_idx = text.len();
+        text.extend(make_v29_slow(
+            [0xa9bd5bf7, 0xa90153f5, 0xa9027bf3],
+            0x3944cea8,
+            [0xa9427bf3, 0xa94153f5, 0xaa1703e0, 0xa8c35bf7, 0xd65f03c0],
+            var_12a_inlined_idx,
+            0,
+            slow_v29_0_idx,
+        ));
+
+        let mismatched_offset_idx = text.len();
+        text.extend(make_v29_slow(
+            [0xa9bd5bf7, 0xa90153f5, 0xa9027bf3],
+            0x3944cea8, // 0x12a COM flag
+            [0xa9427bf3, 0xa94153f5, 0xaa1703e0, 0xa8c35bf7, 0xd65f03c0],
+            var_12e_idx, // mismatched 0x12e variance lookup
+            0,
+            mismatched_offset_idx,
+        ));
+
+        let mismatched_frame_idx = text.len();
+        text.extend(make_v29_slow(
+            [0xa9bd5ffe, 0xa90157f6, 0xa9024ff4], // PROLOGUE_NEW
+            0x3944daa8,
+            [0xa9427bf3, 0xa94153f5, 0xaa1703e0, 0xa8c35bf7, 0xd65f03c0], // EPILOGUE_OLD
+            var_12e_idx,
+            0,
+            mismatched_frame_idx,
+        ));
+
+        let elf_bytes = minimal_aarch64_elf(BASE, &text);
+        let file = object::File::parse(&*elf_bytes).unwrap();
+
+        assert_eq!(
+            slow_path_count_offset(&file, BASE + slow_v29_1_idx as u64 * 4),
+            Some(INTERFACE_OFFSETS_COUNT_V29_1)
+        );
+        assert!(slow_path(&file, BASE + slow_v29_1_idx as u64 * 4));
+        assert_eq!(
+            slow_path_count_offset(&file, BASE + slow_v29_0_idx as u64 * 4),
+            Some(INTERFACE_OFFSETS_COUNT_V29_0)
+        );
+        assert!(slow_path(&file, BASE + slow_v29_0_idx as u64 * 4));
+        assert_eq!(
+            slow_path_count_offset(&file, BASE + mismatched_offset_idx as u64 * 4),
+            None
+        );
+        assert_eq!(
+            slow_path_count_offset(&file, BASE + mismatched_frame_idx as u64 * 4),
+            None
+        );
     }
 }
