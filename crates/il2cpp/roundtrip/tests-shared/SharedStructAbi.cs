@@ -113,6 +113,40 @@ public static class Program
         return task.GetType().GetProperty("Result").GetValue(task);
     }
 
+    static int delegateSum;
+    static Action<int> onStep;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void AddStep(int step)
+    {
+        delegateSum += step;
+    }
+
+    // Generic delegate Invoke under full generic sharing passes value-type
+    // arguments by stack address; calling with constants on different branches
+    // exercises both pointer-unwrapping and dead-stack-write preservation.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void NotifyStep(bool second, int extra)
+    {
+        Action<int> cb = onStep;
+        if (second)
+        {
+            if (cb != null)
+            {
+                cb.Invoke(2);
+            }
+            return;
+        }
+        if (cb != null)
+        {
+            cb.Invoke(1);
+        }
+        if (cb != null)
+        {
+            cb.Invoke(extra);
+        }
+    }
+
     public static void Main()
     {
         var loader = new Loader();
@@ -134,5 +168,9 @@ public static class Program
         Console.WriteLine("pairs:" + Pairs(6));
         Console.WriteLine("held:" + Held(5));
         Console.WriteLine("wrapped:" + Wrapped(5));
+        onStep = AddStep;
+        NotifyStep(false, 4);
+        NotifyStep(true, 9);
+        Console.WriteLine("step:" + delegateSum);
     }
 }

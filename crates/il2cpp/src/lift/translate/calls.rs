@@ -1871,10 +1871,44 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     .metadata
                     .parameter(m.parameter_start + p as u32)
                     .ok_or("parameter")?;
-                let ty = subst(&self.rt.registration.ty(param.type_index), &class, &[]);
+                let raw_ty = self.rt.registration.ty(param.type_index);
+                let ty = subst(&raw_ty, &class, &[]);
                 let by_ref = self.rt.registration.type_use(param.type_index).by_ref;
                 if by_ref {
                     self.load(arg, Some(&Ty::Ptr(Box::new(ty.clone()))))?;
+                    continue;
+                }
+                // Under full generic sharing, generic delegate `Invoke` passes
+                // value-type `Var`/`MVar` arguments by address (`&slot`); when
+                // Ghidra fixed the call prototype to a 32-bit scalar, it wraps
+                // the 8-byte stack pointer in `Subpiece(ptr, 0)`.
+                let addr_arg = match self.def(arg) {
+                    Some(d)
+                        if d.code() == OpCode::Subpiece
+                            && self.constant(d.get_in(1)) == Some(0) =>
+                    {
+                        d.get_in(0)
+                    }
+                    _ => arg,
+                };
+                if matches!(raw_ty, Ty::Var(_) | Ty::MVar(_))
+                    && !is_ref(&ty)
+                    && matches!(self.sem(addr_arg)?, Sem::Addr(_))
+                {
+                    if self.is_struct(&ty) {
+                        self.struct_at(addr_arg, &ty)?;
+                    } else {
+                        let place = self
+                            .place_of(addr_arg)?
+                            .ok_or("a fully shared delegate argument's value")?;
+                        match place {
+                            Place::Stack(slot) => {
+                                let local = self.stack_local(slot, Some(&ty))?;
+                                self.asm.ldloc(local);
+                            }
+                            other => self.load_place(&other)?,
+                        }
+                    }
                     continue;
                 }
                 if self.is_struct(&ty) {

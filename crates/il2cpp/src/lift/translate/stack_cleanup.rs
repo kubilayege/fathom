@@ -438,6 +438,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         work.push(d.get_in(0));
                         continue;
                     }
+                    OpCode::Subpiece if self.constant(d.get_in(1)) == Some(0) => {
+                        work.push(d.get_in(0));
+                        continue;
+                    }
                     _ => {}
                 }
             }

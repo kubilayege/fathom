@@ -377,6 +377,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if want.is_some_and(is_ref) {
                     fail!("a managed address used as an object reference");
                 }
+                if let Some(w) = want
+                    && !matches!(w, Ty::Ptr(_) | Ty::Primitive(kind::I | kind::U))
+                {
+                    fail!("a managed address used as a scalar value");
+                }
                 return match self.place_of(v)? {
                     Some(Place::Stack(slot)) => {
                         let inner = match want {
