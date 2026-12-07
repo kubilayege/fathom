@@ -5,10 +5,7 @@ use object::read::elf::{Dyn, ElfFile64, ProgramHeader, SectionHeader};
 use object::{Architecture, Object, ObjectKind};
 
 const IL2CPP_MAGIC: u32 = 0xfab1_1baf;
-const METADATA_VERSION: u32 = 31;
-const HEADER_SIZE: usize = 256;
-const TYPE_RECORD_SIZE: usize = 88;
-const METHOD_RECORD_SIZE: usize = 36;
+const VERSIONS: [u32; 2] = [31, 39];
 const RELA_SIZE: usize = 24;
 const TYPE_INTERFACE: u32 = 0x20;
 const METHOD_STATIC: u16 = 0x10;
@@ -57,40 +54,183 @@ pub(crate) fn resolve(
         .collect()
 }
 
+#[derive(Clone, Copy)]
+struct Widths {
+    ty: usize,
+    def: usize,
+    container: usize,
+    parameter: usize,
+}
+
+fn index_width(count: usize) -> usize {
+    if count <= 0xff {
+        1
+    } else if count <= 0xffff {
+        2
+    } else {
+        4
+    }
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
+    fn skip(&mut self, n: usize) -> Option<()> {
+        let next = self.at.checked_add(n)?;
+        (next <= self.bytes.len()).then(|| self.at = next)
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        let value = number16(self.bytes, self.at)?;
+        self.at += 2;
+        Some(value)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        let value = number32(self.bytes, self.at)?;
+        self.at += 4;
+        Some(value)
+    }
+
+    fn index(&mut self, width: usize) -> Option<u32> {
+        let value = match width {
+            1 => {
+                let byte = *self.bytes.get(self.at)?;
+                if byte == u8::MAX {
+                    u32::MAX
+                } else {
+                    u32::from(byte)
+                }
+            }
+            2 => {
+                let half = number16(self.bytes, self.at)?;
+                if half == u16::MAX {
+                    u32::MAX
+                } else {
+                    u32::from(half)
+                }
+            }
+            4 => number32(self.bytes, self.at)?,
+            _ => return None,
+        };
+        self.at += width;
+        Some(value)
+    }
+}
+
 struct Metadata<'a> {
+    version: u32,
+    widths: Widths,
     strings: &'a [u8],
-    methods: &'a [[u8; METHOD_RECORD_SIZE]],
-    types: &'a [[u8; TYPE_RECORD_SIZE]],
+    methods: &'a [u8],
+    method_row_size: usize,
+    types: &'a [u8],
+    type_row_size: usize,
 }
 
 impl<'a> Metadata<'a> {
     fn parse(data: &'a [u8]) -> Option<Self> {
-        // Unity 6000.0's GlobalMetadataFileInternals.h, metadata version 31 only.
-        if number32(data, 0)? != IL2CPP_MAGIC || number32(data, 4)? != METADATA_VERSION {
+        if number32(data, 0)? != IL2CPP_MAGIC {
             return None;
         }
-        let strings = table_range(data, 2)?;
-        let methods = table_range(data, 5)?;
-        let types = table_range(data, 19)?;
+        let version = number32(data, 4)?;
+        if !VERSIONS.contains(&version) {
+            return None;
+        }
+        let v39 = version >= 39;
+        let entry = if v39 { 12 } else { 8 };
+        let header_size = 8 + 31 * entry;
+        let strings = table_range(data, 2, entry, header_size)?;
+        let methods = table_range(data, 5, entry, header_size)?;
+        let types = table_range(data, 19, entry, header_size)?;
         if strings.end > methods.start || methods.end > types.start {
             return None;
         }
-        let (methods, method_tail) = data[methods].as_chunks();
-        let (types, type_tail) = data[types].as_chunks();
-        if !method_tail.is_empty() || !type_tail.is_empty() {
+        let widths = if v39 {
+            let parameters = table_count(data, 10)?;
+            let ty = if parameters > 0 {
+                let param_bytes = table_range(data, 10, entry, header_size)?;
+                param_bytes
+                    .len()
+                    .checked_div(parameters)
+                    .and_then(|row| row.checked_sub(8))
+                    .filter(|width| matches!(width, 1 | 2 | 4))?
+            } else {
+                4
+            };
+            Widths {
+                ty,
+                def: index_width(table_count(data, 19)?),
+                container: index_width(table_count(data, 14)?),
+                parameter: index_width(parameters),
+            }
+        } else {
+            Widths {
+                ty: 4,
+                def: 4,
+                container: 4,
+                parameter: 4,
+            }
+        };
+        let method_row_size = 20 + widths.def + widths.ty + widths.parameter + widths.container;
+        let type_row_size = if v39 {
+            68 + 3 * widths.ty + widths.container
+        } else {
+            88
+        };
+        let methods = &data[methods];
+        let types = &data[types];
+        if !methods.len().is_multiple_of(method_row_size)
+            || !types.len().is_multiple_of(type_row_size)
+        {
+            return None;
+        }
+        if v39
+            && (methods.len() / method_row_size != table_count(data, 5)?
+                || types.len() / type_row_size != table_count(data, 19)?)
+        {
             return None;
         }
         Some(Self {
+            version,
+            widths,
             strings: &data[strings],
             methods,
+            method_row_size,
             types,
+            type_row_size,
         })
+    }
+
+    fn type_row(&self, index: usize) -> Option<&'a [u8]> {
+        let start = index.checked_mul(self.type_row_size)?;
+        self.types
+            .get(start..start.checked_add(self.type_row_size)?)
+    }
+
+    fn method_row(&self, index: usize) -> Option<&'a [u8]> {
+        let start = index.checked_mul(self.method_row_size)?;
+        self.methods
+            .get(start..start.checked_add(self.method_row_size)?)
     }
 
     fn owners(&self, indices: BTreeSet<u32>) -> BTreeMap<u32, Option<usize>> {
         let mut owners = BTreeMap::new();
-        for (index, row) in self.types.iter().enumerate() {
-            let byval_type = number32(row, 8).expect("type row holds its by-value type index");
+        let count = self.types.len() / self.type_row_size;
+        for index in 0..count {
+            let row = self.type_row(index).expect("in-range type row");
+            let mut c = Cursor::new(row);
+            c.skip(8).expect("type row header");
+            let byval_type = c
+                .index(self.widths.ty)
+                .expect("type row holds its by-value type index");
             if indices.contains(&byval_type) {
                 owners
                     .entry(byval_type)
@@ -102,34 +242,73 @@ impl<'a> Metadata<'a> {
     }
 
     fn interface_slot(&self, owner: usize, slot: u16) -> Option<InterfaceMethod> {
-        let row = self.types.get(owner)?;
-        if number32(row, 28)? & TYPE_INTERFACE == 0
-            || number32(row, 12)? != u32::MAX // No nested type name reconstruction.
-            || number32(row, 24)? != u32::MAX // No generic interface instantiations.
+        let row = self.type_row(owner)?;
+        let mut c = Cursor::new(row);
+        let name_offset = c.u32()?;
+        let namespace_offset = c.u32()?;
+        let _byval_type = c.index(self.widths.ty)?;
+        let declaring_type = c.index(self.widths.ty)?;
+        let _parent_type = c.index(self.widths.ty)?;
+        if self.version < 39 {
+            let _element_type = c.index(self.widths.ty)?;
+        }
+        let generic_container = c.index(self.widths.container)?;
+        let type_flags = c.u32()?;
+        let _field_start = c.u32()?;
+        let method_start = c.u32()?;
+        c.skip(24)?;
+        let method_count = c.u16()?;
+
+        if type_flags & TYPE_INTERFACE == 0
+            || declaring_type != u32::MAX // No nested type name reconstruction.
+            || generic_container != u32::MAX // No generic interface instantiations.
             || slot == u16::MAX
         {
             return None;
         }
-        let mut methods = self
-            .methods
-            .get(records_range(number32(row, 36)?, number16(row, 64)?)?)?
-            .iter()
-            .filter(|method| number16(*method, 32) == Some(slot));
-        let method = methods.next()?;
-        let flags = number16(method, 28)?;
-        let token = number32(method, 24)?;
-        if methods.next().is_some()
-            || usize::try_from(number32(method, 4)?).ok()? != owner
-            || number32(method, 20)? != u32::MAX
+        let range = records_range(method_start, method_count)?;
+        let mut matched = None;
+        for method_index in range {
+            let method = self.method_row(method_index)?;
+            let mut mc = Cursor::new(method);
+            let m_name_offset = mc.u32()?;
+            let m_declaring = mc.index(self.widths.def)?;
+            let _return_type = mc.index(self.widths.ty)?;
+            mc.skip(4)?; // return_parameter_token
+            let _parameter_start = mc.index(self.widths.parameter)?;
+            let m_generic = mc.index(self.widths.container)?;
+            let token = mc.u32()?;
+            let flags = mc.u16()?;
+            mc.skip(2)?; // iflags
+            let m_slot = mc.u16()?;
+            let parameter_count = mc.u16()?;
+            if m_slot != slot {
+                continue;
+            }
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some((
+                m_name_offset,
+                m_declaring,
+                m_generic,
+                token,
+                flags,
+                parameter_count,
+            ));
+        }
+        let (m_name_offset, m_declaring, m_generic, token, flags, parameter_count) = matched?;
+        if usize::try_from(m_declaring).ok()? != owner
+            || m_generic != u32::MAX
             || token >> 24 != 6
             || token & 0x00ff_ffff == 0
             || flags & (METHOD_STATIC | METHOD_VIRTUAL) != METHOD_VIRTUAL
         {
             return None;
         }
-        let name = self.string(number32(row, 0)?)?;
-        let namespace = self.string(number32(row, 4)?)?;
-        let method_name = self.string(number32(method, 0)?)?;
+        let name = self.string(name_offset)?;
+        let namespace = self.string(namespace_offset)?;
+        let method_name = self.string(m_name_offset)?;
         if !identifier(name)
             || !identifier(method_name)
             || (!namespace.is_empty() && !namespace.split('.').all(identifier))
@@ -144,7 +323,7 @@ impl<'a> Metadata<'a> {
         Some(InterfaceMethod {
             interface_name: qualified,
             method_name: method_name.to_owned(),
-            parameter_count: number16(method, 34)?,
+            parameter_count,
         })
     }
 
@@ -155,12 +334,21 @@ impl<'a> Metadata<'a> {
     }
 }
 
-fn table_range(data: &[u8], header_index: usize) -> Option<std::ops::Range<usize>> {
-    let field = 8 + header_index * 8;
+fn table_range(
+    data: &[u8],
+    header_index: usize,
+    entry: usize,
+    header_size: usize,
+) -> Option<std::ops::Range<usize>> {
+    let field = 8 + header_index * entry;
     let start = usize::try_from(number32(data, field)?).ok()?;
     let length = usize::try_from(number32(data, field + 4)?).ok()?;
     let end = start.checked_add(length)?;
-    (start >= HEADER_SIZE && end <= data.len()).then_some(start..end)
+    (start >= header_size && end <= data.len()).then_some(start..end)
+}
+
+fn table_count(data: &[u8], header_index: usize) -> Option<usize> {
+    usize::try_from(number32(data, 16 + header_index * 12)?).ok()
 }
 
 fn records_range(start: u32, count: u16) -> Option<std::ops::Range<usize>> {
@@ -407,6 +595,9 @@ fn number64(bytes: &[u8], at: usize) -> Option<u64> {
 mod tests {
     use super::*;
 
+    const HEADER_SIZE: usize = 8 + 31 * 8;
+    const TYPE_RECORD_SIZE: usize = 88;
+    const METHOD_RECORD_SIZE: usize = 36;
     const STRINGS: &[u8] = b"\0Game.Simulation\0IWorld\0get_Duration\0Deliver\0";
     const METHODS: usize = HEADER_SIZE + STRINGS.len();
     const TYPES: usize = METHODS + METHOD_RECORD_SIZE * 2;
@@ -422,7 +613,7 @@ mod tests {
     fn fixture() -> Vec<u8> {
         let mut data = vec![0; TYPES + TYPE_RECORD_SIZE];
         put32(&mut data, 0, IL2CPP_MAGIC);
-        put32(&mut data, 4, METADATA_VERSION);
+        put32(&mut data, 4, 31);
         for (table, offset, length) in [
             (2, HEADER_SIZE, STRINGS.len()),
             (5, METHODS, METHOD_RECORD_SIZE * 2),
@@ -457,32 +648,92 @@ mod tests {
         data
     }
 
+    fn fixture_v39() -> Vec<u8> {
+        // v39 with variable index widths: ty=2 (from 10-byte parameter rows),
+        // def=1 (1 type), container=1 (0 containers), parameter=1 (1 parameter).
+        let header = 8 + 31 * 12;
+        let param_row = 8 + 2; // ty width = 2
+        let method_row = 20 + 1 + 2 + 1 + 1; // 25 bytes
+        let type_row = 68 + 3 * 2 + 1; // 75 bytes
+        let strings_at = header;
+        let methods_at = strings_at + STRINGS.len();
+        let params_at = methods_at + method_row * 2;
+        let types_at = params_at + param_row;
+        let mut data = vec![0; types_at + type_row];
+        put32(&mut data, 0, IL2CPP_MAGIC);
+        put32(&mut data, 4, 39);
+        for (table, offset, length, count) in [
+            (2, strings_at, STRINGS.len(), STRINGS.len()),
+            (5, methods_at, method_row * 2, 2),
+            (10, params_at, param_row, 1),
+            (19, types_at, type_row, 1),
+        ] {
+            put32(&mut data, 8 + table * 12, offset as u32);
+            put32(&mut data, 12 + table * 12, length as u32);
+            put32(&mut data, 16 + table * 12, count as u32);
+        }
+        data[strings_at..methods_at].copy_from_slice(STRINGS);
+        let offset_of = |name: &[u8]| {
+            STRINGS
+                .windows(name.len())
+                .position(|window| window == name)
+                .unwrap() as u32
+        };
+        // TypeDef row: name(4), ns(4), byval(2), declaring(2), parent(2),
+        // generic_container(1), flags(4), field_start(4), method_start(4),
+        // skip 24, method_count(2).
+        put32(&mut data, types_at, offset_of(b"IWorld"));
+        put32(&mut data, types_at + 4, offset_of(b"Game.Simulation"));
+        put16(&mut data, types_at + 8, 29735);
+        put16(&mut data, types_at + 10, u16::MAX);
+        put16(&mut data, types_at + 12, u16::MAX);
+        data[types_at + 14] = u8::MAX;
+        put32(&mut data, types_at + 15, TYPE_INTERFACE);
+        put32(&mut data, types_at + 23, 0);
+        put16(&mut data, types_at + 51, 2);
+        // MethodDef row: name(4), declaring(1), ret(2), ret_param_tok(4),
+        // param_start(1), generic_container(1), token(4), flags(2), iflags(2),
+        // slot(2), param_count(2).
+        for (index, name, slot) in [(0, &b"get_Duration"[..], 0), (1, &b"Deliver"[..], 5)] {
+            let row = methods_at + index * method_row;
+            put32(&mut data, row, offset_of(name));
+            data[row + 4] = 0; // owner 0
+            data[row + 12] = u8::MAX; // no generic container
+            put32(&mut data, row + 13, 0x0600_0001 + index as u32);
+            put16(&mut data, row + 17, METHOD_VIRTUAL);
+            put16(&mut data, row + 21, slot);
+            put16(&mut data, row + 23, index as u16);
+        }
+        data
+    }
+
     #[test]
     fn resolves_metadata_type_info_and_interface_slots() {
-        let data = fixture();
-        let metadata = Metadata::parse(&data).unwrap();
-        let type_index = type_info_index(0x2000_e84f).unwrap();
-        assert_eq!(
-            metadata.owners(BTreeSet::from([type_index]))[&type_index],
-            Some(0)
-        );
-        assert_eq!(
-            metadata.interface_slot(0, 0),
-            Some(InterfaceMethod {
-                interface_name: "Game.Simulation.IWorld".into(),
-                method_name: "get_Duration".into(),
-                parameter_count: 0,
-            })
-        );
-        assert_eq!(
-            metadata.interface_slot(0, 5),
-            Some(InterfaceMethod {
-                interface_name: "Game.Simulation.IWorld".into(),
-                method_name: "Deliver".into(),
-                parameter_count: 1,
-            })
-        );
-        assert_eq!(metadata.interface_slot(0, 1), None);
+        for data in [fixture(), fixture_v39()] {
+            let metadata = Metadata::parse(&data).unwrap();
+            let type_index = type_info_index(0x2000_e84f).unwrap();
+            assert_eq!(
+                metadata.owners(BTreeSet::from([type_index]))[&type_index],
+                Some(0)
+            );
+            assert_eq!(
+                metadata.interface_slot(0, 0),
+                Some(InterfaceMethod {
+                    interface_name: "Game.Simulation.IWorld".into(),
+                    method_name: "get_Duration".into(),
+                    parameter_count: 0,
+                })
+            );
+            assert_eq!(
+                metadata.interface_slot(0, 5),
+                Some(InterfaceMethod {
+                    interface_name: "Game.Simulation.IWorld".into(),
+                    method_name: "Deliver".into(),
+                    parameter_count: 1,
+                })
+            );
+            assert_eq!(metadata.interface_slot(0, 1), None);
+        }
         assert_eq!(type_info_index(0x2000_e84e), None);
         assert_eq!(type_info_index(0x4000_e84f), None);
         assert_eq!(type_info_index(0x1_2000_e84f), None);

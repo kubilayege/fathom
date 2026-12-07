@@ -69,7 +69,7 @@ Each of these comes from a fact checked against the binary. Where the check fail
 ### Limits
 
 - ARM64 only (`lib/arm64-v8a/libil2cpp.so`). A build with only 32-bit ARM or x86 libraries is rejected with a message that says so.
-- IL2CPP metadata versions 31 (Unity 2022.3 and 6000.0) and 39 (Unity 6000.1 and later). Other versions are rejected with their version number. On version 39, calls through interfaces are not named yet.
+- IL2CPP metadata versions 31 (Unity 2022.3 and 6000.0) and 39 (Unity 6000.1 and later). Other versions are rejected with their version number.
 - Plain `RELA` relocations. `RELR` is read from the file bytes and has not been tried on a real build. Android packed relocations (`DT_ANDROID_RELA`) are rejected.
 - An encrypted or obfuscated `global-metadata.dat` is not recovered.
 - Mono builds have no `libil2cpp.so` and are out of scope.
@@ -169,7 +169,7 @@ target/release/binary-inspector disasm ./program.elf .text
 
 `functions FILE` lists defined executable ELF function symbols. `decompile FILE ADDRESS` takes a virtual address. `decompile-offset FILE OFFSET NAME [RETURN_TYPE] [--length N] [--il2cpp-metadata FILE]` maps a file offset to an executable section and uses the supplied method name. Supply `--length` when the matching method metadata gives the byte extent. Addresses, offsets and lengths accept decimal or `0x` hex.
 
-With the matching IL2CPP v31 metadata and a known method length, `decompile-offset` adds `resolvedCalls` when supported ARM64 interface dispatch can be identified. Each record gives the virtual address of the call and its entry block, plus the declared interface, member name, and slot. `directArgumentCount` is present when the metadata arity and native register setup agree on zero or one managed arguments before the hidden `MethodInfo` pointer.
+With the matching IL2CPP v31 or v39 metadata and a known method length, `decompile-offset` adds `resolvedCalls` when supported ARM64 interface dispatch can be identified. Each record gives the virtual address of the call and its entry block, plus the declared interface, member name, and slot. `directArgumentCount` is present when the metadata arity and native register setup agree on zero or one managed arguments before the hidden `MethodInfo` pointer.
 
 `resolvedSwitch` is emitted for the supported two-case state transition layout when the bounded method proof covers both state writes, interface calls, optional result store, the default exit and a verified non-returning null handler. It supplies a state field offset and cases for readable rendering. The `code` field retains native pseudocode.
 

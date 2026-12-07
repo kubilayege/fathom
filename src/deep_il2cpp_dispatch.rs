@@ -81,7 +81,7 @@ impl ResolvedCall {
 }
 
 /// Matches the Unity 6000 ARM64 interface-offset search, including its fallback,
-/// before asking the matching v31 metadata to resolve the slot.
+/// before asking the matching v31 or v39 metadata to resolve the slot.
 pub(crate) fn resolve(
     file: &object::File<'_>,
     code_bytes: &[u8],
@@ -608,7 +608,9 @@ fn invoke_at(code: &Code, start: usize, receiver: u32) -> Option<Invocation> {
             let integer_argument_count = arg_mask.and_then(|mask| {
                 let count = mask.count_ones() as u16;
                 let contiguous = count <= 4 && mask == ((1u8 << count) - 1);
-                (contiguous && method == u32::from(count) + 1 && (tail_transfer || !restored_callee))
+                (contiguous
+                    && method == u32::from(count) + 1
+                    && (tail_transfer || !restored_callee))
                     .then_some(count)
             });
             return Some(Invocation {
