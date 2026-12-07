@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use object::elf;
-use object::read::elf::{Rela, SectionHeader, Sym};
+use object::read::elf::{Rel, Rela, SectionHeader, Sym};
 use object::{Architecture, Object, ObjectKind, SectionIndex};
 
 pub(crate) fn terminal_import_stubs(file: &object::File<'_>) -> BTreeSet<u64> {
@@ -22,16 +22,21 @@ pub(crate) fn plt_import_stubs(file: &object::File<'_>) -> BTreeMap<u64, String>
 }
 
 fn verified_plt_stubs(file: &object::File<'_>) -> Option<BTreeMap<u64, String>> {
-    let object::File::Elf64(image) = file else {
-        return None;
-    };
-    if file.architecture() != Architecture::Aarch64
-        || !file.is_little_endian()
+    if !file.is_little_endian()
         || !matches!(file.kind(), ObjectKind::Executable | ObjectKind::Dynamic)
     {
         return None;
     }
+    match (file, file.architecture()) {
+        (object::File::Elf64(image), Architecture::Aarch64) => verified_arm64_plt_stubs(image),
+        (object::File::Elf32(image), Architecture::Arm) => verified_arm32_plt_stubs(image),
+        _ => None,
+    }
+}
 
+fn verified_arm64_plt_stubs(
+    image: &object::read::elf::ElfFile64<'_>,
+) -> Option<BTreeMap<u64, String>> {
     let endian = image.endian();
     let data = image.data();
     let sections = image.elf_section_table();
@@ -93,9 +98,7 @@ fn verified_plt_stubs(file: &object::File<'_>) -> Option<BTreeMap<u64, String>> 
                 .and_then(|symbol| symbols.symbol_name(endian, symbol).ok())
                 .and_then(|name| std::str::from_utf8(name).ok())
                 .filter(|name| {
-                    !name.is_empty()
-                        && name.len() <= 256
-                        && !name.chars().any(char::is_control)
+                    !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
                 })
                 .map(|name| format!("{name}@plt"))
         } else {
@@ -127,6 +130,127 @@ fn verified_plt_stubs(file: &object::File<'_>) -> Option<BTreeMap<u64, String>> 
             })
             .collect(),
     )
+}
+
+fn verified_arm32_plt_stubs(
+    image: &object::read::elf::ElfFile32<'_>,
+) -> Option<BTreeMap<u64, String>> {
+    let endian = image.endian();
+    let data = image.data();
+    let sections = image.elf_section_table();
+    let symbols = image.elf_dynamic_symbol_table();
+    let (_, relocations) = sections.section_by_name(endian, b".rel.plt")?;
+    let (_, plt) = sections.section_by_name(endian, b".plt")?;
+    let got = sections
+        .section(relocations.info_link(endian))
+        .ok()
+        .filter(|sec| {
+            matches!(
+                sections.section_name(endian, sec).ok(),
+                Some(b".got" | b".got.plt")
+            )
+        })
+        .or_else(|| {
+            sections
+                .section_by_name(endian, b".got.plt")
+                .map(|(_, s)| s)
+        })
+        .or_else(|| sections.section_by_name(endian, b".got").map(|(_, s)| s))?;
+    if !got
+        .sh_flags(endian)
+        .contains(elf::SHF_ALLOC | elf::SHF_WRITE)
+        || !plt
+            .sh_flags(endian)
+            .contains(elf::SHF_ALLOC | elf::SHF_EXECINSTR)
+        || got.sh_type(endian) != elf::SHT_PROGBITS
+        || plt.sh_type(endian) != elf::SHT_PROGBITS
+        || relocations.sh_entsize(endian) != 8
+    {
+        return None;
+    }
+    let (entries, table_index) = relocations.rel(endian, data).ok()??;
+    if table_index != symbols.section() {
+        return None;
+    }
+
+    let got_start = u64::from(got.sh_addr(endian));
+    let got_end = got_start.checked_add(u64::from(got.sh_size(endian)))?;
+    let mut slots: BTreeMap<u64, Option<String>> = BTreeMap::new();
+    for entry in entries {
+        let address = u64::from(entry.r_offset(endian));
+        if !address.is_multiple_of(4) || address < got_start || address.checked_add(4)? > got_end {
+            continue;
+        }
+        let symbol_name = if entry.r_type(endian) == elf::R_ARM_JUMP_SLOT {
+            entry
+                .symbol(endian)
+                .and_then(|index| symbols.symbol(index).ok())
+                .filter(|symbol| {
+                    symbol.st_type() == elf::STT_FUNC
+                        && matches!(symbol.st_bind(), elf::STB_GLOBAL | elf::STB_WEAK)
+                })
+                .and_then(|symbol| symbols.symbol_name(endian, symbol).ok())
+                .and_then(|name| std::str::from_utf8(name).ok())
+                .filter(|name| {
+                    !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+                })
+                .map(|name| format!("{name}@plt"))
+        } else {
+            None
+        };
+        slots
+            .entry(address)
+            .and_modify(|value| *value = None)
+            .or_insert(symbol_name);
+    }
+
+    let plt_address = u64::from(plt.sh_addr(endian));
+    let plt_bytes = plt.data(endian, data).ok()?;
+    let words: Vec<u32> = plt_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
+        .collect();
+    let mut stubs = BTreeMap::new();
+    let mut index = 0usize;
+    while index + 3 <= words.len() {
+        let address = plt_address.checked_add(index as u64 * 4)?;
+        if let Some(slot) =
+            arm32_plt_slot(address, [words[index], words[index + 1], words[index + 2]])
+            && let Some(Some(name)) = slots.get(&slot)
+        {
+            stubs.insert(address, name.clone());
+            index += 3;
+            continue;
+        }
+        index += 1;
+    }
+    Some(stubs)
+}
+
+fn arm32_plt_slot(address: u64, words: [u32; 3]) -> Option<u64> {
+    let [add_pc, add_ip, ldr_pc] = words;
+    // Canonical ARM32 PLT entry (GNU ld, gold, lld):
+    //   add ip, pc, #imm1
+    //   add ip, ip, #imm2
+    //   ldr pc, [ip, #imm3]!
+    if add_pc & 0xffff_f000 != 0xe28f_c000
+        || add_ip & 0xffff_f000 != 0xe28c_c000
+        || ldr_pc & 0xffff_f000 != 0xe5bc_f000
+    {
+        return None;
+    }
+    let expand_imm = |word: u32| -> u32 {
+        let rot = ((word >> 8) & 0xf) * 2;
+        (word & 0xff).rotate_right(rot)
+    };
+    let slot = (address as u32)
+        .wrapping_add(8)
+        .wrapping_add(expand_imm(add_pc))
+        .wrapping_add(expand_imm(add_ip))
+        .wrapping_add(ldr_pc & 0xfff);
+    Some(u64::from(slot))
 }
 
 fn plt_slot(address: u64, bytes: &[u8; 16]) -> Option<u64> {
@@ -169,6 +293,16 @@ mod tests {
         );
         assert_eq!(
             plt_slot(address, &bytes([words[0], words[1], 0x9112_4210, words[3]])),
+            None
+        );
+    }
+
+    #[test]
+    fn verifies_canonical_arm32_plt_slot_calculation() {
+        let words = [0xe28f_c60fu32, 0xe28c_ca60, 0xe5bc_fdec];
+        assert_eq!(arm32_plt_slot(0x1ad1cc, words), Some(0x110_dfc0));
+        assert_eq!(
+            arm32_plt_slot(0x1ad1cc, [0xe1a0_0000, words[1], words[2]]),
             None
         );
     }

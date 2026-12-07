@@ -43,19 +43,20 @@ impl CodeRange {
             .is_some_and(|delta| length <= size.saturating_sub(delta))
     }
 
-    fn address_at(&self, offset: u64, length: u64) -> Option<u64> {
-        if !length.is_multiple_of(4)
-            || !Self::contains(self.offset, self.size, offset, length.max(4))
+    fn address_at(&self, offset: u64, length: u64, align: u64) -> Option<u64> {
+        if !length.is_multiple_of(align)
+            || !Self::contains(self.offset, self.size, offset, length.max(align))
         {
             return None;
         }
         let address = self.address + (offset - self.offset);
-        address.is_multiple_of(4).then_some(address)
+        address.is_multiple_of(align).then_some(address)
     }
 }
 
 struct Elf<'data> {
     file: object::File<'data>,
+    arch: Architecture,
     code: BTreeMap<usize, CodeRange>,
 }
 
@@ -104,11 +105,14 @@ struct Method<'a> {
     length: u64,
     address: Option<u64>,
     target: bool,
+    thumb: bool,
     return_type: Option<HfaReturn>,
 }
 
 #[derive(Clone, Copy)]
 struct MethodBounds<'a> {
+    arch: Architecture,
+    thumb: bool,
     length: u64,
     known_entries: &'a BTreeSet<u64>,
     executable_ranges: &'a [Range<u64>],
@@ -117,14 +121,20 @@ struct MethodBounds<'a> {
 impl<'data> Elf<'data> {
     fn parse(input: &'data [u8]) -> Result<Self> {
         let file = object::File::parse(input)?;
+        let arch = file.architecture();
+        let supported = match arch {
+            Architecture::Aarch64 => file.is_64(),
+            Architecture::Arm => !file.is_64(),
+            _ => false,
+        };
         if file.format() != BinaryFormat::Elf
-            || file.architecture() != Architecture::Aarch64
+            || !supported
             || !matches!(file.kind(), ObjectKind::Dynamic | ObjectKind::Executable)
-            || !file.is_64()
             || !file.is_little_endian()
         {
-            return Err("Deep decompile expects a 64-bit little-endian ARM64 ELF library".into());
+            return Err("Deep decompile expects a little-endian ARM64 or ARM32 ELF library".into());
         }
+        let min_size = if arch == Architecture::Arm { 2 } else { 4 };
         let code: BTreeMap<_, _> = file
             .sections()
             .filter_map(|section| {
@@ -138,7 +148,7 @@ impl<'data> Elf<'data> {
                 let size = section.size().min(file_size);
                 let address = section.address();
                 address.checked_add(size)?;
-                if size < 4 || offset.checked_add(size)? > input.len() as u64 {
+                if size < min_size || offset.checked_add(size)? > input.len() as u64 {
                     return None;
                 }
                 Some((
@@ -154,24 +164,34 @@ impl<'data> Elf<'data> {
         if code.is_empty() {
             return Err("The library has no file-backed executable section".into());
         }
-        Ok(Self { file, code })
+        Ok(Self { file, arch, code })
+    }
+
+    fn align(&self) -> u64 {
+        if self.arch == Architecture::Arm { 2 } else { 4 }
     }
 
     fn address_at(&self, offset: u64, length: u64) -> Option<u64> {
+        let align = self.align();
         let mut matches = self
             .code
             .values()
-            .filter_map(|range| range.address_at(offset, length));
+            .filter_map(|range| range.address_at(offset, length, align));
         let address = matches.next()?;
         matches.next().is_none().then_some(address)
     }
 
     fn has_address(&self, address: u64) -> bool {
-        address.is_multiple_of(4)
+        let (addr, align) = if self.arch == Architecture::Arm {
+            (address & !1, if address & 1 != 0 { 2 } else { 4 })
+        } else {
+            (address, 4)
+        };
+        addr.is_multiple_of(align)
             && self
                 .code
                 .values()
-                .any(|range| CodeRange::contains(range.address, range.size, address, 4))
+                .any(|range| CodeRange::contains(range.address, range.size, addr, align))
     }
 
     fn function_symbol<'a>(&self, symbol: impl ObjectSymbol<'a>) -> Option<(u64, Function)> {
@@ -179,9 +199,19 @@ impl<'data> Elf<'data> {
             return None;
         }
         let section = self.code.get(&symbol.section_index()?.0)?;
-        let address = symbol.address();
-        if !address.is_multiple_of(4)
-            || !CodeRange::contains(section.address, section.size, address, symbol.size().max(4))
+        let raw_address = symbol.address();
+        let (address, align) = if self.arch == Architecture::Arm {
+            (raw_address & !1, if raw_address & 1 != 0 { 2 } else { 4 })
+        } else {
+            (raw_address, 4)
+        };
+        if !address.is_multiple_of(align)
+            || !CodeRange::contains(
+                section.address,
+                section.size,
+                address,
+                symbol.size().max(align),
+            )
         {
             return None;
         }
@@ -245,11 +275,23 @@ pub fn write_functions(input: &[u8], out: &mut impl Write) -> Result<()> {
 pub fn decompile(input: Vec<u8>, address: u64, out: &mut impl Write) -> Result<()> {
     let elf = Elf::parse(&input)?;
     if !elf.has_address(address) {
-        return Err("The virtual address must start in a file-backed ARM64 code section".into());
+        return Err(
+            "The virtual address must start in a file-backed executable code section".into(),
+        );
     }
+    let arch = elf.arch;
+    let thumb = arch == Architecture::Arm && (address & 1) != 0;
+    let address = if arch == Architecture::Arm {
+        address & !1
+    } else {
+        address
+    };
     let function = elf.symbols().find(|(start, _)| *start == address);
     let name = function.map_or_else(|| format!("FUN_{address:x}"), |(_, function)| function.name);
     let mut program = program(input)?;
+    if arch == Architecture::Arm {
+        set_arm_tmode(program.architecture(), address, 0, thumb);
+    }
     let row = interactive_row(&mut program, &name, address, None, None);
     write_json(out, &row)
 }
@@ -267,23 +309,31 @@ pub fn decompile_offset(
         return Err("The method name is empty, too long, or contains a control character".into());
     }
     let elf = Elf::parse(&input)?;
-    let address = elf.address_at(offset, 0).ok_or(
-        "The offset does not identify an aligned ARM64 instruction in an executable section",
-    )?;
+    let arch = elf.arch;
+    let address = elf
+        .address_at(offset, 0)
+        .ok_or("The offset does not identify an aligned instruction in an executable section")?;
     let plt_stubs = crate::deep_elf::plt_import_stubs(&elf.file);
     let method_slice = length.and_then(|length| {
         let start = usize::try_from(offset).ok()?;
         let end = usize::try_from(offset.checked_add(length)?).ok()?;
         input.get(start..end)
     });
-    let branch_targets = method_slice
-        .map(|slice| scan_direct_targets_in_slice(slice, address))
-        .unwrap_or_default();
-    let helpers: BTreeMap<u64, String> =
-        crate::deep_il2cpp_helpers::recognize_helpers(&elf.file, branch_targets.iter().copied(), &plt_stubs)
-            .into_iter()
-            .map(|(addr, name)| (addr, name.to_owned()))
-            .collect();
+    let branch_targets = if arch == Architecture::Aarch64 {
+        method_slice
+            .map(|slice| scan_direct_targets_in_slice(slice, address))
+            .unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
+    let helpers: BTreeMap<u64, String> = crate::deep_il2cpp_helpers::recognize_helpers(
+        &elf.file,
+        branch_targets.iter().copied(),
+        &plt_stubs,
+    )
+    .into_iter()
+    .map(|(addr, name)| (addr, name.to_owned()))
+    .collect();
     let call_targets = length.map(|_| {
         let mut targets = call_targets(&elf, &[], &plt_stubs, &helpers);
         targets.insert(
@@ -298,7 +348,7 @@ pub fn decompile_offset(
     let bounds = length
         .map(|length| -> Result<_> {
             if length == 0 || elf.address_at(offset, length) != Some(address) {
-                return Err("The method length must cover aligned, file-backed ARM64 code".into());
+                return Err("The method length must cover aligned, file-backed code".into());
             }
             let mut known_entries: BTreeSet<u64> = call_targets
                 .as_ref()
@@ -306,7 +356,9 @@ pub fn decompile_offset(
                 .keys()
                 .copied()
                 .collect();
-            if let Some(slice) = method_slice {
+            if arch == Architecture::Aarch64
+                && let Some(slice) = method_slice
+            {
                 scan_call_targets_in_slice(slice, address, &mut known_entries);
             }
             let terminal_entries = crate::deep_elf::terminal_import_stubs(&elf.file);
@@ -319,7 +371,7 @@ pub fn decompile_offset(
         })
         .transpose()?;
     let dispatch = match (length, metadata) {
-        (Some(length), Some(path)) => {
+        (Some(length), Some(path)) if arch == Architecture::Aarch64 => {
             let method = &input[offset as usize..(offset + length) as usize];
             crate::deep_il2cpp_dispatch::resolve(&elf.file, method, address, path)?
         }
@@ -329,22 +381,31 @@ pub fn decompile_offset(
     let mut program = program(input)?;
     install_aux_symbols(&mut program, &plt_stubs, &helpers, Some(address))?;
     let symbol = install_name(&mut program, address, name)?;
-    if let Some(return_type) = return_type {
+    if arch == Architecture::Aarch64
+        && let Some(return_type) = return_type
+    {
         let architecture = program.architecture();
         let output = return_type.output(architecture)?;
         crate::deep_types::lock_output(architecture, symbol, &output)?;
     }
     let (map_range, noreturn) = if let Some((length, entries, terminals, ranges)) = &bounds {
-        let noreturn = install_noreturn(
-            &mut program,
-            [(address, *length)],
-            branch_targets.iter().copied(),
-            entries,
-            terminals,
-            ranges,
-        )?;
+        let noreturn = if arch == Architecture::Aarch64 {
+            install_noreturn(
+                &mut program,
+                [(address, *length)],
+                branch_targets.iter().copied(),
+                entries,
+                terminals,
+                ranges,
+            )?
+        } else {
+            crate::deep_flow::mark_noreturn(program.architecture(), terminals)?;
+            terminals.clone()
+        };
         (
             Some(MethodBounds {
+                arch,
+                thumb: false,
                 length: *length,
                 known_entries: entries,
                 executable_ranges: ranges,
@@ -355,8 +416,9 @@ pub fn decompile_offset(
         (None, BTreeSet::new())
     };
     let mut row = interactive_row(&mut program, name, address, Some(offset), map_range);
-    let flow = if let (Some((length, entries, _, executable_ranges)), Some(targets)) =
-        (&bounds, &call_targets)
+    let flow = if arch == Architecture::Aarch64
+        && let (Some((length, entries, _, executable_ranges)), Some(targets)) =
+            (&bounds, &call_targets)
     {
         let context = AnalysisContext {
             targets,
@@ -533,6 +595,18 @@ fn scan_direct_targets_in_slice(slice: &[u8], start: u64) -> BTreeSet<u64> {
     targets
 }
 
+fn scan_arm32_direct_targets_in_slice(slice: &[u8], start: u64, targets: &mut BTreeSet<u64>) {
+    for (index, chunk) in slice.chunks_exact(4).enumerate() {
+        let word = u32::from_le_bytes(chunk.try_into().expect("word"));
+        if word >> 28 != 0xf && (word & 0x0e00_0000) == 0x0a00_0000 {
+            let pc = start + index as u64 * 4;
+            if let Some(target) = crate::deep_flow::arm32_direct_branch_target(word, pc) {
+                targets.insert(target);
+            }
+        }
+    }
+}
+
 fn compute_batch_facts(
     elf: &Elf<'_>,
     input: &[u8],
@@ -541,6 +615,60 @@ fn compute_batch_facts(
     metadata: Option<&Path>,
 ) -> Result<Precomputed> {
     let plt_stubs = crate::deep_elf::plt_import_stubs(&elf.file);
+    if elf.arch != Architecture::Aarch64 {
+        let terminal_entries = crate::deep_elf::terminal_import_stubs(&elf.file);
+        let executable_ranges = elf.executable_ranges();
+        let mut observed_targets = BTreeSet::new();
+        for method in targets {
+            if !method.thumb
+                && let Some(address) = method.address
+                && let Some(start) = usize::try_from(method.offset).ok()
+                && let Some(end) = method
+                    .offset
+                    .checked_add(method.length)
+                    .and_then(|v| usize::try_from(v).ok())
+                && let Some(slice) = input.get(start..end)
+            {
+                scan_arm32_direct_targets_in_slice(slice, address, &mut observed_targets);
+            }
+        }
+        let mut known_entries: BTreeSet<u64> = methods.iter().filter_map(|m| m.address).collect();
+        known_entries.extend(plt_stubs.keys().copied());
+        for (addr, _) in elf.symbols() {
+            known_entries.insert(addr);
+        }
+        let code_ranges: Vec<&CodeRange> = elf.code.values().collect();
+        let read_word = |va: u64| -> Option<u32> {
+            for range in &code_ranges {
+                if let Some(delta) = va.checked_sub(range.address)
+                    && delta + 4 <= range.size
+                {
+                    let off = (range.offset + delta) as usize;
+                    let bytes = input.get(off..off + 4)?;
+                    return Some(u32::from_le_bytes(bytes.try_into().ok()?));
+                }
+            }
+            None
+        };
+        let noreturn = if terminal_entries.is_empty() {
+            BTreeSet::new()
+        } else {
+            crate::deep_flow::discover_arm32_noreturn_from_bytes(
+                read_word,
+                observed_targets.iter().copied(),
+                &known_entries,
+                &terminal_entries,
+                &executable_ranges,
+            )
+        };
+        return Ok(Precomputed {
+            plt_stubs,
+            helpers: BTreeMap::new(),
+            dispatch: BTreeMap::new(),
+            noreturn,
+            call_entries: BTreeSet::new(),
+        });
+    }
     let mut observed_targets = BTreeSet::new();
     for method in targets {
         if let Some(address) = method.address
@@ -560,11 +688,14 @@ fn compute_batch_facts(
         .copied()
         .filter(|addr| !known_method_addrs.contains(addr))
         .collect();
-    let helpers: BTreeMap<u64, String> =
-        crate::deep_il2cpp_helpers::recognize_helpers(&elf.file, unnamed_targets.iter().copied(), &plt_stubs)
-            .into_iter()
-            .map(|(addr, name)| (addr, name.to_owned()))
-            .collect();
+    let helpers: BTreeMap<u64, String> = crate::deep_il2cpp_helpers::recognize_helpers(
+        &elf.file,
+        unnamed_targets.iter().copied(),
+        &plt_stubs,
+    )
+    .into_iter()
+    .map(|(addr, name)| (addr, name.to_owned()))
+    .collect();
     let dispatch = if let Some(metadata) = metadata {
         let regions = targets.iter().map(|method| {
             let address = method.address?;
@@ -593,7 +724,8 @@ fn compute_batch_facts(
             scan_call_targets_in_slice(slice, address, &mut call_entries);
         }
     }
-    call_entries.retain(|&address| crate::deep_flow::executable_address(&executable_ranges, address));
+    call_entries
+        .retain(|&address| crate::deep_flow::executable_address(&executable_ranges, address));
     // A helper's name never makes it terminal. Each one has to reach a verified import.
     let terminal_entries = crate::deep_elf::terminal_import_stubs(&elf.file);
     let mut known_entries = known_method_addrs;
@@ -715,15 +847,22 @@ pub fn decompile_worker(
     known_entries.extend(call_entries);
     let executable_ranges = elf.executable_ranges();
     let managed_code = managed_code(&elf.file);
+    let arch = elf.arch;
     drop(elf);
-    let landing_pads = landing_pad_counts(
-        &input,
-        targets
-            .iter()
-            .filter_map(|method| Some((method.address?, method.length))),
-    );
-    let mut program = named_program(input, &methods, &plt_stubs, &helpers)?;
-    crate::deep_flow::mark_noreturn(program.architecture(), &noreturn)?;
+    let landing_pads = if arch == Architecture::Aarch64 {
+        landing_pad_counts(
+            &input,
+            targets
+                .iter()
+                .filter_map(|method| Some((method.address?, method.length))),
+        )
+    } else {
+        BTreeMap::new()
+    };
+    let mut program = named_program(input, arch, &methods, &plt_stubs, &helpers)?;
+    if !noreturn.is_empty() {
+        crate::deep_flow::mark_noreturn(program.architecture(), &noreturn)?;
+    }
     let flow_context = AnalysisContext {
         targets: &call_targets,
         known_entries: &known_entries,
@@ -743,6 +882,8 @@ pub fn decompile_worker(
             method.address,
             Some(method.offset),
             Some(MethodBounds {
+                arch,
+                thumb: method.thumb,
                 length: method.length,
                 known_entries: &known_entries,
                 executable_ranges: &executable_ranges,
@@ -759,17 +900,21 @@ pub fn decompile_worker(
         let dispatch_calls = method_dispatch
             .as_ref()
             .map_or(&[][..], |d| d.calls.as_slice());
-        let flow = method.address.and_then(|address| {
-            let mut flow = deep_control_flow::analyze(
-                program.architecture(),
-                address,
-                method.length,
-                &flow_context,
-                dispatch_calls,
-            )?;
-            flow.set_landing_pads(landing_pads.get(&address).copied().unwrap_or(0));
-            Some(flow)
-        });
+        let flow = if arch == Architecture::Aarch64 {
+            method.address.and_then(|address| {
+                let mut flow = deep_control_flow::analyze(
+                    program.architecture(),
+                    address,
+                    method.length,
+                    &flow_context,
+                    dispatch_calls,
+                )?;
+                flow.set_landing_pads(landing_pads.get(&address).copied().unwrap_or(0));
+                Some(flow)
+            })
+        } else {
+            None
+        };
         if let Some(dispatch) = method_dispatch {
             attach_dispatch(&mut record, dispatch, &noreturn, flow.as_ref());
         }
@@ -891,6 +1036,7 @@ fn install_aux_symbols(
 
 fn named_program(
     input: Vec<u8>,
+    arch: Architecture,
     methods: &[Method<'_>],
     plt_stubs: &BTreeMap<u64, String>,
     helpers: &BTreeMap<u64, String>,
@@ -908,7 +1054,12 @@ fn named_program(
             && named.insert(address)
         {
             let symbol = install_name(&mut program, address, method.name)?;
-            if let Some(return_type) = method.return_type {
+            if arch == Architecture::Arm && method.thumb {
+                set_arm_tmode(program.architecture(), address, method.length, true);
+            }
+            if arch == Architecture::Aarch64
+                && let Some(return_type) = method.return_type
+            {
                 let architecture = program.architecture();
                 if let Entry::Vacant(entry) = outputs.entry(return_type) {
                     entry.insert(return_type.output(architecture)?);
@@ -925,6 +1076,30 @@ fn named_program(
     Ok(program)
 }
 
+fn set_arm_tmode(
+    architecture: &mut ghidra_decompiler::architecture::Architecture,
+    address: u64,
+    length: u64,
+    thumb: bool,
+) {
+    let Some(space) = architecture.manager.get_default_code_space() else {
+        return;
+    };
+    let Some(ctx) = architecture.context.as_ref() else {
+        return;
+    };
+    let Ok(mut ctx) = ctx.lock() else {
+        return;
+    };
+    let start = Address::new(space, address);
+    let end = if length > 0 {
+        start.add(length as i64)
+    } else {
+        Address::invalid()
+    };
+    let _ = ctx.set_variable_region("TMode", &start, &end, u32::from(thumb));
+}
+
 fn parse_methods<'a>(map: &'a str, elf: &Elf<'_>) -> Result<Vec<Method<'a>>> {
     let mut methods = Vec::new();
     for (index, line) in map.lines().enumerate() {
@@ -936,12 +1111,12 @@ fn parse_methods<'a>(map: &'a str, elf: &Elf<'_>) -> Result<Vec<Method<'a>>> {
         }
         let bad_row = || {
             format!(
-                "Invalid method map row {}. Expected offset, name, 1 or 0, byte length, and optional ARM64 return type",
+                "Invalid method map row {}. Expected offset, name, 1 or 0, byte length, and optional return type or mode",
                 index + 1
             )
         };
         let mut fields = line.split('\t');
-        let (Some(offset), Some(name), Some(target), Some(size), return_type, None) = (
+        let (Some(offset), Some(name), Some(target), Some(size), extra, None) = (
             fields.next(),
             fields.next(),
             fields.next(),
@@ -962,9 +1137,13 @@ fn parse_methods<'a>(map: &'a str, elf: &Elf<'_>) -> Result<Vec<Method<'a>>> {
         let offset = number(offset).map_err(|_| bad_row())?;
         let length = size.parse().map_err(|_| bad_row())?;
         let address = elf.address_at(offset, length);
-        let return_type = match return_type {
-            None | Some("") => None,
-            Some(value) => Some(HfaReturn::parse(value).ok_or_else(bad_row)?),
+        let (return_type, thumb) = match extra {
+            None | Some("") => (None, false),
+            Some("thumb") if elf.arch == Architecture::Arm => (None, true),
+            Some(value) if elf.arch == Architecture::Aarch64 => {
+                (Some(HfaReturn::parse(value).ok_or_else(bad_row)?), false)
+            }
+            _ => return Err(bad_row().into()),
         };
         methods.push(Method {
             name,
@@ -972,6 +1151,7 @@ fn parse_methods<'a>(map: &'a str, elf: &Elf<'_>) -> Result<Vec<Method<'a>>> {
             length,
             address,
             target,
+            thumb,
             return_type,
         });
     }
@@ -1057,7 +1237,7 @@ fn decompile_named(
     let space = architecture
         .manager
         .get_default_code_space()
-        .ok_or("Missing ARM64 address space")?;
+        .ok_or("Missing default code address space")?;
     let first = Address::new(space, address);
     let symbols = architecture.symboltab_mut()?;
     let scope = symbols
@@ -1080,14 +1260,30 @@ fn decompile_named(
                     return Err(Error::Lowlevel("The function has no code".into()));
                 }
                 if let Some(bounds) = bounds {
-                    crate::deep_flow::apply_tail_transfers(
-                        function,
-                        architecture,
-                        &first,
-                        bounds.length,
-                        bounds.known_entries,
-                        bounds.executable_ranges,
-                    )?;
+                    match bounds.arch {
+                        Architecture::Aarch64 => {
+                            crate::deep_flow::apply_tail_transfers(
+                                function,
+                                architecture,
+                                &first,
+                                bounds.length,
+                                bounds.known_entries,
+                                bounds.executable_ranges,
+                            )?;
+                        }
+                        Architecture::Arm => {
+                            set_arm_tmode(architecture, address, bounds.length, bounds.thumb);
+                            crate::deep_flow::apply_arm32_tail_transfers(
+                                function,
+                                architecture,
+                                &first,
+                                bounds.length,
+                                bounds.thumb,
+                                bounds.known_entries,
+                            )?;
+                        }
+                        _ => {}
+                    }
                     // ActionStart uses existing basic blocks when flow has already been followed.
                     function.follow_flow(
                         &first,
@@ -1167,7 +1363,9 @@ fn decompiled<'a>(
                 anchors: Vec::new(),
             })
             .map_err(Into::into),
-        (None, _) => Err("The method range is outside a file-backed ARM64 code section".into()),
+        (None, _) => {
+            Err("The method range is outside a file-backed executable code section".into())
+        }
     };
     let (code, code_anchors, error) = match result {
         Ok(output) if output.code.trim().is_empty() => (
@@ -1262,13 +1460,13 @@ mod tests {
             size: 16,
         };
 
-        assert_eq!(code.address_at(0x1004, 12), Some(0x11004));
-        assert_eq!(code.address_at(0x100c, 0), Some(0x1100c));
-        assert_eq!(code.address_at(0x1004, 16), None);
-        assert_eq!(code.address_at(0x1004, 5), None);
-        assert_eq!(code.address_at(0x1002, 4), None);
-        assert_eq!(code.address_at(0x11004, 4), None);
-        assert_eq!(code.address_at(0xffc, 4), None);
+        assert_eq!(code.address_at(0x1004, 12, 4), Some(0x11004));
+        assert_eq!(code.address_at(0x100c, 0, 4), Some(0x1100c));
+        assert_eq!(code.address_at(0x1004, 16, 4), None);
+        assert_eq!(code.address_at(0x1004, 5, 4), None);
+        assert_eq!(code.address_at(0x1002, 4, 4), None);
+        assert_eq!(code.address_at(0x11004, 4, 4), None);
+        assert_eq!(code.address_at(0xffc, 4, 4), None);
     }
 
     #[test]
@@ -1287,6 +1485,8 @@ mod tests {
             Some(address),
             Some(0),
             Some(MethodBounds {
+                arch: Architecture::Aarch64,
+                thumb: false,
                 length: 8,
                 known_entries: &entries,
                 executable_ranges: &[],
@@ -1306,6 +1506,8 @@ mod tests {
             Some(address),
             Some(0),
             Some(MethodBounds {
+                arch: Architecture::Aarch64,
+                thumb: false,
                 length: 4,
                 known_entries: &entries,
                 executable_ranges: &[],
@@ -1330,6 +1532,8 @@ mod tests {
             Some(address),
             Some(0),
             Some(MethodBounds {
+                arch: Architecture::Aarch64,
+                thumb: false,
                 length: 4,
                 known_entries: &entries,
                 executable_ranges: &[],
@@ -1374,6 +1578,8 @@ mod tests {
                 Some(address),
                 Some(0),
                 Some(MethodBounds {
+                    arch: Architecture::Aarch64,
+                    thumb: false,
                     length: 44,
                     known_entries: &BTreeSet::from([address]),
                     executable_ranges: std::slice::from_ref(&(address..executable_end)),
@@ -1434,6 +1640,8 @@ mod tests {
             &mut program,
             entry,
             Some(MethodBounds {
+                arch: Architecture::Aarch64,
+                thumb: false,
                 length: 24,
                 known_entries: &BTreeSet::from([entry, callee]),
                 executable_ranges: &[],
@@ -1446,5 +1654,76 @@ mod tests {
         assert!(code.contains(".width"), "{code}");
         assert!(code.contains(".height"), "{code}");
         assert!(code.contains(" + ") && code.contains(" - "), "{code}");
+    }
+
+    #[test]
+    fn arm32_and_thumb_methods_decompile_with_tmode_and_parameter_capture() {
+        let arm_addr = 0x1000u64;
+        // ARM32: add r0, r0, #1; bx lr
+        let arm_bytes: Vec<u8> = [0xe280_0001u32, 0xe12f_ff1e]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut arm_prog =
+            Program::from_raw_bytes(arm_bytes, "ARM:LE:32:v8:default", arm_addr).unwrap();
+        install_name(&mut arm_prog, arm_addr, "inc_arm").unwrap();
+        let arm_entries = BTreeSet::from([arm_addr]);
+        let arm_row = interactive_row(
+            &mut arm_prog,
+            "inc_arm",
+            arm_addr,
+            Some(0),
+            Some(MethodBounds {
+                arch: Architecture::Arm,
+                thumb: false,
+                length: 8,
+                known_entries: &arm_entries,
+                executable_ranges: &[],
+            }),
+        );
+        let arm_code = arm_row.code.as_deref().unwrap();
+        assert!(
+            arm_code.contains("return") && arm_code.contains("+ 1"),
+            "{arm_code}"
+        );
+        assert!(
+            arm_row.integer_parameters.contains_key("r0"),
+            "{:?}",
+            arm_row.integer_parameters
+        );
+
+        let thumb_addr = 0x2000u64;
+        // Thumb-2: adds r0, #1 (0x3001); bx lr (0x4770)
+        let thumb_bytes: Vec<u8> = [0x3001u16, 0x4770]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut thumb_prog =
+            Program::from_raw_bytes(thumb_bytes, "ARM:LE:32:v8:default", thumb_addr).unwrap();
+        install_name(&mut thumb_prog, thumb_addr, "inc_thumb").unwrap();
+        let thumb_entries = BTreeSet::from([thumb_addr]);
+        let thumb_row = interactive_row(
+            &mut thumb_prog,
+            "inc_thumb",
+            thumb_addr,
+            Some(0),
+            Some(MethodBounds {
+                arch: Architecture::Arm,
+                thumb: true,
+                length: 4,
+                known_entries: &thumb_entries,
+                executable_ranges: &[],
+            }),
+        );
+        let thumb_code = thumb_row.code.as_deref().unwrap();
+        assert!(
+            thumb_code.contains("return") && thumb_code.contains("+ 1"),
+            "{thumb_code}"
+        );
+        assert!(
+            thumb_row.integer_parameters.contains_key("r0"),
+            "{:?}",
+            thumb_row.integer_parameters
+        );
     }
 }

@@ -102,6 +102,7 @@ fn register_parameters(function: &mut Funcdata, arch: &Architecture) -> Captured
             .to_ascii_lowercase();
         let (target_map, lane) = match register.as_bytes() {
             [b'x' | b'w', lane @ b'0'..=b'7'] => (&mut int_lanes, *lane),
+            [b'r', lane @ b'0'..=b'3'] => (&mut int_lanes, *lane),
             [b's' | b'd', lane @ b'0'..=b'7'] => (&mut float_lanes, *lane),
             _ => continue,
         };

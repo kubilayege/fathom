@@ -9,8 +9,8 @@ default-run = "fathom"
 members = [".", "crates/readable", "crates/cil", "crates/csharp", "crates/il2cpp"]
 
 [dependencies]
-capstone = { version = "0.14", default-features = false, features = ["arch_arm64", "arch_x86", "full", "std"] }
-ghidra-decompiler = { version = "=2.1.0", default-features = false, features = ["aarch64"] }
+capstone = { version = "0.14", default-features = false, features = ["arch_arm", "arch_arm64", "arch_x86", "full", "std"] }
+ghidra-decompiler = { version = "=2.1.0", default-features = false, features = ["aarch64", "arm"] }
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "macho", "pe", "std"] }
 roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }

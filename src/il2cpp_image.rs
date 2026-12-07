@@ -1,12 +1,15 @@
-//! Loaded-address view of an AArch64 `libil2cpp.so` (ELF) or iOS `UnityFramework`
-//! (Mach-O): bytes by virtual address and the pointers the dynamic loader would
-//! write, without applying a load bias.
+//! Loaded-address view of an AArch64 or ARM32 `libil2cpp.so` (ELF) or iOS
+//! `UnityFramework` (Mach-O): bytes by virtual address and the pointers the
+//! dynamic loader would write, without applying a load bias.
 
 use std::collections::HashMap;
 
 use crate::inspect::Result;
 
+const ELFCLASS32: u8 = 1;
+const ELFCLASS64: u8 = 2;
 const ET_DYN: u16 = 3;
+const EM_ARM: u16 = 40;
 const EM_AARCH64: u16 = 183;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
@@ -17,6 +20,8 @@ const DT_RELA: u64 = 7;
 const DT_RELASZ: u64 = 8;
 const DT_RELAENT: u64 = 9;
 const DT_REL: u64 = 17;
+const DT_RELSZ: u64 = 18;
+const DT_RELENT: u64 = 19;
 const DT_RELRSZ: u64 = 35;
 const DT_RELR: u64 = 36;
 const DT_RELRENT: u64 = 37;
@@ -27,12 +32,18 @@ const DT_ANDROID_RELASZ: u64 = 0x6000_0012;
 const DT_ANDROID_RELR: u64 = 0x6fff_e000;
 const DT_ANDROID_RELRSZ: u64 = 0x6fff_e001;
 const DT_ANDROID_RELRENT: u64 = 0x6fff_e003;
+const SHT_STRTAB: u32 = 3;
 const SHT_RELR: u32 = 19;
 const SHT_ANDROID_RELR: u32 = 0x6fff_ff00;
 const SHF_ALLOC: u64 = 2;
+const SHF_EXECINSTR: u64 = 4;
 const R_AARCH64_RELATIVE: u64 = 1027;
+const R_ARM_RELATIVE: u64 = 23;
 const RELA_SIZE: usize = 24;
 const RELR_SIZE: usize = 8;
+const REL32_SIZE: usize = 8;
+const RELA32_SIZE: usize = 12;
+const RELR32_SIZE: usize = 4;
 const APS2_MAGIC: &[u8; 4] = b"APS2";
 const RELOCATION_GROUPED_BY_INFO_FLAG: u64 = 1;
 const RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG: u64 = 2;
@@ -105,6 +116,7 @@ struct CodeRange {
 
 pub(crate) struct Image<'a> {
     data: &'a [u8],
+    pointer_size: u64,
     segments: Vec<Segment>,
     code_ranges: Vec<CodeRange>,
     /// A slot the loader rewrites: `Some` is a local pointer, `None` depends on a symbol.
@@ -115,7 +127,7 @@ impl<'a> Image<'a> {
     pub(crate) fn parse(data: &'a [u8]) -> Result<Self> {
         let Some(magic) = data.get(..4) else {
             return Err(
-                "The IL2CPP library must be a 64-bit little-endian AArch64 ELF or Mach-O binary"
+                "The IL2CPP library must be a little-endian AArch64/ARM32 ELF or ARM64 Mach-O binary"
                     .into(),
             );
         };
@@ -128,18 +140,33 @@ impl<'a> Image<'a> {
                 Self::parse_macho_thin(slice)
             }
             _ => Err(
-                "The IL2CPP library must be a 64-bit little-endian AArch64 ELF or Mach-O binary"
+                "The IL2CPP library must be a little-endian AArch64/ARM32 ELF or ARM64 Mach-O binary"
                     .into(),
             ),
         }
     }
 
     fn parse_elf(data: &'a [u8]) -> Result<Self> {
+        if data.get(5) != Some(&1) {
+            return Err(
+                "The IL2CPP library must be a little-endian AArch64 or ARM32 shared object".into(),
+            );
+        }
+        match data.get(4) {
+            Some(&ELFCLASS64) => Self::parse_elf64(data),
+            Some(&ELFCLASS32) => Self::parse_elf32(data),
+            _ => Err(
+                "The IL2CPP library must be a little-endian AArch64 or ARM32 shared object".into(),
+            ),
+        }
+    }
+
+    fn parse_elf64(data: &'a [u8]) -> Result<Self> {
         let u16_at = |at: usize| Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?));
         let u32_at = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
         let u64_at = |at: usize| Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?));
         // ELF64, little-endian, ET_DYN, EM_AARCH64.
-        if data.get(..6) != Some(&[0x7f, b'E', b'L', b'F', 2, 1])
+        if data.get(..6) != Some(&[0x7f, b'E', b'L', b'F', ELFCLASS64, 1])
             || u16_at(16) != Some(ET_DYN)
             || u16_at(18) != Some(EM_AARCH64)
         {
@@ -188,6 +215,7 @@ impl<'a> Image<'a> {
             .collect();
         let mut image = Self {
             data,
+            pointer_size: 8,
             segments,
             code_ranges,
             relocated: HashMap::new(),
@@ -370,6 +398,360 @@ impl<'a> Image<'a> {
         Ok(image)
     }
 
+    fn parse_elf32(data: &'a [u8]) -> Result<Self> {
+        let u16_at = |at: usize| Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?));
+        let u32_at = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+        // ELF32, little-endian, ET_DYN, EM_ARM.
+        if data.get(..6) != Some(&[0x7f, b'E', b'L', b'F', ELFCLASS32, 1])
+            || u16_at(16) != Some(ET_DYN)
+            || u16_at(18) != Some(EM_ARM)
+        {
+            return Err(
+                "The IL2CPP library must be a 32-bit little-endian ARM shared object".into(),
+            );
+        }
+        let truncated = "The IL2CPP library has truncated program headers";
+        let table = usize::try_from(u32_at(0x1c).ok_or(truncated)?)?;
+        let entry_size = usize::from(u16_at(0x2a).ok_or(truncated)?);
+        let count = usize::from(u16_at(0x2c).ok_or(truncated)?);
+        if entry_size < 32 {
+            return Err(truncated.into());
+        }
+        let mut segments = Vec::new();
+        let mut dynamic = None;
+        for index in 0..count {
+            let at = index
+                .checked_mul(entry_size)
+                .and_then(|delta| table.checked_add(delta))
+                .ok_or(truncated)?;
+            let kind = u32_at(at).ok_or(truncated)?;
+            let offset = u64::from(u32_at(at + 4).ok_or(truncated)?);
+            let address = u64::from(u32_at(at + 8).ok_or(truncated)?);
+            let file_size = u64::from(u32_at(at + 16).ok_or(truncated)?);
+            let flags = u32_at(at + 24).ok_or(truncated)?;
+            match kind {
+                PT_LOAD => segments.push(Segment {
+                    address,
+                    offset,
+                    file_size,
+                    writable: flags & PF_W != 0,
+                    executable: flags & PF_X != 0,
+                }),
+                PT_DYNAMIC => dynamic = Some((address, file_size)),
+                _ => {}
+            }
+        }
+
+        // Prefer executable sections (il2cpp, .text, other SHF_EXECINSTR) when section
+        // headers are intact so is_code/code_end exclude .rodata and .rel.dyn in RX PT_LOAD.
+        let mut il2cpp_code_ranges = Vec::new();
+        let mut text_code_ranges = Vec::new();
+        let mut other_code_ranges = Vec::new();
+        let mut relr_sections: Vec<(u64, u64, u64)> = Vec::new();
+        if let (Some(shoff), Some(shentsize), Some(shnum), Some(shstrndx)) =
+            (u32_at(0x20), u16_at(0x2e), u16_at(0x30), u16_at(0x32))
+            && shoff != 0
+            && shnum > 0
+            && usize::from(shentsize) >= 40
+            && let Ok(sh_table) = usize::try_from(shoff)
+        {
+            let sh_entry = usize::from(shentsize);
+            let shstrtab: Option<&[u8]> = if shstrndx < shnum {
+                usize::from(shstrndx)
+                    .checked_mul(sh_entry)
+                    .and_then(|delta| sh_table.checked_add(delta))
+                    .and_then(|at| {
+                        let sh_type = u32_at(at + 4)?;
+                        let sh_offset = usize::try_from(u32_at(at + 16)?).ok()?;
+                        let sh_size = usize::try_from(u32_at(at + 20)?).ok()?;
+                        (sh_type == SHT_STRTAB)
+                            .then(|| data.get(sh_offset..sh_offset.checked_add(sh_size)?))
+                            .flatten()
+                    })
+            } else {
+                None
+            };
+            for index in 0..usize::from(shnum) {
+                let Some(at) = index
+                    .checked_mul(sh_entry)
+                    .and_then(|delta| sh_table.checked_add(delta))
+                else {
+                    break;
+                };
+                let (
+                    Some(sh_name),
+                    Some(sh_type),
+                    Some(sh_flags),
+                    Some(sh_addr),
+                    Some(sh_offset),
+                    Some(sh_size),
+                    Some(sh_entsize),
+                ) = (
+                    u32_at(at),
+                    u32_at(at + 4),
+                    u32_at(at + 8).map(u64::from),
+                    u32_at(at + 12).map(u64::from),
+                    u32_at(at + 16).map(u64::from),
+                    u32_at(at + 20).map(u64::from),
+                    u32_at(at + 36).map(u64::from),
+                )
+                else {
+                    break;
+                };
+                if sh_flags & SHF_ALLOC != 0
+                    && sh_flags & SHF_EXECINSTR != 0
+                    && sh_size >= 2
+                    && sh_offset
+                        .checked_add(sh_size)
+                        .is_some_and(|end| end <= data.len() as u64)
+                {
+                    let name = shstrtab
+                        .and_then(|tab| tab.get(sh_name as usize..))
+                        .map(fixed_cstr)
+                        .unwrap_or("");
+                    let range = CodeRange {
+                        address: sh_addr,
+                        size: sh_size,
+                    };
+                    if name == "il2cpp" {
+                        il2cpp_code_ranges.push(range);
+                    } else if name == ".text" {
+                        text_code_ranges.push(range);
+                    } else {
+                        other_code_ranges.push(range);
+                    }
+                }
+                if matches!(sh_type, SHT_RELR | SHT_ANDROID_RELR) && sh_flags & SHF_ALLOC != 0 {
+                    relr_sections.push((sh_addr, sh_size, sh_entsize));
+                }
+            }
+        }
+        let mut code_ranges = Vec::new();
+        code_ranges.extend(il2cpp_code_ranges);
+        code_ranges.extend(text_code_ranges);
+        code_ranges.extend(other_code_ranges);
+        if code_ranges.is_empty() {
+            code_ranges.extend(segments.iter().filter(|segment| segment.executable).map(
+                |segment| CodeRange {
+                    address: segment.address,
+                    size: segment.file_size,
+                },
+            ));
+        }
+
+        let mut image = Self {
+            data,
+            pointer_size: 4,
+            segments,
+            code_ranges,
+            relocated: HashMap::new(),
+        };
+        let mut tags: HashMap<u64, u64> = HashMap::new();
+        if let Some((address, size)) = dynamic {
+            let rows = image
+                .bytes(address, size)
+                .ok_or("The IL2CPP library has an unreadable dynamic table")?;
+            for row in rows.as_chunks::<8>().0 {
+                let tag = u64::from(u32::from_le_bytes(row[..4].try_into().expect("tag")));
+                if tag == DT_NULL {
+                    break;
+                }
+                let value = u64::from(u32::from_le_bytes(row[4..].try_into().expect("value")));
+                tags.entry(tag).or_insert(value);
+            }
+        }
+
+        let mut relocated = HashMap::new();
+        let max_relocs = (data.len() as u64).max(4096);
+        let record = |relocated: &mut HashMap<u64, Option<u64>>, slot: u64, value: Option<u64>| {
+            relocated
+                .entry(slot)
+                .and_modify(|existing| *existing = None)
+                .or_insert(value);
+        };
+
+        match (tags.get(&DT_REL), tags.get(&DT_RELSZ)) {
+            (Some(&address), Some(&size)) => {
+                if tags
+                    .get(&DT_RELENT)
+                    .is_some_and(|&ent| ent != REL32_SIZE as u64)
+                {
+                    return Err("The IL2CPP library has an unexpected REL entry size".into());
+                }
+                if size > 0 {
+                    let table = image.bytes(address, size).ok_or(
+                        "The IL2CPP library's REL relocation table is outside its loaded data",
+                    )?;
+                    let (rows, tail) = table.as_chunks::<REL32_SIZE>();
+                    if !tail.is_empty() {
+                        return Err(
+                            "The IL2CPP library's REL relocation table has a truncated entry"
+                                .into(),
+                        );
+                    }
+                    relocated.reserve(rows.len());
+                    for row in rows {
+                        let slot =
+                            u64::from(u32::from_le_bytes(row[0..4].try_into().expect("offset")));
+                        let info =
+                            u64::from(u32::from_le_bytes(row[4..8].try_into().expect("info")));
+                        let r_type = info & 0xff;
+                        let value = if r_type == R_ARM_RELATIVE {
+                            image.u32_at(slot).map(u64::from)
+                        } else {
+                            None
+                        };
+                        record(&mut relocated, slot, value);
+                    }
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err("The IL2CPP library has incomplete REL relocation tags".into());
+            }
+        }
+
+        match (tags.get(&DT_RELA), tags.get(&DT_RELASZ)) {
+            (Some(&address), Some(&size)) => {
+                if tags
+                    .get(&DT_RELAENT)
+                    .is_some_and(|&ent| ent != RELA32_SIZE as u64)
+                {
+                    return Err("The IL2CPP library has an unexpected RELA entry size".into());
+                }
+                if size > 0 {
+                    let table = image.bytes(address, size).ok_or(
+                        "The IL2CPP library's relocation table is outside its loaded data",
+                    )?;
+                    let (rows, tail) = table.as_chunks::<RELA32_SIZE>();
+                    if !tail.is_empty() {
+                        return Err(
+                            "The IL2CPP library's relocation table has a truncated entry".into(),
+                        );
+                    }
+                    relocated.reserve(rows.len());
+                    for row in rows {
+                        let slot =
+                            u64::from(u32::from_le_bytes(row[0..4].try_into().expect("offset")));
+                        let info =
+                            u64::from(u32::from_le_bytes(row[4..8].try_into().expect("info")));
+                        let addend =
+                            u64::from(u32::from_le_bytes(row[8..12].try_into().expect("addend")));
+                        let r_type = info & 0xff;
+                        record(
+                            &mut relocated,
+                            slot,
+                            (r_type == R_ARM_RELATIVE).then_some(addend),
+                        );
+                    }
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err("The IL2CPP library has incomplete RELA relocation tags".into());
+            }
+        }
+
+        match (tags.get(&DT_ANDROID_REL), tags.get(&DT_ANDROID_RELSZ)) {
+            (Some(&address), Some(&size)) => {
+                let table = image.bytes(address, size).ok_or(
+                    "The IL2CPP library's Android packed REL table is outside its loaded data",
+                )?;
+                for_each_android_packed_reloc(table, false, max_relocs, |slot, info, _addend| {
+                    let r_type = info & 0xff;
+                    let value = if r_type == R_ARM_RELATIVE {
+                        image.u32_at(slot).map(u64::from)
+                    } else {
+                        None
+                    };
+                    record(&mut relocated, slot, value);
+                    Some(())
+                })
+                .ok_or("The IL2CPP library has a malformed Android packed REL table")?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err("The IL2CPP library has incomplete Android packed REL tags".into());
+            }
+        }
+
+        match (tags.get(&DT_ANDROID_RELA), tags.get(&DT_ANDROID_RELASZ)) {
+            (Some(&address), Some(&size)) => {
+                let table = image.bytes(address, size).ok_or(
+                    "The IL2CPP library's Android packed RELA table is outside its loaded data",
+                )?;
+                for_each_android_packed_reloc(table, true, max_relocs, |slot, info, addend| {
+                    let r_type = info & 0xff;
+                    record(
+                        &mut relocated,
+                        slot,
+                        (r_type == R_ARM_RELATIVE).then_some(u64::from(addend as u32)),
+                    );
+                    Some(())
+                })
+                .ok_or("The IL2CPP library has a malformed Android packed RELA table")?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err("The IL2CPP library has incomplete Android packed RELA tags".into());
+            }
+        }
+
+        let has_std_relr = tags.contains_key(&DT_RELR)
+            || tags.contains_key(&DT_RELRSZ)
+            || tags.contains_key(&DT_RELRENT);
+        let has_android_relr = tags.contains_key(&DT_ANDROID_RELR)
+            || tags.contains_key(&DT_ANDROID_RELRSZ)
+            || tags.contains_key(&DT_ANDROID_RELRENT);
+        if has_std_relr && has_android_relr {
+            return Err("The IL2CPP library has conflicting RELR dynamic tags".into());
+        }
+        let relr_tags = if has_std_relr {
+            Some((DT_RELR, DT_RELRSZ, DT_RELRENT))
+        } else if has_android_relr {
+            Some((DT_ANDROID_RELR, DT_ANDROID_RELRSZ, DT_ANDROID_RELRENT))
+        } else {
+            None
+        };
+        if let Some((addr_tag, size_tag, ent_tag)) = relr_tags {
+            let (Some(&address), Some(&size)) = (tags.get(&addr_tag), tags.get(&size_tag)) else {
+                return Err("The IL2CPP library has incomplete RELR relocation tags".into());
+            };
+            if tags.get(&ent_tag) != Some(&(RELR32_SIZE as u64)) {
+                return Err("The IL2CPP library has an unexpected RELR entry size".into());
+            }
+            if size > 0 {
+                let table = image.bytes(address, size).ok_or(
+                    "The IL2CPP library's RELR relocation table is outside its loaded data",
+                )?;
+                for_each_relr32_slot(table, |slot| {
+                    record(&mut relocated, slot, image.u32_at(slot).map(u64::from));
+                    Some(())
+                })
+                .ok_or("The IL2CPP library has a malformed RELR relocation table")?;
+            }
+        } else {
+            for (sh_addr, sh_size, sh_entsize) in relr_sections {
+                if sh_entsize != RELR32_SIZE as u64 {
+                    return Err("The IL2CPP library has an unexpected SHT_RELR entry size".into());
+                }
+                if sh_size > 0 {
+                    let table = image.bytes(sh_addr, sh_size).ok_or(
+                        "The IL2CPP library's SHT_RELR section is outside its loaded data",
+                    )?;
+                    for_each_relr32_slot(table, |slot| {
+                        record(&mut relocated, slot, image.u32_at(slot).map(u64::from));
+                        Some(())
+                    })
+                    .ok_or("The IL2CPP library has a malformed SHT_RELR section")?;
+                }
+            }
+        }
+
+        image.relocated = relocated;
+        Ok(image)
+    }
+
     fn parse_macho_thin(data: &'a [u8]) -> Result<Self> {
         let u32_at = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
         let u64_at = |at: usize| Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?));
@@ -527,6 +909,7 @@ impl<'a> Image<'a> {
 
         let mut image = Self {
             data,
+            pointer_size: 8,
             segments,
             code_ranges,
             relocated: HashMap::new(),
@@ -564,6 +947,22 @@ impl<'a> Image<'a> {
         Ok(image)
     }
 
+    pub(crate) fn pointer_size(&self) -> u64 {
+        self.pointer_size
+    }
+
+    pub(crate) fn is_32bit(&self) -> bool {
+        self.pointer_size == 4
+    }
+
+    pub(crate) fn has_relocations(&self) -> bool {
+        !self.relocated.is_empty()
+    }
+
+    pub(crate) fn is_relocated(&self, address: u64) -> bool {
+        self.relocated.contains_key(&address)
+    }
+
     /// Loaded segments as (address, file offset, size).
     pub(crate) fn segments(&self) -> Vec<(u64, u64, u64)> {
         self.segments
@@ -573,18 +972,36 @@ impl<'a> Image<'a> {
     }
 
     pub(crate) fn is_code(&self, address: u64) -> bool {
-        address.is_multiple_of(4)
-            && self.code_ranges.iter().any(|range| {
-                address
-                    .checked_sub(range.address)
-                    .is_some_and(|delta| delta + 4 <= range.size)
-            })
+        if self.is_32bit() {
+            let thumb = (address & 1) != 0;
+            let addr = address & !1;
+            let align = if thumb { 2 } else { 4 };
+            addr != 0
+                && addr.is_multiple_of(align)
+                && self.code_ranges.iter().any(|range| {
+                    addr.checked_sub(range.address)
+                        .is_some_and(|delta| delta + align <= range.size)
+                })
+        } else {
+            address != 0
+                && address.is_multiple_of(4)
+                && self.code_ranges.iter().any(|range| {
+                    address
+                        .checked_sub(range.address)
+                        .is_some_and(|delta| delta + 4 <= range.size)
+                })
+        }
     }
 
     /// The end of the executable code range that holds `address`.
     pub(crate) fn code_end(&self, address: u64) -> Option<u64> {
+        let addr = if self.is_32bit() {
+            address & !1
+        } else {
+            address
+        };
         self.code_ranges.iter().find_map(|range| {
-            let delta = address.checked_sub(range.address)?;
+            let delta = addr.checked_sub(range.address)?;
             (delta < range.size).then(|| range.address + range.size)
         })
     }
@@ -612,11 +1029,20 @@ impl<'a> Image<'a> {
         Some(u64::from_le_bytes(self.bytes(address, 8)?.try_into().ok()?))
     }
 
+    /// Reads a pointer-sized word (4 bytes on 32-bit, 8 bytes on 64-bit).
+    pub(crate) fn word_at(&self, address: u64) -> Option<u64> {
+        if self.is_32bit() {
+            self.u32_at(address).map(u64::from)
+        } else {
+            self.u64_at(address)
+        }
+    }
+
     /// The pointer stored at `address` once the library is loaded at bias zero.
     pub(crate) fn pointer(&self, address: u64) -> Option<u64> {
         match self.relocated.get(&address) {
             Some(value) => *value,
-            None => self.u64_at(address),
+            None => self.word_at(address),
         }
     }
 
@@ -635,8 +1061,26 @@ impl<'a> Image<'a> {
 
     /// Aligned slots in writable data whose stored word is `value`.
     pub(crate) fn words_equal(&self, value: u64) -> Vec<u64> {
-        let needle = value.to_le_bytes();
         let mut found = Vec::new();
+        if self.is_32bit() {
+            let Ok(word) = u32::try_from(value) else {
+                return found;
+            };
+            let needle = word.to_le_bytes();
+            for segment in self.segments.iter().filter(|segment| segment.writable) {
+                let first = segment.address.next_multiple_of(4);
+                let end = segment.address + segment.file_size;
+                let mut slot = first;
+                while slot + 4 <= end {
+                    if self.bytes(slot, 4) == Some(&needle[..]) {
+                        found.push(slot);
+                    }
+                    slot += 4;
+                }
+            }
+            return found;
+        }
+        let needle = value.to_le_bytes();
         for segment in self.segments.iter().filter(|segment| segment.writable) {
             let first = segment.address.next_multiple_of(8);
             let end = segment.address + segment.file_size;
@@ -749,7 +1193,7 @@ fn for_each_android_packed_reloc(
     Some(())
 }
 
-/// Decodes ELF `RELR` relative relocation entries (`DT_RELR` / `DT_ANDROID_RELR` / `SHT_RELR`).
+/// Decodes ELF64 `RELR` relative relocation entries (`DT_RELR` / `DT_ANDROID_RELR` / `SHT_RELR`).
 fn for_each_relr_slot(table: &[u8], mut visit: impl FnMut(u64) -> Option<()>) -> Option<()> {
     let (entries, tail) = table.as_chunks::<RELR_SIZE>();
     if !tail.is_empty() {
@@ -771,6 +1215,33 @@ fn for_each_relr_slot(table: &[u8], mut visit: impl FnMut(u64) -> Option<()>) ->
                 bitmap &= bitmap - 1;
             }
             base = Some(start.checked_add(63 * 8)?);
+        }
+    }
+    Some(())
+}
+
+/// Decodes ELF32 `RELR` relative relocation entries (32-bit words, 31-bit bitmaps, step 4).
+fn for_each_relr32_slot(table: &[u8], mut visit: impl FnMut(u64) -> Option<()>) -> Option<()> {
+    let (entries, tail) = table.as_chunks::<RELR32_SIZE>();
+    if !tail.is_empty() {
+        return None;
+    }
+    let mut base: Option<u64> = None;
+    for chunk in entries {
+        let entry = u64::from(u32::from_le_bytes(*chunk));
+        if entry & 1 == 0 {
+            visit(entry)?;
+            base = Some(entry.checked_add(4)?);
+        } else {
+            let start = base?;
+            let mut bitmap = (entry as u32) >> 1;
+            while bitmap != 0 {
+                let bit = u64::from(bitmap.trailing_zeros());
+                let slot = start.checked_add(bit * 4)?;
+                visit(slot)?;
+                bitmap &= bitmap - 1;
+            }
+            base = Some(start.checked_add(31 * 4)?);
         }
     }
     Some(())
@@ -1779,5 +2250,181 @@ mod tests {
         put(&mut fat_x86_only, 20, &(x86.len() as u32).to_be_bytes());
         put(&mut fat_x86_only, 0x1000, &x86);
         assert!(Image::parse(&fat_x86_only).is_err());
+    }
+
+    fn elf32_with_tags(
+        machine: u16,
+        size: usize,
+        tags: &[(u32, u32)],
+        payload_at: usize,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut bytes = vec![0u8; size];
+        put(&mut bytes, 0, &[0x7f, b'E', b'L', b'F', ELFCLASS32, 1, 1]);
+        put(&mut bytes, 16, &ET_DYN.to_le_bytes());
+        put(&mut bytes, 18, &machine.to_le_bytes());
+        put(&mut bytes, 0x1c, &0x34u32.to_le_bytes()); // e_phoff
+        put(&mut bytes, 0x2a, &32u16.to_le_bytes()); // e_phentsize
+        put(&mut bytes, 0x2c, &3u16.to_le_bytes()); // e_phnum
+        let dyn_size = ((tags.len() + 1) * 8) as u32;
+        for (index, (kind, offset, vaddr, seg_size, flags)) in [
+            (PT_LOAD, 0u32, 0x1000u32, 0x100u32, PF_X | 4),
+            (
+                PT_LOAD,
+                0x100u32,
+                0x2000u32,
+                (size - 0x100) as u32,
+                PF_W | 4,
+            ),
+            (PT_DYNAMIC, 0x100u32, 0x2000u32, dyn_size, 4),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 0x34 + index * 32;
+            put(&mut bytes, at, &kind.to_le_bytes());
+            put(&mut bytes, at + 4, &offset.to_le_bytes());
+            put(&mut bytes, at + 8, &vaddr.to_le_bytes());
+            put(&mut bytes, at + 12, &vaddr.to_le_bytes());
+            put(&mut bytes, at + 16, &seg_size.to_le_bytes());
+            put(&mut bytes, at + 20, &seg_size.to_le_bytes());
+            put(&mut bytes, at + 24, &flags.to_le_bytes());
+        }
+        for (index, &(tag, value)) in tags.iter().chain(&[(0u32, 0u32)]).enumerate() {
+            put(&mut bytes, 0x100 + index * 8, &tag.to_le_bytes());
+            put(&mut bytes, 0x104 + index * 8, &value.to_le_bytes());
+        }
+        put(&mut bytes, payload_at, payload);
+        bytes
+    }
+
+    #[test]
+    fn elf32_arm_rel_rela_aps2_relr_and_thumb_code_pointers() {
+        const R_ARM_ABS32: u32 = 2;
+        const R_ARM_GLOB_DAT: u32 = 21;
+        const R_ARM_JUMP_SLOT: u32 = 22;
+
+        // 1. Standard DT_REL (8B entries) + Thumb bit 0 + words_equal
+        let mut rel = Vec::new();
+        for (slot, info) in [
+            (0x2100u32, R_ARM_RELATIVE as u32),
+            (0x2104, R_ARM_ABS32 | (1 << 8)),
+            (0x2108, R_ARM_GLOB_DAT | (2 << 8)),
+            (0x210c, R_ARM_JUMP_SLOT | (3 << 8)),
+        ] {
+            rel.extend_from_slice(&slot.to_le_bytes());
+            rel.extend_from_slice(&info.to_le_bytes());
+        }
+        let mut elf = elf32_with_tags(
+            EM_ARM,
+            0x500,
+            &[
+                (DT_REL as u32, 0x2080),
+                (DT_RELSZ as u32, rel.len() as u32),
+                (DT_RELENT as u32, REL32_SIZE as u32),
+            ],
+            0x180,
+            &rel,
+        );
+        // Slot 0x2100 (file off 0x200) holds Thumb code pointer 0x1041 (0x1040 | 1).
+        put(&mut elf, 0x200, &0x1041u32.to_le_bytes());
+        put(&mut elf, 0x210, &0x1234u32.to_le_bytes());
+        put(&mut elf, 0x214, &0x1234u32.to_le_bytes());
+
+        let image = Image::parse(&elf).expect("valid ELF32 ARM DT_REL");
+        assert!(image.is_32bit());
+        assert_eq!(image.pointer_size(), 4);
+        assert_eq!(image.pointer(0x2100), Some(0x1041));
+        assert_eq!(image.pointer(0x2104), None);
+        assert_eq!(image.pointer(0x2108), None);
+        assert_eq!(image.pointer(0x210c), None);
+        assert_eq!(image.pointer(0x2110), Some(0x1234));
+        assert_eq!(image.words_equal(0x1234), [0x2110, 0x2114]);
+        assert!(image.words_equal(1u64 << 33).is_empty());
+        // ARM (4B aligned) and Thumb (bit 0 set, 2B aligned after stripping bit 0)
+        assert!(image.is_code(0x1040));
+        assert!(image.is_code(0x1041));
+        assert!(image.is_code(0x1043)); // 0x1042 Thumb
+        assert!(!image.is_code(0x1042)); // unaligned for ARM
+        assert!(!image.is_code(0));
+        assert!(!image.is_code(0x2100));
+        assert_eq!(image.code_end(0x1041), Some(0x1100));
+
+        // Non-ARM ELF32 machine (EM_386 = 3) must be refused
+        assert!(Image::parse(&elf32_with_tags(3, 0x400, &[], 0x180, &[])).is_err());
+
+        // 2. DT_RELA (12B entries)
+        let mut rela = Vec::new();
+        rela.extend_from_slice(&0x2100u32.to_le_bytes());
+        rela.extend_from_slice(&(R_ARM_RELATIVE as u32).to_le_bytes());
+        rela.extend_from_slice(&0x1055u32.to_le_bytes());
+        let elf_rela = elf32_with_tags(
+            EM_ARM,
+            0x400,
+            &[
+                (DT_RELA as u32, 0x2080),
+                (DT_RELASZ as u32, rela.len() as u32),
+                (DT_RELAENT as u32, RELA32_SIZE as u32),
+            ],
+            0x180,
+            &rela,
+        );
+        let img_rela = Image::parse(&elf_rela).expect("valid ELF32 DT_RELA");
+        assert_eq!(img_rela.pointer(0x2100), Some(0x1055));
+
+        // 3. DT_ANDROID_REL (APS2 packed 32-bit REL)
+        let mut aps2 = Vec::from(&APS2_MAGIC[..]);
+        encode_sleb128(2, &mut aps2);
+        encode_sleb128(0x20fc, &mut aps2);
+        encode_sleb128(2, &mut aps2);
+        encode_sleb128(RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG as i64, &mut aps2);
+        encode_sleb128(4, &mut aps2);
+        encode_sleb128(R_ARM_RELATIVE as i64, &mut aps2);
+        encode_sleb128((R_ARM_ABS32 | (5 << 8)) as i64, &mut aps2);
+        let mut elf_aps2 = elf32_with_tags(
+            EM_ARM,
+            0x400,
+            &[
+                (DT_ANDROID_REL as u32, 0x2080),
+                (DT_ANDROID_RELSZ as u32, aps2.len() as u32),
+            ],
+            0x180,
+            &aps2,
+        );
+        put(&mut elf_aps2, 0x200, &0x1061u32.to_le_bytes());
+        put(&mut elf_aps2, 0x204, &0xdeadbeefu32.to_le_bytes());
+        let img_aps2 = Image::parse(&elf_aps2).expect("valid ELF32 DT_ANDROID_REL");
+        assert_eq!(img_aps2.pointer(0x2100), Some(0x1061));
+        assert_eq!(img_aps2.pointer(0x2104), None);
+
+        // 4. DT_RELR (32-bit words, 31-bit bitmaps, step 4)
+        let mut relr = Vec::new();
+        for word in [
+            0x2100u32,
+            1 | (1u32 << 1) | (1u32 << 31), // 0x2104 and 0x2104 + 30*4 = 0x217c
+            1 | (1u32 << 1),                // 0x2104 + 31*4 = 0x2180
+        ] {
+            relr.extend_from_slice(&word.to_le_bytes());
+        }
+        let mut elf_relr = elf32_with_tags(
+            EM_ARM,
+            0x400,
+            &[
+                (DT_RELR as u32, 0x2080),
+                (DT_RELRSZ as u32, relr.len() as u32),
+                (DT_RELRENT as u32, RELR32_SIZE as u32),
+            ],
+            0x180,
+            &relr,
+        );
+        put(&mut elf_relr, 0x200, &0x1010u32.to_le_bytes());
+        put(&mut elf_relr, 0x204, &0x1020u32.to_le_bytes());
+        put(&mut elf_relr, 0x27c, &0x1030u32.to_le_bytes());
+        put(&mut elf_relr, 0x280, &0x1040u32.to_le_bytes());
+        let img_relr = Image::parse(&elf_relr).expect("valid ELF32 DT_RELR");
+        assert_eq!(img_relr.pointer(0x2100), Some(0x1010));
+        assert_eq!(img_relr.pointer(0x2104), Some(0x1020));
+        assert_eq!(img_relr.pointer(0x217c), Some(0x1030));
+        assert_eq!(img_relr.pointer(0x2180), Some(0x1040));
     }
 }

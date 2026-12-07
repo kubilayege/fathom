@@ -11,6 +11,7 @@ use zip::ZipArchive;
 use crate::inspect::Result;
 
 const LIBRARY_MEMBER: &str = "lib/arm64-v8a/libil2cpp.so";
+const ARM32_LIBRARY_MEMBER: &str = "lib/armeabi-v7a/libil2cpp.so";
 const METADATA_MEMBER: &str = "assets/bin/Data/Managed/Metadata/global-metadata.dat";
 const IOS_FRAMEWORK_MEMBER: &str = "Frameworks/UnityFramework.framework/UnityFramework";
 const IOS_METADATA_MEMBER: &str = "Data/Managed/Metadata/global-metadata.dat";
@@ -42,6 +43,7 @@ pub(crate) struct Game {
 #[derive(Default)]
 struct Found {
     library: Vec<Part>,
+    fallback_library: Vec<Part>,
     metadata: Vec<Part>,
     other_abis: Vec<String>,
     mono: bool,
@@ -186,6 +188,7 @@ pub(crate) fn load(inputs: &[PathBuf]) -> Result<Game> {
         );
     }
     let mut files: Vec<(PathBuf, bool)> = Vec::new();
+    let mut fallback_files: Vec<PathBuf> = Vec::new();
     for input in inputs {
         let info = input
             .metadata()
@@ -206,6 +209,10 @@ pub(crate) fn load(inputs: &[PathBuf]) -> Result<Game> {
                 if path.is_file() {
                     push_candidate(&mut files, path, trusted);
                 }
+            }
+            let arm32_path = input.join(ARM32_LIBRARY_MEMBER);
+            if arm32_path.is_file() && !fallback_files.contains(&arm32_path) {
+                fallback_files.push(arm32_path);
             }
             // Extracted `.app` bundle, Xcode export folder, or unpacked `.ipa` (`Payload/*.app`).
             discover_app_dir(input, &mut files);
@@ -276,18 +283,36 @@ pub(crate) fn load(inputs: &[PathBuf]) -> Result<Game> {
         }
     }
 
+    if found.library.is_empty() {
+        for path in &fallback_files {
+            if files.iter().any(|(existing, _)| existing == path) {
+                continue;
+            }
+            if read_magic(path) == Some([0x7f, b'E', b'L', b'F']) {
+                found
+                    .fallback_library
+                    .push(read_file(path, MAX_LIBRARY_BYTES)?);
+            }
+        }
+    }
+
+    let libraries = if !found.library.is_empty() {
+        found.library
+    } else {
+        found.fallback_library
+    };
     let library =
-        single(found.library, "IL2CPP library (libil2cpp.so or UnityFramework)").map_err(|error| {
+        single(libraries, "IL2CPP library (libil2cpp.so or UnityFramework)").map_err(|error| {
             if !found.other_abis.is_empty() {
                 format!(
-                    "The input has libil2cpp.so only for {}; this build decompiles arm64-v8a",
+                    "The input has libil2cpp.so only for {}; this build supports arm64-v8a and armeabi-v7a",
                     found.other_abis.join(", ")
                 )
             } else if found.mono {
                 "This is a Mono build (managed DLLs, no IL2CPP library); use a .NET decompiler for it"
                     .to_owned()
             } else if !found.metadata.is_empty() {
-                format!("{error}. A split install keeps it in the arm64 split: pass that APK too, or the folder that holds both")
+                format!("{error}. A split install keeps it in the arm64 or armeabi-v7a split: pass that APK too, or the folder that holds both")
             } else {
                 error
             }
@@ -417,14 +442,18 @@ fn scan_archive<R: Read + Seek>(
         }
     }
 
+    let has_arm64 = names.iter().any(|name| name == LIBRARY_MEMBER);
     for name in names {
         enum Kind {
             Library,
+            FallbackLibrary,
             Metadata,
             NestedApk,
         }
         let (kind, limit) = match name.as_str() {
             LIBRARY_MEMBER => (Kind::Library, MAX_LIBRARY_BYTES),
+            ARM32_LIBRARY_MEMBER if !has_arm64 => (Kind::FallbackLibrary, MAX_LIBRARY_BYTES),
+            ARM32_LIBRARY_MEMBER => continue,
             METADATA_MEMBER => (Kind::Metadata, MAX_METADATA_BYTES),
             _ if ipa_libraries.contains(&name) => (Kind::Library, MAX_LIBRARY_BYTES),
             _ if ipa_metadata.contains(&name) => (Kind::Metadata, MAX_METADATA_BYTES),
@@ -447,6 +476,11 @@ fn scan_archive<R: Read + Seek>(
                 path: None,
                 origin: part_origin,
             })?),
+            Kind::FallbackLibrary => found.fallback_library.push(Part {
+                bytes,
+                path: None,
+                origin: part_origin,
+            }),
             Kind::Metadata => found.metadata.push(Part {
                 bytes,
                 path: None,
@@ -655,5 +689,99 @@ mod tests {
         let from_direct_thin = load(&[thin_path.clone(), meta_path]).unwrap();
         assert_eq!(from_direct_thin.library.bytes, framework);
         assert_eq!(from_direct_thin.library.path, Some(thin_path));
+    }
+
+    fn minimal_elf(class: u8, tag: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 64];
+        bytes[0..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', class, 1]);
+        let n = tag.len().min(32);
+        bytes[32..32 + n].copy_from_slice(&tag[..n]);
+        bytes
+    }
+
+    #[test]
+    fn apk_and_folder_prefer_arm64_and_fall_back_to_armeabi_v7a() {
+        let arm64 = minimal_elf(2, b"ARM64_SO");
+        let arm32 = minimal_elf(1, b"ARM32_SO");
+        let metadata = minimal_metadata();
+
+        let dir = TempDir::new("arm32-discovery");
+
+        // 1. APK with BOTH arm64-v8a and armeabi-v7a -> prefers arm64-v8a
+        let both_apk = dir.0.join("both.apk");
+        std::fs::write(
+            &both_apk,
+            build_zip(&[
+                (LIBRARY_MEMBER, &arm64),
+                (ARM32_LIBRARY_MEMBER, &arm32),
+                (METADATA_MEMBER, &metadata),
+            ]),
+        )
+        .unwrap();
+        let game = load(&[both_apk]).unwrap();
+        assert_eq!(game.library.bytes, arm64);
+        assert!(game.library.origin.ends_with(LIBRARY_MEMBER));
+
+        // 2. APK with ONLY armeabi-v7a -> falls back to armeabi-v7a
+        let arm32_apk = dir.0.join("arm32_only.apk");
+        std::fs::write(
+            &arm32_apk,
+            build_zip(&[(ARM32_LIBRARY_MEMBER, &arm32), (METADATA_MEMBER, &metadata)]),
+        )
+        .unwrap();
+        let game = load(&[arm32_apk]).unwrap();
+        assert_eq!(game.library.bytes, arm32);
+        assert!(game.library.origin.ends_with(ARM32_LIBRARY_MEMBER));
+
+        // 3. Unpacked folder with ONLY lib/armeabi-v7a/libil2cpp.so
+        let unpacked_arm32 = dir.0.join("unpacked_arm32");
+        std::fs::create_dir_all(unpacked_arm32.join("lib/armeabi-v7a")).unwrap();
+        std::fs::create_dir_all(unpacked_arm32.join("assets/bin/Data/Managed/Metadata")).unwrap();
+        std::fs::write(unpacked_arm32.join(ARM32_LIBRARY_MEMBER), &arm32).unwrap();
+        std::fs::write(unpacked_arm32.join(METADATA_MEMBER), &metadata).unwrap();
+        let game = load(&[unpacked_arm32.clone()]).unwrap();
+        assert_eq!(game.library.bytes, arm32);
+        assert_eq!(
+            game.library.path,
+            Some(unpacked_arm32.join(ARM32_LIBRARY_MEMBER))
+        );
+
+        // 4. Unpacked folder with BOTH arm64-v8a and armeabi-v7a -> prefers arm64-v8a
+        std::fs::create_dir_all(unpacked_arm32.join("lib/arm64-v8a")).unwrap();
+        std::fs::write(unpacked_arm32.join(LIBRARY_MEMBER), &arm64).unwrap();
+        let game = load(&[unpacked_arm32.clone()]).unwrap();
+        assert_eq!(game.library.bytes, arm64);
+        assert_eq!(game.library.path, Some(unpacked_arm32.join(LIBRARY_MEMBER)));
+
+        // 5. Direct file arguments: armeabi-v7a/libil2cpp.so + global-metadata.dat
+        let direct_arm32 = unpacked_arm32.join(ARM32_LIBRARY_MEMBER);
+        let direct_meta = unpacked_arm32.join(METADATA_MEMBER);
+        let game = load(&[direct_arm32.clone(), direct_meta]).unwrap();
+        assert_eq!(game.library.bytes, arm32);
+        assert_eq!(game.library.path, Some(direct_arm32));
+
+        // 6. Split APK folder: base + arm32 split -> falls back; adding arm64 split -> prefers arm64
+        let splits_dir = dir.0.join("splits");
+        std::fs::create_dir_all(&splits_dir).unwrap();
+        std::fs::write(
+            splits_dir.join("base.apk"),
+            build_zip(&[(METADATA_MEMBER, &metadata)]),
+        )
+        .unwrap();
+        std::fs::write(
+            splits_dir.join("split_armeabi.apk"),
+            build_zip(&[(ARM32_LIBRARY_MEMBER, &arm32)]),
+        )
+        .unwrap();
+        let game = load(&[splits_dir.clone()]).unwrap();
+        assert_eq!(game.library.bytes, arm32);
+
+        std::fs::write(
+            splits_dir.join("split_arm64.apk"),
+            build_zip(&[(LIBRARY_MEMBER, &arm64)]),
+        )
+        .unwrap();
+        let game = load(&[splits_dir]).unwrap();
+        assert_eq!(game.library.bytes, arm64);
     }
 }

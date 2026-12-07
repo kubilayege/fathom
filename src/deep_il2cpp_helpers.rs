@@ -14,6 +14,9 @@ pub(crate) fn recognize_helpers(
     candidates: impl IntoIterator<Item = u64>,
     plt_stubs: &BTreeMap<u64, String>,
 ) -> BTreeMap<u64, &'static str> {
+    if file.architecture() != object::Architecture::Aarch64 {
+        return BTreeMap::new();
+    }
     let unique: BTreeSet<u64> = candidates.into_iter().collect();
     let mut helpers = BTreeMap::new();
     for address in unique {

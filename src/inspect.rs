@@ -57,11 +57,18 @@ impl<'data> Binary<'data> {
         let arch = file.architecture();
         let arch_name = match arch {
             Architecture::Aarch64 => "aarch64",
+            Architecture::Arm => "arm",
             Architecture::X86_64 => "x86_64",
             _ => return Err(format!("unsupported architecture {arch:?}").into()),
         };
-        if !file.is_64() || !file.is_little_endian() {
-            return Err("expected a 64-bit little-endian binary".into());
+        let expected_64 = arch != Architecture::Arm;
+        if file.is_64() != expected_64 || !file.is_little_endian() {
+            return Err(if expected_64 {
+                "expected a 64-bit little-endian binary"
+            } else {
+                "expected a 32-bit little-endian ARM binary"
+            }
+            .into());
         }
         Ok(Self {
             file,
@@ -160,6 +167,11 @@ fn disassemble_bytes(
     } else {
         data
     };
+    let (address, arm_thumb) = if arch == Architecture::Arm && address & 1 != 0 {
+        (address & !1, true)
+    } else {
+        (address, false)
+    };
     address
         .checked_add(data.len() as u64)
         .ok_or("section address range overflows 64 bits")?;
@@ -168,6 +180,14 @@ fn disassemble_bytes(
         Architecture::Aarch64 => Capstone::new()
             .arm64()
             .mode(arch::arm64::ArchMode::Arm)
+            .build()?,
+        Architecture::Arm => Capstone::new()
+            .arm()
+            .mode(if arm_thumb {
+                arch::arm::ArchMode::Thumb
+            } else {
+                arch::arm::ArchMode::Arm
+            })
             .build()?,
         Architecture::X86_64 => Capstone::new()
             .x86()
@@ -314,5 +334,40 @@ mod tests {
             disassemble_bytes(Architecture::X86_64, u64::MAX, &[0x90], None, &mut output).is_err()
         );
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn arm32_and_thumb_disassemble_cleanly() {
+        // ARM: ldr r0, [r0] ; bx lr
+        let arm_bytes = [0x00, 0x00, 0x90, 0xe5, 0x1e, 0xff, 0x2f, 0xe1];
+        let mut arm_out = Vec::new();
+        disassemble_bytes(Architecture::Arm, 0x1000, &arm_bytes, None, &mut arm_out).unwrap();
+        let arm_records: Vec<Value> = serde_json::Deserializer::from_slice(&arm_out)
+            .into_iter()
+            .collect::<serde_json::Result<_>>()
+            .unwrap();
+        assert_eq!(arm_records.len(), 2);
+        assert_eq!(arm_records[0]["mnemonic"], "ldr");
+        assert_eq!(arm_records[1]["mnemonic"], "bx");
+
+        // Thumb (bit 0 set on address): adds r0, #1 ; bx lr
+        let thumb_bytes = [0x01, 0x30, 0x70, 0x47];
+        let mut thumb_out = Vec::new();
+        disassemble_bytes(
+            Architecture::Arm,
+            0x2001,
+            &thumb_bytes,
+            None,
+            &mut thumb_out,
+        )
+        .unwrap();
+        let thumb_records: Vec<Value> = serde_json::Deserializer::from_slice(&thumb_out)
+            .into_iter()
+            .collect::<serde_json::Result<_>>()
+            .unwrap();
+        assert_eq!(thumb_records.len(), 2);
+        assert_eq!(thumb_records[0]["address"], 0x2000);
+        assert_eq!(thumb_records[0]["mnemonic"], "adds");
+        assert_eq!(thumb_records[1]["mnemonic"], "bx");
     }
 }

@@ -71,6 +71,62 @@ pub(crate) fn apply_tail_transfers(
     Ok(())
 }
 
+pub(crate) fn arm32_direct_branch_target(instruction: u32, site: u64) -> Option<u64> {
+    let displacement = i64::from((instruction as i32) << 8 >> 8) * 4;
+    let pc = site.checked_add(8)?;
+    if instruction & 0xfe00_0000 == 0xfa00_0000 {
+        // BLX <label>: H bit at bit 24 adds halfword offset (+2).
+        let half = i64::from((instruction >> 23) & 2);
+        pc.checked_add_signed(displacement + half)
+    } else {
+        pc.checked_add_signed(displacement)
+    }
+}
+
+pub(crate) fn apply_arm32_tail_transfers(
+    function: &mut Funcdata,
+    architecture: &mut Architecture,
+    start: &Address,
+    length: u64,
+    thumb: bool,
+    known_entries: &BTreeSet<u64>,
+) -> Result<()> {
+    if length == 0 || thumb {
+        return Ok(());
+    }
+    let first = start.get_offset();
+    let end = first
+        .checked_add(length)
+        .ok_or_else(|| Error::Lowlevel("The method range overflows the address space".into()))?;
+    if !first.is_multiple_of(4) || !length.is_multiple_of(4) {
+        return Ok(());
+    }
+    let loader = architecture
+        .loader
+        .as_deref()
+        .ok_or_else(|| Error::Lowlevel("Missing method image".into()))?;
+    let scan_length = length.min(u64::from(architecture.max_instructions) * 4);
+    let extent = first..end;
+    let mut bytes = vec![0u8; scan_length as usize];
+    loader.load_fill(&mut bytes, start)?;
+    for (index, instruction) in arm64_words(&bytes).enumerate() {
+        // Unconditional ARM32 B <imm24>: cond=0xe, bits[27:24]=0xa.
+        if instruction & 0xff00_0000 != 0xea00_0000 {
+            continue;
+        }
+        let site_offset = index as u64 * 4;
+        let pc = first + site_offset;
+        if arm32_direct_branch_target(instruction, pc)
+            .is_some_and(|target| !extent.contains(&target) && known_entries.contains(&target))
+        {
+            function
+                .get_override()
+                .insert_flow_override(&start.add(site_offset as i64), "callreturn")?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn is_tail_indirect_branch_instruction(instruction: u32) -> bool {
     let masked_register = instruction & 0xffff_fc1f;
     let masked_register_pair = instruction & 0xffff_fc00;
@@ -121,8 +177,8 @@ pub(crate) fn is_epilogue_tail_branch(words: &[u32], index: usize) -> bool {
 
 fn restores_lr_and_releases_sp(word: u32) -> bool {
     // ldp x30, xR, [sp], #imm  OR  ldp xR, x30, [sp], #imm
-    let ldp_post = word & 0xffc0_03e0 == 0xa8c0_03e0
-        && ((word & 31) == 30 || ((word >> 10) & 31) == 30);
+    let ldp_post =
+        word & 0xffc0_03e0 == 0xa8c0_03e0 && ((word & 31) == 30 || ((word >> 10) & 31) == 30);
     // ldr x30, [sp], #imm
     let ldr_post = word & 0xffe0_0fff == 0xf840_07fe;
     ldp_post || ldr_post
@@ -130,8 +186,8 @@ fn restores_lr_and_releases_sp(word: u32) -> bool {
 
 fn restores_lr_from_sp(word: u32) -> bool {
     // ldp x30, xR, [sp, #imm]  OR  ldp xR, x30, [sp, #imm]
-    let ldp_off = word & 0xffc0_03e0 == 0xa940_03e0
-        && ((word & 31) == 30 || ((word >> 10) & 31) == 30);
+    let ldp_off =
+        word & 0xffc0_03e0 == 0xa940_03e0 && ((word & 31) == 30 || ((word >> 10) & 31) == 30);
     // ldr x30, [sp, #imm]  (unsigned offset)
     let ldr_off = word & 0xffc0_03ff == 0xf940_03fe;
     // ldur x30, [sp, #simm]
@@ -285,6 +341,140 @@ pub(crate) fn discover_noreturn_from_bytes(
         terminal_entries,
         executable_ranges,
     )
+}
+
+/// Infer ARM32 noreturn wrappers when a straight-line ARM path reaches a verified noreturn callee.
+pub(crate) fn discover_arm32_noreturn_from_bytes(
+    read: impl Fn(u64) -> Option<u32>,
+    candidates: impl IntoIterator<Item = u64>,
+    known_entries: &BTreeSet<u64>,
+    terminal_entries: &BTreeSet<u64>,
+    ranges: &[Range<u64>],
+) -> BTreeSet<u64> {
+    let proven: BTreeSet<_> = terminal_entries
+        .iter()
+        .copied()
+        .filter(|&address| executable_address(ranges, address))
+        .collect();
+    if proven.is_empty() {
+        return proven;
+    }
+    let candidates: BTreeSet<_> = candidates
+        .into_iter()
+        .filter(|&address| executable_address(ranges, address))
+        .collect();
+    let mut proof = Arm32NoreturnProof {
+        read,
+        known_entries,
+        candidates: &candidates,
+        ranges,
+        proven,
+    };
+    for &candidate in &candidates {
+        let mut budget = PROOF_INSTRUCTION_BUDGET;
+        proof.proves(candidate, &mut BTreeSet::new(), &mut budget);
+    }
+    proof.proven
+}
+
+fn is_arm32_straight_line(word: u32) -> bool {
+    if word >> 28 != 0xe {
+        return false;
+    }
+    // Reject branches (B/BL), BX/BLX, SVC, and anything writing PC (r15).
+    match (word >> 25) & 7 {
+        0 => {
+            // Data processing / misc (exclude BX/BLX reg and Rd==15)
+            if (word & 0x0ff0_00d0) == 0x0120_0010 {
+                return false;
+            }
+            let rd = (word >> 12) & 0xf;
+            rd != 15
+        }
+        1..=3 => {
+            // Immediate data processing / LDR / STR (exclude Rd==15 on loads/ALU)
+            let rd = (word >> 12) & 0xf;
+            rd != 15
+        }
+        4 => {
+            // LDM / STM (push/pop): straight-line unless LDM loads PC (bit 20 & bit 15)
+            !((word & 0x0010_0000) != 0 && (word & 0x8000) != 0)
+        }
+        _ => false,
+    }
+}
+
+struct Arm32NoreturnProof<'a, F> {
+    read: F,
+    known_entries: &'a BTreeSet<u64>,
+    candidates: &'a BTreeSet<u64>,
+    ranges: &'a [Range<u64>],
+    proven: BTreeSet<u64>,
+}
+
+impl<F: Fn(u64) -> Option<u32>> Arm32NoreturnProof<'_, F> {
+    fn proves(&mut self, start: u64, active: &mut BTreeSet<u64>, budget: &mut usize) -> bool {
+        if self.proven.contains(&start) {
+            return true;
+        }
+        if active.len() == PROOF_DEPTH_LIMIT || *budget == 0 || !active.insert(start) {
+            return false;
+        }
+        let proven = self.proves_straight_line(start, active, budget);
+        active.remove(&start);
+        if proven {
+            self.proven.insert(start);
+        }
+        proven
+    }
+
+    fn proves_straight_line(
+        &mut self,
+        start: u64,
+        active: &mut BTreeSet<u64>,
+        budget: &mut usize,
+    ) -> bool {
+        let mut calls = [0; HELPER_SCAN_INSTRUCTIONS];
+        let mut call_count = 0;
+        let mut site = start;
+        for index in 0..HELPER_SCAN_INSTRUCTIONS {
+            if *budget == 0 || !executable_address(self.ranges, site) {
+                break;
+            }
+            if index != 0 && (self.known_entries.contains(&site) || self.candidates.contains(&site))
+            {
+                break;
+            }
+            *budget -= 1;
+            let Some(instruction) = (self.read)(site) else {
+                break;
+            };
+            let op = instruction & 0xff00_0000;
+            if matches!(op, 0xea00_0000 | 0xeb00_0000) {
+                let Some(target) = arm32_direct_branch_target(instruction, site) else {
+                    break;
+                };
+                if self.proven.contains(&target) {
+                    return true;
+                }
+                calls[call_count] = target;
+                call_count += 1;
+                if op == 0xea00_0000 {
+                    break;
+                }
+            } else if !is_arm32_straight_line(instruction) {
+                break;
+            }
+            let Some(next) = site.checked_add(4) else {
+                break;
+            };
+            site = next;
+        }
+        calls[..call_count]
+            .iter()
+            .rev()
+            .any(|&callee| self.proves(callee, active, budget))
+    }
 }
 
 pub(crate) fn mark_noreturn(

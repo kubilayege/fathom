@@ -160,11 +160,14 @@ pub(crate) struct Instance {
 pub(crate) struct Index {
     /// The `global-metadata.dat` version it was built from.
     pub(crate) metadata_version: u32,
+    pointer_size: u64,
     pub(crate) assemblies: Vec<Assembly>,
     pub(crate) types: Vec<TypeInfo>,
     pub(crate) methods: Vec<MethodInfo>,
     /// Every native function start the registration tables name, in address order.
     starts: Vec<u64>,
+    /// 32-bit ARM function starts whose original code pointer had Thumb bit 0 set.
+    thumb_entries: HashSet<u64>,
     code_end: Option<u64>,
     by_full_name: HashMap<String, Vec<u32>>,
     /// Loaded segments as (address, file offset, size).
@@ -192,15 +195,17 @@ impl<'a> Builder<'a> {
         if u64::from(index) >= self.types_count {
             return None;
         }
-        self.image.pointer(self.types_table + 8 * u64::from(index))
+        let p = self.image.pointer_size();
+        self.image.pointer(self.types_table + p * u64::from(index))
     }
 
     fn signature(&self, pointer: u64) -> Option<Signature> {
-        let bits = self.image.u32_at(pointer.checked_add(8)?)?;
+        let p = self.image.pointer_size();
+        let bits = self.image.u32_at(pointer.checked_add(p)?)?;
         let kind = (bits >> 16) as u8;
         let data = match kind {
             T_PTR | T_SZARRAY | T_ARRAY | T_GENERICINST | T_FNPTR => self.image.pointer(pointer)?,
-            _ => self.image.u64_at(pointer)?,
+            _ => self.image.word_at(pointer)?,
         };
         let by_ref = if self.is_v27_2_plus {
             bits >> 29 & 1 != 0
@@ -217,6 +222,7 @@ impl<'a> Builder<'a> {
 
     /// The generic type definition and argument list of a generic instance.
     fn generic_class(&self, class: u64) -> Option<(u32, Vec<u64>)> {
+        let p = self.image.pointer_size();
         let def = if self.metadata.version() < 27 {
             self.image.u32_at(class)?
         } else {
@@ -226,7 +232,7 @@ impl<'a> Builder<'a> {
             }
             u32::try_from(definition.data).ok()?
         };
-        let arguments = self.generic_arguments(self.image.pointer(class + 8)?)?;
+        let arguments = self.generic_arguments(self.image.pointer(class + p)?)?;
         Some((def, arguments))
     }
 
@@ -234,13 +240,14 @@ impl<'a> Builder<'a> {
         if instance == 0 {
             return Some(Vec::new());
         }
+        let p = self.image.pointer_size();
         let count = u64::from(self.image.u32_at(instance)?);
         if count > 64 {
             return None;
         }
-        let list = self.image.pointer(instance + 8)?;
+        let list = self.image.pointer(instance + p)?;
         (0..count)
-            .map(|index| self.image.pointer(list + 8 * index))
+            .map(|index| self.image.pointer(list + p * index))
             .collect()
     }
 
@@ -309,7 +316,7 @@ impl<'a> Builder<'a> {
                 let element = self.image.pointer(signature.data).unwrap_or(0);
                 let rank = self
                     .image
-                    .bytes(signature.data + 8, 1)
+                    .bytes(signature.data + self.image.pointer_size(), 1)
                     .map_or(1, |bytes| usize::from(bytes[0]).max(1));
                 format!(
                     "{}[{}]",
@@ -412,31 +419,33 @@ struct Registration {
 }
 
 fn is_code_ptr_table(image: &Image<'_>, ptr: u64, count: u64) -> bool {
+    let p = image.pointer_size();
     if count >= (1 << 24) {
         return false;
     }
     if count == 0 {
-        return ptr == 0 || (ptr >= 0x40 && ptr.is_multiple_of(8) && image.bytes(ptr, 8).is_some());
+        return ptr == 0 || (ptr >= 0x40 && ptr.is_multiple_of(p) && image.bytes(ptr, p).is_some());
     }
-    if ptr == 0 || !ptr.is_multiple_of(8) {
+    if ptr == 0 || !ptr.is_multiple_of(p) {
         return false;
     }
     (0..count.min(8)).all(|i| {
         image
-            .pointer(ptr + 8 * i)
-            .is_some_and(|p| p == 0 || image.is_code(p))
+            .pointer(ptr + p * i)
+            .is_some_and(|addr| addr == 0 || image.is_code(addr))
     }) && image
-        .pointer(ptr + 8 * (count - 1))
-        .is_some_and(|p| p == 0 || image.is_code(p))
+        .pointer(ptr + p * (count - 1))
+        .is_some_and(|addr| addr == 0 || image.is_code(addr))
 }
 
 fn module_rgctx_plausible(image: &Image<'_>, module: u64, has_adjustor_thunks: bool) -> bool {
-    let base = if has_adjustor_thunks { 64 } else { 48 };
+    let p = image.pointer_size();
+    let base = if has_adjustor_thunks { 8 * p } else { 6 * p };
     let (Some(range_count), Some(ranges), Some(count), Some(entries)) = (
-        image.u64_at(module + base),
-        image.pointer(module + base + 8),
-        image.u64_at(module + base + 16),
-        image.pointer(module + base + 24),
+        image.word_at(module + base),
+        image.pointer(module + base + p),
+        image.word_at(module + base + 2 * p),
+        image.pointer(module + base + 3 * p),
     ) else {
         return false;
     };
@@ -457,6 +466,7 @@ fn module_rgctx_plausible(image: &Image<'_>, module: u64, has_adjustor_thunks: b
 }
 
 fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Registration> {
+    let p = image.pointer_size();
     let mut modules = HashMap::new();
     let mut module_addrs = Vec::new();
     let mut method_pointers = None;
@@ -470,19 +480,19 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
         // Il2CppCodeRegistration ends with the module count and the module array.
         let mut code = None;
         for slot in image.words_equal(metadata.image_count() as u64) {
-            let Some(array) = image.pointer(slot + 8) else {
+            let Some(array) = image.pointer(slot + p) else {
                 continue;
             };
             let found_modules: Option<Vec<(String, (u64, u64), u64)>> = (0..metadata.image_count()
                 as u64)
                 .map(|index| {
-                    let module = image.pointer(array + 8 * index)?;
+                    let module = image.pointer(array + p * index)?;
                     let name = image.c_string(image.pointer(module)?)?;
                     if !image_names.contains(name) {
                         return None;
                     }
-                    let count = image.u64_at(module + 8)?;
-                    let pointers = image.pointer(module + 16)?;
+                    let count = image.word_at(module + p)?;
+                    let pointers = image.pointer(module + 2 * p)?;
                     Some((name.to_owned(), (pointers, count), module))
                 })
                 .collect();
@@ -493,7 +503,7 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
             };
             let map: HashMap<String, (u64, u64)> = found_modules
                 .iter()
-                .map(|(n, p, _)| (n.clone(), *p))
+                .map(|(n, ptrs, _)| (n.clone(), *ptrs))
                 .collect();
             if map.len() != image_names.len() {
                 continue;
@@ -509,7 +519,7 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
         module_addrs = addrs;
         code_modules_slot = Some(slot);
     } else {
-        // v24.0 / v24.1: flat methodPointers at +0/+8, genericMethodPointers at +32/+40.
+        // v24.0 / v24.1: flat methodPointers at +0/+p, genericMethodPointers at +4p/+5p.
         let max_method_idx = (0..metadata.method_count())
             .filter_map(|i| metadata.method(i))
             .filter(|m| m.method_index != NONE)
@@ -518,14 +528,14 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
         let expected_count = max_method_idx.map_or(0, |m| u64::from(m) + 1);
         let mut code = None;
         for slot in image.words_equal(expected_count) {
-            let Some(ptrs) = image.pointer(slot + 8) else {
+            let Some(ptrs) = image.pointer(slot + p) else {
                 continue;
             };
             if !is_code_ptr_table(image, ptrs, expected_count) {
                 continue;
             }
             let (Some(rev_count), Some(rev_ptrs)) =
-                (image.u64_at(slot + 16), image.pointer(slot + 24))
+                (image.word_at(slot + 2 * p), image.pointer(slot + 3 * p))
             else {
                 continue;
             };
@@ -533,7 +543,7 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
                 continue;
             }
             let (Some(gen_count), Some(gen_ptrs)) =
-                (image.u64_at(slot + 32), image.pointer(slot + 40))
+                (image.word_at(slot + 4 * p), image.pointer(slot + 5 * p))
             else {
                 continue;
             };
@@ -541,7 +551,7 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
                 continue;
             }
             let (Some(inv_count), Some(inv_ptrs)) =
-                (image.u64_at(slot + 48), image.pointer(slot + 56))
+                (image.word_at(slot + 6 * p), image.pointer(slot + 7 * p))
             else {
                 continue;
             };
@@ -566,55 +576,55 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
     let type_count = metadata.type_count() as u64;
     let mut registration = None;
     for slot in image.words_equal(type_count) {
-        let (Some(base), Some(sizes_count)) = (slot.checked_sub(80), image.u64_at(slot + 16))
+        let (Some(base), Some(sizes_count)) =
+            (slot.checked_sub(10 * p), image.word_at(slot + 2 * p))
         else {
             continue;
         };
         if sizes_count != type_count {
             continue;
         }
-        let read = |field: u64| {
+        let read = |field_words: u64| {
             Some((
-                image.pointer(base + field + 8)?,
-                image.u64_at(base + field)?,
+                image.pointer(base + (field_words + 1) * p)?,
+                image.word_at(base + field_words * p)?,
             ))
         };
         let (Some(generic_instances), Some(generic_table), Some(types), Some(method_specs)) =
-            (read(16), read(32), read(48), read(64))
+            (read(2), read(4), read(6), read(8))
         else {
             continue;
         };
         let (Some(field_offsets), Some(type_sizes)) =
-            (image.pointer(slot + 8), image.pointer(slot + 24))
+            (image.pointer(slot + p), image.pointer(slot + 3 * p))
         else {
             continue;
         };
         // The type table, field offset table, and type size table must be readable pointers.
         let valid_type_ptr = |at: u64| {
-            image.pointer(at).is_some_and(|p| {
-                p >= 0x40
+            image.pointer(at).is_some_and(|addr| {
+                addr >= 0x40
                     && image
-                        .u32_at(p + 8)
+                        .u32_at(addr + p)
                         .is_some_and(|bits| ((bits >> 16) as u8) != 0)
             })
         };
         if types.1 == 0
             || types.1 >= (1 << 24)
             || types.0 < 0x40
-            || !types.0.is_multiple_of(8)
+            || !types.0.is_multiple_of(p)
             || !valid_type_ptr(types.0)
-            || !valid_type_ptr(types.0 + 8 * (types.1 - 1))
+            || !valid_type_ptr(types.0 + p * (types.1 - 1))
             || field_offsets < 0x40
-            || !field_offsets.is_multiple_of(8)
+            || !field_offsets.is_multiple_of(p)
             || type_sizes < 0x40
-            || !type_sizes.is_multiple_of(8)
+            || !type_sizes.is_multiple_of(p)
             || (type_count > 0
-                && (!image
-                    .pointer(field_offsets)
-                    .is_some_and(|p| p == 0 || (p >= 0x40 && image.u32_at(p).is_some()))
-                    || !image
-                        .pointer(type_sizes)
-                        .is_some_and(|p| p == 0 || (p >= 0x40 && image.bytes(p, 16).is_some()))))
+                && (!image.pointer(field_offsets).is_some_and(|addr| {
+                    addr == 0 || (addr >= 0x40 && image.u32_at(addr).is_some())
+                }) || !image.pointer(type_sizes).is_some_and(|addr| {
+                    addr == 0 || (addr >= 0x40 && image.bytes(addr, 16).is_some())
+                })))
         {
             continue;
         }
@@ -657,18 +667,19 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
     } else {
         let slot = code_modules_slot
             .ok_or("Could not find the IL2CPP code registration for this metadata")?;
+        // Offsets in pointer-sized words back from `codeGenModulesCount`.
         let layouts: &[(u64, bool)] = match metadata.version() {
-            ..=24 => &[(120, true), (112, false), (96, false)],
-            27 => &[(104, true), (96, false)],
-            29 => &[(120, true), (104, true)],
-            _ => &[(120, true)],
+            ..=24 => &[(15, true), (14, false), (12, false)],
+            27 => &[(13, true), (12, false)],
+            29 => &[(15, true), (13, true)],
+            _ => &[(15, true)],
         };
         let mut best: Option<(u64, (u64, u64))> = None;
-        for &(back, thunks) in layouts {
-            let Some(base) = slot.checked_sub(back) else {
+        for &(back_words, thunks) in layouts {
+            let Some(base) = slot.checked_sub(back_words * p) else {
                 continue;
             };
-            let (Some(rev_count), Some(rev_ptrs)) = (image.u64_at(base), image.pointer(base + 8))
+            let (Some(rev_count), Some(rev_ptrs)) = (image.word_at(base), image.pointer(base + p))
             else {
                 continue;
             };
@@ -676,7 +687,7 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
                 continue;
             }
             let (Some(gen_count), Some(gen_ptrs)) =
-                (image.u64_at(base + 16), image.pointer(base + 24))
+                (image.word_at(base + 2 * p), image.pointer(base + 3 * p))
             else {
                 continue;
             };
@@ -684,23 +695,23 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
                 continue;
             }
             if thunks {
-                let Some(thunk_ptrs) = image.pointer(base + 32) else {
+                let Some(thunk_ptrs) = image.pointer(base + 4 * p) else {
                     continue;
                 };
                 if thunk_ptrs != 0
                     && (thunk_ptrs < 0x40
-                        || !thunk_ptrs.is_multiple_of(8)
+                        || !thunk_ptrs.is_multiple_of(p)
                         || !image
                             .pointer(thunk_ptrs)
-                            .is_some_and(|p| p == 0 || image.is_code(p)))
+                            .is_some_and(|addr| addr == 0 || image.is_code(addr)))
                 {
                     continue;
                 }
             }
-            let inv_off = if thunks { 40 } else { 32 };
+            let inv_off = if thunks { 5 * p } else { 4 * p };
             let (Some(inv_count), Some(inv_ptrs)) = (
-                image.u64_at(base + inv_off),
-                image.pointer(base + inv_off + 8),
+                image.word_at(base + inv_off),
+                image.pointer(base + inv_off + p),
             ) else {
                 continue;
             };
@@ -731,28 +742,46 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
     } else {
         let mut saw_rgctx = false;
         let mut all_v27_2 = true;
-        for &module in &module_addrs {
-            let (Some(count), Some(entries)) =
-                (image.u64_at(module + 80), image.pointer(module + 88))
-            else {
-                continue;
-            };
-            if count == 0 {
-                continue;
-            }
-            saw_rgctx = true;
-            let looks_v27_2 = image.bytes(entries, 16 * count).is_some()
-                && (0..count.min(16)).all(|i| {
-                    let e = entries + 16 * i;
-                    image.u32_at(e).is_some_and(|k| k <= 16)
-                        && image.u32_at(e + 4) == Some(0)
-                        && image
-                            .pointer(e + 8)
-                            .is_some_and(|d| d >= 0x40 && image.u32_at(d).is_some())
-                });
-            if !looks_v27_2 {
-                all_v27_2 = false;
-                break;
+        if !image.is_32bit() || image.has_relocations() {
+            for &module in &module_addrs {
+                let (Some(count), Some(entries)) = (
+                    image.word_at(module + 10 * p),
+                    image.pointer(module + 11 * p),
+                ) else {
+                    continue;
+                };
+                if count == 0 {
+                    continue;
+                }
+                saw_rgctx = true;
+                let looks_v27_2 = if image.is_32bit() {
+                    // On 32-bit, Il2CppRGCTXDefinition is 8B on both v27.1 and v27.2+:
+                    // v27.2+ stores a relocated pointer to Il2CppRGCTXDefinitionData at +4,
+                    // while v27.1 stores an inline int32 index.
+                    image.bytes(entries, 8 * count).is_some()
+                        && (0..count.min(16)).all(|i| {
+                            let e = entries + 8 * i;
+                            image.u32_at(e).is_some_and(|k| k <= 16)
+                                && image.is_relocated(e + 4)
+                                && image
+                                    .pointer(e + 4)
+                                    .is_some_and(|d| d >= 0x40 && image.u32_at(d).is_some())
+                        })
+                } else {
+                    image.bytes(entries, 16 * count).is_some()
+                        && (0..count.min(16)).all(|i| {
+                            let e = entries + 16 * i;
+                            image.u32_at(e).is_some_and(|k| k <= 16)
+                                && image.u32_at(e + 4) == Some(0)
+                                && image
+                                    .pointer(e + 8)
+                                    .is_some_and(|d| d >= 0x40 && image.u32_at(d).is_some())
+                        })
+                };
+                if !looks_v27_2 {
+                    all_v27_2 = false;
+                    break;
+                }
             }
         }
         if saw_rgctx {
@@ -762,8 +791,8 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
             let mut bit31 = 0usize;
             for i in 0..types.1.min(2048) {
                 if let Some(bits) = image
-                    .pointer(types.0 + 8 * i)
-                    .and_then(|p| image.u32_at(p + 8))
+                    .pointer(types.0 + p * i)
+                    .and_then(|addr| image.u32_at(addr + p))
                     && ((bits >> 16) as u8) == T_VALUETYPE
                 {
                     valuetypes += 1;
@@ -823,7 +852,21 @@ impl Index {
             definition_of_type.insert(row.byval_type, index as u32);
         }
 
+        let p = image.pointer_size();
+        let is_32bit = image.is_32bit();
         let mut starts: Vec<u64> = Vec::new();
+        let mut thumb_entries: HashSet<u64> = HashSet::new();
+        let mut normalize_code = |raw: u64| -> u64 {
+            if is_32bit {
+                let addr = raw & !1;
+                if raw & 1 != 0 {
+                    thumb_entries.insert(addr);
+                }
+                addr
+            } else {
+                raw
+            }
+        };
         let mut assemblies = Vec::with_capacity(metadata.image_count());
         let mut types: Vec<TypeInfo> = Vec::with_capacity(metadata.type_count());
         let mut methods: Vec<Option<MethodInfo>> = Vec::new();
@@ -862,7 +905,7 @@ impl Index {
                 Kind::Class
             };
 
-            let offsets = image.pointer(registration.field_offsets + 8 * index as u64);
+            let offsets = image.pointer(registration.field_offsets + p * index as u64);
             let mut fields = Vec::with_capacity(usize::from(row.field_count));
             let mut enum_values = Vec::new();
             for position in 0..u32::from(row.field_count) {
@@ -932,15 +975,17 @@ impl Index {
                     .ok_or("Truncated method table")?;
                 let address = if let Some((flat_ptrs, flat_count)) = registration.method_pointers {
                     (method.method_index != NONE && u64::from(method.method_index) < flat_count)
-                        .then(|| image.pointer(flat_ptrs + 8 * u64::from(method.method_index)))
+                        .then(|| image.pointer(flat_ptrs + p * u64::from(method.method_index)))
                         .flatten()
                         .filter(|&address| image.is_code(address))
+                        .map(&mut normalize_code)
                 } else {
                     let rid = u64::from(method.token & 0x00ff_ffff);
                     (rid != 0 && rid <= pointer_count)
-                        .then(|| image.pointer(pointers + 8 * (rid - 1)))
+                        .then(|| image.pointer(pointers + p * (rid - 1)))
                         .flatten()
                         .filter(|&address| image.is_code(address))
+                        .map(&mut normalize_code)
                 };
                 if let Some(address) = address {
                     starts.push(address);
@@ -1009,8 +1054,9 @@ impl Index {
         let (generic_pointers, generic_count) = registration.generic_pointers;
         for index in 0..generic_count {
             if let Some(address) = image
-                .pointer(generic_pointers + 8 * index)
+                .pointer(generic_pointers + p * index)
                 .filter(|&address| image.is_code(address))
+                .map(&mut normalize_code)
             {
                 starts.push(address);
             }
@@ -1039,8 +1085,9 @@ impl Index {
                 continue;
             };
             let Some(address) = image
-                .pointer(generic_pointers + 8 * u64::from(pointer_index))
+                .pointer(generic_pointers + p * u64::from(pointer_index))
                 .filter(|&address| image.is_code(address))
+                .map(&mut normalize_code)
             else {
                 continue;
             };
@@ -1056,7 +1103,7 @@ impl Index {
                         return Vec::new();
                     }
                     image
-                        .pointer(instances + 8 * u64::from(instance))
+                        .pointer(instances + p * u64::from(instance))
                         .and_then(|pointer| builder.generic_arguments(pointer))
                         .unwrap_or_default()
                 });
@@ -1098,10 +1145,12 @@ impl Index {
         }
         Ok(Self {
             metadata_version: metadata.version(),
+            pointer_size: p,
             assemblies,
             types,
             methods,
             starts,
+            thumb_entries,
             code_end,
             by_full_name,
             segments: image.segments(),
@@ -1122,6 +1171,7 @@ impl Index {
         starts.sort_unstable();
         Self {
             metadata_version: 31,
+            pointer_size: 8,
             assemblies: vec![Assembly {
                 name: "Assembly-CSharp".to_owned(),
                 types: 0..types.len(),
@@ -1130,12 +1180,30 @@ impl Index {
             methods,
             code_end: starts.last().map(|last| last + 64),
             starts,
+            thumb_entries: HashSet::new(),
             by_full_name,
             segments: vec![(0x1000, 0x800, 0x10_0000)],
         }
     }
 
+    pub(crate) fn pointer_size(&self) -> u64 {
+        self.pointer_size
+    }
+
+    pub(crate) fn is_32bit(&self) -> bool {
+        self.pointer_size == 4
+    }
+
+    pub(crate) fn is_thumb(&self, address: u64) -> bool {
+        self.is_32bit() && self.thumb_entries.contains(&(address & !1))
+    }
+
     pub(crate) fn file_offset(&self, address: u64) -> Option<u64> {
+        let address = if self.is_32bit() {
+            address & !1
+        } else {
+            address
+        };
         self.segments.iter().find_map(|&(start, offset, size)| {
             let delta = address.checked_sub(start)?;
             (delta < size).then(|| offset + delta)
@@ -1144,10 +1212,18 @@ impl Index {
 
     /// Bytes up to the next native function the registration tables name, or 0 when unknown.
     pub(crate) fn length(&self, address: u64) -> u64 {
+        let address = if self.is_32bit() {
+            address & !1
+        } else {
+            address
+        };
+        let align = if self.is_32bit() { 2 } else { 4 };
         let next = self.starts.partition_point(|&start| start <= address);
         let end = self.starts.get(next).copied().or(self.code_end);
         end.and_then(|end| end.checked_sub(address))
-            .filter(|&length| (4..=MAX_METHOD_BYTES).contains(&length) && length.is_multiple_of(4))
+            .filter(|&length| {
+                (align..=MAX_METHOD_BYTES).contains(&length) && length.is_multiple_of(align)
+            })
             .unwrap_or(0)
     }
 
@@ -2325,6 +2401,408 @@ mod tests {
                     ..IndexFixtureOpts::default()
                 },
             );
+        }
+    }
+
+    struct Elf32Builder {
+        text: Vec<u8>,
+        data: Vec<u8>,
+        relocs: Vec<u32>,
+    }
+
+    impl Elf32Builder {
+        fn new() -> Self {
+            let mut text = Vec::with_capacity(0x200);
+            for _ in 0..128 {
+                text.extend_from_slice(&0xe12f_ff1eu32.to_le_bytes()); // bx lr
+            }
+            Self {
+                text,
+                data: Vec::new(),
+                relocs: Vec::new(),
+            }
+        }
+
+        fn align(&mut self, align: usize) {
+            let rem = self.data.len() % align;
+            if rem != 0 {
+                self.data.resize(self.data.len() + (align - rem), 0);
+            }
+        }
+
+        fn alloc_bytes(&mut self, bytes: &[u8], align: usize) -> u32 {
+            self.align(align);
+            let va = DATA_VA as u32 + self.data.len() as u32;
+            self.data.extend_from_slice(bytes);
+            va
+        }
+
+        fn alloc_cstr(&mut self, s: &str) -> u32 {
+            let mut bytes = s.as_bytes().to_vec();
+            bytes.push(0);
+            self.alloc_bytes(&bytes, 1)
+        }
+
+        fn alloc_u32s(&mut self, vals: &[u32]) -> u32 {
+            self.align(4);
+            let va = DATA_VA as u32 + self.data.len() as u32;
+            for &v in vals {
+                self.data.extend_from_slice(&v.to_le_bytes());
+            }
+            va
+        }
+
+        fn alloc_ptrs(&mut self, vals: &[u32], relocate: bool) -> u32 {
+            self.align(4);
+            let va = DATA_VA as u32 + self.data.len() as u32;
+            for (i, &v) in vals.iter().enumerate() {
+                if relocate && v != 0 {
+                    self.relocs.push(va + 4 * i as u32);
+                }
+                self.data.extend_from_slice(&v.to_le_bytes());
+            }
+            va
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            let mut dynamic_va_sz = None;
+            if !self.relocs.is_empty() {
+                self.align(4);
+                let rel_va = DATA_VA as u32 + self.data.len() as u32;
+                let rel_sz = (self.relocs.len() * 8) as u32;
+                for &slot in &self.relocs {
+                    self.data.extend_from_slice(&slot.to_le_bytes());
+                    self.data.extend_from_slice(&23u32.to_le_bytes()); // R_ARM_RELATIVE
+                }
+                self.align(4);
+                let dyn_va = DATA_VA as u32 + self.data.len() as u32;
+                for (tag, val) in [(17u32, rel_va), (18, rel_sz), (19, 8), (0, 0)] {
+                    self.data.extend_from_slice(&tag.to_le_bytes());
+                    self.data.extend_from_slice(&val.to_le_bytes());
+                }
+                dynamic_va_sz = Some((dyn_va, 32u32));
+            }
+
+            let total_size = DATA_OFF as usize + self.data.len().max(0x100);
+            let mut out = vec![0u8; total_size];
+
+            let mut phdrs: Vec<(u32, u32, u32, u32, u32)> = vec![
+                (
+                    1,
+                    TEXT_OFF as u32,
+                    TEXT_VA as u32,
+                    self.text.len() as u32,
+                    5,
+                ),
+                (
+                    1,
+                    DATA_OFF as u32,
+                    DATA_VA as u32,
+                    self.data.len() as u32,
+                    6,
+                ),
+            ];
+            if let Some((dyn_va, dyn_sz)) = dynamic_va_sz {
+                phdrs.push((
+                    2,
+                    DATA_OFF as u32 + (dyn_va - DATA_VA as u32),
+                    dyn_va,
+                    dyn_sz,
+                    6,
+                ));
+            }
+
+            out[0..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 1, 1, 1]);
+            out[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+            out[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+            out[20..24].copy_from_slice(&1u32.to_le_bytes());
+            out[0x1c..0x20].copy_from_slice(&0x34u32.to_le_bytes()); // e_phoff
+            out[0x28..0x2a].copy_from_slice(&52u16.to_le_bytes()); // e_ehsize
+            out[0x2a..0x2c].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+            out[0x2c..0x2e].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+
+            for (i, &(p_type, p_off, p_vaddr, p_sz, p_flags)) in phdrs.iter().enumerate() {
+                let at = 0x34 + i * 32;
+                out[at..at + 4].copy_from_slice(&p_type.to_le_bytes());
+                out[at + 4..at + 8].copy_from_slice(&p_off.to_le_bytes());
+                out[at + 8..at + 12].copy_from_slice(&p_vaddr.to_le_bytes());
+                out[at + 12..at + 16].copy_from_slice(&p_vaddr.to_le_bytes());
+                out[at + 16..at + 20].copy_from_slice(&p_sz.to_le_bytes());
+                out[at + 20..at + 24].copy_from_slice(&p_sz.to_le_bytes());
+                out[at + 24..at + 28].copy_from_slice(&p_flags.to_le_bytes());
+                out[at + 28..at + 32].copy_from_slice(&0x1000u32.to_le_bytes());
+            }
+
+            out[TEXT_OFF as usize..TEXT_OFF as usize + self.text.len()].copy_from_slice(&self.text);
+            out[DATA_OFF as usize..DATA_OFF as usize + self.data.len()].copy_from_slice(&self.data);
+            out
+        }
+    }
+
+    fn build_index_elf32(profile: IndexProfile, use_relocations: bool) -> (Vec<u8>, u64, u64, u64) {
+        let mut elf = Elf32Builder::new();
+        let rel = use_relocations;
+
+        // Mix Thumb (bit 0 set) and ARM (even) function pointers.
+        let method_jump_va = (TEXT_VA + 0x10) as u32;
+        let generic_eval_va = (TEXT_VA + 0x36) as u32; // 2-byte aligned Thumb function!
+        let generic_get_va = (TEXT_VA + 0x80) as u32;
+        let invoker_va = (TEXT_VA + 0xc0) as u32;
+        let adjustor_va = (TEXT_VA + 0x100) as u32;
+
+        let alloc_ty = |elf: &mut Elf32Builder, data: u32, data_is_ptr: bool, bits: u32| -> u32 {
+            let va = elf.alloc_ptrs(&[data], rel && data_is_ptr);
+            elf.alloc_u32s(&[bits]);
+            va
+        };
+
+        let make_bits = |attrs: u16, k: u8, byref: bool, other_bit: bool, vt_flag: bool| -> u32 {
+            let mut b = u32::from(attrs) | (u32::from(k) << 16);
+            if profile.is_v27_2_plus {
+                if byref {
+                    b |= 1 << 29;
+                }
+                if other_bit {
+                    b |= 1 << 30;
+                }
+                if vt_flag {
+                    b |= 1 << 31;
+                }
+            } else {
+                if byref {
+                    b |= 1 << 30;
+                }
+                if other_bit {
+                    b |= 1 << 29;
+                }
+            }
+            b
+        };
+
+        let ty0 = alloc_ty(
+            &mut elf,
+            0,
+            false,
+            make_bits(0, T_CLASS, false, false, false),
+        );
+        let ty1 = alloc_ty(
+            &mut elf,
+            1,
+            false,
+            make_bits(0, T_VALUETYPE, false, false, true),
+        );
+        let ty2 = alloc_ty(&mut elf, 0, false, make_bits(0, T_I4, true, false, false));
+        let ty3 = alloc_ty(&mut elf, 0, false, make_bits(0, T_I4, false, true, false));
+
+        // GenericInst #0: [Int32]
+        let inst0_argv = elf.alloc_ptrs(&[ty3], rel);
+        let inst0 = elf.alloc_u32s(&[1]);
+        elf.alloc_ptrs(&[inst0_argv], rel);
+
+        let gc0 = if profile.version < 27 {
+            let va = elf.alloc_u32s(&[1]);
+            elf.alloc_ptrs(&[inst0, 0, 0], rel);
+            va
+        } else {
+            elf.alloc_ptrs(&[ty1, inst0, 0, 0], rel)
+        };
+        let ty4 = alloc_ty(
+            &mut elf,
+            gc0,
+            true,
+            make_bits(0, T_GENERICINST, false, false, false),
+        );
+        let ty5 = alloc_ty(
+            &mut elf,
+            1,
+            false,
+            make_bits(0, T_MVAR, false, false, false),
+        );
+        let ty6 = alloc_ty(&mut elf, 0, false, make_bits(0, T_VAR, false, false, false));
+
+        let types_arr = elf.alloc_ptrs(&[ty0, ty1, ty2, ty3, ty4, ty5, ty6], rel);
+        let generic_classes_arr = elf.alloc_ptrs(&[gc0], rel);
+        let generic_insts_arr = elf.alloc_ptrs(&[inst0], rel);
+        let method_specs_arr = elf.alloc_u32s(&[1, NONE, 0, 2, 0, NONE]);
+
+        let mut gmt_words = Vec::new();
+        for row in 0..2u32 {
+            gmt_words.push(row);
+            gmt_words.push(row);
+            gmt_words.push(0);
+            if profile.has_adjustor_thunks {
+                gmt_words.push(if row == 0 { NONE } else { 0 });
+            }
+        }
+        let gmt_arr = elf.alloc_u32s(&gmt_words);
+
+        // 32-bit object header is 8 bytes (`klass` + `monitor`)
+        let fo_type0 = elf.alloc_u32s(&[0x08, 0x0c]);
+        let fo_type1 = elf.alloc_u32s(&[0x08]);
+        let field_offsets_arr = elf.alloc_ptrs(&[fo_type0, fo_type1], rel);
+
+        let ts_type0 = elf.alloc_u32s(&[16, (-1i32) as u32, 4, 0]);
+        let ts_type1 = elf.alloc_u32s(&[12, 4, 0, 0]);
+        let type_sizes_arr = elf.alloc_ptrs(&[ts_type0, ts_type1], rel);
+
+        // Il2CppMetadataRegistration (32-bit: 4B per field)
+        {
+            elf.alloc_u32s(&[1]); // +0
+            elf.alloc_ptrs(&[generic_classes_arr], rel); // +4
+            elf.alloc_u32s(&[1]); // +8
+            elf.alloc_ptrs(&[generic_insts_arr], rel); // +12
+            elf.alloc_u32s(&[2]); // +16
+            elf.alloc_ptrs(&[gmt_arr], rel); // +20
+            elf.alloc_u32s(&[7]); // +24
+            elf.alloc_ptrs(&[types_arr], rel); // +28
+            elf.alloc_u32s(&[2]); // +32
+            elf.alloc_ptrs(&[method_specs_arr], rel); // +36
+            elf.alloc_u32s(&[2]); // +40 fieldOffsetsCount
+            elf.alloc_ptrs(&[field_offsets_arr], rel); // +44
+            elf.alloc_u32s(&[2]); // +48 typeDefinitionsSizesCount
+            elf.alloc_ptrs(&[type_sizes_arr], rel); // +52
+            elf.alloc_u32s(&[0, 0]); // +56, +60
+        }
+
+        // Thumb bit 0 set on method_jump_va and generic_eval_va!
+        let gen_ptrs_arr = elf.alloc_ptrs(&[generic_eval_va | 1, generic_get_va], rel);
+        let inv_ptrs_arr = elf.alloc_ptrs(&[invoker_va], rel);
+        let adjustor_thunks_arr = elf.alloc_ptrs(&[adjustor_va], rel);
+
+        if let Some(back_64) = profile.code_reg_back {
+            let back = (back_64 / 2) as u32;
+            let mod_name = elf.alloc_cstr("Assembly-CSharp.dll");
+            let mod_methods = elf.alloc_ptrs(&[method_jump_va | 1, 0, 0], rel);
+            let mod_invokers = elf.alloc_u32s(&[0, 0, 0]);
+            let ranges = elf.alloc_u32s(&[0x0600_0002, 0, 1]);
+            let entries = if profile.is_v27_2_plus {
+                let d0 = elf.alloc_u32s(&[4]);
+                let va = elf.alloc_u32s(&[2]);
+                elf.alloc_ptrs(&[d0], rel);
+                va
+            } else {
+                elf.alloc_u32s(&[2, 4])
+            };
+
+            let module = if profile.has_adjustor_thunks {
+                let va = elf.alloc_ptrs(&[mod_name], rel);
+                elf.alloc_u32s(&[3]);
+                elf.alloc_ptrs(&[mod_methods], rel);
+                elf.alloc_u32s(&[0]);
+                elf.alloc_ptrs(&[0, mod_invokers], rel);
+                elf.alloc_u32s(&[0]);
+                elf.alloc_ptrs(&[0], rel);
+                elf.alloc_u32s(&[1]);
+                elf.alloc_ptrs(&[ranges], rel);
+                elf.alloc_u32s(&[1]);
+                elf.alloc_ptrs(&[entries, 0], rel);
+                va
+            } else {
+                let va = elf.alloc_ptrs(&[mod_name], rel);
+                elf.alloc_u32s(&[3]);
+                elf.alloc_ptrs(&[mod_methods, mod_invokers], rel);
+                elf.alloc_u32s(&[0]);
+                elf.alloc_ptrs(&[0], rel);
+                elf.alloc_u32s(&[1]);
+                elf.alloc_ptrs(&[ranges], rel);
+                elf.alloc_u32s(&[1]);
+                elf.alloc_ptrs(&[entries, 0], rel);
+                va
+            };
+            let modules_arr = elf.alloc_ptrs(&[module], rel);
+
+            elf.alloc_u32s(&[0xdead_beef; 4]);
+            let code_reg_start = elf.alloc_u32s(&[0]);
+            elf.alloc_ptrs(&[0], rel);
+            elf.alloc_u32s(&[2]);
+            elf.alloc_ptrs(&[gen_ptrs_arr], rel);
+            if profile.has_adjustor_thunks {
+                elf.alloc_ptrs(&[adjustor_thunks_arr], rel);
+                elf.alloc_u32s(&[1]);
+                elf.alloc_ptrs(&[inv_ptrs_arr], rel);
+            } else {
+                elf.alloc_u32s(&[1]);
+                elf.alloc_ptrs(&[inv_ptrs_arr], rel);
+            }
+            let written = (DATA_VA as u32 + elf.data.len() as u32) - code_reg_start;
+            let pad_words = ((back - written) / 4) as usize;
+            elf.alloc_u32s(&vec![0u32; pad_words]);
+            elf.alloc_u32s(&[1]);
+            elf.alloc_ptrs(&[modules_arr], rel);
+        } else {
+            let flat_methods = elf.alloc_ptrs(&[method_jump_va | 1], rel);
+            elf.alloc_u32s(&[1]);
+            elf.alloc_ptrs(&[flat_methods], rel);
+            elf.alloc_u32s(&[0]);
+            elf.alloc_ptrs(&[0], rel);
+            elf.alloc_u32s(&[2]);
+            elf.alloc_ptrs(&[gen_ptrs_arr], rel);
+            elf.alloc_u32s(&[1]);
+            elf.alloc_ptrs(&[inv_ptrs_arr], rel);
+        }
+
+        (
+            elf.finish(),
+            u64::from(method_jump_va),
+            u64::from(generic_eval_va),
+            u64::from(generic_get_va),
+        )
+    }
+
+    #[test]
+    fn builds_index_from_synthetic_elf32_arm_across_v24_v27_v29_with_thumb_and_rel() {
+        for use_relocations in [false, true] {
+            for profile in INDEX_PROFILES {
+                let meta = build_index_metadata(profile);
+                let (elf, method_jump_va, generic_eval_va, generic_get_va) =
+                    build_index_elf32(profile, use_relocations);
+                let index = Index::build(&elf, &meta).unwrap_or_else(|e| {
+                    panic!(
+                        "{} (32-bit, rel={use_relocations}): Index::build failed: {e}",
+                        profile.name
+                    )
+                });
+                assert!(index.is_32bit());
+                assert_eq!(index.pointer_size(), 4);
+                assert_eq!(index.metadata_version, profile.version);
+
+                let player_idx = index.type_named("Game.Player").expect("Game.Player");
+                let player = &index.types[player_idx as usize];
+                assert_eq!(player.fields[0].offset, Some(0x08));
+                assert_eq!(player.fields[1].type_name, "Box<Int32>");
+                assert_eq!(player.fields[1].offset, Some(0x0c));
+
+                let jump = &index.methods[0];
+                assert_eq!(jump.address, Some(method_jump_va));
+                assert!(index.is_thumb(method_jump_va));
+                assert_eq!(
+                    jump.signature,
+                    "public int Jump(ref int val, int other = 42)"
+                );
+
+                let eval = &index.methods[1];
+                assert_eq!(eval.instances.len(), 1);
+                assert_eq!(eval.instances[0].address, generic_eval_va);
+                assert!(index.is_thumb(generic_eval_va));
+                assert_eq!(eval.instances[0].arguments, "Int32");
+
+                let get = &index.methods[2];
+                assert_eq!(get.instances.len(), 1);
+                assert_eq!(get.instances[0].address, generic_get_va);
+                assert!(!index.is_thumb(generic_get_va));
+
+                // Thumb bit stripped for file_offset and 2-byte aligned length
+                assert_eq!(index.file_offset(method_jump_va), Some(TEXT_OFF + 0x10));
+                assert_eq!(index.file_offset(method_jump_va | 1), Some(TEXT_OFF + 0x10));
+                assert_eq!(
+                    index.length(method_jump_va),
+                    generic_eval_va - method_jump_va
+                );
+                assert_eq!(
+                    index.length(generic_eval_va),
+                    generic_get_va - generic_eval_va
+                );
+            }
         }
     }
 }

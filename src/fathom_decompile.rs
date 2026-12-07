@@ -647,6 +647,25 @@ fn direct_targets(index: &Index, targets: &[&Body], library: &[u8]) -> HashSet<u
             .file_offset(body.address)
             .and_then(|offset| usize::try_from(offset).ok())
             .and_then(|start| library.get(start..start.checked_add(body.length as usize)?));
+        if index.is_32bit() {
+            if index.is_thumb(body.address) {
+                continue;
+            }
+            for (position, word) in code.unwrap_or_default().chunks_exact(4).enumerate() {
+                let word = u32::from_le_bytes(word.try_into().expect("word"));
+                let is_arm_branch = (word >> 28 != 0xf && (word & 0x0e00_0000) == 0x0a00_0000)
+                    || (word & 0xfe00_0000) == 0xfa00_0000;
+                if is_arm_branch
+                    && let Some(target) = crate::deep_flow::arm32_direct_branch_target(
+                        word,
+                        body.address + position as u64 * 4,
+                    )
+                {
+                    called.insert(target & !1);
+                }
+            }
+            continue;
+        }
         for (position, word) in code.unwrap_or_default().chunks_exact(4).enumerate() {
             let word = u32::from_le_bytes(word.try_into().expect("word"));
             if matches!(word & 0xfc00_0000, 0x9400_0000 | 0x1400_0000)
@@ -685,7 +704,11 @@ fn method_table(
             u8::from(body.selected),
             body.length
         );
-        if let Some(name) = float_return(index, body) {
+        if index.is_32bit() {
+            if index.is_thumb(body.address) {
+                table.push_str("\tthumb");
+            }
+        } else if let Some(name) = float_return(index, body) {
             let _ = write!(table, "\tUnityEngine.{name}");
         }
         table.push('\n');
@@ -708,7 +731,12 @@ pub(crate) fn context(index: &Index, method: &MethodInfo, length: u64) -> Contex
         let (byte_width, ty, enum_values) = match field.shape {
             Shape::Integer(width) => (usize::from(width), field.type_name.clone(), BTreeMap::new()),
             Shape::Single => (4, field.type_name.clone(), BTreeMap::new()),
-            Shape::Double | Shape::Pointer => (8, field.type_name.clone(), BTreeMap::new()),
+            Shape::Double => (8, field.type_name.clone(), BTreeMap::new()),
+            Shape::Pointer => (
+                index.pointer_size() as usize,
+                field.type_name.clone(),
+                BTreeMap::new(),
+            ),
             Shape::Enum(definition) => {
                 let Some(info) = index.types.get(definition as usize) else {
                     continue;
@@ -746,14 +774,42 @@ pub(crate) fn context(index: &Index, method: &MethodInfo, length: u64) -> Contex
         );
     }
 
-    // AAPCS64: integers and pointers take x0..x7 in order, floats take v0..v7.
-    // A parameter of a generic type ends the walk like any other struct-shaped one.
     let mut integer_lane = usize::from(!method.is_static);
     let mut float_lane = 0;
     let mut used: HashSet<&str> = HashSet::new();
     if !method.is_static {
         used.insert("this");
     }
+    if index.is_32bit() {
+        // AAPCS32 softfp (Android armeabi-v7a): 32-bit scalars and pointers take r0..r3 in order.
+        // Keyed as x0..x3 so fathom_readable matches them against remapped integer_parameters.
+        for parameter in &method.parameters {
+            if !identifier(&parameter.name) || !used.insert(&parameter.name) {
+                break;
+            }
+            let fits_word = match parameter.shape {
+                Shape::Integer(width) => width <= 4,
+                Shape::Single | Shape::Pointer => true,
+                Shape::Enum(definition) => index
+                    .types
+                    .get(definition as usize)
+                    .is_some_and(|info| info.enum_width <= 4),
+                _ => false,
+            };
+            if !fits_word || integer_lane >= 4 {
+                break;
+            }
+            let register = format!("x{integer_lane}");
+            integer_lane += 1;
+            context
+                .argument_names
+                .insert(register, parameter.name.clone());
+        }
+        return context;
+    }
+
+    // AAPCS64: integers and pointers take x0..x7 in order, floats take v0..v7.
+    // A parameter of a generic type ends the walk like any other struct-shaped one.
     for parameter in &method.parameters {
         if !identifier(&parameter.name) || !used.insert(&parameter.name) {
             break;
@@ -911,10 +967,27 @@ fn render_one(
             .resolved_switch
             .as_ref()
             .filter(|shape| supports_switch(index, shape, &row.resolved_calls, method));
+        let remapped_integers: BTreeMap<String, String>;
+        let integer_parameters = if index.is_32bit() {
+            remapped_integers = row
+                .integer_parameters
+                .iter()
+                .map(|(register, name)| {
+                    let mapped = match register.as_bytes() {
+                        [b'r', lane @ b'0'..=b'3'] => format!("x{}", *lane as char),
+                        _ => register.clone(),
+                    };
+                    (mapped, name.clone())
+                })
+                .collect();
+            &remapped_integers
+        } else {
+            &row.integer_parameters
+        };
         let output = fathom_readable::render(&Input {
             raw: &raw,
             signature: Some(&method.signature),
-            integer_parameters: &row.integer_parameters,
+            integer_parameters,
             float_parameters: &row.float_parameters,
             fields: &context.fields,
             argument_names: &context.argument_names,

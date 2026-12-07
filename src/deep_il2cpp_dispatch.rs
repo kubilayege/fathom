@@ -88,6 +88,9 @@ pub(crate) fn resolve(
     start: u64,
     metadata_path: &Path,
 ) -> Result<DispatchResolution> {
+    if file.architecture() != object::Architecture::Aarch64 {
+        return Ok(DispatchResolution::default());
+    }
     let Some(code) = Code::new(start, code_bytes) else {
         return Ok(DispatchResolution::default());
     };
@@ -112,6 +115,9 @@ pub(crate) fn resolve_batch<'a>(
     methods: impl IntoIterator<Item = Option<(&'a [u8], u64)>>,
     metadata_path: &Path,
 ) -> Result<BTreeMap<usize, DispatchResolution>> {
+    if file.architecture() != object::Architecture::Aarch64 {
+        return Ok(BTreeMap::new());
+    }
     let mut helpers = BTreeMap::new();
     let candidates: Vec<_> = methods
         .into_iter()
