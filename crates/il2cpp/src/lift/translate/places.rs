@@ -193,9 +193,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             _ => return self.place_address(p),
         };
-        if self.field_visible(owner, field)
-            || self.trivial_getter(owner, field, &owner_ty).is_none()
-        {
+        let recv_ty = match p {
+            Place::Field { object, .. } => self.ty(*object)?,
+            _ => None,
+        };
+        let visible = match p {
+            Place::Field { .. } => self.field_visible_on(owner, field, recv_ty.as_ref()),
+            _ => self.field_visible(owner, field),
+        };
+        if visible || self.trivial_getter(owner, field, &owner_ty).is_none() {
             if let Place::Inner { outer, .. } = p {
                 self.read_address(outer)?;
                 let token = self.field_token(owner, field, &owner_ty)?;
@@ -209,7 +215,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             Place::Inner { outer, .. } => self.read_address(outer)?,
             _ => unreachable!(),
         }
-        self.getter_call(owner, field, &owner_ty);
+        match p {
+            Place::Field { .. } => self.getter_call_on(owner, field, &owner_ty, recv_ty.as_ref()),
+            _ => self.getter_call(owner, field, &owner_ty),
+        };
         let copy = self.temp(&ty);
         self.asm.stloc(copy);
         self.asm.ldloca(copy);
@@ -226,8 +235,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 object,
                 ..
             } => {
+                let recv_ty = self.ty(object)?;
                 self.load_addr_vn(object, Some(&owner_ty))?;
-                let token = self.field_token(owner, field, &owner_ty)?;
+                let token = self.field_token_on(owner, field, &owner_ty, recv_ty.as_ref())?;
                 self.asm.ldflda(token);
             }
             Place::Static {
@@ -401,9 +411,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 object,
                 ..
             } => {
+                let recv_ty = self.ty(object)?;
                 self.load_addr_vn(object, Some(&owner_ty))?;
-                if !self.getter_call(owner, field, &owner_ty) {
-                    let token = self.field_token(owner, field, &owner_ty)?;
+                if !self.getter_call_on(owner, field, &owner_ty, recv_ty.as_ref()) {
+                    let token = self.field_token_on(owner, field, &owner_ty, recv_ty.as_ref())?;
                     self.asm.ldfld(token);
                 }
             }
@@ -522,10 +533,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 object,
                 ..
             } => {
+                let recv_ty = self.ty(object)?;
                 self.load_addr_vn(object, Some(&owner_ty))?;
                 value(self)?;
-                if !self.setter_call(owner, field, &owner_ty) {
-                    let token = self.field_token(owner, field, &owner_ty)?;
+                if !self.setter_call_on(owner, field, &owner_ty, recv_ty.as_ref()) {
+                    let token = self.field_token_on(owner, field, &owner_ty, recv_ty.as_ref())?;
                     self.asm.stfld(token);
                 }
             }
@@ -1097,26 +1109,88 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
     }
 
+    /// Whether `sub` derives from `base` (strictly).
+    fn type_derives_from(&self, mut sub: u32, base: u32) -> bool {
+        for _ in 0..64 {
+            let Some(d) = self.rt.metadata.type_def(sub) else {
+                break;
+            };
+            if d.parent == NONE {
+                break;
+            }
+            match self.rt.registration.ty(d.parent) {
+                Ty::Def { def, .. } | Ty::GenericInst { def, .. } => {
+                    if def == base {
+                        return true;
+                    }
+                    sub = def;
+                }
+                _ => break,
+            }
+        }
+        false
+    }
+
     pub(super) fn derives_from(&self, owner: u32) -> bool {
         let mut enclosing = self.owner;
         for _ in 0..16 {
-            let mut current = enclosing;
-            for _ in 0..64 {
-                let Some(d) = self.rt.metadata.type_def(current) else {
-                    break;
-                };
-                if d.parent == NONE {
-                    break;
-                }
-                match self.rt.registration.ty(d.parent) {
-                    Ty::Def { def, .. } | Ty::GenericInst { def, .. } => {
-                        if def == owner {
-                            return true;
-                        }
-                        current = def;
-                    }
-                    _ => break,
-                }
+            if self.type_derives_from(enclosing, owner) {
+                return true;
+            }
+            match self.e.layout.enclosing.get(enclosing as usize) {
+                Some(&outer) if outer != NONE => enclosing = outer,
+                _ => break,
+            }
+        }
+        false
+    }
+
+    /// Whether an instance member of `owner` with `access` may be named on a
+    /// receiver of static type `receiver` (enforcing C# CS1540 for `protected`
+    /// members: the receiver must be the accessing derived class or a subtype).
+    pub(super) fn instance_accessible(
+        &self,
+        owner: u32,
+        access: u32,
+        receiver: Option<&Ty>,
+    ) -> bool {
+        if !self.accessible(owner, access) {
+            return false;
+        }
+        let same_image = self.e.layout.types[owner as usize].0 == self.e.image;
+        // CS1540 applies only when access depends on `protected` (`Family`,
+        // `FamANDAssem`, or cross-assembly `FamORAssem`).
+        let needs_family = access == 4 || access == 2 || (access == 5 && !same_image);
+        if !needs_family {
+            return true;
+        }
+        // Inside `owner` itself (or a type nested in `owner`), any receiver of
+        // `owner` or a subtype is allowed.
+        let mut cur = self.owner;
+        for _ in 0..16 {
+            if cur == owner {
+                return true;
+            }
+            match self.e.layout.enclosing.get(cur as usize) {
+                Some(&outer) if outer != NONE => cur = outer,
+                _ => break,
+            }
+        }
+        let recv_def = receiver.and_then(|t| {
+            let eff = self
+                .generic_param_constraint(t)
+                .unwrap_or_else(|| t.clone());
+            self.rt.layouts.def_of(&eff)
+        });
+        let Some(recv_def) = recv_def else {
+            return false;
+        };
+        let mut enclosing = self.owner;
+        for _ in 0..16 {
+            if self.type_derives_from(enclosing, owner)
+                && (recv_def == enclosing || self.type_derives_from(recv_def, enclosing))
+            {
+                return true;
             }
             match self.e.layout.enclosing.get(enclosing as usize) {
                 Some(&outer) if outer != NONE => enclosing = outer,
@@ -1150,9 +1224,33 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// returns it, when this assembly cannot name the field (the object or
     /// the struct's address pushed): whether it did.
     pub(super) fn getter_call(&mut self, owner: u32, field: u32, owner_ty: &Ty) -> bool {
-        if self.field_visible(owner, field)
-            && !(owner != self.owner && self.is_backing_field(owner, field))
-        {
+        self.getter_call_impl(owner, field, owner_ty, None, false)
+    }
+
+    pub(super) fn getter_call_on(
+        &mut self,
+        owner: u32,
+        field: u32,
+        owner_ty: &Ty,
+        receiver: Option<&Ty>,
+    ) -> bool {
+        self.getter_call_impl(owner, field, owner_ty, receiver, true)
+    }
+
+    fn getter_call_impl(
+        &mut self,
+        owner: u32,
+        field: u32,
+        owner_ty: &Ty,
+        receiver: Option<&Ty>,
+        check_receiver: bool,
+    ) -> bool {
+        let visible = if check_receiver {
+            self.field_visible_on(owner, field, receiver)
+        } else {
+            self.field_visible(owner, field)
+        };
+        if visible && !(owner != self.owner && self.is_backing_field(owner, field)) {
             return false;
         }
         let Some(getter) = self.trivial_getter(owner, field, owner_ty) else {
@@ -1515,9 +1613,33 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// stores it, when this assembly cannot name the field (the object or
     /// the struct's address and the value pushed): whether it did.
     pub(super) fn setter_call(&mut self, owner: u32, field: u32, owner_ty: &Ty) -> bool {
-        if self.field_visible(owner, field)
-            && !(owner != self.owner && self.is_backing_field(owner, field))
-        {
+        self.setter_call_impl(owner, field, owner_ty, None, false)
+    }
+
+    pub(super) fn setter_call_on(
+        &mut self,
+        owner: u32,
+        field: u32,
+        owner_ty: &Ty,
+        receiver: Option<&Ty>,
+    ) -> bool {
+        self.setter_call_impl(owner, field, owner_ty, receiver, true)
+    }
+
+    fn setter_call_impl(
+        &mut self,
+        owner: u32,
+        field: u32,
+        owner_ty: &Ty,
+        receiver: Option<&Ty>,
+        check_receiver: bool,
+    ) -> bool {
+        let visible = if check_receiver {
+            self.field_visible_on(owner, field, receiver)
+        } else {
+            self.field_visible(owner, field)
+        };
+        if visible && !(owner != self.owner && self.is_backing_field(owner, field)) {
             return false;
         }
         let Some(setter) = self.trivial_setter(owner, field, owner_ty) else {
@@ -1550,7 +1672,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.accessible(owner, access) || self.e.layout.fields[index as usize].0 == self.e.image
     }
 
-    pub(super) fn field_token(&mut self, owner: u32, field: u32, owner_ty: &Ty) -> R<Token> {
+    pub(super) fn field_visible_on(&self, owner: u32, field: u32, receiver: Option<&Ty>) -> bool {
         let index = self
             .rt
             .metadata
@@ -1560,7 +1682,47 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let access = self.rt.metadata.field(index).map_or(6, |f| {
             u32::from(self.rt.registration.type_use(f.type_index).attrs) & 7
         });
-        if !self.accessible(owner, access) {
+        self.instance_accessible(owner, access, receiver)
+            || self.e.layout.fields[index as usize].0 == self.e.image
+    }
+
+    pub(super) fn field_token(&mut self, owner: u32, field: u32, owner_ty: &Ty) -> R<Token> {
+        self.field_token_impl(owner, field, owner_ty, None, false)
+    }
+
+    pub(super) fn field_token_on(
+        &mut self,
+        owner: u32,
+        field: u32,
+        owner_ty: &Ty,
+        receiver: Option<&Ty>,
+    ) -> R<Token> {
+        self.field_token_impl(owner, field, owner_ty, receiver, true)
+    }
+
+    fn field_token_impl(
+        &mut self,
+        owner: u32,
+        field: u32,
+        owner_ty: &Ty,
+        receiver: Option<&Ty>,
+        check_receiver: bool,
+    ) -> R<Token> {
+        let index = self
+            .rt
+            .metadata
+            .type_def(owner)
+            .map_or(0, |d| d.field_start)
+            + field;
+        let access = self.rt.metadata.field(index).map_or(6, |f| {
+            u32::from(self.rt.registration.type_use(f.type_index).attrs) & 7
+        });
+        let ok = if check_receiver {
+            self.instance_accessible(owner, access, receiver)
+        } else {
+            self.accessible(owner, access)
+        };
+        if !ok {
             let (image, rid) = self.e.layout.fields[index as usize];
             if image != self.e.image {
                 if std::env::var_os("FATHOM_LIFT_DEBUG").is_some() {

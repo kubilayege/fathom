@@ -409,8 +409,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         object,
                         ..
                     }) => {
+                        let recv_ty = self.ty(object)?;
                         self.load_addr_vn(object, Some(&owner_ty))?;
-                        let token = self.field_token(owner, field, &owner_ty)?;
+                        let token =
+                            self.field_token_on(owner, field, &owner_ty, recv_ty.as_ref())?;
                         self.asm.ldflda(token);
                         Ok(())
                     }
