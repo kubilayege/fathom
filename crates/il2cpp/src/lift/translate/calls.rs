@@ -462,15 +462,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         };
-        // Code a generic class's reference-type instances share calls the
-        // code of `object`'s instance where the class's own type arguments
-        // go: only the runtime generic context says which instance.
-        if !named
-            && self
+        // Code a generic class or method's reference-type instances share
+        // calls the code of `object`'s instance where its own type arguments
+        // go: only the runtime generic context (or an invariant `ref`
+        // parameter) says which instance.
+        let in_generic = self
+            .rt
+            .metadata
+            .type_def(self.owner)
+            .is_some_and(|d| d.generic_container != NONE)
+            || self
                 .rt
                 .metadata
-                .type_def(self.owner)
-                .is_some_and(|d| d.generic_container != NONE)
+                .method(self.method)
+                .is_some_and(|m| m.generic_container != NONE);
+        let mut spec = spec;
+        if !named
+            && in_generic
             && spec.as_ref().is_some_and(|s| {
                 s.class_args
                     .iter()
@@ -478,7 +486,64 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     .any(|t| *t == Ty::Primitive(kind::OBJECT))
             })
         {
-            fail!("a call shared generic code makes for its type arguments");
+            let recovered = self.rt.metadata.method(method).and_then(|mm| {
+                let s = spec.as_ref()?;
+                if s.class_args
+                    .iter()
+                    .any(|t| *t == Ty::Primitive(kind::OBJECT))
+                {
+                    return None;
+                }
+                let mut method_args = s.method_args.clone();
+                let is_static = mm.flags & 0x10 != 0;
+                let base_in = if is_static { 1 } else { 2 };
+                for p in 0..u32::from(mm.parameter_count) {
+                    let param = self.rt.metadata.parameter(mm.parameter_start + p)?;
+                    let tu = self.rt.registration.type_use(param.type_index);
+                    if !tu.by_ref {
+                        continue;
+                    }
+                    let Ty::MVar(idx) = tu.ty else {
+                        continue;
+                    };
+                    let idx = usize::from(idx);
+                    if method_args.get(idx) != Some(&Ty::Primitive(kind::OBJECT)) {
+                        continue;
+                    }
+                    let arg_i = base_in + p as i32;
+                    if arg_i >= op.num_input() {
+                        continue;
+                    }
+                    let arg_vn = op.get_in(arg_i);
+                    let arg_ty = self
+                        .byref_arg(arg_vn)
+                        .ok()
+                        .flatten()
+                        .map(|a| self.sig.params[usize::from(a)].ty.ty.clone());
+                    if let Some(t) = arg_ty
+                        && t != Ty::Primitive(kind::OBJECT)
+                    {
+                        method_args[idx] = t;
+                    }
+                }
+                if method_args
+                    .iter()
+                    .any(|t| *t == Ty::Primitive(kind::OBJECT))
+                {
+                    None
+                } else {
+                    Some(crate::registration::MethodSpec {
+                        method: s.method,
+                        class_args: s.class_args.clone(),
+                        method_args,
+                    })
+                }
+            });
+            if let Some(recovered) = recovered {
+                spec = Some(recovered);
+            } else {
+                fail!("a call shared generic code makes for its type arguments");
+            }
         }
         let m = self.rt.metadata.method(method).ok_or("callee method")?;
         // Fully shared code takes values of its type parameters by address:
