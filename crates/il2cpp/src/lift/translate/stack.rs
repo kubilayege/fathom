@@ -130,6 +130,79 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(Holder::Local(l))
     }
 
+    /// If `v` is kept in a struct-typed local or by-value parameter, returns
+    /// that place and struct type without allocating a local for non-struct
+    /// varnodes.
+    fn struct_holder_of(&mut self, v: VarnodeId) -> R<Option<(Place, Ty)>> {
+        if self.deferred_vn.contains_key(&v) || self.pending.iter().any(|p| p.v == v) {
+            return Ok(None);
+        }
+        let Some(h) = self.key(v) else {
+            return Ok(None);
+        };
+        if let Some(&a) = self.arg_of_high.get(&h) {
+            let p = &self.sig.params[usize::from(a)].ty;
+            return Ok((!p.by_ref && self.is_struct(&p.ty)).then(|| {
+                let st = p.ty.clone();
+                (
+                    Place::Pointee {
+                        arg: a,
+                        ty: st.clone(),
+                    },
+                    st,
+                )
+            }));
+        }
+        if let Some(&l) = self.local_of.get(&h) {
+            return Ok(self
+                .local_types
+                .get(&l)
+                .filter(|t| self.is_struct(t))
+                .cloned()
+                .map(|st| {
+                    (
+                        Place::Local {
+                            local: l,
+                            ty: st.clone(),
+                        },
+                        st,
+                    )
+                }));
+        }
+        if self.struct_variable(v)?.is_none() && !self.ty(v)?.is_some_and(|t| self.is_struct(&t)) {
+            return Ok(None);
+        }
+        Ok(match self.holder_of(v)? {
+            Holder::Local(l) => self
+                .local_types
+                .get(&l)
+                .filter(|t| self.is_struct(t))
+                .cloned()
+                .map(|st| {
+                    (
+                        Place::Local {
+                            local: l,
+                            ty: st.clone(),
+                        },
+                        st,
+                    )
+                }),
+            Holder::Arg(a) => {
+                let p = &self.sig.params[usize::from(a)].ty;
+                (!p.by_ref && self.is_struct(&p.ty)).then(|| {
+                    let st = p.ty.clone();
+                    (
+                        Place::Pointee {
+                            arg: a,
+                            ty: st.clone(),
+                        },
+                        st,
+                    )
+                })
+            }
+        })
+    }
+
     /// Pushes the value of `v`, as type `want` when known.
     pub(super) fn load(&mut self, v: VarnodeId, want: Option<&Ty>) -> R<()> {
         self.load_value(v, want)
@@ -272,40 +345,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             // it is a single-field struct of the same size (e.g. `TimeSpan`),
             // read its field (or getter); otherwise C# has no such conversion.
             Sem::Value
-                if want.is_some_and(|w| !self.is_struct(w) && !has_generic(w))
-                    && match self.holder_of(v)? {
-                        Holder::Local(l) => {
-                            self.local_types.get(&l).is_some_and(|t| self.is_struct(t))
-                        }
-                        Holder::Arg(a) => {
-                            let p = &self.sig.params[usize::from(a)].ty;
-                            !p.by_ref && self.is_struct(&p.ty)
-                        }
-                    } =>
+                if want.is_none_or(|w| !self.is_struct(w) && !has_generic(w))
+                    && let Some((outer, st)) = self.struct_holder_of(v)? =>
             {
-                let place_and_ty = match self.holder_of(v)? {
-                    Holder::Local(l) => self.local_types.get(&l).cloned().map(|st| {
-                        (
-                            Place::Local {
-                                local: l,
-                                ty: st.clone(),
-                            },
-                            st,
-                        )
-                    }),
-                    Holder::Arg(a) => {
-                        let st = self.sig.params[usize::from(a)].ty.ty.clone();
-                        Some((
-                            Place::Pointee {
-                                arg: a,
-                                ty: st.clone(),
-                            },
-                            st,
-                        ))
-                    }
-                };
-                if let Some((outer, st)) = place_and_ty
-                    && self.size_of(&st) == i64::from(n.get_size())
+                if self.size_of(&st) == i64::from(n.get_size())
                     && let Some(p) = self.leaf(outer, &st, 0, i64::from(n.get_size()))
                 {
                     return self.emit_part(&p, want);
@@ -901,6 +944,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return Ok(None);
         };
         if self.arg_of_high.contains_key(&h) {
+            return Ok(None);
+        }
+        if let Some(&l) = self.local_of.get(&h)
+            && self.local_types.get(&l).is_some_and(|t| self.is_struct(t))
+        {
             return Ok(None);
         }
         if self.sem(v)? != Sem::Value {

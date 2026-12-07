@@ -1852,7 +1852,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             p
                         };
                         if let Some((_, sty)) =
-                            self.nonsettable_enclosing_struct(&p, i64::from(size))
+                            self.nonsettable_enclosing_struct(&p, i64::from(size), false)
                             && matches!(
                                 &p,
                                 Place::Inner {

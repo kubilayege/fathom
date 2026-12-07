@@ -499,32 +499,64 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             .is_some_and(|f| f.name.starts_with('<') && f.name.ends_with(">k__BackingField"))
     }
 
+    /// Whether `load_addr_vn(object, ..)` emits `ldarg.0` (`this`).
+    fn is_this_receiver(&mut self, object: VarnodeId) -> bool {
+        if self.sig.is_static
+            || self
+                .current
+                .is_some_and(|o| self.addr_snaps.contains_key(&(o, object)))
+        {
+            return false;
+        }
+        let v = self.resolve_alias(object);
+        if self.is_reg_input(v) || matches!(self.stack_param_of(v), Ok(Some(StackParam::Whole(_))))
+        {
+            return matches!(self.input_arg(v), Ok(Some(0)));
+        }
+        !self.deferred_vn.contains_key(&v)
+            && self.key(v).and_then(|h| self.arg_of_high.get(&h).copied()) == Some(0)
+    }
+
     /// Lets code write the fields `p` goes through: a read-only one
-    /// written outside its type's constructors loses `initonly` (C# would
-    /// not take the write; IL does, and makes no copy).
+    /// written outside its type's constructors (or on a non-`this` instance
+    /// inside an instance constructor) loses `initonly` (C# would not take
+    /// the write; IL does, and makes no copy).
     pub(super) fn writable(&mut self, p: &Place) -> R<()> {
         let mut current = p;
         loop {
-            let (owner, field, is_static) = match current {
-                Place::Field { owner, field, .. } => (*owner, *field, false),
-                Place::Static { owner, field, .. } => (*owner, *field, true),
+            let (owner, field, is_static, on_this) = match current {
+                Place::Field {
+                    owner,
+                    field,
+                    object,
+                    ..
+                } => (*owner, *field, false, self.is_this_receiver(*object)),
+                Place::Static { owner, field, .. } => (*owner, *field, true, false),
                 Place::Inner {
                     owner,
                     field,
                     outer,
                     ..
                 } => {
-                    self.writable_field(*owner, *field, false)?;
+                    let on_this = !self.sig.is_static
+                        && matches!(outer.as_ref(), Place::Pointee { arg: 0, .. });
+                    self.writable_field(*owner, *field, false, on_this)?;
                     current = outer;
                     continue;
                 }
                 _ => return Ok(()),
             };
-            return self.writable_field(owner, field, is_static);
+            return self.writable_field(owner, field, is_static, on_this);
         }
     }
 
-    pub(super) fn writable_field(&mut self, owner: u32, field: u32, is_static: bool) -> R<()> {
+    pub(super) fn writable_field(
+        &mut self,
+        owner: u32,
+        field: u32,
+        is_static: bool,
+        on_this: bool,
+    ) -> R<()> {
         let index = self
             .rt
             .metadata
@@ -543,7 +575,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             && if is_static {
                 self.sig.class_constructor
             } else {
-                self.sig.constructor
+                self.sig.constructor && on_this
             };
         if own_constructor {
             return Ok(());

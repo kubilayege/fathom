@@ -21,9 +21,29 @@ pub(super) enum CoalescedKind {
 }
 
 impl Translator<'_, '_, '_, '_> {
+    /// Whether `p` is `this` (`ldarg.0`) of type `ty` inside `ty`'s own
+    /// instance constructor.
+    pub(super) fn is_ctor_this(&self, p: &Place, ty: &Ty) -> bool {
+        self.sig.constructor
+            && matches!(p, Place::Pointee { arg: 0, .. })
+            && self.rt.layouts.def_of(ty) == Some(self.owner)
+    }
+
     /// The non-settable struct at address `a` whose size equals `size`,
     /// walking through first-field nested structs if needed.
     pub(super) fn nonsettable_struct_at(&mut self, a: &Addr, size: i64) -> R<Option<(Place, Ty)>> {
+        self.nonsettable_struct_at_inner(a, size, false)
+    }
+
+    /// Like [`Self::nonsettable_struct_at`], but skips `this` inside its own
+    /// constructor so writes descend to `this`'s fields rather than building a
+    /// local struct copy.
+    pub(super) fn nonsettable_struct_at_inner(
+        &mut self,
+        a: &Addr,
+        size: i64,
+        skip_ctor_this: bool,
+    ) -> R<Option<(Place, Ty)>> {
         let Some(mut cur) = self.place_at_any(a.clone())? else {
             return Ok(None);
         };
@@ -31,7 +51,11 @@ impl Translator<'_, '_, '_, '_> {
             let Some(ty) = self.place_ty(&cur) else {
                 return Ok(None);
             };
-            if self.is_struct(&ty) && self.size_of(&ty) == size && !self.fields_settable(&ty) {
+            if self.is_struct(&ty)
+                && self.size_of(&ty) == size
+                && !self.fields_settable(&ty)
+                && !(skip_ctor_this && self.is_ctor_this(&cur, &ty))
+            {
                 return Ok(Some((cur, ty)));
             }
             let Some((def, fields)) = self.struct_fields(&ty) else {
@@ -54,7 +78,12 @@ impl Translator<'_, '_, '_, '_> {
     /// An enclosing non-settable struct that starts at `p` and has size
     /// `size` (a single-field read-only struct like `DateTime` or
     /// `CancellationToken`).
-    pub(super) fn nonsettable_enclosing_struct(&self, p: &Place, size: i64) -> Option<(Place, Ty)> {
+    pub(super) fn nonsettable_enclosing_struct(
+        &self,
+        p: &Place,
+        size: i64,
+        skip_ctor_this: bool,
+    ) -> Option<(Place, Ty)> {
         let mut cur = p;
         let mut found = None;
         while let Place::Inner {
@@ -72,6 +101,7 @@ impl Translator<'_, '_, '_, '_> {
             if self.is_struct(owner_ty)
                 && self.size_of(owner_ty) == size
                 && !self.fields_settable(owner_ty)
+                && !(skip_ctor_this && self.is_ctor_this(outer, owner_ty))
             {
                 found = Some(((**outer).clone(), owner_ty.clone()));
             }

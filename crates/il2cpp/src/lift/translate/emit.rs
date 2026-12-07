@@ -406,9 +406,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     None => None,
                 };
                 let is_zero_const = self.constant(src) == Some(0);
-                let want = if is_zero_const
-                    && let Some(ht) = holder_ty.as_ref()
-                    && (self.is_struct(ht) || matches!(ht, Ty::Var(_) | Ty::MVar(_)) || is_ref(ht))
+                // When the destination variable/parameter holds a struct, the
+                // store must receive that struct type (never a raw scalar from
+                // downstream `use_type`, which would emit `(StructType)int`).
+                let want = if let Some(ht) = holder_ty.as_ref()
+                    && (self.is_struct(ht)
+                        || (is_zero_const
+                            && (matches!(ht, Ty::Var(_) | Ty::MVar(_)) || is_ref(ht))))
                 {
                     Some(ht.clone())
                 } else {
@@ -591,10 +595,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             p
                         };
                         let store_size = i64::from(self.f.vn(value).get_size());
+                        let is_zero = self.is_zero(value);
                         if let Some((outer, sty)) =
-                            self.nonsettable_enclosing_struct(&p, store_size)
+                            self.nonsettable_enclosing_struct(&p, store_size, !is_zero)
                         {
-                            if self.is_zero(value) {
+                            if is_zero {
                                 self.store_default(&outer, &sty)?;
                             } else {
                                 self.store_place(&outer, |t| t.build_struct(value, &sty))?;

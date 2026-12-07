@@ -2155,7 +2155,7 @@ impl Translator<'_, '_, '_, '_> {
         // A whole struct whose fields C# cannot set one by one (read-only or
         // private ones of another assembly): store as a struct value (zeroed,
         // copied, or constructed).
-        if let Some((sp, sty)) = self.nonsettable_struct_at(a, size)? {
+        if let Some((mut sp, mut sty)) = self.nonsettable_struct_at(a, size)? {
             let direct_src = match op {
                 None => Some(value),
                 Some(o) if matches!(o.code(), OpCode::Copy | OpCode::Cast | OpCode::Indirect) => {
@@ -2163,38 +2163,66 @@ impl Translator<'_, '_, '_, '_> {
                 }
                 _ => None,
             };
-            if let Some(src) = direct_src {
-                if self.is_zero(src) {
-                    return self.store_default(&sp, &sty);
-                }
-                return self.store_place(&sp, |t| t.build_struct(src, &sty));
-            }
-            let probe = Place::Local {
-                local: u16::MAX,
-                ty: sty.clone(),
-            };
-            if let Some(leaves) = self.leaves(probe, &sty) {
-                let mut parts = Vec::with_capacity(leaves.len());
-                let mut ok = true;
-                for (leaf_off, _, leaf_ty) in &leaves {
-                    let width = self.size_of(leaf_ty);
-                    match self.part_of_op(op.unwrap(), *leaf_off, width)? {
-                        Some(part) => parts.push(part),
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    if !parts.is_empty() && parts.iter().all(|p| matches!(p, Part::Const(0, _))) {
+            let mut use_nonsettable = true;
+            if self.is_ctor_this(&sp, &sty) {
+                // Inside `T..ctor`, `this = default` and `this = other` are
+                // valid whole-struct writes, but building a temporary local
+                // copy of `T` and assigning its `readonly` fields triggers
+                // CS0191. Descend to `this`'s inner non-settable field (e.g.
+                // `this.DisplayPoints` of type `int?`) or fall through to
+                // field-by-field writes on `this`.
+                if let Some(src) = direct_src {
+                    if self.is_zero(src) {
                         return self.store_default(&sp, &sty);
                     }
-                    let local = self.fill(&sty, &parts)?;
-                    return self.store_place(&sp, |t| {
-                        t.asm.ldloc(local);
-                        Ok(())
-                    });
+                    if let Ok(StructOf::Whole | StructOf::At(_)) = self.struct_of(src, &sty) {
+                        return self.store_place(&sp, |t| t.build_struct(src, &sty));
+                    }
+                }
+                if let Some((inner_sp, inner_sty)) =
+                    self.nonsettable_struct_at_inner(a, size, true)?
+                {
+                    sp = inner_sp;
+                    sty = inner_sty;
+                } else {
+                    use_nonsettable = false;
+                }
+            }
+            if use_nonsettable {
+                if let Some(src) = direct_src {
+                    if self.is_zero(src) {
+                        return self.store_default(&sp, &sty);
+                    }
+                    return self.store_place(&sp, |t| t.build_struct(src, &sty));
+                }
+                let probe = Place::Local {
+                    local: u16::MAX,
+                    ty: sty.clone(),
+                };
+                if let Some(leaves) = self.leaves(probe, &sty) {
+                    let mut parts = Vec::with_capacity(leaves.len());
+                    let mut ok = true;
+                    for (leaf_off, _, leaf_ty) in &leaves {
+                        let width = self.size_of(leaf_ty);
+                        match self.part_of_op(op.unwrap(), *leaf_off, width)? {
+                            Some(part) => parts.push(part),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        if !parts.is_empty() && parts.iter().all(|p| matches!(p, Part::Const(0, _)))
+                        {
+                            return self.store_default(&sp, &sty);
+                        }
+                        let local = self.fill(&sty, &parts)?;
+                        return self.store_place(&sp, |t| {
+                            t.asm.ldloc(local);
+                            Ok(())
+                        });
+                    }
                 }
             }
         }
