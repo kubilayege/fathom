@@ -793,6 +793,7 @@ pub(crate) fn start<'a>(
     debug_assert_eq!(next_field.max(1) - 1, field_total.max(next_field - 1));
     let _ = (field_total, method_total);
 
+    let object_header = (2 * registration.image.pointer_size()) as u32;
     let mut param_rid = 1u32;
     for &(t, type_token) in &type_rows {
         let def = metadata.type_def(t).ok_or("type")?;
@@ -845,7 +846,7 @@ pub(crate) fn start<'a>(
                 && let Some((size, ..)) = registration.type_size(data_type)
                 && let Some(bytes) = metadata
                     .default_data(value.data)
-                    .and_then(|b| b.get(..size.saturating_sub(16) as usize))
+                    .and_then(|b| b.get(..size.saturating_sub(object_header) as usize))
             {
                 let at = e.builder.field_data(bytes);
                 e.builder.add(TableId::FieldRva, &[at, token.rid()]);
@@ -854,7 +855,7 @@ pub(crate) fn start<'a>(
                 // Explicit layout: offsets count from the object header
                 // (a boxed value's, for structs), which C# leaves out.
                 if let Some(offset) = registration.field_offset(t, f) {
-                    let offset = (offset - 16).max(0) as u32;
+                    let offset = (offset - object_header as i32).max(0) as u32;
                     e.builder.add(TableId::FieldLayout, &[offset, token.rid()]);
                 }
             }
@@ -985,10 +986,12 @@ pub(crate) fn start<'a>(
             });
             if !instance_fields
                 && let Some((size, ..)) = registration.type_size(t)
-                && size > 16
+                && size > object_header
             {
-                e.builder
-                    .add(TableId::ClassLayout, &[1, size - 16, type_token.rid()]);
+                e.builder.add(
+                    TableId::ClassLayout,
+                    &[1, size - object_header, type_token.rid()],
+                );
             }
         }
         properties_and_events(&mut e, t, &def, type_token, &mut owners)?;

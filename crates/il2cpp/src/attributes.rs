@@ -666,6 +666,9 @@ impl PreV29Context {
 fn write_pre_v29(e: &mut Emitter, image: &MetaImage, owners: &[Owner]) -> Result<()> {
     let mut ctx = PreV29Context::new(e);
     let mut seen_parents = HashSet::default();
+    // Generator decoding assumes AArch64 instructions; on 32-bit ARM fall back
+    // cleanly to parameterless constructors from `attributesInfo`/`attributeTypes`.
+    let decode_generators = !e.registration.image.is_32bit();
     for owner in owners {
         if !seen_parents.insert(owner.parent) {
             continue;
@@ -686,10 +689,13 @@ fn write_pre_v29(e: &mut Emitter, image: &MetaImage, owners: &[Owner]) -> Result
                 _ => None,
             })
             .collect();
-        let decoded = e
-            .registration
-            .custom_attribute_generator(image.name, gen_index)
-            .map(|gen_va| decode_generator(e, &ctx, gen_va, &attr_defs));
+        let decoded = decode_generators
+            .then(|| {
+                e.registration
+                    .custom_attribute_generator(image.name, gen_index)
+                    .map(|gen_va| decode_generator(e, &ctx, gen_va, &attr_defs))
+            })
+            .flatten();
 
         for (i, attr_def) in attr_defs.iter().enumerate() {
             let Some(def) = *attr_def else {
