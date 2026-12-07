@@ -103,6 +103,12 @@ pub struct Registration<'a> {
     is_v27_2_plus: bool,
     /// Pre-v27 `metadataUsages[dest]` virtual address -> `encoded_source_index`.
     usage_by_addr: HashMap<u64, u32>,
+    /// Pre-v27 global `(customAttributeGenerators, customAttributeCount)` from
+    /// `Il2CppCodeRegistration`.
+    custom_attribute_generators: Option<(u64, u64)>,
+    /// v27 per-module `image.attribute_count` keyed by image name, bounding
+    /// `Il2CppCodeGenModule.customAttributeCacheGenerator`.
+    v27_module_attr_counts: HashMap<String, u32>,
     pub generic_method_pointers: (u64, u64),
     types: (u64, u64),
     field_offsets: (u64, u64),
@@ -167,6 +173,7 @@ impl<'a> Registration<'a> {
         let mut v24_rgctx = HashMap::default();
         let mut code_modules_slot = None;
         let mut flat_generic_pointers = None;
+        let mut flat_custom_attr_generators = None;
 
         if metadata.has_code_gen_modules() {
             let image_names: HashSet<&str> = (0..metadata.image_count())
@@ -276,17 +283,24 @@ impl<'a> Registration<'a> {
                 if !is_code_ptr_table(image, inv_ptrs, inv_count) {
                     continue;
                 }
+                let custom_attrs = match (image.u64_at(slot + 64), image.pointer(slot + 72)) {
+                    (Some(cnt), Some(ptrs)) if is_code_ptr_table(image, ptrs, cnt) => {
+                        Some((ptrs, cnt))
+                    }
+                    _ => None,
+                };
                 if code
-                    .replace(((ptrs, expected_count), (gen_ptrs, gen_count)))
+                    .replace(((ptrs, expected_count), (gen_ptrs, gen_count), custom_attrs))
                     .is_some()
                 {
                     return Err("The library has more than one IL2CPP code registration".into());
                 }
             }
-            let (m_ptrs, g_ptrs) =
+            let (m_ptrs, g_ptrs, ca_ptrs) =
                 code.ok_or("Could not find the IL2CPP code registration for this metadata")?;
             method_pointers = Some(m_ptrs);
             flat_generic_pointers = Some(g_ptrs);
+            flat_custom_attr_generators = ca_ptrs;
         }
 
         // Il2CppMetadataRegistration holds the type definition count twice in
@@ -396,12 +410,12 @@ impl<'a> Registration<'a> {
             }
             true
         };
-        let (has_adjustor_thunks, generic_method_pointers) =
+        let (has_adjustor_thunks, generic_method_pointers, custom_attribute_generators) =
             if let Some(pair) = flat_generic_pointers {
                 if !validate_generic_table(12, pair.1) {
                     return Err("Could not find the IL2CPP generic method pointers".into());
                 }
-                (false, pair)
+                (false, pair, flat_custom_attr_generators)
             } else {
                 let slot = code_modules_slot
                     .ok_or("Could not find the IL2CPP code registration for this metadata")?;
@@ -419,7 +433,14 @@ impl<'a> Registration<'a> {
                     29 => &[(120, true), (104, true)],
                     _ => &[(120, true)],
                 };
-                let mut best: Option<(bool, (u64, u64))> = None;
+                struct CodeRegCandidate {
+                    thunks: bool,
+                    generic_ptrs: (u64, u64),
+                    custom_attrs: Option<(u64, u64)>,
+                    ca_matches: bool,
+                }
+                let mut best: Option<CodeRegCandidate> = None;
+                let expected_ca_count = u64::from(metadata.attribute_type_range_count());
                 for &(back, thunks) in layouts {
                     let Some(base) = slot.checked_sub(back) else {
                         continue;
@@ -464,6 +485,19 @@ impl<'a> Registration<'a> {
                     if !is_code_ptr_table(image, inv_ptrs, inv_count) {
                         continue;
                     }
+                    let custom_attrs = if metadata.version < 27 {
+                        match (
+                            image.u64_at(base + inv_off + 16),
+                            image.pointer(base + inv_off + 24),
+                        ) {
+                            (Some(cnt), Some(ptrs)) if is_code_ptr_table(image, ptrs, cnt) => {
+                                Some((ptrs, cnt))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                     let stride = if thunks { 16 } else { 12 };
                     if !validate_generic_table(stride, gen_count) {
                         continue;
@@ -474,11 +508,23 @@ impl<'a> Registration<'a> {
                     {
                         continue;
                     }
-                    if best.is_none_or(|(_, (_, best_count))| gen_count > best_count) {
-                        best = Some((thunks, (gen_ptrs, gen_count)));
+                    let ca_matches = metadata.version < 27
+                        && expected_ca_count > 0
+                        && custom_attrs.is_some_and(|(_, cnt)| cnt == expected_ca_count);
+                    if best
+                        .as_ref()
+                        .is_none_or(|b| (ca_matches, gen_count) > (b.ca_matches, b.generic_ptrs.1))
+                    {
+                        best = Some(CodeRegCandidate {
+                            thunks,
+                            generic_ptrs: (gen_ptrs, gen_count),
+                            custom_attrs,
+                            ca_matches,
+                        });
                     }
                 }
-                best.ok_or("Could not find the IL2CPP generic method pointers")?
+                let best = best.ok_or("Could not find the IL2CPP generic method pointers")?;
+                (best.thunks, best.generic_ptrs, best.custom_attrs)
             };
 
         // Detect v27.2+ (`Il2CppType.byref` at bit 29 and 16-byte pointer-indirect
@@ -556,6 +602,15 @@ impl<'a> Registration<'a> {
             }
         }
 
+        let mut v27_module_attr_counts = HashMap::default();
+        if metadata.version == 27 {
+            for img_i in 0..metadata.image_count() {
+                if let Some(img) = metadata.image(img_i) {
+                    v27_module_attr_counts.insert(img.name.to_owned(), img.attribute_count);
+                }
+            }
+        }
+
         let mut registration = Self {
             image,
             metadata,
@@ -566,6 +621,8 @@ impl<'a> Registration<'a> {
             has_adjustor_thunks,
             is_v27_2_plus,
             usage_by_addr,
+            custom_attribute_generators,
+            v27_module_attr_counts,
             generic_method_pointers,
             types,
             field_offsets,
@@ -593,6 +650,43 @@ impl<'a> Registration<'a> {
     pub fn usage_at(&self, address: u64) -> Option<(u8, u32)> {
         let encoded = *self.usage_by_addr.get(&address)?;
         Some(self.metadata.decode_encoded_index(encoded))
+    }
+
+    /// Returns the native `CustomAttributesCacheGenerator` function pointer
+    /// (`void (*)(CustomAttributesCache*)`) for a pre-v29 build.
+    ///
+    /// - `v24.0–24.5`: `generator_index` indexes
+    ///   `Il2CppCodeRegistration.customAttributeGenerators`.
+    /// - `v27.0–27.2`: `generator_index` is the module-relative index into
+    ///   `Il2CppCodeGenModule.customAttributeCacheGenerator` for `image_name`.
+    pub fn custom_attribute_generator(
+        &self,
+        image_name: &str,
+        generator_index: u32,
+    ) -> Option<u64> {
+        if self.metadata.version >= 29 {
+            return None;
+        }
+        if self.metadata.version < 27 {
+            let (ptrs, count) = self.custom_attribute_generators?;
+            if u64::from(generator_index) >= count || ptrs == 0 {
+                return None;
+            }
+            return self
+                .image
+                .pointer(ptrs + 8 * u64::from(generator_index))
+                .filter(|&p| p != 0 && self.image.is_code(p));
+        }
+        let &(_, _, module) = self.modules.get(image_name)?;
+        let count = *self.v27_module_attr_counts.get(image_name)?;
+        if generator_index >= count {
+            return None;
+        }
+        let field_off = if self.has_adjustor_thunks { 104 } else { 88 };
+        let array = self.image.pointer(module + field_off).filter(|&p| p != 0)?;
+        self.image
+            .pointer(array + 8 * u64::from(generator_index))
+            .filter(|&p| p != 0 && self.image.is_code(p))
     }
 
     pub fn type_count(&self) -> u32 {
@@ -1214,6 +1308,7 @@ mod tests {
         method_jump_va: u64,
         generic_eval_va: u64,
         generic_get_va: u64,
+        custom_attr_gen_va: u64,
         usage_slot_0: u64,
         usage_slot_1: u64,
     }
@@ -1463,7 +1558,7 @@ mod tests {
             push32(img, 1); // token
             if profile.layout != Layout::V24_0 {
                 push32(img, 0);
-                push32(img, 0);
+                push32(img, if profile.version < 29 { 1 } else { 0 });
             }
         }
 
@@ -1533,6 +1628,7 @@ mod tests {
         let invoker_va = TEXT_VA + 0xc0;
         let rev_pinvoke_va = TEXT_VA + 0xe0;
         let adjustor_va = TEXT_VA + 0x100;
+        let custom_attr_gen_va = TEXT_VA + 0x120;
 
         // Allocate an Il2CppType { u64 data; u32 bits; u32 pad; }
         let alloc_il2cpp_type =
@@ -1703,6 +1799,7 @@ mod tests {
             0
         };
         let adjustor_thunks_arr = elf.alloc_ptrs(&[adjustor_va], rel);
+        let custom_attr_gens_arr = elf.alloc_ptrs(&[custom_attr_gen_va], rel);
 
         // Il2CppCodeRegistration
         if let Some(back) = profile.code_reg_back {
@@ -1742,6 +1839,11 @@ mod tests {
                 (0u64, 0u64, 0u64, 0u64)
             };
 
+            let v27_ca_ptr = if profile.version == 27 {
+                custom_attr_gens_arr
+            } else {
+                0
+            };
             let module = if profile.has_adjustor_thunks {
                 let va = elf.alloc_ptrs(&[mod_name], rel); // +0 moduleName
                 elf.alloc_u64s(&[3]); // +8 methodPointerCount
@@ -1753,7 +1855,7 @@ mod tests {
                 elf.alloc_u64s(&[rgctx_range_count]); // +64 rgctxRangesCount
                 elf.alloc_ptrs(&[rgctx_ranges], rel); // +72 rgctxRanges
                 elf.alloc_u64s(&[rgctx_count]); // +80 rgctxsCount
-                elf.alloc_ptrs(&[rgctxs, 0], rel); // +88 rgctxs, +96 debuggerMetadata
+                elf.alloc_ptrs(&[rgctxs, 0, v27_ca_ptr], rel); // +88 rgctxs, +96 debuggerMetadata, +104 customAttributeCacheGenerator
                 va
             } else {
                 let va = elf.alloc_ptrs(&[mod_name], rel); // +0 moduleName
@@ -1764,7 +1866,7 @@ mod tests {
                 elf.alloc_u64s(&[rgctx_range_count]); // +48 rgctxRangesCount
                 elf.alloc_ptrs(&[rgctx_ranges], rel); // +56 rgctxRanges
                 elf.alloc_u64s(&[rgctx_count]); // +64 rgctxsCount
-                elf.alloc_ptrs(&[rgctxs, 0], rel); // +72 rgctxs, +80 debuggerMetadata
+                elf.alloc_ptrs(&[rgctxs, 0, v27_ca_ptr], rel); // +72 rgctxs, +80 debuggerMetadata, +88 customAttributeCacheGenerator
                 va
             };
             let modules_arr = elf.alloc_ptrs(&[module], rel);
@@ -1784,6 +1886,10 @@ mod tests {
                 elf.alloc_u64s(&[opts.invoker_count as u64]); // +32 invokerPointersCount
                 elf.alloc_ptrs(&[inv_ptrs_arr], rel); // +40 invokerPointers
             }
+            if profile.version < 27 {
+                elf.alloc_u64s(&[1]); // customAttributeCount
+                elf.alloc_ptrs(&[custom_attr_gens_arr], rel); // customAttributeGenerators
+            }
             let written = (DATA_VA + elf.data.len() as u64) - code_reg_start;
             assert!(written <= back);
             let pad_words = ((back - written) / 8) as usize;
@@ -1802,6 +1908,8 @@ mod tests {
             elf.alloc_ptrs(&[gen_ptrs_arr], rel); // +40 genericMethodPointers
             elf.alloc_u64s(&[opts.invoker_count as u64]); // +48 invokerPointersCount
             elf.alloc_ptrs(&[inv_ptrs_arr], rel); // +56 invokerPointers
+            elf.alloc_u64s(&[1]); // +64 customAttributeCount
+            elf.alloc_ptrs(&[custom_attr_gens_arr], rel); // +72 customAttributeGenerators
         }
 
         BuiltFixture {
@@ -1810,6 +1918,7 @@ mod tests {
             method_jump_va,
             generic_eval_va,
             generic_get_va,
+            custom_attr_gen_va,
             usage_slot_0,
             usage_slot_1,
         }
@@ -1973,6 +2082,29 @@ mod tests {
             );
         } else {
             assert_eq!(reg.usage_at(f.usage_slot_0), None, "{}", profile.name);
+        }
+
+        // Pre-v29 custom attribute generators (v24 CodeRegistration vs v27 CodeGenModule)
+        if profile.version < 29 {
+            assert_eq!(
+                reg.custom_attribute_generator("Assembly-CSharp.dll", 0),
+                Some(f.custom_attr_gen_va),
+                "{}: custom_attribute_generator(0)",
+                profile.name
+            );
+            assert_eq!(
+                reg.custom_attribute_generator("Assembly-CSharp.dll", 1),
+                None,
+                "{}: custom_attribute_generator(1) out of bounds",
+                profile.name
+            );
+        } else {
+            assert_eq!(
+                reg.custom_attribute_generator("Assembly-CSharp.dll", 0),
+                None,
+                "{}: v29+ has no custom attribute generators",
+                profile.name
+            );
         }
     }
 

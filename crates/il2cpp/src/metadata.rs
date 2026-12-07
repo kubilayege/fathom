@@ -156,12 +156,15 @@ pub struct Metadata<'a> {
     referenced_assemblies: Table<'a>,
     attribute_data: &'a [u8],
     attribute_ranges: Table<'a>,
+    attribute_type_ranges: Table<'a>,
+    attribute_types: Table<'a>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct TypeDef<'a> {
     pub name: &'a str,
     pub namespace: &'a str,
+    pub custom_attribute_index: u32,
     pub byval_type: u32,
     pub declaring_type: u32,
     pub parent: u32,
@@ -213,6 +216,7 @@ pub struct MethodDef<'a> {
     pub return_type: u32,
     pub return_parameter_token: u32,
     pub parameter_start: u32,
+    pub custom_attribute_index: u32,
     pub generic_container: u32,
     pub method_index: u32,
     pub rgctx_start: u32,
@@ -228,6 +232,7 @@ pub struct MethodDef<'a> {
 pub struct ParameterDef<'a> {
     pub name: &'a str,
     pub token: u32,
+    pub custom_attribute_index: u32,
     pub type_index: u32,
 }
 
@@ -235,6 +240,7 @@ pub struct ParameterDef<'a> {
 pub struct FieldDef<'a> {
     pub name: &'a str,
     pub type_index: u32,
+    pub custom_attribute_index: u32,
     pub token: u32,
 }
 
@@ -245,6 +251,7 @@ pub struct PropertyDef<'a> {
     pub get: u32,
     pub set: u32,
     pub flags: u32,
+    pub custom_attribute_index: u32,
     pub token: u32,
 }
 
@@ -255,6 +262,7 @@ pub struct EventDef<'a> {
     pub add: u32,
     pub remove: u32,
     pub raise: u32,
+    pub custom_attribute_index: u32,
     pub token: u32,
 }
 
@@ -295,6 +303,7 @@ pub struct Image<'a> {
 pub struct AssemblyDef<'a> {
     pub image: u32,
     pub token: u32,
+    pub custom_attribute_index: u32,
     pub referenced_start: u32,
     pub referenced_count: u32,
     pub name: &'a str,
@@ -481,11 +490,23 @@ impl<'a> Metadata<'a> {
         } else {
             (empty_table(8), 22, 23)
         };
-        let (attribute_data, attribute_ranges) = if version >= 29 {
-            (section(24)?, table(25, 8)?)
-        } else {
-            (&[][..], empty_table(8))
-        };
+        let (attribute_data, attribute_ranges, attribute_type_ranges, attribute_types) =
+            if version >= 29 {
+                (section(24)?, table(25, 8)?, empty_table(12), empty_table(4))
+            } else {
+                let (info_sec, types_sec) = if version < 27 {
+                    (26 + shift, 27 + shift)
+                } else {
+                    (24, 25)
+                };
+                let info_row = if v24_0 { 8 } else { 12 };
+                (
+                    &[][..],
+                    empty_table(8),
+                    table(info_sec, info_row)?,
+                    table(types_sec, 4)?,
+                )
+            };
         let event_row = if v24_0 { 28 } else { 20 + w.ty };
         let prop_row = if v24_0 { 24 } else { 20 };
         let method_row = match layout {
@@ -537,6 +558,8 @@ impl<'a> Metadata<'a> {
             referenced_assemblies: table(ref_asms_sec, 4)?,
             attribute_data,
             attribute_ranges,
+            attribute_type_ranges,
+            attribute_types,
         };
         if v39 {
             metadata.enum_type = (0..metadata.type_count())
@@ -624,9 +647,11 @@ impl<'a> Metadata<'a> {
         let mut c = Cursor::new(self.types.row(index)?);
         let name = self.string(c.u32());
         let namespace = self.string(c.u32());
-        if self.layout == Layout::V24_0 {
-            let _custom_attribute_index = c.u32();
-        }
+        let custom_attribute_index = if self.layout == Layout::V24_0 {
+            c.u32()
+        } else {
+            NONE
+        };
         let byval_type = c.index(w.ty);
         if self.version == 24 {
             let _byref_type = c.u32();
@@ -646,6 +671,7 @@ impl<'a> Metadata<'a> {
         let mut d = TypeDef {
             name,
             namespace,
+            custom_attribute_index,
             byval_type,
             declaring_type,
             parent,
@@ -707,9 +733,11 @@ impl<'a> Metadata<'a> {
         let return_type = c.index(w.ty);
         let return_parameter_token = if self.version >= 31 { c.u32() } else { 0 };
         let parameter_start = c.index(w.parameter);
-        if self.layout == Layout::V24_0 {
-            let _custom_attribute_index = c.u32();
-        }
+        let custom_attribute_index = if self.layout == Layout::V24_0 {
+            c.u32()
+        } else {
+            NONE
+        };
         let generic_container = c.index(w.container);
         let (method_index, rgctx_start, rgctx_count) =
             if matches!(self.layout, Layout::V24_0 | Layout::V24_1) {
@@ -728,6 +756,7 @@ impl<'a> Metadata<'a> {
             return_type,
             return_parameter_token,
             parameter_start,
+            custom_attribute_index,
             generic_container,
             method_index,
             rgctx_start,
@@ -744,12 +773,15 @@ impl<'a> Metadata<'a> {
         let mut c = Cursor::new(self.parameters.row(index)?);
         let name = self.string(c.u32());
         let token = c.u32();
-        if self.layout == Layout::V24_0 {
-            let _custom_attribute_index = c.u32();
-        }
+        let custom_attribute_index = if self.layout == Layout::V24_0 {
+            c.u32()
+        } else {
+            NONE
+        };
         Some(ParameterDef {
             name,
             token,
+            custom_attribute_index,
             type_index: c.index(self.widths.ty),
         })
     }
@@ -758,12 +790,15 @@ impl<'a> Metadata<'a> {
         let mut c = Cursor::new(self.fields.row(index)?);
         let name = self.string(c.u32());
         let type_index = c.index(self.widths.ty);
-        if self.layout == Layout::V24_0 {
-            let _custom_attribute_index = c.u32();
-        }
+        let custom_attribute_index = if self.layout == Layout::V24_0 {
+            c.u32()
+        } else {
+            NONE
+        };
         Some(FieldDef {
             name,
             type_index,
+            custom_attribute_index,
             token: c.u32(),
         })
     }
@@ -774,14 +809,17 @@ impl<'a> Metadata<'a> {
         let get = c.u32();
         let set = c.u32();
         let flags = c.u32();
-        if self.layout == Layout::V24_0 {
-            let _custom_attribute_index = c.u32();
-        }
+        let custom_attribute_index = if self.layout == Layout::V24_0 {
+            c.u32()
+        } else {
+            NONE
+        };
         Some(PropertyDef {
             name,
             get,
             set,
             flags,
+            custom_attribute_index,
             token: c.u32(),
         })
     }
@@ -793,15 +831,18 @@ impl<'a> Metadata<'a> {
         let add = c.u32();
         let remove = c.u32();
         let raise = c.u32();
-        if self.layout == Layout::V24_0 {
-            let _custom_attribute_index = c.u32();
-        }
+        let custom_attribute_index = if self.layout == Layout::V24_0 {
+            c.u32()
+        } else {
+            NONE
+        };
         Some(EventDef {
             name,
             type_index,
             add,
             remove,
             raise,
+            custom_attribute_index,
             token: c.u32(),
         })
     }
@@ -887,11 +928,10 @@ impl<'a> Metadata<'a> {
         let row = self.assemblies.row(index)?;
         let mut c = Cursor::new(row);
         let image = c.u32();
-        let token = if self.layout == Layout::V24_0 {
-            let _custom_attribute_index = c.u32();
-            0
+        let (token, custom_attribute_index) = if self.layout == Layout::V24_0 {
+            (0, c.u32())
         } else {
-            c.u32()
+            (c.u32(), NONE)
         };
         if self.version >= 39 {
             let _module_token = c.u32();
@@ -917,6 +957,7 @@ impl<'a> Metadata<'a> {
         Some(AssemblyDef {
             image,
             token,
+            custom_attribute_index,
             referenced_start,
             referenced_count,
             name,
@@ -1041,6 +1082,93 @@ impl<'a> Metadata<'a> {
             }
         }
         None
+    }
+
+    /// Number of `Il2CppCustomAttributeTypeRange` entries in pre-v29 metadata
+    /// (0 on v29+).
+    pub fn attribute_type_range_count(&self) -> u32 {
+        self.attribute_type_ranges.len() as u32
+    }
+
+    /// For pre-v29 metadata (`v24.0–v27.2`), returns `(generator_index, type_indices)`
+    /// for the custom attributes on the target identified by `(token, v24_0_index)`
+    /// in `image`.
+    ///
+    /// `generator_index` indexes
+    /// [`crate::registration::Registration::custom_attribute_generator`] for
+    /// `image.name`: global in `Il2CppCodeRegistration.customAttributeGenerators`
+    /// on v24, and module-relative in
+    /// `Il2CppCodeGenModule.customAttributeCacheGenerator` on v27.
+    pub fn attribute_types(
+        &self,
+        image: &Image<'a>,
+        token: u32,
+        v24_0_index: u32,
+    ) -> Option<(u32, Vec<u32>)> {
+        if self.version >= 29 {
+            return None;
+        }
+        let (generator_index, start, count) = if self.layout == Layout::V24_0 {
+            if v24_0_index == NONE {
+                return None;
+            }
+            let r = self.attribute_type_ranges.row(v24_0_index)?;
+            let start = u32_at(r, 0) as i32;
+            let count = u32_at(r, 4) as i32;
+            (v24_0_index, start, count)
+        } else {
+            let total = self.attribute_type_ranges.len() as u32;
+            let range_start = image.attribute_start;
+            let range_end = range_start.checked_add(image.attribute_count)?.min(total);
+            if range_start >= range_end {
+                return None;
+            }
+            let mut found = None;
+            let (mut low, mut high) = (range_start, range_end);
+            while low < high {
+                let mid = low + (high - low) / 2;
+                let r = self.attribute_type_ranges.row(mid)?;
+                match u32_at(r, 0).cmp(&token) {
+                    std::cmp::Ordering::Less => low = mid + 1,
+                    std::cmp::Ordering::Greater => high = mid,
+                    std::cmp::Ordering::Equal => {
+                        found = Some((mid, u32_at(r, 4) as i32, u32_at(r, 8) as i32));
+                        break;
+                    }
+                }
+            }
+            if found.is_none() {
+                for idx in range_start..range_end {
+                    let r = self.attribute_type_ranges.row(idx)?;
+                    if u32_at(r, 0) == token {
+                        found = Some((idx, u32_at(r, 4) as i32, u32_at(r, 8) as i32));
+                        break;
+                    }
+                }
+            }
+            let (range_index, start, count) = found?;
+            let generator_index = if self.version >= 27 {
+                range_index.checked_sub(image.attribute_start)?
+            } else {
+                range_index
+            };
+            (generator_index, start, count)
+        };
+        if start < 0 || count <= 0 {
+            return None;
+        }
+        let start = start as u32;
+        let count = count as u32;
+        let end = start.checked_add(count)?;
+        if (end as usize) > self.attribute_types.len() {
+            return None;
+        }
+        let mut types = Vec::with_capacity(count as usize);
+        for i in start..end {
+            let r = self.attribute_types.row(i)?;
+            types.push(u32_at(r, 0));
+        }
+        Some((generator_index, types))
     }
 }
 
@@ -1426,8 +1554,320 @@ mod tests {
                     meta.attribute_blob(&img, 0x0200_0002),
                     Some(&[0xaa, 0xbb, 0xcc][..])
                 );
+                assert_eq!(meta.attribute_types(&img, 0x0200_0002, 0), None);
             } else {
                 assert_eq!(meta.attribute_blob(&img, 0x0200_0002), None);
+            }
+        }
+    }
+
+    #[test]
+    fn parses_pre_v29_attribute_types_across_v24_and_v27() {
+        let cases = [
+            (24u32, Layout::V24_0),
+            (24, Layout::V24_1),
+            (24, Layout::V24_2),
+            (27, Layout::V27),
+        ];
+        for (version, layout) in cases {
+            let sections = match layout {
+                Layout::V24_0 | Layout::V24_1 => 33,
+                Layout::V24_2 => 32,
+                _ => 31,
+            };
+            let header_size = 8 + sections * 8;
+            let has_rgctx = matches!(layout, Layout::V24_0 | Layout::V24_1);
+            let shift = usize::from(has_rgctx);
+            let images_sec = 20 + shift;
+            let assemblies_sec = 21 + shift;
+            let (attr_info_sec, attr_types_sec) = if version < 27 {
+                (26 + shift, 27 + shift)
+            } else {
+                (24, 25)
+            };
+
+            let strings = b"\0Game\0Player\0Jump\0speed\0hp\0Speed\0OnJump\0First.dll\0Second.dll\0First\0Second\0";
+            let off = |needle: &[u8]| -> u32 {
+                let mut pat = Vec::with_capacity(needle.len() + 2);
+                pat.push(0);
+                pat.extend_from_slice(needle);
+                pat.push(0);
+                strings
+                    .windows(pat.len())
+                    .position(|w| w == pat.as_slice())
+                    .unwrap() as u32
+                    + 1
+            };
+
+            let mut secs: Vec<Vec<u8>> = vec![Vec::new(); sections];
+            secs[2] = strings.to_vec();
+
+            // TypeDef 0 (in Second.dll): custom_attribute_index = 1 on v24.0
+            {
+                let t = &mut secs[19];
+                push32(t, off(b"Player"));
+                push32(t, off(b"Game"));
+                if layout == Layout::V24_0 {
+                    push32(t, 1); // customAttributeIndex
+                }
+                push32(t, 5); // byval
+                if version == 24 {
+                    push32(t, 6); // byref
+                }
+                push32(t, NONE);
+                push32(t, 1);
+                push32(t, 5);
+                if has_rgctx {
+                    push32(t, NONE);
+                    push32(t, 0);
+                }
+                push32(t, NONE);
+                push32(t, 0x0010_0001);
+                for _ in 0..8 {
+                    push32(t, 0);
+                }
+                push16(t, 1); // method_count
+                push16(t, 1); // property_count
+                push16(t, 1); // field_count
+                push16(t, 1); // event_count
+                push16(t, 0);
+                push16(t, 0);
+                push16(t, 0);
+                push16(t, 0);
+                push32(t, 0);
+                push32(t, 0x0200_0002);
+            }
+
+            // MethodDef 0: custom_attribute_index = 2 on v24.0
+            {
+                let m = &mut secs[5];
+                push32(m, off(b"Jump"));
+                push32(m, 0);
+                push32(m, 7);
+                push32(m, 0);
+                if layout == Layout::V24_0 {
+                    push32(m, 2);
+                }
+                push32(m, NONE);
+                if has_rgctx {
+                    push32(m, 0);
+                    push32(m, 0);
+                    push32(m, NONE);
+                    push32(m, NONE);
+                    push32(m, 0);
+                }
+                push32(m, 0x0600_0001);
+                push16(m, 0x0006);
+                push16(m, 0);
+                push16(m, 0xffff);
+                push16(m, 1);
+            }
+
+            // ParameterDef 0: custom_attribute_index = 3 on v24.0
+            {
+                let p = &mut secs[10];
+                push32(p, off(b"speed"));
+                push32(p, 0x0800_0001);
+                if layout == Layout::V24_0 {
+                    push32(p, 3);
+                }
+                push32(p, 11);
+            }
+
+            // FieldDef 0: custom_attribute_index = 4 on v24.0
+            {
+                let f = &mut secs[11];
+                push32(f, off(b"hp"));
+                push32(f, 12);
+                if layout == Layout::V24_0 {
+                    push32(f, 4);
+                }
+                push32(f, 0x0400_0001);
+            }
+
+            // PropertyDef 0: custom_attribute_index = 5 on v24.0
+            {
+                let pr = &mut secs[4];
+                push32(pr, off(b"Speed"));
+                push32(pr, 0);
+                push32(pr, NONE);
+                push32(pr, 0);
+                if layout == Layout::V24_0 {
+                    push32(pr, 5);
+                }
+                push32(pr, 0x1700_0001);
+            }
+
+            // EventDef 0: custom_attribute_index = NONE on v24.0
+            {
+                let ev = &mut secs[3];
+                push32(ev, off(b"OnJump"));
+                push32(ev, 13);
+                push32(ev, 0);
+                push32(ev, NONE);
+                push32(ev, NONE);
+                if layout == Layout::V24_0 {
+                    push32(ev, NONE);
+                }
+                push32(ev, 0x1400_0001);
+            }
+
+            // Two images so Second.dll has non-zero attribute_start (1):
+            // Image 0: First.dll (attribute_start=0, attribute_count=1)
+            // Image 1: Second.dll (attribute_start=1, attribute_count=5)
+            for &(name, asm_idx, t_start, t_cnt, a_start, a_cnt) in &[
+                (&b"First.dll"[..], 0u32, 0u32, 0u32, 0u32, 1u32),
+                (&b"Second.dll"[..], 1, 0, 1, 1, 5),
+            ] {
+                let img = &mut secs[images_sec];
+                push32(img, off(name));
+                push32(img, asm_idx);
+                push32(img, t_start);
+                push32(img, t_cnt);
+                push32(img, 0);
+                push32(img, 0);
+                push32(img, NONE);
+                push32(img, 1);
+                if layout != Layout::V24_0 {
+                    push32(img, a_start);
+                    push32(img, a_cnt);
+                }
+            }
+
+            // Two AssemblyDefs (Assembly 0 has v24.0 customAttributeIndex = 0; Assembly 1 has NONE)
+            for &(img_idx, name, ca_idx) in
+                &[(0u32, &b"First"[..], 0u32), (1u32, &b"Second"[..], NONE)]
+            {
+                let asm = &mut secs[assemblies_sec];
+                push32(asm, img_idx);
+                push32(
+                    asm,
+                    if layout == Layout::V24_0 {
+                        ca_idx
+                    } else {
+                        0x2000_0001
+                    },
+                );
+                push32(asm, 0);
+                push32(asm, 0);
+                push32(asm, off(name));
+                push32(asm, 0);
+                if version == 24 {
+                    push32(asm, 0); // hashValueIndex
+                }
+                push32(asm, 0);
+                push32(asm, 0x8004);
+                push32(asm, 0);
+                push32(asm, 0);
+                for v in [1u32, 0, 0, 0] {
+                    push32(asm, v);
+                }
+                asm.extend_from_slice(&[0u8; 8]);
+            }
+
+            // attributeTypes: [100, 101, 102, 103, 104, 105, 106]
+            for ty in 100u32..=106 {
+                push32(&mut secs[attr_types_sec], ty);
+            }
+
+            // attributesInfo (6 ranges total: 1 for First.dll, 5 for Second.dll, sorted by token)
+            let ranges: &[(u32, u32, u32)] = &[
+                (0x2000_0001, 0, 1), // idx 0: First.dll Assembly -> [100]
+                (0x0200_0002, 1, 2), // idx 1: Second.dll Player  -> [101, 102]
+                (0x0400_0001, 3, 1), // idx 2: Second.dll hp      -> [103]
+                (0x0600_0001, 4, 1), // idx 3: Second.dll Jump    -> [104]
+                (0x0800_0001, 5, 1), // idx 4: Second.dll speed   -> [105]
+                (0x1700_0001, 6, 1), // idx 5: Second.dll Speed   -> [106]
+            ];
+            for &(tok, start, count) in ranges {
+                if layout != Layout::V24_0 {
+                    push32(&mut secs[attr_info_sec], tok);
+                }
+                push32(&mut secs[attr_info_sec], start);
+                push32(&mut secs[attr_info_sec], count);
+            }
+
+            let mut out = vec![0u8; header_size];
+            out[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+            out[4..8].copy_from_slice(&version.to_le_bytes());
+            for (i, sec) in secs.iter().enumerate() {
+                let offset = out.len() as u32;
+                let len = sec.len() as u32;
+                out[8 + i * 8..12 + i * 8].copy_from_slice(&offset.to_le_bytes());
+                out[12 + i * 8..16 + i * 8].copy_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(sec);
+            }
+
+            let meta = Metadata::parse(&out).expect("parse pre-v29 attributes");
+            assert_eq!(meta.layout, layout);
+            assert_eq!(meta.attribute_type_range_count(), 6);
+
+            let img0 = meta.image(0).unwrap();
+            let img1 = meta.image(1).unwrap();
+            let asm0 = meta.assembly(0).unwrap();
+            let td = meta.type_def(0).unwrap();
+            let md = meta.method(0).unwrap();
+            let pd = meta.parameter(0).unwrap();
+            let fd = meta.field(0).unwrap();
+            let pr = meta.property(0).unwrap();
+            let ev = meta.event(0).unwrap();
+
+            if layout == Layout::V24_0 {
+                assert_eq!(asm0.custom_attribute_index, 0);
+                assert_eq!(td.custom_attribute_index, 1);
+                assert_eq!(md.custom_attribute_index, 2);
+                assert_eq!(pd.custom_attribute_index, 3);
+                assert_eq!(fd.custom_attribute_index, 4);
+                assert_eq!(pr.custom_attribute_index, 5);
+                assert_eq!(ev.custom_attribute_index, NONE);
+
+                assert_eq!(
+                    meta.attribute_types(&img0, asm0.token, asm0.custom_attribute_index),
+                    Some((0, vec![100]))
+                );
+                assert_eq!(
+                    meta.attribute_types(&img1, td.token, td.custom_attribute_index),
+                    Some((1, vec![101, 102]))
+                );
+                assert_eq!(
+                    meta.attribute_types(&img1, md.token, md.custom_attribute_index),
+                    Some((2, vec![103]))
+                );
+                assert_eq!(
+                    meta.attribute_types(&img1, ev.token, ev.custom_attribute_index),
+                    None
+                );
+            } else {
+                assert_eq!(asm0.custom_attribute_index, NONE);
+                assert_eq!(td.custom_attribute_index, NONE);
+                assert_eq!(
+                    meta.attribute_types(&img0, asm0.token, NONE),
+                    Some((0, vec![100]))
+                );
+                // On v27, generator_index is module-relative (range_index - img1.attribute_start);
+                // on v24.1/v24.2, generator_index is global (range_index).
+                let base_gen = if version >= 27 { 0 } else { 1 };
+                assert_eq!(
+                    meta.attribute_types(&img1, td.token, NONE),
+                    Some((base_gen, vec![101, 102]))
+                );
+                assert_eq!(
+                    meta.attribute_types(&img1, fd.token, NONE),
+                    Some((base_gen + 1, vec![103]))
+                );
+                assert_eq!(
+                    meta.attribute_types(&img1, md.token, NONE),
+                    Some((base_gen + 2, vec![104]))
+                );
+                assert_eq!(
+                    meta.attribute_types(&img1, pd.token, NONE),
+                    Some((base_gen + 3, vec![105]))
+                );
+                assert_eq!(
+                    meta.attribute_types(&img1, pr.token, NONE),
+                    Some((base_gen + 4, vec![106]))
+                );
+                assert_eq!(meta.attribute_types(&img1, ev.token, NONE), None);
             }
         }
     }

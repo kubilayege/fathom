@@ -732,8 +732,12 @@ pub(crate) fn start<'a>(
         ],
     );
 
-    let mut owners: HashMap<u32, Token> = HashMap::default();
-    owners.insert(assembly.token, Token::new(TableId::Assembly, 1));
+    let mut owners: Vec<crate::attributes::Owner> = Vec::new();
+    owners.push(crate::attributes::Owner {
+        original_token: assembly.token,
+        custom_attribute_index: assembly.custom_attribute_index,
+        parent: Token::new(TableId::Assembly, 1),
+    });
     let types = &layout.image_types[image as usize];
     let first = |t: u32| -> (u32, u32) {
         let def = metadata.type_def(t).expect("type");
@@ -777,7 +781,11 @@ pub(crate) fn start<'a>(
             TableId::TypeDef,
             &[def.flags, name, namespace, 0, next_field, next_method],
         );
-        owners.insert(def.token, token);
+        owners.push(crate::attributes::Owner {
+            original_token: def.token,
+            custom_attribute_index: def.custom_attribute_index,
+            parent: token,
+        });
         next_field += u32::from(def.field_count);
         next_method += u32::from(def.method_count);
         type_rows.push((t, token));
@@ -819,7 +827,11 @@ pub(crate) fn start<'a>(
                 e.builder.set(token, 0, flags & !0x20);
             }
             debug_assert_eq!(token.rid(), layout.fields[index as usize].1);
-            owners.insert(field.token, token);
+            owners.push(crate::attributes::Owner {
+                original_token: field.token,
+                custom_attribute_index: field.custom_attribute_index,
+                parent: token,
+            });
             if flags & attrs::FIELD_HAS_DEFAULT != 0
                 && let Some(value) = metadata.field_default(index)
                 && let Some((k, bytes)) = e.constant(value.type_index, value.data)
@@ -885,7 +897,11 @@ pub(crate) fn start<'a>(
                 e.builder.set(added, 2, (flags & !7) | wider);
             }
             debug_assert_eq!(added, token);
-            owners.insert(method.token, token);
+            owners.push(crate::attributes::Owner {
+                original_token: method.token,
+                custom_attribute_index: method.custom_attribute_index,
+                parent: token,
+            });
             if method.return_parameter_token != 0
                 && metadata
                     .attribute_blob(&info, method.return_parameter_token)
@@ -897,7 +913,11 @@ pub(crate) fn start<'a>(
                     .builder
                     .add(TableId::Param, &[u32::from(ret_flags), 0, empty]);
                 param_rid += 1;
-                owners.insert(method.return_parameter_token, ret_param);
+                owners.push(crate::attributes::Owner {
+                    original_token: method.return_parameter_token,
+                    custom_attribute_index: NONE,
+                    parent: ret_param,
+                });
             }
             for p in 0..u32::from(method.parameter_count) {
                 let parameter = metadata
@@ -909,7 +929,11 @@ pub(crate) fn start<'a>(
                     .builder
                     .add(TableId::Param, &[u32::from(flags), p + 1, name]);
                 param_rid += 1;
-                owners.insert(parameter.token, param);
+                owners.push(crate::attributes::Owner {
+                    original_token: parameter.token,
+                    custom_attribute_index: parameter.custom_attribute_index,
+                    parent: param,
+                });
                 if flags & attrs::PARAM_HAS_DEFAULT != 0
                     && let Some(value) = metadata.parameter_default(method.parameter_start + p)
                     && let Some((k, bytes)) = e.constant(value.type_index, value.data)
@@ -1029,6 +1053,7 @@ struct Member {
     name: String,
     flags: u32,
     token: Option<u32>,
+    custom_attribute_index: u32,
     /// (semantics, method offset)
     accessors: Vec<(u32, u32)>,
     /// The event's Il2CppType.
@@ -1040,7 +1065,7 @@ fn properties_and_events(
     _t: u32,
     def: &TypeDef,
     type_token: Token,
-    owners: &mut HashMap<u32, Token>,
+    owners: &mut Vec<crate::attributes::Owner>,
 ) -> Result<()> {
     let count = u32::from(def.method_count);
     let valid = |relative: u32| relative != NONE && relative < count;
@@ -1063,6 +1088,7 @@ fn properties_and_events(
             name: property.name.to_string(),
             flags: property.flags & 0xffff,
             token: Some(property.token),
+            custom_attribute_index: property.custom_attribute_index,
             accessors,
             event_type: None,
         });
@@ -1081,6 +1107,7 @@ fn properties_and_events(
             name: event.name.to_string(),
             flags: u32::from(attrs),
             token: Some(event.token),
+            custom_attribute_index: event.custom_attribute_index,
             accessors,
             event_type: Some(event.type_index),
         });
@@ -1121,7 +1148,11 @@ fn properties_and_events(
             .builder
             .add(TableId::Property, &[property.flags, name, blob]);
         if let Some(token) = property.token {
-            owners.insert(token, row);
+            owners.push(crate::attributes::Owner {
+                original_token: token,
+                custom_attribute_index: property.custom_attribute_index,
+                parent: row,
+            });
         }
         for &(semantics, relative) in &property.accessors {
             let method = e.layout.methods[(def.method_start + relative) as usize].1;
@@ -1146,7 +1177,11 @@ fn properties_and_events(
             .builder
             .add(TableId::Event, &[event.flags, name, event_type.0]);
         if let Some(token) = event.token {
-            owners.insert(token, row);
+            owners.push(crate::attributes::Owner {
+                original_token: token,
+                custom_attribute_index: event.custom_attribute_index,
+                parent: row,
+            });
         }
         for &(semantics, relative) in &event.accessors {
             let method = e.layout.methods[(def.method_start + relative) as usize].1;
@@ -1263,6 +1298,7 @@ fn stripped_members(
                     name: full,
                     flags: 0,
                     token: None,
+                    custom_attribute_index: NONE,
                     accessors: vec![(semantics, relative)],
                     event_type: event_type.filter(|&t| t != NONE),
                 });
