@@ -7,6 +7,18 @@ use object::{Architecture, Object, ObjectKind};
 const IL2CPP_MAGIC: u32 = 0xfab1_1baf;
 const VERSIONS: [u32; 5] = [24, 27, 29, 31, 39];
 const RELA_SIZE: usize = 24;
+const RELR_SIZE: usize = 8;
+const SHT_RELR_RAW: u32 = 19;
+const SHT_ANDROID_RELR_RAW: u32 = 0x6fff_ff00;
+const APS2_MAGIC: &[u8; 4] = b"APS2";
+const RELOCATION_GROUPED_BY_INFO_FLAG: u64 = 1;
+const RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG: u64 = 2;
+const RELOCATION_GROUPED_BY_ADDEND_FLAG: u64 = 4;
+const RELOCATION_GROUP_HAS_ADDEND_FLAG: u64 = 8;
+const RELOCATION_GROUP_KNOWN_FLAGS: u64 = RELOCATION_GROUPED_BY_INFO_FLAG
+    | RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG
+    | RELOCATION_GROUPED_BY_ADDEND_FLAG
+    | RELOCATION_GROUP_HAS_ADDEND_FLAG;
 const TYPE_INTERFACE: u32 = 0x20;
 const METHOD_STATIC: u16 = 0x10;
 const METHOD_VIRTUAL: u16 = 0x40;
@@ -493,22 +505,32 @@ fn got_type_indices(
         return Some(BTreeMap::new());
     }
     let relocations = dynamic_relocations(image)?;
+    let max_relocs = (image.data().len() as u64).max(4096);
     let mut targets = BTreeMap::new();
-    for (address, info, addend) in relocations.iter().copied().flat_map(rela_rows) {
-        // RELATIVE with symbol index zero is a local pointer, independent of load bias.
-        let target = (info == u64::from(elf::R_AARCH64_RELATIVE.0))
-            .then_some(addend)
-            .filter(|target| target.is_multiple_of(8));
-        for &word in wanted.range(relocation_words(address, info)?) {
-            match targets.entry(word) {
-                Entry::Vacant(entry) => {
-                    entry.insert(target.filter(|_| word == address));
-                }
-                Entry::Occupied(mut entry) => {
-                    entry.insert(None);
+    for &table in &relocations {
+        table.for_each(max_relocs, |address, info, addend| {
+            // RELATIVE with symbol index zero is a local pointer, independent of load bias.
+            for &word in wanted.range(relocation_words(address, info)?) {
+                match targets.entry(word) {
+                    Entry::Vacant(entry) => {
+                        let target = (word == address
+                            && info == u64::from(elf::R_AARCH64_RELATIVE.0))
+                        .then(|| match addend {
+                            RelocAddend::Explicit(value) => Some(value),
+                            RelocAddend::InPlace => loaded_data(image, address, 8, true)
+                                .and_then(|bytes| number64(bytes, 0)),
+                        })
+                        .flatten()
+                        .filter(|target| target.is_multiple_of(8));
+                        entry.insert(target);
+                    }
+                    Entry::Occupied(mut entry) => {
+                        entry.insert(None);
+                    }
                 }
             }
-        }
+            Some(())
+        })?;
     }
     let mut usage_words: BTreeMap<_, _> = targets
         .values()
@@ -521,14 +543,17 @@ fn got_type_indices(
     if usage_words.is_empty() {
         return Some(BTreeMap::new());
     }
-    for (address, info, _) in relocations.iter().copied().flat_map(rela_rows) {
-        // A dynamically overwritten word cannot be recovered from its initial file bytes.
-        for word in relocation_words(address, info)?.step_by(8) {
-            usage_words.remove(&word);
-        }
+    for &table in &relocations {
         if usage_words.is_empty() {
             break;
         }
+        table.for_each(max_relocs, |address, info, _| {
+            // A dynamically overwritten word cannot be recovered from its initial file bytes.
+            for word in relocation_words(address, info)?.step_by(8) {
+                usage_words.remove(&word);
+            }
+            Some(())
+        })?;
     }
     Some(
         targets
@@ -553,7 +578,54 @@ fn type_info_index(word: u64) -> Option<u32> {
     (word >> 29 == 1 && word & 1 == 1).then_some((word & 0x1fff_fffe) >> 1)
 }
 
-fn dynamic_relocations<'a>(image: &ElfFile64<'a>) -> Option<Vec<&'a [[u8; RELA_SIZE]]>> {
+#[derive(Clone, Copy)]
+enum RelocAddend {
+    Explicit(u64),
+    InPlace,
+}
+
+#[derive(Clone, Copy)]
+enum RelocationTable<'a> {
+    Rela(&'a [[u8; RELA_SIZE]]),
+    AndroidRela(&'a [u8]),
+    AndroidRel(&'a [u8]),
+    Relr(&'a [[u8; RELR_SIZE]]),
+}
+
+impl<'a> RelocationTable<'a> {
+    fn for_each(
+        self,
+        max_relocs: u64,
+        mut visit: impl FnMut(u64, u64, RelocAddend) -> Option<()>,
+    ) -> Option<()> {
+        match self {
+            Self::Rela(rows) => {
+                for (address, info, addend) in rela_rows(rows) {
+                    visit(address, info, RelocAddend::Explicit(addend))?;
+                }
+                Some(())
+            }
+            Self::AndroidRela(bytes) => {
+                for_each_android_packed_reloc(bytes, true, max_relocs, |address, info, addend| {
+                    visit(address, info, RelocAddend::Explicit(addend as u64))
+                })
+            }
+            Self::AndroidRel(bytes) => {
+                for_each_android_packed_reloc(bytes, false, max_relocs, |address, info, _| {
+                    visit(address, info, RelocAddend::InPlace)
+                })
+            }
+            Self::Relr(entries) => {
+                let info = u64::from(elf::R_AARCH64_RELATIVE.0);
+                for_each_relr_entries(entries, |address| {
+                    visit(address, info, RelocAddend::InPlace)
+                })
+            }
+        }
+    }
+}
+
+fn dynamic_relocations<'a>(image: &ElfFile64<'a>) -> Option<Vec<RelocationTable<'a>>> {
     let endian = image.endian();
     let mut segments = image
         .elf_program_headers()
@@ -569,22 +641,7 @@ fn dynamic_relocations<'a>(image: &ElfFile64<'a>) -> Option<Vec<&'a [[u8; RELA_S
         .position(|row| row.tag(endian) == elf::DT_NULL)?;
     for row in &dynamic[..terminator] {
         let tag = row.tag(endian);
-        if matches!(
-            tag,
-            elf::DT_REL
-                | elf::DT_RELSZ
-                | elf::DT_RELENT
-                | elf::DT_RELR
-                | elf::DT_RELRENT
-                | elf::DT_RELRSZ
-                | elf::DT_ANDROID_REL
-                | elf::DT_ANDROID_RELSZ
-                | elf::DT_ANDROID_RELA
-                | elf::DT_ANDROID_RELASZ
-                | elf::DT_ANDROID_RELR
-                | elf::DT_ANDROID_RELRENT
-                | elf::DT_ANDROID_RELRSZ
-        ) {
+        if matches!(tag, elf::DT_REL | elf::DT_RELSZ | elf::DT_RELENT) {
             return None;
         }
         if matches!(
@@ -595,37 +652,157 @@ fn dynamic_relocations<'a>(image: &ElfFile64<'a>) -> Option<Vec<&'a [[u8; RELA_S
                 | elf::DT_JMPREL
                 | elf::DT_PLTRELSZ
                 | elf::DT_PLTREL
+                | elf::DT_RELR
+                | elf::DT_RELRENT
+                | elf::DT_RELRSZ
+                | elf::DT_ANDROID_REL
+                | elf::DT_ANDROID_RELSZ
+                | elf::DT_ANDROID_RELA
+                | elf::DT_ANDROID_RELASZ
+                | elf::DT_ANDROID_RELR
+                | elf::DT_ANDROID_RELRENT
+                | elf::DT_ANDROID_RELRSZ
         ) && tags.insert(tag.0, row.val(endian)).is_some()
         {
             return None;
         }
     }
-    if *tags.get(&elf::DT_RELAENT.0)? != RELA_SIZE as u64 {
-        return None;
+    let mut tables = Vec::new();
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    match (
+        tags.get(&elf::DT_RELA.0),
+        tags.get(&elf::DT_RELASZ.0),
+        tags.get(&elf::DT_RELAENT.0),
+    ) {
+        (None, None, None) => {}
+        (None, None, Some(&ent))
+            if ent == RELA_SIZE as u64 && tags.contains_key(&elf::DT_JMPREL.0) => {}
+        (Some(&address), Some(&size), Some(&ent)) if ent == RELA_SIZE as u64 => {
+            tables.push(RelocationTable::Rela(rela_table(image, address, size)?));
+            ranges.push((address, size));
+        }
+        _ => return None,
     }
-    let address = *tags.get(&elf::DT_RELA.0)?;
-    let size = *tags.get(&elf::DT_RELASZ.0)?;
-    let mut tables = vec![rela_table(image, address, size)?];
     match (
         tags.get(&elf::DT_JMPREL.0),
         tags.get(&elf::DT_PLTRELSZ.0),
         tags.get(&elf::DT_PLTREL.0),
     ) {
         (None, None, None) => {}
-        (Some(&plt), Some(&plt_size), Some(&kind))
-            if kind == elf::DT_RELA.0 as u64
-                && (address.checked_add(size)? <= plt || plt.checked_add(plt_size)? <= address) =>
-        {
-            tables.push(rela_table(image, plt, plt_size)?);
+        (Some(&plt), Some(&plt_size), Some(&kind)) if kind == elf::DT_RELA.0 as u64 => {
+            tables.push(RelocationTable::Rela(rela_table(image, plt, plt_size)?));
+            ranges.push((plt, plt_size));
         }
         _ => return None,
+    }
+    match (
+        tags.get(&elf::DT_ANDROID_RELA.0),
+        tags.get(&elf::DT_ANDROID_RELASZ.0),
+    ) {
+        (None, None) => {}
+        (Some(&address), Some(&size)) => {
+            let bytes = loaded_data(image, address, size, false)?;
+            tables.push(RelocationTable::AndroidRela(bytes));
+            ranges.push((address, size));
+        }
+        _ => return None,
+    }
+    match (
+        tags.get(&elf::DT_ANDROID_REL.0),
+        tags.get(&elf::DT_ANDROID_RELSZ.0),
+    ) {
+        (None, None) => {}
+        (Some(&address), Some(&size)) => {
+            let bytes = loaded_data(image, address, size, false)?;
+            tables.push(RelocationTable::AndroidRel(bytes));
+            ranges.push((address, size));
+        }
+        _ => return None,
+    }
+    let has_std_relr = tags.contains_key(&elf::DT_RELR.0)
+        || tags.contains_key(&elf::DT_RELRSZ.0)
+        || tags.contains_key(&elf::DT_RELRENT.0);
+    let has_android_relr = tags.contains_key(&elf::DT_ANDROID_RELR.0)
+        || tags.contains_key(&elf::DT_ANDROID_RELRSZ.0)
+        || tags.contains_key(&elf::DT_ANDROID_RELRENT.0);
+    if has_std_relr && has_android_relr {
+        return None;
+    }
+    let relr_tags = if has_std_relr {
+        Some((elf::DT_RELR.0, elf::DT_RELRSZ.0, elf::DT_RELRENT.0))
+    } else if has_android_relr {
+        Some((
+            elf::DT_ANDROID_RELR.0,
+            elf::DT_ANDROID_RELRSZ.0,
+            elf::DT_ANDROID_RELRENT.0,
+        ))
+    } else {
+        None
+    };
+    if let Some((addr_tag, size_tag, ent_tag)) = relr_tags {
+        let (&address, &size, &ent) = (
+            tags.get(&addr_tag)?,
+            tags.get(&size_tag)?,
+            tags.get(&ent_tag)?,
+        );
+        if ent != RELR_SIZE as u64 {
+            return None;
+        }
+        tables.push(RelocationTable::Relr(relr_table(image, address, size)?));
+        ranges.push((address, size));
+    } else {
+        for section in image.elf_section_table().iter() {
+            if !matches!(
+                section.sh_type(endian).0,
+                SHT_RELR_RAW | SHT_ANDROID_RELR_RAW
+            ) || !section.sh_flags(endian).contains(elf::SHF_ALLOC)
+            {
+                continue;
+            }
+            if section.sh_entsize(endian) != RELR_SIZE as u64 {
+                return None;
+            }
+            let address = section.sh_addr(endian);
+            let size = section.sh_size(endian);
+            tables.push(RelocationTable::Relr(relr_table(image, address, size)?));
+            ranges.push((address, size));
+        }
+    }
+    if tables.is_empty() {
+        return None;
+    }
+    for (index, &(a_start, a_size)) in ranges.iter().enumerate() {
+        let a_end = a_start.checked_add(a_size)?;
+        if a_size == 0 {
+            continue;
+        }
+        for &(b_start, b_size) in &ranges[index + 1..] {
+            let b_end = b_start.checked_add(b_size)?;
+            if b_size == 0 {
+                continue;
+            }
+            if a_start < b_end && b_start < a_end {
+                return None;
+            }
+        }
     }
     Some(tables)
 }
 
 fn rela_table<'a>(image: &ElfFile64<'a>, address: u64, size: u64) -> Option<&'a [[u8; RELA_SIZE]]> {
+    if size == 0 {
+        return Some(&[]);
+    }
     let (rows, tail) = loaded_data(image, address, size, false)?.as_chunks();
     tail.is_empty().then_some(rows)
+}
+
+fn relr_table<'a>(image: &ElfFile64<'a>, address: u64, size: u64) -> Option<&'a [[u8; RELR_SIZE]]> {
+    if size == 0 {
+        return Some(&[]);
+    }
+    let (entries, tail) = loaded_data(image, address, size, false)?.as_chunks();
+    tail.is_empty().then_some(entries)
 }
 
 fn rela_rows(table: &[[u8; RELA_SIZE]]) -> impl Iterator<Item = (u64, u64, u64)> {
@@ -635,6 +812,127 @@ fn rela_rows(table: &[[u8; RELA_SIZE]]) -> impl Iterator<Item = (u64, u64, u64)>
             std::array::from_fn(|index| u64::from_le_bytes(fields[index]));
         (address, info, addend)
     })
+}
+
+fn decode_sleb128(bytes: &[u8], pos: &mut usize) -> Option<i64> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        if shift == 63 {
+            if byte != 0x00 && byte != 0x7f {
+                return None;
+            }
+            result |= u64::from(byte & 1) << 63;
+            return Some(result as i64);
+        }
+        result |= u64::from(byte & 0x7f) << shift;
+        shift += 7;
+        if byte & 0x80 == 0 {
+            if byte & 0x40 != 0 {
+                result |= !0u64 << shift;
+            }
+            return Some(result as i64);
+        }
+    }
+    None
+}
+
+fn for_each_android_packed_reloc(
+    table: &[u8],
+    is_rela: bool,
+    max_relocs: u64,
+    mut visit: impl FnMut(u64, u64, i64) -> Option<()>,
+) -> Option<()> {
+    if table.get(..4) != Some(&APS2_MAGIC[..]) {
+        return None;
+    }
+    let mut pos = 4;
+    let total = u64::try_from(decode_sleb128(table, &mut pos)?).ok()?;
+    if total > max_relocs {
+        return None;
+    }
+    let mut offset = u64::try_from(decode_sleb128(table, &mut pos)?).ok()?;
+    let mut remaining = total;
+    let mut r_info = 0u64;
+    let mut addend = 0i64;
+
+    while remaining > 0 {
+        let group_size = u64::try_from(decode_sleb128(table, &mut pos)?).ok()?;
+        if group_size == 0 || group_size > remaining {
+            return None;
+        }
+        let group_flags = u64::try_from(decode_sleb128(table, &mut pos)?).ok()?;
+        if group_flags & !RELOCATION_GROUP_KNOWN_FLAGS != 0 {
+            return None;
+        }
+        let grouped_by_info = group_flags & RELOCATION_GROUPED_BY_INFO_FLAG != 0;
+        let grouped_by_offset_delta = group_flags & RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG != 0;
+        let grouped_by_addend = group_flags & RELOCATION_GROUPED_BY_ADDEND_FLAG != 0;
+        let group_has_addend = group_flags & RELOCATION_GROUP_HAS_ADDEND_FLAG != 0;
+
+        if !is_rela && group_has_addend {
+            return None;
+        }
+
+        let group_offset_delta = if grouped_by_offset_delta {
+            decode_sleb128(table, &mut pos)?
+        } else {
+            0
+        };
+        if grouped_by_info {
+            r_info = decode_sleb128(table, &mut pos)? as u64;
+        }
+        if group_has_addend && grouped_by_addend {
+            addend = addend.checked_add(decode_sleb128(table, &mut pos)?)?;
+        } else if !group_has_addend {
+            addend = 0;
+        }
+
+        for _ in 0..group_size {
+            let offset_delta = if grouped_by_offset_delta {
+                group_offset_delta
+            } else {
+                decode_sleb128(table, &mut pos)?
+            };
+            offset = offset.checked_add_signed(offset_delta)?;
+            if !grouped_by_info {
+                r_info = decode_sleb128(table, &mut pos)? as u64;
+            }
+            if group_has_addend && !grouped_by_addend {
+                addend = addend.checked_add(decode_sleb128(table, &mut pos)?)?;
+            }
+            visit(offset, r_info, addend)?;
+        }
+        remaining -= group_size;
+    }
+    Some(())
+}
+
+fn for_each_relr_entries(
+    entries: &[[u8; RELR_SIZE]],
+    mut visit: impl FnMut(u64) -> Option<()>,
+) -> Option<()> {
+    let mut base: Option<u64> = None;
+    for chunk in entries {
+        let entry = u64::from_le_bytes(*chunk);
+        if entry & 1 == 0 {
+            visit(entry)?;
+            base = Some(entry.checked_add(8)?);
+        } else {
+            let start = base?;
+            let mut bitmap = entry >> 1;
+            while bitmap != 0 {
+                let bit = u64::from(bitmap.trailing_zeros());
+                let slot = start.checked_add(bit * 8)?;
+                visit(slot)?;
+                bitmap &= bitmap - 1;
+            }
+            base = Some(start.checked_add(63 * 8)?);
+        }
+    }
+    Some(())
 }
 
 fn loaded_data<'a>(
@@ -955,5 +1253,376 @@ mod tests {
         assert!(Metadata::parse(&data[..data.len() - 1]).is_none());
         put32(&mut data, 4, 23);
         assert!(Metadata::parse(&data).is_none());
+    }
+
+    fn put64(bytes: &mut [u8], at: usize, value: u64) {
+        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn encode_sleb128(mut value: i64, out: &mut Vec<u8>) {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            let done = (value == 0 && (byte & 0x40) == 0) || (value == -1 && (byte & 0x40) != 0);
+            if done {
+                out.push(byte);
+                break;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    /// Minimal AArch64 `ET_DYN` ELF64 with a single writable `PT_LOAD` at `BASE`,
+    /// `PT_DYNAMIC` at `0x100`, relocation payload(s) at `0x200..0x400`,
+    /// `.got` at `BASE + 0x400..0x700`, `.data` usage words at `BASE + 0x700..0x780`,
+    /// and section headers (`.shstrtab`, `.got`, plus optional `.relr.dyn`).
+    fn synthetic_elf(
+        tags: &[(i64, u64)],
+        payloads: &[(usize, &[u8])],
+        got_words: &[(usize, u64)],
+        data_words: &[(usize, u64)],
+        relr_section: Option<(u32, u64, u64)>,
+    ) -> Vec<u8> {
+        const BASE: u64 = 0x1000;
+        const FILE_SIZE: usize = 0xa00;
+        const SHSTR_OFF: usize = 0x780;
+        const SHDR_OFF: usize = 0x800;
+
+        let mut buf = vec![0u8; FILE_SIZE];
+        // ELF64 little-endian ET_DYN EM_AARCH64
+        buf[0..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+        put16(&mut buf, 16, elf::ET_DYN.0);
+        put16(&mut buf, 18, elf::EM_AARCH64.0);
+        put32(&mut buf, 20, 1);
+        put64(&mut buf, 0x20, 0x40); // e_phoff
+        put64(&mut buf, 0x28, SHDR_OFF as u64); // e_shoff
+        put16(&mut buf, 0x34, 64); // e_ehsize
+        put16(&mut buf, 0x36, 56); // e_phentsize
+        put16(&mut buf, 0x38, 2); // e_phnum
+        put16(&mut buf, 0x3a, 64); // e_shentsize
+        let shnum: u16 = if relr_section.is_some() { 4 } else { 3 };
+        put16(&mut buf, 0x3c, shnum);
+        put16(&mut buf, 0x3e, 1); // e_shstrndx = section 1
+
+        // Program headers: PT_LOAD (RW, non-exec) and PT_DYNAMIC
+        let dyn_size = ((tags.len() + 1) * 16) as u64;
+        for (idx, (p_type, p_flags, off, sz)) in [
+            (
+                elf::PT_LOAD,
+                elf::PF_R.0 | elf::PF_W.0,
+                0u64,
+                FILE_SIZE as u64,
+            ),
+            (elf::PT_DYNAMIC, elf::PF_R.0, 0x100, dyn_size),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 0x40 + idx * 56;
+            put32(&mut buf, at, p_type.0);
+            put32(&mut buf, at + 4, p_flags);
+            put64(&mut buf, at + 8, off);
+            put64(&mut buf, at + 16, BASE + off);
+            put64(&mut buf, at + 24, BASE + off);
+            put64(&mut buf, at + 32, sz);
+            put64(&mut buf, at + 40, sz);
+            put64(&mut buf, at + 48, 0x1000);
+        }
+
+        // Dynamic table
+        for (idx, &(tag, val)) in tags.iter().chain(&[(elf::DT_NULL.0, 0)]).enumerate() {
+            put64(&mut buf, 0x100 + idx * 16, tag as u64);
+            put64(&mut buf, 0x108 + idx * 16, val);
+        }
+        for &(off, data) in payloads {
+            buf[off..off + data.len()].copy_from_slice(data);
+        }
+        for &(off, word) in got_words {
+            put64(&mut buf, off, word);
+        }
+        for &(off, word) in data_words {
+            put64(&mut buf, off, word);
+        }
+
+        // Section name table: "\0.shstrtab\0.got\0.relr.dyn\0"
+        let shstr = b"\0.shstrtab\0.got\0.relr.dyn\0";
+        buf[SHSTR_OFF..SHSTR_OFF + shstr.len()].copy_from_slice(shstr);
+
+        // Section 1: .shstrtab
+        let sh1 = SHDR_OFF + 64;
+        put32(&mut buf, sh1, 1);
+        put32(&mut buf, sh1 + 4, elf::SHT_STRTAB.0);
+        put64(&mut buf, sh1 + 24, SHSTR_OFF as u64);
+        put64(&mut buf, sh1 + 32, shstr.len() as u64);
+
+        // Section 2: .got (VA BASE + 0x400, size 0x300)
+        let sh2 = SHDR_OFF + 128;
+        put32(&mut buf, sh2, 11);
+        put32(&mut buf, sh2 + 4, elf::SHT_PROGBITS.0);
+        put64(&mut buf, sh2 + 8, (elf::SHF_ALLOC | elf::SHF_WRITE).0);
+        put64(&mut buf, sh2 + 16, BASE + 0x400);
+        put64(&mut buf, sh2 + 24, 0x400);
+        put64(&mut buf, sh2 + 32, 0x300);
+
+        // Optional section 3: .relr.dyn
+        if let Some((sh_type, addr, size)) = relr_section {
+            let sh3 = SHDR_OFF + 192;
+            put32(&mut buf, sh3, 16);
+            put32(&mut buf, sh3 + 4, sh_type);
+            put64(&mut buf, sh3 + 8, elf::SHF_ALLOC.0);
+            put64(&mut buf, sh3 + 16, addr);
+            put64(&mut buf, sh3 + 24, addr - BASE);
+            put64(&mut buf, sh3 + 32, size);
+            put64(&mut buf, sh3 + 56, RELR_SIZE as u64);
+        }
+
+        buf
+    }
+
+    #[test]
+    fn resolves_got_type_info_through_android_packed_rela_and_rel() {
+        const BASE: u64 = 0x1000;
+        const GOT_OK: u64 = BASE + 0x400;
+        const GOT_OVERWRITTEN_DATA: u64 = BASE + 0x408;
+        const GOT_SYMBOL: u64 = BASE + 0x410;
+        const DATA_OK: u64 = BASE + 0x700;
+        const DATA_OVERWRITTEN: u64 = BASE + 0x708;
+        const USAGE_WORD: u64 = 0x2000_e84f; // kind 1 (TypeInfo), index 29735
+        const R_ABS64: u64 = 257 | (1 << 32);
+
+        // APS2 RELA:
+        // - GOT_OK -> DATA_OK (valid TypeInfo)
+        // - GOT_OVERWRITTEN_DATA -> DATA_OVERWRITTEN (valid target, but DATA_OVERWRITTEN is itself relocated!)
+        // - GOT_SYMBOL -> ABS64 (ignored)
+        // - DATA_OVERWRITTEN -> RELATIVE (invalidates DATA_OVERWRITTEN usage word)
+        let mut aps2 = Vec::from(&APS2_MAGIC[..]);
+        encode_sleb128(4, &mut aps2);
+        encode_sleb128((GOT_OK - 8) as i64, &mut aps2);
+
+        // Group 1 (2 entries): grouped by info + offset_delta, per-entry addend deltas
+        encode_sleb128(2, &mut aps2);
+        encode_sleb128(
+            (RELOCATION_GROUPED_BY_INFO_FLAG
+                | RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG
+                | RELOCATION_GROUP_HAS_ADDEND_FLAG) as i64,
+            &mut aps2,
+        );
+        encode_sleb128(8, &mut aps2);
+        encode_sleb128(i64::from(elf::R_AARCH64_RELATIVE.0), &mut aps2);
+        encode_sleb128(DATA_OK as i64, &mut aps2);
+        encode_sleb128(8, &mut aps2); // DATA_OVERWRITTEN
+
+        // Group 2 (1 entry): no has_addend, GOT_SYMBOL ABS64
+        encode_sleb128(1, &mut aps2);
+        encode_sleb128(0, &mut aps2);
+        encode_sleb128(8, &mut aps2);
+        encode_sleb128(R_ABS64 as i64, &mut aps2);
+
+        // Group 3 (1 entry): DATA_OVERWRITTEN gets a RELATIVE relocation
+        encode_sleb128(1, &mut aps2);
+        encode_sleb128(
+            (RELOCATION_GROUPED_BY_INFO_FLAG | RELOCATION_GROUP_HAS_ADDEND_FLAG) as i64,
+            &mut aps2,
+        );
+        encode_sleb128(i64::from(elf::R_AARCH64_RELATIVE.0), &mut aps2);
+        encode_sleb128((DATA_OVERWRITTEN - GOT_SYMBOL) as i64, &mut aps2);
+        encode_sleb128((BASE + 0x740) as i64, &mut aps2);
+
+        let elf_bytes = synthetic_elf(
+            &[
+                (elf::DT_ANDROID_RELA.0, BASE + 0x200),
+                (elf::DT_ANDROID_RELASZ.0, aps2.len() as u64),
+            ],
+            &[(0x200, &aps2)],
+            &[],
+            &[(0x700, USAGE_WORD), (0x708, USAGE_WORD)],
+            None,
+        );
+        let file = object::File::parse(&*elf_bytes).expect("parse ELF");
+        let meta = fixture();
+        let resolved = resolve(
+            &file,
+            &meta,
+            [
+                (GOT_OK, 0),
+                (GOT_OK, 5),
+                (GOT_OVERWRITTEN_DATA, 0),
+                (GOT_SYMBOL, 0),
+            ],
+        );
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(
+            resolved[&(GOT_OK, 0)],
+            InterfaceMethod {
+                interface_name: "Game.Simulation.IWorld".into(),
+                method_name: "get_Duration".into(),
+                parameter_count: 0,
+            }
+        );
+        assert_eq!(
+            resolved[&(GOT_OK, 5)],
+            InterfaceMethod {
+                interface_name: "Game.Simulation.IWorld".into(),
+                method_name: "Deliver".into(),
+                parameter_count: 1,
+            }
+        );
+
+        // Also verify DT_ANDROID_REL (in-place file word in .got).
+        let mut aps2_rel = Vec::from(&APS2_MAGIC[..]);
+        encode_sleb128(1, &mut aps2_rel);
+        encode_sleb128((GOT_OK - 8) as i64, &mut aps2_rel);
+        encode_sleb128(1, &mut aps2_rel);
+        encode_sleb128(
+            (RELOCATION_GROUPED_BY_INFO_FLAG | RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG) as i64,
+            &mut aps2_rel,
+        );
+        encode_sleb128(8, &mut aps2_rel);
+        encode_sleb128(i64::from(elf::R_AARCH64_RELATIVE.0), &mut aps2_rel);
+
+        let rel_elf = synthetic_elf(
+            &[
+                (elf::DT_ANDROID_REL.0, BASE + 0x200),
+                (elf::DT_ANDROID_RELSZ.0, aps2_rel.len() as u64),
+            ],
+            &[(0x200, &aps2_rel)],
+            &[(0x400, DATA_OK)],
+            &[(0x700, USAGE_WORD)],
+            None,
+        );
+        let file = object::File::parse(&*rel_elf).expect("parse ELF");
+        let resolved = resolve(&file, &meta, [(GOT_OK, 0)]);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[&(GOT_OK, 0)].method_name, "get_Duration");
+
+        // Malformed APS2 yields empty map safely.
+        let bad_elf = synthetic_elf(
+            &[
+                (elf::DT_ANDROID_RELA.0, BASE + 0x200),
+                (elf::DT_ANDROID_RELASZ.0, 4),
+            ],
+            &[(0x200, b"APS2")],
+            &[],
+            &[(0x700, USAGE_WORD)],
+            None,
+        );
+        let file = object::File::parse(&*bad_elf).expect("parse ELF");
+        assert!(resolve(&file, &meta, [(GOT_OK, 0)]).is_empty());
+    }
+
+    #[test]
+    fn resolves_got_type_info_through_relr_standard_android_and_combined_aps2() {
+        const BASE: u64 = 0x1000;
+        const GOT_BASE: u64 = BASE + 0x400; // even entry
+        const GOT_BM1: u64 = BASE + 0x410; // bitmap 1, bit 1 (base + 8 + 1*8)
+        const GOT_BM2: u64 = BASE + 0x600; // bitmap 2, bit 0 (base + 64*8)
+        const GOT_OVERWRITTEN: u64 = BASE + 0x608; // bitmap 2, bit 1 -> points to RELR-overwritten data
+        const DATA_OK: u64 = BASE + 0x700;
+        const DATA_OVERWRITTEN: u64 = BASE + 0x708;
+        const USAGE_WORD: u64 = 0x2000_e84f;
+
+        // RELR entries:
+        // 1. GOT_BASE (BASE + 0x400)
+        // 2. bitmap 1 (base = BASE + 0x408): bit 1 -> GOT_BM1 (BASE + 0x410)
+        // 3. bitmap 2 (base = BASE + 0x600): bit 0 -> GOT_BM2, bit 1 -> GOT_OVERWRITTEN
+        // 4. DATA_OVERWRITTEN (even entry -> invalidates usage word at DATA_OVERWRITTEN!)
+        let relr_entries = [
+            GOT_BASE,
+            1 | (1u64 << 2),
+            1 | (1u64 << 1) | (1u64 << 2),
+            DATA_OVERWRITTEN,
+        ];
+        let mut relr_bytes = Vec::new();
+        for entry in relr_entries {
+            relr_bytes.extend_from_slice(&entry.to_le_bytes());
+        }
+
+        let got_words = [
+            (0x400, DATA_OK),
+            (0x410, DATA_OK),
+            (0x600, DATA_OK),
+            (0x608, DATA_OVERWRITTEN),
+        ];
+        let data_words = [(0x700, USAGE_WORD), (0x708, USAGE_WORD)];
+        let meta = fixture();
+
+        for (addr_tag, size_tag, ent_tag, sh_type) in [
+            (
+                elf::DT_RELR.0,
+                elf::DT_RELRSZ.0,
+                elf::DT_RELRENT.0,
+                SHT_RELR_RAW,
+            ),
+            (
+                elf::DT_ANDROID_RELR.0,
+                elf::DT_ANDROID_RELRSZ.0,
+                elf::DT_ANDROID_RELRENT.0,
+                SHT_ANDROID_RELR_RAW,
+            ),
+        ] {
+            let elf_bytes = synthetic_elf(
+                &[
+                    (addr_tag, BASE + 0x200),
+                    (size_tag, relr_bytes.len() as u64),
+                    (ent_tag, RELR_SIZE as u64),
+                ],
+                &[(0x200, &relr_bytes)],
+                &got_words,
+                &data_words,
+                Some((sh_type, BASE + 0x200, relr_bytes.len() as u64)),
+            );
+            let file = object::File::parse(&*elf_bytes).expect("parse ELF");
+            let resolved = resolve(
+                &file,
+                &meta,
+                [
+                    (GOT_BASE, 0),
+                    (GOT_BM1, 5),
+                    (GOT_BM2, 0),
+                    (GOT_OVERWRITTEN, 0),
+                ],
+            );
+            assert_eq!(resolved.len(), 3);
+            assert_eq!(resolved[&(GOT_BASE, 0)].method_name, "get_Duration");
+            assert_eq!(resolved[&(GOT_BM1, 5)].method_name, "Deliver");
+            assert_eq!(resolved[&(GOT_BM2, 0)].method_name, "get_Duration");
+            assert!(!resolved.contains_key(&(GOT_OVERWRITTEN, 0)));
+        }
+
+        // Combined DT_RELR + DT_ANDROID_RELA (--pack-dyn-relocs=android+relr).
+        const GOT_APS2: u64 = BASE + 0x420;
+        let mut aps2 = Vec::from(&APS2_MAGIC[..]);
+        encode_sleb128(1, &mut aps2);
+        encode_sleb128((GOT_APS2 - 8) as i64, &mut aps2);
+        encode_sleb128(1, &mut aps2);
+        encode_sleb128(
+            (RELOCATION_GROUPED_BY_INFO_FLAG
+                | RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG
+                | RELOCATION_GROUPED_BY_ADDEND_FLAG
+                | RELOCATION_GROUP_HAS_ADDEND_FLAG) as i64,
+            &mut aps2,
+        );
+        encode_sleb128(8, &mut aps2);
+        encode_sleb128(i64::from(elf::R_AARCH64_RELATIVE.0), &mut aps2);
+        encode_sleb128(DATA_OK as i64, &mut aps2);
+
+        let combined = synthetic_elf(
+            &[
+                (elf::DT_RELR.0, BASE + 0x200),
+                (elf::DT_RELRSZ.0, relr_bytes.len() as u64),
+                (elf::DT_RELRENT.0, RELR_SIZE as u64),
+                (elf::DT_ANDROID_RELA.0, BASE + 0x300),
+                (elf::DT_ANDROID_RELASZ.0, aps2.len() as u64),
+            ],
+            &[(0x200, &relr_bytes), (0x300, &aps2)],
+            &got_words,
+            &data_words,
+            Some((SHT_RELR_RAW, BASE + 0x200, relr_bytes.len() as u64)),
+        );
+        let file = object::File::parse(&*combined).expect("parse ELF");
+        let resolved = resolve(&file, &meta, [(GOT_BASE, 0), (GOT_APS2, 5)]);
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[&(GOT_BASE, 0)].method_name, "get_Duration");
+        assert_eq!(resolved[&(GOT_APS2, 5)].method_name, "Deliver");
     }
 }

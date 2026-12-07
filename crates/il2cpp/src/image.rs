@@ -21,10 +21,31 @@ const DT_RELASZ: u64 = 8;
 const DT_RELAENT: u64 = 9;
 const DT_STRSZ: u64 = 10;
 const DT_REL: u64 = 17;
+const DT_RELRSZ: u64 = 35;
+const DT_RELR: u64 = 36;
+const DT_RELRENT: u64 = 37;
 const DT_ANDROID_REL: u64 = 0x6000_000f;
+const DT_ANDROID_RELSZ: u64 = 0x6000_0010;
 const DT_ANDROID_RELA: u64 = 0x6000_0011;
+const DT_ANDROID_RELASZ: u64 = 0x6000_0012;
+const DT_ANDROID_RELR: u64 = 0x6fff_e000;
+const DT_ANDROID_RELRSZ: u64 = 0x6fff_e001;
+const DT_ANDROID_RELRENT: u64 = 0x6fff_e003;
+const SHT_RELR: u32 = 19;
+const SHT_ANDROID_RELR: u32 = 0x6fff_ff00;
+const SHF_ALLOC: u64 = 2;
 const R_AARCH64_RELATIVE: u64 = 1027;
 const RELA_SIZE: usize = 24;
+const RELR_SIZE: usize = 8;
+const APS2_MAGIC: &[u8; 4] = b"APS2";
+const RELOCATION_GROUPED_BY_INFO_FLAG: u64 = 1;
+const RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG: u64 = 2;
+const RELOCATION_GROUPED_BY_ADDEND_FLAG: u64 = 4;
+const RELOCATION_GROUP_HAS_ADDEND_FLAG: u64 = 8;
+const RELOCATION_GROUP_KNOWN_FLAGS: u64 = RELOCATION_GROUPED_BY_INFO_FLAG
+    | RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG
+    | RELOCATION_GROUPED_BY_ADDEND_FLAG
+    | RELOCATION_GROUP_HAS_ADDEND_FLAG;
 
 struct Segment {
     address: u64,
@@ -162,38 +183,167 @@ impl<'a> Image<'a> {
                     .is_some_and(|name| name.starts_with(b"libpairipcore.so\0"))
             });
         }
-        if [DT_REL, DT_ANDROID_REL, DT_ANDROID_RELA]
-            .iter()
-            .any(|tag| tags.contains_key(tag))
+        if tags.contains_key(&DT_REL) {
+            return Err("The IL2CPP library uses REL relocations, which are not supported".into());
+        }
+        let mut relocated = HashMap::default();
+        let max_relocs = (data.len() as u64).max(4096);
+        let record = |relocated: &mut HashMap<u64, Option<u64>>, slot: u64, value: Option<u64>| {
+            relocated
+                .entry(slot)
+                .and_modify(|existing| *existing = None)
+                .or_insert(value);
+        };
+        match (tags.get(&DT_RELA), tags.get(&DT_RELASZ)) {
+            (Some(&address), Some(&size)) => {
+                if tags.get(&DT_RELAENT) != Some(&(RELA_SIZE as u64)) {
+                    return Err("The IL2CPP library has an unexpected relocation entry size".into());
+                }
+                if size > 0 {
+                    let table = image.bytes(address, size).ok_or(
+                        "The IL2CPP library's relocation table is outside its loaded data",
+                    )?;
+                    let (rows, tail) = table.as_chunks::<RELA_SIZE>();
+                    if !tail.is_empty() {
+                        return Err(
+                            "The IL2CPP library's relocation table has a truncated entry".into(),
+                        );
+                    }
+                    relocated.reserve(rows.len());
+                    for row in rows {
+                        let slot = u64::from_le_bytes(row[0..8].try_into().expect("offset"));
+                        let info = u64::from_le_bytes(row[8..16].try_into().expect("info"));
+                        let addend = u64::from_le_bytes(row[16..24].try_into().expect("addend"));
+                        record(
+                            &mut relocated,
+                            slot,
+                            (info == R_AARCH64_RELATIVE).then_some(addend),
+                        );
+                    }
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err("The IL2CPP library has incomplete RELA relocation tags".into());
+            }
+        }
+        match (tags.get(&DT_ANDROID_RELA), tags.get(&DT_ANDROID_RELASZ)) {
+            (Some(&address), Some(&size)) => {
+                let table = image.bytes(address, size).ok_or(
+                    "The IL2CPP library's Android packed RELA table is outside its loaded data",
+                )?;
+                for_each_android_packed_reloc(table, true, max_relocs, |slot, info, addend| {
+                    record(
+                        &mut relocated,
+                        slot,
+                        (info == R_AARCH64_RELATIVE).then_some(addend as u64),
+                    );
+                    Some(())
+                })
+                .ok_or("The IL2CPP library has a malformed Android packed RELA table")?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err("The IL2CPP library has incomplete Android packed RELA tags".into());
+            }
+        }
+        match (tags.get(&DT_ANDROID_REL), tags.get(&DT_ANDROID_RELSZ)) {
+            (Some(&address), Some(&size)) => {
+                let table = image.bytes(address, size).ok_or(
+                    "The IL2CPP library's Android packed REL table is outside its loaded data",
+                )?;
+                for_each_android_packed_reloc(table, false, max_relocs, |slot, info, _addend| {
+                    let value = if info == R_AARCH64_RELATIVE {
+                        image.u64_at(slot)
+                    } else {
+                        None
+                    };
+                    record(&mut relocated, slot, value);
+                    Some(())
+                })
+                .ok_or("The IL2CPP library has a malformed Android packed REL table")?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err("The IL2CPP library has incomplete Android packed REL tags".into());
+            }
+        }
+        let has_std_relr = tags.contains_key(&DT_RELR)
+            || tags.contains_key(&DT_RELRSZ)
+            || tags.contains_key(&DT_RELRENT);
+        let has_android_relr = tags.contains_key(&DT_ANDROID_RELR)
+            || tags.contains_key(&DT_ANDROID_RELRSZ)
+            || tags.contains_key(&DT_ANDROID_RELRENT);
+        if has_std_relr && has_android_relr {
+            return Err("The IL2CPP library has conflicting RELR dynamic tags".into());
+        }
+        let relr_tags = if has_std_relr {
+            Some((DT_RELR, DT_RELRSZ, DT_RELRENT))
+        } else if has_android_relr {
+            Some((DT_ANDROID_RELR, DT_ANDROID_RELRSZ, DT_ANDROID_RELRENT))
+        } else {
+            None
+        };
+        if let Some((addr_tag, size_tag, ent_tag)) = relr_tags {
+            let (Some(&address), Some(&size)) = (tags.get(&addr_tag), tags.get(&size_tag)) else {
+                return Err("The IL2CPP library has incomplete RELR relocation tags".into());
+            };
+            if tags.get(&ent_tag) != Some(&(RELR_SIZE as u64)) {
+                return Err("The IL2CPP library has an unexpected RELR entry size".into());
+            }
+            if size > 0 {
+                let table = image.bytes(address, size).ok_or(
+                    "The IL2CPP library's RELR relocation table is outside its loaded data",
+                )?;
+                for_each_relr_slot(table, |slot| {
+                    record(&mut relocated, slot, image.u64_at(slot));
+                    Some(())
+                })
+                .ok_or("The IL2CPP library has a malformed RELR relocation table")?;
+            }
+        } else if let (Some(shoff), Some(shentsize), Some(shnum)) =
+            (u64_at(0x28), u16_at(0x3a), u16_at(0x3c))
+            && shoff != 0
+            && shnum > 0
+            && usize::from(shentsize) >= 64
+            && let Ok(sh_table) = usize::try_from(shoff)
         {
-            return Err(
-                "The IL2CPP library uses REL or Android packed relocations, which are not supported"
-                    .into(),
-            );
-        }
-        // RELR entries add the load bias to the word already in the file, so with a
-        // zero bias the file bytes are the pointers and need no table here.
-        if let (Some(&address), Some(&size)) = (tags.get(&DT_RELA), tags.get(&DT_RELASZ)) {
-            if tags.get(&DT_RELAENT) != Some(&(RELA_SIZE as u64)) {
-                return Err("The IL2CPP library has an unexpected relocation entry size".into());
+            let sh_entry = usize::from(shentsize);
+            for index in 0..usize::from(shnum) {
+                let Some(at) = index
+                    .checked_mul(sh_entry)
+                    .and_then(|delta| sh_table.checked_add(delta))
+                else {
+                    break;
+                };
+                let (Some(sh_type), Some(sh_flags), Some(sh_addr), Some(sh_size), Some(sh_entsize)) = (
+                    u32_at(at + 4),
+                    u64_at(at + 8),
+                    u64_at(at + 16),
+                    u64_at(at + 32),
+                    u64_at(at + 56),
+                ) else {
+                    break;
+                };
+                if !matches!(sh_type, SHT_RELR | SHT_ANDROID_RELR) || sh_flags & SHF_ALLOC == 0 {
+                    continue;
+                }
+                if sh_entsize != RELR_SIZE as u64 {
+                    return Err("The IL2CPP library has an unexpected SHT_RELR entry size".into());
+                }
+                if sh_size > 0 {
+                    let table = image.bytes(sh_addr, sh_size).ok_or(
+                        "The IL2CPP library's SHT_RELR section is outside its loaded data",
+                    )?;
+                    for_each_relr_slot(table, |slot| {
+                        record(&mut relocated, slot, image.u64_at(slot));
+                        Some(())
+                    })
+                    .ok_or("The IL2CPP library has a malformed SHT_RELR section")?;
+                }
             }
-            let table = image
-                .bytes(address, size)
-                .ok_or("The IL2CPP library's relocation table is outside its loaded data")?;
-            let (rows, _) = table.as_chunks::<RELA_SIZE>();
-            let mut relocated = HashMap::with_capacity_and_hasher(rows.len(), Default::default());
-            for row in rows {
-                let slot = u64::from_le_bytes(row[0..8].try_into().expect("offset"));
-                let info = u64::from_le_bytes(row[8..16].try_into().expect("info"));
-                let addend = u64::from_le_bytes(row[16..24].try_into().expect("addend"));
-                let local = info == R_AARCH64_RELATIVE;
-                relocated
-                    .entry(slot)
-                    .and_modify(|value| *value = None)
-                    .or_insert(local.then_some(addend));
-            }
-            image.relocated = relocated;
         }
+        image.relocated = relocated;
         Ok(image)
     }
 
@@ -865,6 +1015,134 @@ impl<'a> Image<'a> {
     }
 }
 
+fn decode_sleb128(bytes: &[u8], pos: &mut usize) -> Option<i64> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        if shift == 63 {
+            if byte != 0x00 && byte != 0x7f {
+                return None;
+            }
+            result |= u64::from(byte & 1) << 63;
+            return Some(result as i64);
+        }
+        result |= u64::from(byte & 0x7f) << shift;
+        shift += 7;
+        if byte & 0x80 == 0 {
+            if byte & 0x40 != 0 {
+                result |= !0u64 << shift;
+            }
+            return Some(result as i64);
+        }
+    }
+    None
+}
+
+/// Decodes Android's `APS2` packed relocation format (`DT_ANDROID_RELA` / `DT_ANDROID_REL`).
+///
+/// Follows AOSP Bionic's `packed_reloc_iterator`: `RELOCATION_GROUPED_BY_ADDEND_FLAG`
+/// applies a single addend delta per group (shared addend across all entries in the group),
+/// while `RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG` applies the delta to each entry's offset.
+fn for_each_android_packed_reloc(
+    table: &[u8],
+    is_rela: bool,
+    max_relocs: u64,
+    mut visit: impl FnMut(u64, u64, i64) -> Option<()>,
+) -> Option<()> {
+    if table.get(..4) != Some(&APS2_MAGIC[..]) {
+        return None;
+    }
+    let mut pos = 4;
+    let total = u64::try_from(decode_sleb128(table, &mut pos)?).ok()?;
+    if total > max_relocs {
+        return None;
+    }
+    let mut offset = u64::try_from(decode_sleb128(table, &mut pos)?).ok()?;
+    let mut remaining = total;
+    let mut r_info = 0u64;
+    let mut addend = 0i64;
+
+    while remaining > 0 {
+        let group_size = u64::try_from(decode_sleb128(table, &mut pos)?).ok()?;
+        if group_size == 0 || group_size > remaining {
+            return None;
+        }
+        let group_flags = u64::try_from(decode_sleb128(table, &mut pos)?).ok()?;
+        if group_flags & !RELOCATION_GROUP_KNOWN_FLAGS != 0 {
+            return None;
+        }
+        let grouped_by_info = group_flags & RELOCATION_GROUPED_BY_INFO_FLAG != 0;
+        let grouped_by_offset_delta = group_flags & RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG != 0;
+        let grouped_by_addend = group_flags & RELOCATION_GROUPED_BY_ADDEND_FLAG != 0;
+        let group_has_addend = group_flags & RELOCATION_GROUP_HAS_ADDEND_FLAG != 0;
+
+        if !is_rela && group_has_addend {
+            return None;
+        }
+
+        let group_offset_delta = if grouped_by_offset_delta {
+            decode_sleb128(table, &mut pos)?
+        } else {
+            0
+        };
+        if grouped_by_info {
+            r_info = decode_sleb128(table, &mut pos)? as u64;
+        }
+        if group_has_addend && grouped_by_addend {
+            addend = addend.checked_add(decode_sleb128(table, &mut pos)?)?;
+        } else if !group_has_addend {
+            addend = 0;
+        }
+
+        for _ in 0..group_size {
+            let offset_delta = if grouped_by_offset_delta {
+                group_offset_delta
+            } else {
+                decode_sleb128(table, &mut pos)?
+            };
+            offset = offset.checked_add_signed(offset_delta)?;
+            if !grouped_by_info {
+                r_info = decode_sleb128(table, &mut pos)? as u64;
+            }
+            if group_has_addend && !grouped_by_addend {
+                addend = addend.checked_add(decode_sleb128(table, &mut pos)?)?;
+            }
+            visit(offset, r_info, addend)?;
+        }
+        remaining -= group_size;
+    }
+    Some(())
+}
+
+/// Decodes ELF `RELR` relative relocation entries (`DT_RELR` / `DT_ANDROID_RELR` / `SHT_RELR`).
+fn for_each_relr_slot(table: &[u8], mut visit: impl FnMut(u64) -> Option<()>) -> Option<()> {
+    let (entries, tail) = table.as_chunks::<RELR_SIZE>();
+    if !tail.is_empty() {
+        return None;
+    }
+    let mut base: Option<u64> = None;
+    for chunk in entries {
+        let entry = u64::from_le_bytes(*chunk);
+        if entry & 1 == 0 {
+            visit(entry)?;
+            base = Some(entry.checked_add(8)?);
+        } else {
+            let start = base?;
+            let mut bitmap = entry >> 1;
+            while bitmap != 0 {
+                let bit = u64::from(bitmap.trailing_zeros());
+                let slot = start.checked_add(bit * 8)?;
+                visit(slot)?;
+                bitmap &= bitmap - 1;
+            }
+            base = Some(start.checked_add(63 * 8)?);
+        }
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1093,5 +1371,407 @@ mod tests {
             })
         );
         assert_eq!(img.eh_info(0x1280), None);
+    }
+
+    fn encode_sleb128(mut value: i64, out: &mut Vec<u8>) {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            let done = (value == 0 && (byte & 0x40) == 0) || (value == -1 && (byte & 0x40) != 0);
+            if done {
+                out.push(byte);
+                break;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    fn build_elf(
+        base: u64,
+        size: usize,
+        tags: &[(u64, u64)],
+        payload_at: usize,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut data = vec![0u8; size];
+        let put = |buf: &mut [u8], at: usize, bytes: &[u8]| {
+            buf[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+        put(&mut data, 0, &[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+        put(&mut data, 16, &ET_DYN.to_le_bytes());
+        put(&mut data, 18, &EM_AARCH64.to_le_bytes());
+        put(&mut data, 0x20, &0x40u64.to_le_bytes());
+        put(&mut data, 0x36, &56u16.to_le_bytes());
+        put(&mut data, 0x38, &2u16.to_le_bytes());
+
+        let dyn_off = 0x100usize;
+        let dyn_size = ((tags.len() + 1) * 16) as u64;
+        for (index, (kind, flags, offset, seg_size)) in [
+            (PT_LOAD, PF_W | 4, 0u64, size as u64),
+            (PT_DYNAMIC, 4, dyn_off as u64, dyn_size),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 0x40 + index * 56;
+            put(&mut data, at, &kind.to_le_bytes());
+            put(&mut data, at + 4, &flags.to_le_bytes());
+            put(&mut data, at + 8, &offset.to_le_bytes());
+            put(&mut data, at + 16, &(base + offset).to_le_bytes());
+            put(&mut data, at + 32, &seg_size.to_le_bytes());
+            put(&mut data, at + 40, &seg_size.to_le_bytes());
+        }
+        for (index, &(tag, value)) in tags.iter().chain(&[(DT_NULL, 0)]).enumerate() {
+            put(&mut data, dyn_off + index * 16, &tag.to_le_bytes());
+            put(&mut data, dyn_off + index * 16 + 8, &value.to_le_bytes());
+        }
+        put(&mut data, payload_at, payload);
+        data
+    }
+
+    #[test]
+    fn android_packed_rela_decodes_all_grouping_modes_and_resets_addend() {
+        const BASE: u64 = 0x1000;
+        const R_AARCH64_ABS64: u64 = 257 | (1 << 32);
+
+        // Build an APS2 stream with 8 relocations across 4 groups:
+        // Group 1 (2 entries): grouped by info + offset_delta + addend (shared addend = BASE + 0x500)
+        //   - slot BASE + 0x300, RELATIVE, addend BASE + 0x500
+        //   - slot BASE + 0x308, RELATIVE, addend BASE + 0x500
+        // Group 2 (2 entries): grouped by info + offset_delta, per-entry addend deltas (+0x20, -0x10)
+        //   - slot BASE + 0x310, RELATIVE, addend BASE + 0x520
+        //   - slot BASE + 0x318, RELATIVE, addend BASE + 0x510
+        // Group 3 (2 entries): NO has_addend (resets addend to 0!), ungrouped info + offset (with negative delta)
+        //   - slot BASE + 0x340 (+0x28), ABS64, addend 0
+        //   - slot BASE + 0x320 (-0x20), RELATIVE, addend 0
+        // Group 4 (2 entries): has_addend again (restarts from 0!), grouped by info, ungrouped offset & addend
+        //   - slot BASE + 0x328 (+0x08), RELATIVE, addend BASE + 0x530
+        //   - slot BASE + 0x338 (+0x10), RELATIVE, addend BASE + 0x518 (-0x18)
+        let mut aps2 = Vec::from(&APS2_MAGIC[..]);
+        encode_sleb128(8, &mut aps2); // num_relocs
+        encode_sleb128((BASE + 0x2f8) as i64, &mut aps2); // initial offset
+
+        // Group 1
+        encode_sleb128(2, &mut aps2);
+        encode_sleb128(
+            (RELOCATION_GROUPED_BY_INFO_FLAG
+                | RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG
+                | RELOCATION_GROUPED_BY_ADDEND_FLAG
+                | RELOCATION_GROUP_HAS_ADDEND_FLAG) as i64,
+            &mut aps2,
+        );
+        encode_sleb128(8, &mut aps2); // group_offset_delta
+        encode_sleb128(R_AARCH64_RELATIVE as i64, &mut aps2); // group_r_info
+        encode_sleb128((BASE + 0x500) as i64, &mut aps2); // group_addend_delta (once per group)
+
+        // Group 2
+        encode_sleb128(2, &mut aps2);
+        encode_sleb128(
+            (RELOCATION_GROUPED_BY_INFO_FLAG
+                | RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG
+                | RELOCATION_GROUP_HAS_ADDEND_FLAG) as i64,
+            &mut aps2,
+        );
+        encode_sleb128(8, &mut aps2); // group_offset_delta
+        encode_sleb128(R_AARCH64_RELATIVE as i64, &mut aps2);
+        encode_sleb128(0x20, &mut aps2); // entry 0 addend delta -> BASE + 0x520
+        encode_sleb128(-0x10, &mut aps2); // entry 1 addend delta -> BASE + 0x510
+
+        // Group 3 (no has_addend -> resets addend to 0)
+        encode_sleb128(2, &mut aps2);
+        encode_sleb128(0, &mut aps2);
+        encode_sleb128(0x28, &mut aps2); // offset -> BASE + 0x340
+        encode_sleb128(R_AARCH64_ABS64 as i64, &mut aps2);
+        encode_sleb128(-0x20, &mut aps2); // negative offset delta -> BASE + 0x320
+        encode_sleb128(R_AARCH64_RELATIVE as i64, &mut aps2);
+
+        // Group 4 (has_addend again -> accumulates from 0)
+        encode_sleb128(2, &mut aps2);
+        encode_sleb128(
+            (RELOCATION_GROUPED_BY_INFO_FLAG | RELOCATION_GROUP_HAS_ADDEND_FLAG) as i64,
+            &mut aps2,
+        );
+        encode_sleb128(R_AARCH64_RELATIVE as i64, &mut aps2);
+        encode_sleb128(0x08, &mut aps2); // offset -> BASE + 0x328
+        encode_sleb128((BASE + 0x530) as i64, &mut aps2); // addend = 0 + BASE + 0x530
+        encode_sleb128(0x10, &mut aps2); // offset -> BASE + 0x338
+        encode_sleb128(-0x18, &mut aps2); // addend = BASE + 0x518
+
+        // Trailing zero padding (as emitted by LLD layout convergence).
+        aps2.extend_from_slice(&[0, 0, 0, 0]);
+
+        let elf = build_elf(
+            BASE,
+            0x600,
+            &[
+                (DT_ANDROID_RELA, BASE + 0x200),
+                (DT_ANDROID_RELASZ, aps2.len() as u64),
+            ],
+            0x200,
+            &aps2,
+        );
+        let image = Image::parse(&elf).expect("valid APS2 RELA");
+        assert_eq!(image.pointer(BASE + 0x300), Some(BASE + 0x500));
+        assert_eq!(image.pointer(BASE + 0x308), Some(BASE + 0x500));
+        assert_eq!(
+            image.pointers_to(BASE + 0x500),
+            vec![BASE + 0x300, BASE + 0x308]
+        );
+        assert_eq!(image.pointer(BASE + 0x310), Some(BASE + 0x520));
+        assert_eq!(image.pointer(BASE + 0x318), Some(BASE + 0x510));
+        assert!(image.is_relocated(BASE + 0x340));
+        assert_eq!(image.pointer(BASE + 0x340), None);
+        assert_eq!(image.pointer(BASE + 0x320), Some(0));
+        assert_eq!(image.pointer(BASE + 0x328), Some(BASE + 0x530));
+        assert_eq!(image.pointer(BASE + 0x338), Some(BASE + 0x518));
+    }
+
+    #[test]
+    fn android_packed_rel_uses_file_words_and_rejects_addend_flag() {
+        const BASE: u64 = 0x1000;
+        const R_AARCH64_ABS64: u64 = 257 | (1 << 32);
+
+        let mut aps2 = Vec::from(&APS2_MAGIC[..]);
+        encode_sleb128(2, &mut aps2);
+        encode_sleb128((BASE + 0x300) as i64, &mut aps2);
+        encode_sleb128(2, &mut aps2);
+        encode_sleb128(RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG as i64, &mut aps2);
+        encode_sleb128(8, &mut aps2);
+        encode_sleb128(R_AARCH64_RELATIVE as i64, &mut aps2);
+        encode_sleb128(R_AARCH64_ABS64 as i64, &mut aps2);
+
+        let mut elf = build_elf(
+            BASE,
+            0x500,
+            &[
+                (DT_ANDROID_REL, BASE + 0x200),
+                (DT_ANDROID_RELSZ, aps2.len() as u64),
+            ],
+            0x200,
+            &aps2,
+        );
+        elf[0x308..0x310].copy_from_slice(&(BASE + 0x420).to_le_bytes());
+        elf[0x310..0x318].copy_from_slice(&(BASE + 0x430).to_le_bytes());
+
+        let image = Image::parse(&elf).expect("valid APS2 REL");
+        assert!(image.is_relocated(BASE + 0x308));
+        assert_eq!(image.pointer(BASE + 0x308), Some(BASE + 0x420));
+        assert_eq!(image.pointers_to(BASE + 0x420), vec![BASE + 0x308]);
+        assert!(image.is_relocated(BASE + 0x310));
+        assert_eq!(image.pointer(BASE + 0x310), None);
+
+        // DT_ANDROID_REL with RELOCATION_GROUP_HAS_ADDEND_FLAG must be rejected.
+        let mut bad = Vec::from(&APS2_MAGIC[..]);
+        encode_sleb128(1, &mut bad);
+        encode_sleb128(BASE as i64, &mut bad);
+        encode_sleb128(1, &mut bad);
+        encode_sleb128(RELOCATION_GROUP_HAS_ADDEND_FLAG as i64, &mut bad);
+        encode_sleb128(8, &mut bad);
+        encode_sleb128(R_AARCH64_RELATIVE as i64, &mut bad);
+        encode_sleb128(0, &mut bad);
+        let bad_elf = build_elf(
+            BASE,
+            0x500,
+            &[
+                (DT_ANDROID_REL, BASE + 0x200),
+                (DT_ANDROID_RELSZ, bad.len() as u64),
+            ],
+            0x200,
+            &bad,
+        );
+        assert!(Image::parse(&bad_elf).is_err());
+    }
+
+    #[test]
+    fn malformed_aps2_streams_are_rejected() {
+        const BASE: u64 = 0x1000;
+        let check_err = |payload: &[u8]| {
+            let elf = build_elf(
+                BASE,
+                0x400,
+                &[
+                    (DT_ANDROID_RELA, BASE + 0x200),
+                    (DT_ANDROID_RELASZ, payload.len() as u64),
+                ],
+                0x200,
+                payload,
+            );
+            assert!(
+                Image::parse(&elf).is_err(),
+                "expected error for {payload:x?}"
+            );
+        };
+
+        // Bad magic / empty / truncated header
+        check_err(&[]);
+        check_err(b"APS1\x00\x00");
+        check_err(b"APS2");
+        check_err(b"APS2\x01"); // missing initial offset
+
+        // Truncated SLEB128 mid-stream
+        check_err(b"APS2\x80");
+        // Overlong (11-byte) SLEB128
+        check_err(b"APS2\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00");
+        // Non-canonical 10th SLEB128 byte
+        check_err(b"APS2\x80\x80\x80\x80\x80\x80\x80\x80\x80\x02");
+
+        // Negative num_relocs (-1)
+        check_err(b"APS2\x7f\x00");
+
+        // group_size == 0
+        check_err(b"APS2\x01\x00\x00\x00");
+
+        // group_size > remaining
+        check_err(b"APS2\x01\x00\x02\x00");
+
+        // Unknown group_flags bit (16)
+        check_err(b"APS2\x01\x00\x01\x10");
+
+        // Offset underflow (0 + (-8))
+        let mut underflow = Vec::from(&APS2_MAGIC[..]);
+        encode_sleb128(1, &mut underflow);
+        encode_sleb128(0, &mut underflow);
+        encode_sleb128(1, &mut underflow);
+        encode_sleb128(RELOCATION_GROUPED_BY_INFO_FLAG as i64, &mut underflow);
+        encode_sleb128(R_AARCH64_RELATIVE as i64, &mut underflow);
+        encode_sleb128(-8, &mut underflow);
+        check_err(&underflow);
+
+        // Excessive relocation count exceeding file-size bound
+        let mut huge = Vec::from(&APS2_MAGIC[..]);
+        encode_sleb128(1_000_000, &mut huge);
+        encode_sleb128(0, &mut huge);
+        check_err(&huge);
+
+        // Missing DT_ANDROID_RELASZ
+        let missing_sz = build_elf(
+            BASE,
+            0x400,
+            &[(DT_ANDROID_RELA, BASE + 0x200)],
+            0x200,
+            b"APS2\x00\x00",
+        );
+        assert!(Image::parse(&missing_sz).is_err());
+    }
+
+    #[test]
+    fn relr_decodes_standard_android_and_section_tables_with_chained_bitmaps() {
+        const BASE: u64 = 0x1000;
+        // Relocate:
+        // - BASE + 0x300 (even entry)
+        // - bitmap 1 (base = BASE + 0x308): bit 0 -> BASE + 0x308, bit 2 -> BASE + 0x318, bit 62 -> BASE + 0x4f8
+        // - bitmap 2 (base = BASE + 0x308 + 63*8 = BASE + 0x500): bit 0 -> BASE + 0x500, bit 1 -> BASE + 0x508
+        let relr_entries = [
+            BASE + 0x300,
+            1 | (1u64 << 1) | (1u64 << 3) | (1u64 << 63),
+            1 | (1u64 << 1) | (1u64 << 2),
+        ];
+        let mut relr_bytes = Vec::new();
+        for entry in relr_entries {
+            relr_bytes.extend_from_slice(&entry.to_le_bytes());
+        }
+
+        let targets = [
+            (0x300usize, BASE + 0x700),
+            (0x308, BASE + 0x708),
+            (0x318, BASE + 0x718),
+            (0x4f8, BASE + 0x720),
+            (0x500, BASE + 0x728),
+            (0x508, BASE + 0x730),
+        ];
+
+        for (addr_tag, size_tag, ent_tag) in [
+            (DT_RELR, DT_RELRSZ, DT_RELRENT),
+            (DT_ANDROID_RELR, DT_ANDROID_RELRSZ, DT_ANDROID_RELRENT),
+        ] {
+            let mut elf = build_elf(
+                BASE,
+                0x800,
+                &[
+                    (addr_tag, BASE + 0x200),
+                    (size_tag, relr_bytes.len() as u64),
+                    (ent_tag, RELR_SIZE as u64),
+                ],
+                0x200,
+                &relr_bytes,
+            );
+            for &(off, val) in &targets {
+                elf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+            }
+            let image = Image::parse(&elf).expect("valid RELR");
+            for &(off, val) in &targets {
+                let slot = BASE + off as u64;
+                assert!(
+                    image.is_relocated(slot),
+                    "slot {slot:#x} should be relocated"
+                );
+                assert_eq!(image.pointer(slot), Some(val));
+                assert_eq!(image.pointers_to(val), vec![slot]);
+            }
+            assert!(!image.is_relocated(BASE + 0x310));
+        }
+
+        // Also verify SHT_RELR fallback when no DT_RELR dynamic tags exist.
+        let mut elf = build_elf(BASE, 0x900, &[], 0x200, &relr_bytes);
+        for &(off, val) in &targets {
+            elf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        }
+        // Section header table at 0x800 (2 sections: NULL + SHT_RELR).
+        elf[0x28..0x30].copy_from_slice(&0x800u64.to_le_bytes());
+        elf[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        elf[0x3c..0x3e].copy_from_slice(&2u16.to_le_bytes());
+        let sh = 0x840usize;
+        elf[sh + 4..sh + 8].copy_from_slice(&SHT_RELR.to_le_bytes());
+        elf[sh + 8..sh + 16].copy_from_slice(&SHF_ALLOC.to_le_bytes());
+        elf[sh + 16..sh + 24].copy_from_slice(&(BASE + 0x200).to_le_bytes());
+        elf[sh + 24..sh + 32].copy_from_slice(&0x200u64.to_le_bytes());
+        elf[sh + 32..sh + 40].copy_from_slice(&(relr_bytes.len() as u64).to_le_bytes());
+        elf[sh + 56..sh + 64].copy_from_slice(&(RELR_SIZE as u64).to_le_bytes());
+
+        let image = Image::parse(&elf).expect("valid SHT_RELR");
+        for &(off, val) in &targets {
+            let slot = BASE + off as u64;
+            assert!(image.is_relocated(slot));
+            assert_eq!(image.pointer(slot), Some(val));
+        }
+
+        // Malformed RELR cases: odd entry before base, wrong DT_RELRENT, conflicting tags.
+        let bad_bitmap = build_elf(
+            BASE,
+            0x400,
+            &[
+                (DT_RELR, BASE + 0x200),
+                (DT_RELRSZ, 8),
+                (DT_RELRENT, RELR_SIZE as u64),
+            ],
+            0x200,
+            &3u64.to_le_bytes(),
+        );
+        assert!(Image::parse(&bad_bitmap).is_err());
+
+        let bad_ent = build_elf(
+            BASE,
+            0x400,
+            &[(DT_RELR, BASE + 0x200), (DT_RELRSZ, 8), (DT_RELRENT, 4)],
+            0x200,
+            &(BASE + 0x300).to_le_bytes(),
+        );
+        assert!(Image::parse(&bad_ent).is_err());
+
+        let conflicting = build_elf(
+            BASE,
+            0x400,
+            &[
+                (DT_RELR, BASE + 0x200),
+                (DT_RELRSZ, 8),
+                (DT_RELRENT, 8),
+                (DT_ANDROID_RELR, BASE + 0x200),
+                (DT_ANDROID_RELRSZ, 8),
+                (DT_ANDROID_RELRENT, 8),
+            ],
+            0x200,
+            &(BASE + 0x300).to_le_bytes(),
+        );
+        assert!(Image::parse(&conflicting).is_err());
     }
 }
