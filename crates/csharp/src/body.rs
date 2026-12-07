@@ -2672,7 +2672,12 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         if let TypeSig::Var(_) | TypeSig::MVar(_) = target {
             return Ok(format!("({target_text})(object)({})", expr.text));
         }
-        if numeric(target) && matches!(from, TypeSig::Var(_) | TypeSig::MVar(_)) {
+        if matches!(from, TypeSig::Var(_) | TypeSig::MVar(_))
+            && !matches!(
+                target,
+                TypeSig::Primitive(Primitive::Object) | TypeSig::Ptr(_)
+            )
+        {
             return Ok(format!("({target_text})(object)({})", expr.text));
         }
         // An integer constant as an enum: the member of that value.
