@@ -26,6 +26,11 @@ public struct Mixed
     public float B;
 }
 
+public struct HandleBox
+{
+    public IntPtr Handle;
+}
+
 public struct Quad
 {
     public float X;
@@ -259,6 +264,31 @@ public static class Program
         return useFallback ? new DateTime(fallbackTicks, DateTimeKind.Utc) : input;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int FillRawHandle(int seed, out IntPtr raw)
+    {
+        raw = new IntPtr(seed * 17 + 3);
+        return seed + 1;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int GetHandleBox(int seed, out HandleBox box)
+    {
+        return FillRawHandle(seed, out box.Handle);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void BumpFirst(ref int value)
+    {
+        value += 10;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void BumpMixedFirst(ref Mixed m)
+    {
+        BumpFirst(ref m.A);
+    }
+
     public static int Main()
     {
         var h = new Holder();
@@ -288,6 +318,10 @@ public static class Program
         Console.WriteLine(ReadOptionalCoord(h));
         var dt0 = new DateTime(1000000L, DateTimeKind.Utc);
         Console.WriteLine(PickTimestamp(dt0, false, 2000000L).Ticks + " " + PickTimestamp(dt0, true, 2000000L).Ticks);
+        Console.WriteLine(GetHandleBox(5, out var box) + " " + box.Handle.ToInt64());
+        var mx = new Mixed { A = 4, B = 1.5f };
+        BumpMixedFirst(ref mx);
+        Console.WriteLine(mx.A + " " + mx.B);
         return 0;
     }
 }

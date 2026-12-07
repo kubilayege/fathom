@@ -135,12 +135,33 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.load_value(v, want)
     }
 
+    /// When `a` is a by-reference struct parameter and `want` asks for a
+    /// managed pointer to a different type (such as the struct's offset-0
+    /// field), pushes the address of that offset-0 field instead of `ldarg a`.
+    fn load_byref_arg(&mut self, a: u16, want: Option<&Ty>) -> R<bool> {
+        let p = self.sig.params[usize::from(a)].ty.clone();
+        if p.by_ref
+            && let Some(Ty::Ptr(inner)) = want
+            && p.ty != **inner
+            && self.is_struct(&p.ty)
+        {
+            let place = self
+                .place_of_type(Place::Pointee { arg: a, ty: p.ty }, inner)
+                .ok_or("a by-reference struct parameter used as a pointer to another type")?;
+            self.place_address(&place)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn load_value(&mut self, v: VarnodeId, want: Option<&Ty>) -> R<()> {
         let v = self.resolve_alias(v);
         if !self.f.vn(v).is_input()
             && let Some(a) = self.byref_arg(v)?
         {
-            self.asm.ldarg(a);
+            if !self.load_byref_arg(a, want)? {
+                self.asm.ldarg(a);
+            }
             return Ok(());
         }
         let n = self.f.vn(v);
@@ -324,28 +345,34 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     };
                 }
             }
-            // The address of a struct, as the type a `ref` wants.
-            s @ (Sem::Addr(_) | Sem::Statics(_))
-                if let Some(Ty::Ptr(inner)) = want
-                    && self.is_struct(inner) =>
-            {
-                let a = match s {
-                    Sem::Addr(a) => a,
-                    Sem::Statics(t) => Addr {
-                        base: Base::Statics(t),
-                        offset: 0,
-                        index: None,
-                    },
-                    _ => unreachable!(),
-                };
-                let place = self
-                    .place_at_any(a)?
-                    .and_then(|p| self.place_of_type(p, inner))
-                    .ok_or("the address of a struct of another type")?;
-                return self.place_address(&place);
-            }
-            // The address of a field or element: a managed pointer.
-            Sem::Addr(_) | Sem::Statics(_) => {
+            // The address of a struct, field, or element: a managed pointer.
+            s @ (Sem::Addr(_) | Sem::Statics(_)) => {
+                if let Some(Ty::Ptr(inner)) = want {
+                    let a = match s {
+                        Sem::Addr(a) => a,
+                        Sem::Statics(t) => Addr {
+                            base: Base::Statics(t),
+                            offset: 0,
+                            index: None,
+                        },
+                        _ => unreachable!(),
+                    };
+                    let candidate = self.place_at_any(a)?;
+                    if self.is_struct(inner) {
+                        let place = candidate
+                            .and_then(|p| self.place_of_type(p, inner))
+                            .ok_or("the address of a struct of another type")?;
+                        return self.place_address(&place);
+                    }
+                    if let Some(p) = candidate
+                        && self.place_ty(&p).is_some_and(|t| self.is_struct(&t))
+                    {
+                        let place = self
+                            .place_of_type(p, inner)
+                            .ok_or("the address of a struct of another type")?;
+                        return self.place_address(&place);
+                    }
+                }
                 if want.is_some_and(is_ref) {
                     fail!("a managed address used as an object reference");
                 }
@@ -356,6 +383,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             other => other,
                         };
                         let local = self.stack_local(slot, inner)?;
+                        if let Some(Ty::Ptr(want_inner)) = want
+                            && let Some(lt) = self.local_types.get(&local).cloned()
+                            && lt != **want_inner
+                            && self.is_struct(&lt)
+                        {
+                            let place = self
+                                .place_of_type(Place::Local { local, ty: lt }, want_inner)
+                                .ok_or("the address of a struct of another type")?;
+                            return self.place_address(&place);
+                        }
                         self.asm.ldloca(local);
                         Ok(())
                     }
@@ -456,6 +493,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         {
             match self.input_arg(v)? {
                 Some(a) => {
+                    if self.load_byref_arg(a, want)? {
+                        return Ok(());
+                    }
                     self.asm.ldarg(a);
                     return self.downcast(v, want);
                 }
@@ -483,6 +523,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         match self.slot_of(v)? {
             Holder::Arg(a) => {
+                if self.load_byref_arg(a, want)? {
+                    return Ok(());
+                }
                 self.asm.ldarg(a);
                 let p = self.sig.params[usize::from(a)].ty.ty.clone();
                 self.downcast_from(&p, want)
