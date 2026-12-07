@@ -1815,6 +1815,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 _ => match self.place_of(op.get_in(1))? {
                     Some(Place::Length(_)) => Some(Ty::Primitive(kind::I4)),
                     Some(p) => {
+                        let p = if self.has_union_siblings(&p) {
+                            let want = self.use_type(v, 0)?;
+                            self.disambiguate_union_place(p, want.as_ref())
+                        } else {
+                            p
+                        };
                         if let Some((_, sty)) =
                             self.nonsettable_enclosing_struct(&p, i64::from(size))
                             && matches!(
@@ -2002,6 +2008,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         return Ok(Some(self.sig.ret.ty.clone()));
                     }
                     OpCode::Call | OpCode::Callind => {
+                        if op.code() == OpCode::Call
+                            && self.rt.helper(self.target(op)) == Some(Helper::IsInst)
+                            && op.num_input() >= 3
+                            && op.get_in(1) == m
+                            && let Some(t) = self.class_ty_of(op.get_in(2))?
+                        {
+                            return Ok(Some(t));
+                        }
                         if let Some((method, types)) = self.call_params(op)?
                             && let Ok(slots) = self.arg_slots(use_op, &types)
                         {

@@ -108,6 +108,175 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         None
     }
 
+    /// Whether `p` names a field in an `[StructLayout(LayoutKind.Explicit)]`
+    /// union where multiple fields share the same byte offset.
+    pub(super) fn has_union_siblings(&self, p: &Place) -> bool {
+        match p {
+            Place::Inner {
+                field, owner_ty, ..
+            } => {
+                let Some((_, fields)) = self.struct_fields(owner_ty) else {
+                    return false;
+                };
+                let Some(off) = fields.iter().find(|f| f.0 == *field).map(|f| f.1) else {
+                    return false;
+                };
+                fields.iter().filter(|f| f.1 == off).count() > 1
+            }
+            Place::Field {
+                field, owner_ty, ..
+            } => {
+                let Some(l) = self.rt.layouts.of(owner_ty) else {
+                    return false;
+                };
+                let Some(off) = l.fields.iter().find(|f| f.0 == *field).map(|f| f.1) else {
+                    return false;
+                };
+                l.fields.iter().filter(|f| f.1 == off).count() > 1
+            }
+            _ => false,
+        }
+    }
+
+    /// For a field in an explicit-layout union with multiple fields at the
+    /// same offset, chooses the field matching `want` (by exact type, generic
+    /// constraint, or unique assignable reference type).
+    pub(super) fn disambiguate_union_place(&self, p: Place, want: Option<&Ty>) -> Place {
+        let Some(w) = want else {
+            return p;
+        };
+        let pick = |cands: &[(u32, Ty)]| -> Option<(u32, Ty)> {
+            if cands.len() <= 1 {
+                return None;
+            }
+            if let Some(m) = cands.iter().find(|(_, t)| t == w) {
+                return Some(m.clone());
+            }
+            // Check explicit generic parameter constraints (including interface
+            // constraints such as `where T : IRealmObjectBase`).
+            if let Some((container, index)) = match *w {
+                Ty::Var(n) => self
+                    .rt
+                    .metadata
+                    .type_def(self.owner)
+                    .map(|d| (d.generic_container, u32::from(n))),
+                Ty::MVar(n) => self
+                    .rt
+                    .metadata
+                    .method(self.method)
+                    .map(|m| (m.generic_container, u32::from(n))),
+                _ => None,
+            } && container != NONE
+                && let Some(gc) = self.rt.metadata.generic_container(container)
+                && index < u32::from(gc.count)
+                && let Some(gp) = self
+                    .rt
+                    .metadata
+                    .generic_parameter(gc.parameter_start + index)
+            {
+                for c in 0..u32::from(gp.constraint_count) {
+                    if let Some(ti) = self
+                        .rt
+                        .metadata
+                        .generic_constraint(u32::from(gp.constraint_start) + c)
+                    {
+                        let cty = self.rt.registration.ty(ti);
+                        if let Some(m) = cands.iter().find(|(_, t)| *t == cty) {
+                            return Some(m.clone());
+                        }
+                    }
+                }
+            }
+            let eff = self
+                .generic_param_constraint(w)
+                .unwrap_or_else(|| w.clone());
+            if let Some(m) = cands.iter().find(|(_, t)| *t == eff) {
+                return Some(m.clone());
+            }
+            if is_ref(&eff) && eff != Ty::Primitive(kind::OBJECT) {
+                let mut matches = cands.iter().filter(|(_, t)| {
+                    is_ref(t) && (self.assignable_ref(t, &eff) || self.assignable_ref(&eff, t))
+                });
+                if let Some(first) = matches.next()
+                    && matches.next().is_none()
+                {
+                    return Some(first.clone());
+                }
+            }
+            None
+        };
+        match p {
+            Place::Inner {
+                outer,
+                owner,
+                field,
+                owner_ty,
+                ty,
+            } => {
+                if let Some((_, fields)) = self.struct_fields(&owner_ty)
+                    && let Some(off) = fields.iter().find(|f| f.0 == field).map(|f| f.1)
+                {
+                    let cands: Vec<(u32, Ty)> = fields
+                        .into_iter()
+                        .filter(|f| f.1 == off)
+                        .map(|f| (f.0, f.2))
+                        .collect();
+                    if let Some((fi, fty)) = pick(&cands) {
+                        return Place::Inner {
+                            outer,
+                            owner,
+                            field: fi,
+                            owner_ty,
+                            ty: fty,
+                        };
+                    }
+                }
+                Place::Inner {
+                    outer,
+                    owner,
+                    field,
+                    owner_ty,
+                    ty,
+                }
+            }
+            Place::Field {
+                owner,
+                field,
+                owner_ty,
+                ty,
+                object,
+            } => {
+                if let Some(l) = self.rt.layouts.of(&owner_ty)
+                    && let Some(off) = l.fields.iter().find(|f| f.0 == field).map(|f| f.1)
+                {
+                    let cands: Vec<(u32, Ty)> = l
+                        .fields
+                        .iter()
+                        .filter(|f| f.1 == off)
+                        .map(|f| (f.0, f.2.clone()))
+                        .collect();
+                    if let Some((fi, fty)) = pick(&cands) {
+                        return Place::Field {
+                            owner,
+                            field: fi,
+                            owner_ty,
+                            ty: fty,
+                            object,
+                        };
+                    }
+                }
+                Place::Field {
+                    owner,
+                    field,
+                    owner_ty,
+                    ty,
+                    object,
+                }
+            }
+            other => other,
+        }
+    }
+
     /// Where a value-type receiver lives, when it is a `ref` parameter or
     /// an address within an object, a static or an array (a stack slot is
     /// loaded as before).

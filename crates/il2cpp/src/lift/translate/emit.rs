@@ -497,6 +497,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         self.asm.ldloc(local);
                     }
                     Some(p) => {
+                        let p = if self.has_union_siblings(&p) {
+                            let want = self.use_type(v, 0)?;
+                            self.disambiguate_union_place(p, want.as_ref())
+                        } else {
+                            p
+                        };
                         // The first field of a struct, loaded into the
                         // variable of that struct (one field the size of the
                         // struct): the struct.
@@ -578,6 +584,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         self.asm.stloc(local);
                     }
                     Some(p) => {
+                        let p = if self.has_union_siblings(&p) {
+                            let want = self.ty(value)?;
+                            self.disambiguate_union_place(p, want.as_ref())
+                        } else {
+                            p
+                        };
                         let store_size = i64::from(self.f.vn(value).get_size());
                         if let Some((outer, sty)) =
                             self.nonsettable_enclosing_struct(&p, store_size)

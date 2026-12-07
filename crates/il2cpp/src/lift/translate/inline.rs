@@ -1717,6 +1717,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         self.asm.ldloc(local);
                     }
                     Some(p) => {
+                        let p = if self.has_union_siblings(&p) {
+                            let want = self.use_type(v, 0)?;
+                            self.disambiguate_union_place(p, want.as_ref())
+                        } else {
+                            p
+                        };
                         let whole = self.ty(v)?.filter(|w| self.is_struct(w)).and_then(|w| {
                             if self.size_of(&w) != i64::from(self.f.vn(v).get_size()) {
                                 return None;
