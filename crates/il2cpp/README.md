@@ -528,5 +528,4 @@ Status on December 5, 2026:
   pseudocode; Fathom does not try to decrypt them.
 - Method bodies are lifted only on request (`FATHOM_LIFT`, or `fathom decompile --csharp`), and only
   where the lifter models everything the method does.
-- Attributes on generic parameters and return values are not written yet.
-  Marshalling information is not in the metadata.
+- Generic-parameter custom attributes and marshalling information are not stored in IL2CPP's `global-metadata.dat` (`fathom-csharp` writes generic-parameter attributes when present in managed assemblies, and `fathom-il2cpp` writes return-value attributes from `MethodDef.return_parameter_token`).

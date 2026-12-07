@@ -868,6 +868,19 @@ pub(crate) fn start<'a>(
             }
             debug_assert_eq!(added, token);
             owners.insert(method.token, token);
+            if method.return_parameter_token != 0
+                && metadata
+                    .attribute_blob(&info, method.return_parameter_token)
+                    .is_some()
+            {
+                let ret_flags = registration.type_use(method.return_type).attrs;
+                let empty = e.builder.string("");
+                let ret_param = e
+                    .builder
+                    .add(TableId::Param, &[u32::from(ret_flags), 0, empty]);
+                param_rid += 1;
+                owners.insert(method.return_parameter_token, ret_param);
+            }
             for p in 0..u32::from(method.parameter_count) {
                 let parameter = metadata
                     .parameter(method.parameter_start + p)

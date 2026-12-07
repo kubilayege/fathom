@@ -1754,6 +1754,10 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 .enumerate()
                 .skip(own_from)
                 .map(|(index, name)| {
+                    let attr = rows
+                        .get(index)
+                        .map(|&r| self.attribute_prefix(Token::new(TableId::GenericParam, r)))
+                        .unwrap_or_default();
                     let flags = rows
                         .get(index)
                         .and_then(|&r| GenericParamRow::read(self.tables(), r).ok())
@@ -1767,7 +1771,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     } else {
                         ""
                     };
-                    format!("{prefix}{name}")
+                    format!("{attr}{prefix}{name}")
                 })
                 .collect();
             format!("<{}>", list.join(", "))
@@ -1849,6 +1853,17 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             };
             match self.signature(invoke, &generics, false) {
                 Ok((ret, params, _)) => {
+                    let return_param = self
+                        .universe
+                        .module(self.module)
+                        .metadata()
+                        .method_params(invoke)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|&p| ParamRow::read(self.tables(), p).is_ok_and(|r| r.sequence == 0));
+                    if let Some(p) = return_param {
+                        self.attribute_lines(Token::new(TableId::Param, p), "return: ");
+                    }
                     let constraints = self.constraints(token, &generics, own_from).join(" ");
                     self.line(
                         format!(
@@ -4625,7 +4640,26 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         let type_params = if method_generics.method_params.is_empty() {
             String::new()
         } else {
-            format!("<{}>", method_generics.method_params.join(", "))
+            let gp_rows = self
+                .universe
+                .module(self.module)
+                .relations
+                .generic_params
+                .get(&token)
+                .map_or(&[][..], Vec::as_slice);
+            let list: Vec<String> = method_generics
+                .method_params
+                .iter()
+                .enumerate()
+                .map(|(index, name)| {
+                    let attr = gp_rows
+                        .get(index)
+                        .map(|&r| self.attribute_prefix(Token::new(TableId::GenericParam, r)))
+                        .unwrap_or_default();
+                    format!("{attr}{name}")
+                })
+                .collect();
+            format!("<{}>", list.join(", "))
         };
         let mut constraints = self.constraints(token, method_generics, 0);
         let (modifiers, explicit) = self.method_modifiers(rid, interface);
@@ -5017,9 +5051,27 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 )
             })
         };
+        let accessor_has_return_attrs = |m: Option<u32>| {
+            m.is_some_and(|m| {
+                self.universe
+                    .module(self.module)
+                    .metadata()
+                    .method_params(m)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|&p| ParamRow::read(self.tables(), p).is_ok_and(|r| r.sequence == 0))
+                    .is_some_and(|p| {
+                        !crate::attributes::Attributes { namer: &self.namer }
+                            .of(Token::new(TableId::Param, p))
+                            .is_empty()
+                    })
+            })
+        };
         let auto = getter.is_some()
             && generated(getter)
             && generated(setter)
+            && !accessor_has_return_attrs(getter)
+            && !accessor_has_return_attrs(setter)
             && !indexer
             && !explicit
             && !interface;
@@ -5066,6 +5118,17 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 keyword
             };
             auto_accessors.push(format!("{visibility}{keyword};"));
+            let return_param = self
+                .universe
+                .module(self.module)
+                .metadata()
+                .method_params(accessor)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|&p| ParamRow::read(self.tables(), p).is_ok_and(|r| r.sequence == 0));
+            if let Some(p) = return_param {
+                self.attribute_lines(Token::new(TableId::Param, p), "return: ");
+            }
             if !has_body {
                 self.line(format!("{visibility}{keyword};"));
                 continue;
