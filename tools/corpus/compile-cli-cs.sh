@@ -28,13 +28,15 @@ sdk_root=$(dotnet --list-sdks | tail -1 | sed 's/.*\[\(.*\)\]$/\1/')
 sdk=$(dotnet --list-sdks | tail -1 | sed 's/^\([^ ]*\).*/\1/')
 csc="$sdk_root/$sdk/Roslyn/bincore/csc.dll"
 {
-  echo "-r:$unity/NetStandard/ref/2.1.0/netstandard.dll"
-  for f in "$unity"/NetStandard/compat/2.1.0/shims/netfx/*.dll; do echo "-r:$f"; done
+  api="$unity/UnityReferenceAssemblies/unity-4.8-api"
+  for f in "$api"/*.dll "$api"/Facades/*.dll; do echo "-r:$f"; done
   for f in "$unity"/Managed/UnityEngine/*.dll; do echo "-r:$f"; done
   for f in "$build"/dll/*.dll; do
     b=$(basename "$f" .dll)
     [ "$b" = "$name" ] && continue
-    case "$b" in mscorlib|netstandard|System|System.*|Mono.*|__Generated) continue;; esac
+    [ "$b" = "__Generated" ] && continue
+    [ -e "$api/$b.dll" ] && continue
+    [ -e "$api/Facades/$b.dll" ] && continue
     [ -e "$unity/Managed/UnityEngine/$b.dll" ] && continue
     echo "-r:$f"
   done
