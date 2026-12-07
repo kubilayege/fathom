@@ -23,6 +23,8 @@
 use crate::decl::{field_name, method_name};
 use crate::names::{ident, split_arity};
 use fathom_cil::det::{HashMap, HashSet};
+use fathom_cil::opcodes::{Operand, decode};
+use fathom_cil::sig::{self, TypeSig};
 use fathom_cil::tables::*;
 use fathom_cil::universe::{ModuleId, TypeDefId};
 use fathom_cil::{TableId, Token, Universe};
@@ -1501,6 +1503,103 @@ fn uses_pointers(line: &str) -> bool {
     })
 }
 
+fn sig_uses_pointers(ty: &TypeSig) -> bool {
+    match ty {
+        TypeSig::Ptr(_) | TypeSig::FnPtr(_) => true,
+        TypeSig::GenericInst(base, args) => {
+            sig_uses_pointers(base) || args.iter().any(sig_uses_pointers)
+        }
+        TypeSig::ByRef(inner)
+        | TypeSig::SzArray(inner)
+        | TypeSig::Array(inner, _)
+        | TypeSig::Pinned(inner) => sig_uses_pointers(inner),
+        TypeSig::Modified { ty, .. } => sig_uses_pointers(ty),
+        _ => false,
+    }
+}
+
+fn token_sig_uses_pointers(universe: &Universe, module: ModuleId, token: Token) -> bool {
+    let metadata = universe.module(module).metadata();
+    let tables = &metadata.tables;
+    match token.table_id() {
+        Some(TableId::Field) => FieldRow::read(tables, token.rid())
+            .ok()
+            .and_then(|r| metadata.blobs.get(r.signature.0).ok())
+            .and_then(|b| sig::field(b).ok())
+            .is_some_and(|t| sig_uses_pointers(&t)),
+        Some(TableId::MethodDef) => MethodDefRow::read(tables, token.rid())
+            .ok()
+            .and_then(|r| metadata.blobs.get(r.signature.0).ok())
+            .and_then(|b| sig::method(b).ok())
+            .is_some_and(|m| sig_uses_pointers(&m.ret) || m.params.iter().any(sig_uses_pointers)),
+        Some(TableId::MemberRef) => MemberRefRow::read(tables, token.rid())
+            .ok()
+            .and_then(|r| metadata.blobs.get(r.signature.0).ok())
+            .is_some_and(|b| {
+                if b.first().copied() == Some(sig::header::FIELD) {
+                    sig::field(b).ok().is_some_and(|t| sig_uses_pointers(&t))
+                } else {
+                    sig::method(b).ok().is_some_and(|m| {
+                        sig_uses_pointers(&m.ret) || m.params.iter().any(sig_uses_pointers)
+                    })
+                }
+            }),
+        Some(TableId::MethodSpec) => {
+            MethodSpecRow::read(tables, token.rid())
+                .ok()
+                .is_some_and(|r| {
+                    metadata
+                        .blobs
+                        .get(r.instantiation.0)
+                        .ok()
+                        .and_then(|b| sig::method_spec(b).ok())
+                        .is_some_and(|args| args.iter().any(sig_uses_pointers))
+                        || token_sig_uses_pointers(universe, module, r.method)
+                })
+        }
+        Some(TableId::TypeSpec) => TypeSpecRow::read(tables, token.rid())
+            .ok()
+            .and_then(|r| metadata.blobs.get(r.signature.0).ok())
+            .and_then(|b| sig::type_spec(b).ok())
+            .is_some_and(|t| sig_uses_pointers(&t)),
+        _ => false,
+    }
+}
+
+/// Whether any method body of `type_rid` accesses a pointer-typed field,
+/// method, or type in IL (such as `a.ptr = b.ptr` where C# text contains no
+/// `*` token).
+fn type_il_uses_pointers(universe: &Universe, module: ModuleId, type_rid: u32) -> bool {
+    let loaded = universe.module(module);
+    let metadata = loaded.metadata();
+    let tables = &metadata.tables;
+    let Ok(methods) = metadata.type_methods(type_rid) else {
+        return false;
+    };
+    for method_rid in methods {
+        let Ok(row) = MethodDefRow::read(tables, method_rid) else {
+            continue;
+        };
+        if row.rva == 0 {
+            continue;
+        }
+        let Ok(body) = loaded.assembly.method_body(row.rva) else {
+            continue;
+        };
+        let Ok(ops) = decode(body.code) else {
+            continue;
+        };
+        for inst in ops {
+            if let Operand::Token(token) = inst.operand
+                && token_sig_uses_pointers(universe, module, token)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Leaves out `unsafe` from the declaration of each type none of whose
 /// code (its nested types' included) uses pointers, and from its members'
 /// declarations.
@@ -1517,7 +1616,9 @@ fn safe_types(
         if rid == 0 || rid & NAMESPACE_SCOPE != 0 {
             continue;
         }
-        if indices.iter().any(|&i| uses_pointers(&out[i])) {
+        if indices.iter().any(|&i| uses_pointers(&out[i]))
+            || type_il_uses_pointers(universe, module, rid)
+        {
             // Its enclosing types contain its code too.
             let mut current = rid;
             unsafe_code.insert(current);
