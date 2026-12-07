@@ -5701,14 +5701,19 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         };
         let required = signature.required_param_count.min(signature.params.len());
         let mut texts = Vec::new();
+        let is_operator = callee.operator.is_some();
         for (index, (arg, param)) in rest
             .iter()
             .zip(&signature.params)
             .enumerate()
             .take(required)
         {
-            let mode = callee.modes.get(index).copied().unwrap_or("");
-            texts.push(self.argument(arg, param, mode)?);
+            if is_operator && let TypeSig::ByRef(inner) = unmodified(param) {
+                texts.push(self.address_as(arg, Some(inner))?);
+            } else {
+                let mode = callee.modes.get(index).copied().unwrap_or("");
+                texts.push(self.argument(arg, param, mode)?);
+            }
         }
         if vararg {
             let mut extra = Vec::new();
