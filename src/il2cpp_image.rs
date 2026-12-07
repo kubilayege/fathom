@@ -1,5 +1,6 @@
-//! Loaded-address view of an AArch64 `libil2cpp.so`: bytes by virtual address and
-//! the pointers the dynamic loader would write, without applying a load bias.
+//! Loaded-address view of an AArch64 `libil2cpp.so` (ELF) or iOS `UnityFramework`
+//! (Mach-O): bytes by virtual address and the pointers the dynamic loader would
+//! write, without applying a load bias.
 
 use std::collections::HashMap;
 
@@ -42,6 +43,53 @@ const RELOCATION_GROUP_KNOWN_FLAGS: u64 = RELOCATION_GROUPED_BY_INFO_FLAG
     | RELOCATION_GROUPED_BY_ADDEND_FLAG
     | RELOCATION_GROUP_HAS_ADDEND_FLAG;
 
+// Mach-O header and universal binary constants.
+const MH_MAGIC_64: u32 = 0xfeed_facf;
+const MH_MAGIC_64_BYTES: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
+const FAT_MAGIC: [u8; 4] = [0xca, 0xfe, 0xba, 0xbe];
+const FAT_CIGAM: [u8; 4] = [0xbe, 0xba, 0xfe, 0xca];
+const FAT_MAGIC_64: [u8; 4] = [0xca, 0xfe, 0xba, 0xbf];
+const FAT_CIGAM_64: [u8; 4] = [0xbf, 0xba, 0xfe, 0xca];
+const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+const CPU_SUBTYPE_MASK: u32 = 0x00ff_ffff;
+const CPU_SUBTYPE_ARM64_ALL: u32 = 0;
+
+// Mach-O load commands.
+const LC_SEGMENT_64: u32 = 0x19;
+const LC_DYLD_INFO: u32 = 0x22;
+const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
+const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
+
+// Mach-O segment and section flags.
+const VM_PROT_WRITE: u32 = 2;
+const VM_PROT_EXECUTE: u32 = 4;
+const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
+const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
+
+// Mach-O chained fixups constants.
+const DYLD_CHAINED_PTR_START_NONE: u16 = 0xffff;
+const DYLD_CHAINED_PTR_START_MULTI: u16 = 0x8000;
+const DYLD_CHAINED_PTR_START_LAST: u16 = 0x8000;
+const DYLD_CHAINED_PTR_ARM64E: u16 = 1;
+const DYLD_CHAINED_PTR_64: u16 = 2;
+const DYLD_CHAINED_PTR_64_OFFSET: u16 = 6;
+const DYLD_CHAINED_PTR_ARM64E_USERLAND: u16 = 7;
+const DYLD_CHAINED_PTR_ARM64E_USERLAND24: u16 = 12;
+
+// Mach-O LC_DYLD_INFO rebase opcodes.
+const REBASE_TYPE_POINTER: u8 = 1;
+const REBASE_OPCODE_MASK: u8 = 0xf0;
+const REBASE_IMMEDIATE_MASK: u8 = 0x0f;
+const REBASE_OPCODE_DONE: u8 = 0x00;
+const REBASE_OPCODE_SET_TYPE_IMM: u8 = 0x10;
+const REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB: u8 = 0x20;
+const REBASE_OPCODE_ADD_ADDR_ULEB: u8 = 0x30;
+const REBASE_OPCODE_ADD_ADDR_IMM_SCALED: u8 = 0x40;
+const REBASE_OPCODE_DO_REBASE_IMM_TIMES: u8 = 0x50;
+const REBASE_OPCODE_DO_REBASE_ULEB_TIMES: u8 = 0x60;
+const REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB: u8 = 0x70;
+const REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB: u8 = 0x80;
+
 struct Segment {
     address: u64,
     offset: u64,
@@ -50,15 +98,43 @@ struct Segment {
     executable: bool,
 }
 
+struct CodeRange {
+    address: u64,
+    size: u64,
+}
+
 pub(crate) struct Image<'a> {
     data: &'a [u8],
     segments: Vec<Segment>,
+    code_ranges: Vec<CodeRange>,
     /// A slot the loader rewrites: `Some` is a local pointer, `None` depends on a symbol.
     relocated: HashMap<u64, Option<u64>>,
 }
 
 impl<'a> Image<'a> {
     pub(crate) fn parse(data: &'a [u8]) -> Result<Self> {
+        let Some(magic) = data.get(..4) else {
+            return Err(
+                "The IL2CPP library must be a 64-bit little-endian AArch64 ELF or Mach-O binary"
+                    .into(),
+            );
+        };
+        let magic: [u8; 4] = magic.try_into().expect("4 bytes");
+        match magic {
+            [0x7f, b'E', b'L', b'F'] => Self::parse_elf(data),
+            MH_MAGIC_64_BYTES => Self::parse_macho_thin(data),
+            FAT_MAGIC | FAT_CIGAM | FAT_MAGIC_64 | FAT_CIGAM_64 => {
+                let slice = extract_macho_arm64_slice(data)?;
+                Self::parse_macho_thin(slice)
+            }
+            _ => Err(
+                "The IL2CPP library must be a 64-bit little-endian AArch64 ELF or Mach-O binary"
+                    .into(),
+            ),
+        }
+    }
+
+    fn parse_elf(data: &'a [u8]) -> Result<Self> {
         let u16_at = |at: usize| Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?));
         let u32_at = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
         let u64_at = |at: usize| Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?));
@@ -102,9 +178,18 @@ impl<'a> Image<'a> {
                 _ => {}
             }
         }
+        let code_ranges = segments
+            .iter()
+            .filter(|segment| segment.executable)
+            .map(|segment| CodeRange {
+                address: segment.address,
+                size: segment.file_size,
+            })
+            .collect();
         let mut image = Self {
             data,
             segments,
+            code_ranges,
             relocated: HashMap::new(),
         };
         let mut tags: HashMap<u64, u64> = HashMap::new();
@@ -285,6 +370,200 @@ impl<'a> Image<'a> {
         Ok(image)
     }
 
+    fn parse_macho_thin(data: &'a [u8]) -> Result<Self> {
+        let u32_at = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+        let u64_at = |at: usize| Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?));
+        let truncated = "The Mach-O IL2CPP library has truncated headers";
+
+        if u32_at(0) != Some(MH_MAGIC_64) || u32_at(4) != Some(CPU_TYPE_ARM64) {
+            return Err("The Mach-O IL2CPP library must be 64-bit little-endian ARM64".into());
+        }
+        let ncmds = u32_at(16).ok_or(truncated)? as usize;
+        let sizeofcmds = u32_at(20).ok_or(truncated)? as usize;
+        let cmds_end = 32usize
+            .checked_add(sizeofcmds)
+            .filter(|&end| end <= data.len())
+            .ok_or(truncated)?;
+
+        let mut all_segments: Vec<(u64, u64, u64, u64)> = Vec::new();
+        let mut segments = Vec::new();
+        let mut il2cpp_code_ranges = Vec::new();
+        let mut text_code_ranges = Vec::new();
+        let mut other_code_ranges = Vec::new();
+        let mut text_vmaddr = None;
+        let mut first_file_vmaddr = None;
+        let mut chained_fixups = None;
+        let mut dyld_rebase = None;
+
+        let mut cursor = 32usize;
+        for _ in 0..ncmds {
+            if cursor + 8 > cmds_end {
+                return Err(truncated.into());
+            }
+            let cmd = u32_at(cursor).ok_or(truncated)?;
+            let cmdsize = u32_at(cursor + 4).ok_or(truncated)? as usize;
+            let next_cursor = cursor
+                .checked_add(cmdsize)
+                .filter(|&end| cmdsize >= 8 && end <= cmds_end)
+                .ok_or(truncated)?;
+
+            match cmd {
+                LC_SEGMENT_64 => {
+                    if cmdsize < 72 {
+                        return Err(truncated.into());
+                    }
+                    let segname = fixed_cstr(data.get(cursor + 8..cursor + 24).ok_or(truncated)?);
+                    let vmaddr = u64_at(cursor + 24).ok_or(truncated)?;
+                    let vmsize = u64_at(cursor + 32).ok_or(truncated)?;
+                    let fileoff = u64_at(cursor + 40).ok_or(truncated)?;
+                    let filesize = u64_at(cursor + 48).ok_or(truncated)?;
+                    let initprot = u32_at(cursor + 60).ok_or(truncated)?;
+                    let nsects = u32_at(cursor + 64).ok_or(truncated)? as usize;
+
+                    all_segments.push((vmaddr, vmsize, fileoff, filesize));
+
+                    if segname == "__TEXT" {
+                        text_vmaddr = Some(vmaddr);
+                    }
+                    if filesize > 0 && fileoff == 0 && first_file_vmaddr.is_none() {
+                        first_file_vmaddr = Some(vmaddr);
+                    }
+
+                    let is_pagezero = filesize == 0 && initprot == 0;
+                    if !is_pagezero && filesize > 0 {
+                        let file_end = fileoff
+                            .checked_add(filesize)
+                            .ok_or("Mach-O segment file range overflow")?;
+                        if file_end > data.len() as u64 {
+                            return Err("Mach-O segment extends past end of file".into());
+                        }
+                        let writable = initprot & VM_PROT_WRITE != 0;
+                        let executable = initprot & VM_PROT_EXECUTE != 0;
+                        segments.push(Segment {
+                            address: vmaddr,
+                            offset: fileoff,
+                            file_size: filesize,
+                            writable,
+                            executable,
+                        });
+
+                        nsects
+                            .checked_mul(80)
+                            .and_then(|n| 72usize.checked_add(n))
+                            .filter(|&need| need <= cmdsize)
+                            .ok_or(truncated)?;
+                        for s in 0..nsects {
+                            let sat = cursor + 72 + s * 80;
+                            let sectname = fixed_cstr(data.get(sat..sat + 16).ok_or(truncated)?);
+                            let addr = u64_at(sat + 32).ok_or(truncated)?;
+                            let size = u64_at(sat + 40).ok_or(truncated)?;
+                            let offset = u64::from(u32_at(sat + 48).ok_or(truncated)?);
+                            let sect_flags = u32_at(sat + 64).ok_or(truncated)?;
+
+                            if executable
+                                && size >= 4
+                                && offset
+                                    .checked_add(size)
+                                    .is_some_and(|end| end <= data.len() as u64)
+                            {
+                                let range = CodeRange {
+                                    address: addr,
+                                    size,
+                                };
+                                if sectname == "il2cpp" {
+                                    il2cpp_code_ranges.push(range);
+                                } else if sectname == "__text" {
+                                    text_code_ranges.push(range);
+                                } else if sect_flags
+                                    & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)
+                                    != 0
+                                {
+                                    other_code_ranges.push(range);
+                                }
+                            }
+                        }
+                    }
+                }
+                LC_DYLD_CHAINED_FIXUPS => {
+                    if cmdsize < 16 {
+                        return Err(truncated.into());
+                    }
+                    let dataoff = u32_at(cursor + 8).ok_or(truncated)? as usize;
+                    let datasize = u32_at(cursor + 12).ok_or(truncated)? as usize;
+                    if datasize > 0 {
+                        chained_fixups = Some((dataoff, datasize));
+                    }
+                }
+                LC_DYLD_INFO | LC_DYLD_INFO_ONLY => {
+                    if cmdsize < 48 {
+                        return Err(truncated.into());
+                    }
+                    let rebase_off = u32_at(cursor + 8).ok_or(truncated)? as usize;
+                    let rebase_size = u32_at(cursor + 12).ok_or(truncated)? as usize;
+                    if rebase_size > 0 {
+                        dyld_rebase = Some((rebase_off, rebase_size));
+                    }
+                }
+                _ => {}
+            }
+            cursor = next_cursor;
+        }
+
+        let mut code_ranges = Vec::new();
+        code_ranges.extend(il2cpp_code_ranges);
+        code_ranges.extend(text_code_ranges);
+        code_ranges.extend(other_code_ranges);
+        if code_ranges.is_empty() {
+            code_ranges.extend(segments.iter().filter(|s| s.executable).map(|s| CodeRange {
+                address: s.address,
+                size: s.file_size,
+            }));
+        }
+
+        let preferred_load_addr = text_vmaddr
+            .or(first_file_vmaddr)
+            .or_else(|| segments.first().map(|s| s.address))
+            .unwrap_or(0);
+
+        let mut image = Self {
+            data,
+            segments,
+            code_ranges,
+            relocated: HashMap::new(),
+        };
+
+        let mut relocated = HashMap::new();
+        if let Some((off, size)) = chained_fixups {
+            let fixup_bytes = data
+                .get(
+                    off..off
+                        .checked_add(size)
+                        .ok_or("Mach-O chained fixups range overflow")?,
+                )
+                .ok_or("Mach-O chained fixups table extends past end of file")?;
+            parse_macho_chained_fixups(&image, fixup_bytes, preferred_load_addr, &mut relocated)?;
+        }
+        if let Some((off, size)) = dyld_rebase {
+            let rebase_bytes = data
+                .get(
+                    off..off
+                        .checked_add(size)
+                        .ok_or("Mach-O rebase range overflow")?,
+                )
+                .ok_or("Mach-O rebase table extends past end of file")?;
+            let max_relocs = (data.len() as u64).max(4096);
+            parse_macho_dyld_rebase(
+                &image,
+                rebase_bytes,
+                &all_segments,
+                max_relocs,
+                &mut relocated,
+            )?;
+        }
+        image.relocated = relocated;
+        Ok(image)
+    }
+
     /// Loaded segments as (address, file offset, size).
     pub(crate) fn segments(&self) -> Vec<(u64, u64, u64)> {
         self.segments
@@ -295,20 +574,18 @@ impl<'a> Image<'a> {
 
     pub(crate) fn is_code(&self, address: u64) -> bool {
         address.is_multiple_of(4)
-            && self.segments.iter().any(|segment| {
-                segment.executable
-                    && address
-                        .checked_sub(segment.address)
-                        .is_some_and(|delta| delta + 4 <= segment.file_size)
+            && self.code_ranges.iter().any(|range| {
+                address
+                    .checked_sub(range.address)
+                    .is_some_and(|delta| delta + 4 <= range.size)
             })
     }
 
-    /// The end of the executable segment that holds `address`.
+    /// The end of the executable code range that holds `address`.
     pub(crate) fn code_end(&self, address: u64) -> Option<u64> {
-        self.segments.iter().find_map(|segment| {
-            let delta = address.checked_sub(segment.address)?;
-            (segment.executable && delta < segment.file_size)
-                .then(|| segment.address + segment.file_size)
+        self.code_ranges.iter().find_map(|range| {
+            let delta = address.checked_sub(range.address)?;
+            (delta < range.size).then(|| range.address + range.size)
         })
     }
 
@@ -497,6 +774,393 @@ fn for_each_relr_slot(table: &[u8], mut visit: impl FnMut(u64) -> Option<()>) ->
         }
     }
     Some(())
+}
+
+fn fixed_cstr(bytes: &[u8]) -> &str {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end]).unwrap_or("")
+}
+
+fn decode_uleb128(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
+        result |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(result);
+        }
+        shift += 7;
+    }
+    None
+}
+
+/// Extracts the 64-bit ARM64 thin Mach-O slice from a universal (fat) Mach-O binary.
+pub(crate) fn extract_macho_arm64_slice(data: &[u8]) -> Result<&[u8]> {
+    let truncated = "The universal Mach-O library has a truncated fat header";
+    let magic: [u8; 4] = data.get(..4).ok_or(truncated)?.try_into().expect("4 bytes");
+    let (is_64, big_endian) = match magic {
+        FAT_MAGIC => (false, true),
+        FAT_CIGAM => (false, false),
+        FAT_MAGIC_64 => (true, true),
+        FAT_CIGAM_64 => (true, false),
+        _ => return Err("Unrecognized universal Mach-O magic".into()),
+    };
+    let read_u32 = |at: usize| -> Option<u32> {
+        let bytes: [u8; 4] = data.get(at..at + 4)?.try_into().ok()?;
+        Some(if big_endian {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        })
+    };
+    let read_u64 = |at: usize| -> Option<u64> {
+        let bytes: [u8; 8] = data.get(at..at + 8)?.try_into().ok()?;
+        Some(if big_endian {
+            u64::from_be_bytes(bytes)
+        } else {
+            u64::from_le_bytes(bytes)
+        })
+    };
+    let nfat_arch = read_u32(4).ok_or(truncated)? as usize;
+    if nfat_arch == 0 || nfat_arch > 64 {
+        return Err("The universal Mach-O header has an invalid slice count".into());
+    }
+    let entry_size = if is_64 { 32 } else { 20 };
+    let mut chosen: Option<(u32, &[u8])> = None;
+    for index in 0..nfat_arch {
+        let at = 8usize
+            .checked_add(index.checked_mul(entry_size).ok_or(truncated)?)
+            .ok_or(truncated)?;
+        let cputype = read_u32(at).ok_or(truncated)?;
+        let cpusubtype = read_u32(at + 4).ok_or(truncated)?;
+        let (offset, size) = if is_64 {
+            (
+                read_u64(at + 8).ok_or(truncated)?,
+                read_u64(at + 16).ok_or(truncated)?,
+            )
+        } else {
+            (
+                u64::from(read_u32(at + 8).ok_or(truncated)?),
+                u64::from(read_u32(at + 12).ok_or(truncated)?),
+            )
+        };
+        if cputype != CPU_TYPE_ARM64 {
+            continue;
+        }
+        let start = usize::try_from(offset).map_err(|_| truncated)?;
+        let len = usize::try_from(size).map_err(|_| truncated)?;
+        let end = start.checked_add(len).ok_or(truncated)?;
+        let slice = data
+            .get(start..end)
+            .ok_or("The universal Mach-O ARM64 slice extends past end of file")?;
+        let subtype = cpusubtype & CPU_SUBTYPE_MASK;
+        if subtype == CPU_SUBTYPE_ARM64_ALL {
+            return Ok(slice);
+        }
+        if chosen.is_none() {
+            chosen = Some((subtype, slice));
+        }
+    }
+    chosen
+        .map(|(_, slice)| slice)
+        .ok_or_else(|| "The universal Mach-O library does not contain an ARM64 slice".into())
+}
+
+fn parse_macho_chained_fixups(
+    image: &Image<'_>,
+    fixup_bytes: &[u8],
+    preferred_load_addr: u64,
+    relocated: &mut HashMap<u64, Option<u64>>,
+) -> Result<()> {
+    let malformed = "The Mach-O library has malformed LC_DYLD_CHAINED_FIXUPS data";
+    let u16_at = |buf: &[u8], at: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(buf.get(at..at + 2)?.try_into().ok()?))
+    };
+    let u32_at = |buf: &[u8], at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(buf.get(at..at + 4)?.try_into().ok()?))
+    };
+    let u64_at = |buf: &[u8], at: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(buf.get(at..at + 8)?.try_into().ok()?))
+    };
+
+    if fixup_bytes.len() < 28 {
+        return Err(malformed.into());
+    }
+    let fixups_version = u32_at(fixup_bytes, 0).ok_or(malformed)?;
+    if fixups_version != 0 {
+        return Err(format!("Unsupported Mach-O chained fixups version {fixups_version}").into());
+    }
+    let starts_offset = u32_at(fixup_bytes, 4).ok_or(malformed)? as usize;
+    let starts_in_image = fixup_bytes.get(starts_offset..).ok_or(malformed)?;
+    let seg_count = u32_at(starts_in_image, 0).ok_or(malformed)? as usize;
+    if seg_count
+        .checked_mul(4)
+        .and_then(|n| 4usize.checked_add(n))
+        .is_none_or(|need| need > starts_in_image.len())
+    {
+        return Err(malformed.into());
+    }
+
+    for seg_idx in 0..seg_count {
+        let seg_info_off = u32_at(starts_in_image, 4 + seg_idx * 4).ok_or(malformed)? as usize;
+        if seg_info_off == 0 {
+            continue;
+        }
+        let seg_info = starts_in_image.get(seg_info_off..).ok_or(malformed)?;
+        if seg_info.len() < 22 {
+            return Err(malformed.into());
+        }
+        let seg_info_size = u32_at(seg_info, 0).ok_or(malformed)? as usize;
+        let seg_info_slice = seg_info
+            .get(..seg_info_size.min(seg_info.len()))
+            .filter(|s| s.len() >= 22)
+            .ok_or(malformed)?;
+        let page_size = u16_at(seg_info_slice, 4).ok_or(malformed)?;
+        let pointer_format = u16_at(seg_info_slice, 6).ok_or(malformed)?;
+        let segment_offset = u64_at(seg_info_slice, 8).ok_or(malformed)?;
+        let page_count = u16_at(seg_info_slice, 20).ok_or(malformed)? as usize;
+        if page_count == 0 {
+            continue;
+        }
+        if page_size == 0
+            || page_count
+                .checked_mul(2)
+                .and_then(|n| 22usize.checked_add(n))
+                .is_none_or(|need| need > seg_info_slice.len())
+        {
+            return Err(malformed.into());
+        }
+        let seg_base_va = preferred_load_addr
+            .checked_add(segment_offset)
+            .ok_or(malformed)?;
+
+        for page_idx in 0..page_count {
+            let page_start = u16_at(seg_info_slice, 22 + page_idx * 2).ok_or(malformed)?;
+            if page_start == DYLD_CHAINED_PTR_START_NONE {
+                continue;
+            }
+            let page_base_va = seg_base_va
+                .checked_add(u64::from(page_idx as u32) * u64::from(page_size))
+                .ok_or(malformed)?;
+            if (page_start & DYLD_CHAINED_PTR_START_MULTI) != 0 {
+                let mut overflow_idx = usize::from(page_start & !DYLD_CHAINED_PTR_START_MULTI);
+                for _ in 0..=seg_info_slice.len() / 2 {
+                    let entry = u16_at(seg_info_slice, 22 + overflow_idx * 2).ok_or(malformed)?;
+                    let start_offset = entry & !DYLD_CHAINED_PTR_START_LAST;
+                    let start_va = page_base_va
+                        .checked_add(u64::from(start_offset))
+                        .ok_or(malformed)?;
+                    walk_chained_fixups(
+                        image,
+                        start_va,
+                        pointer_format,
+                        preferred_load_addr,
+                        relocated,
+                    )?;
+                    if (entry & DYLD_CHAINED_PTR_START_LAST) != 0 {
+                        break;
+                    }
+                    overflow_idx += 1;
+                }
+            } else {
+                let start_va = page_base_va
+                    .checked_add(u64::from(page_start))
+                    .ok_or(malformed)?;
+                walk_chained_fixups(
+                    image,
+                    start_va,
+                    pointer_format,
+                    preferred_load_addr,
+                    relocated,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn walk_chained_fixups(
+    image: &Image<'_>,
+    start_va: u64,
+    pointer_format: u16,
+    preferred_load_addr: u64,
+    relocated: &mut HashMap<u64, Option<u64>>,
+) -> Result<()> {
+    let mut slot_va = start_va;
+    loop {
+        let Some(raw) = image.u64_at(slot_va) else {
+            return Err("Mach-O chained fixup pointer is outside loaded segments".into());
+        };
+        let (value, next_delta) = match pointer_format {
+            DYLD_CHAINED_PTR_64 => {
+                let bind = (raw >> 63) != 0;
+                let next = ((raw >> 51) & 0xfff) * 4;
+                let value = if bind {
+                    None
+                } else {
+                    let target = raw & 0x0000_000f_ffff_ffff;
+                    let high8 = (raw >> 36) & 0xff;
+                    Some(target | (high8 << 56))
+                };
+                (value, next)
+            }
+            DYLD_CHAINED_PTR_64_OFFSET => {
+                let bind = (raw >> 63) != 0;
+                let next = ((raw >> 51) & 0xfff) * 4;
+                let value = if bind {
+                    None
+                } else {
+                    let offset = raw & 0x0000_000f_ffff_ffff;
+                    let high8 = (raw >> 36) & 0xff;
+                    Some(preferred_load_addr.wrapping_add(offset) | (high8 << 56))
+                };
+                (value, next)
+            }
+            DYLD_CHAINED_PTR_ARM64E => {
+                let auth = (raw >> 63) != 0;
+                let bind = ((raw >> 62) & 1) != 0;
+                let next = ((raw >> 51) & 0x7ff) * 8;
+                let value = if bind {
+                    None
+                } else if auth {
+                    let offset = raw & 0xffff_ffff;
+                    Some(preferred_load_addr.wrapping_add(offset))
+                } else {
+                    let target = raw & 0x0000_07ff_ffff_ffff;
+                    let high8 = (raw >> 43) & 0xff;
+                    Some(target | (high8 << 56))
+                };
+                (value, next)
+            }
+            DYLD_CHAINED_PTR_ARM64E_USERLAND | DYLD_CHAINED_PTR_ARM64E_USERLAND24 => {
+                let auth = (raw >> 63) != 0;
+                let bind = ((raw >> 62) & 1) != 0;
+                let next = ((raw >> 51) & 0x7ff) * 8;
+                let value = if bind {
+                    None
+                } else if auth {
+                    let offset = raw & 0xffff_ffff;
+                    Some(preferred_load_addr.wrapping_add(offset))
+                } else {
+                    let offset = raw & 0x0000_07ff_ffff_ffff;
+                    let high8 = (raw >> 43) & 0xff;
+                    Some(preferred_load_addr.wrapping_add(offset) | (high8 << 56))
+                };
+                (value, next)
+            }
+            _ => {
+                return Err(format!(
+                    "Unsupported Mach-O chained fixup pointer format {pointer_format}"
+                )
+                .into());
+            }
+        };
+        relocated
+            .entry(slot_va)
+            .and_modify(|existing| *existing = None)
+            .or_insert(value);
+        if next_delta == 0 {
+            break;
+        }
+        slot_va = slot_va
+            .checked_add(next_delta)
+            .ok_or("Mach-O chained fixup offset overflow")?;
+    }
+    Ok(())
+}
+
+fn parse_macho_dyld_rebase(
+    image: &Image<'_>,
+    stream: &[u8],
+    all_segments: &[(u64, u64, u64, u64)],
+    max_relocs: u64,
+    relocated: &mut HashMap<u64, Option<u64>>,
+) -> Result<()> {
+    let malformed = "The Mach-O library has malformed LC_DYLD_INFO rebase bytecode";
+    let mut pos = 0usize;
+    let mut rebase_type = 0u8;
+    let mut seg_index = 0usize;
+    let mut seg_offset = 0u64;
+    let mut emitted = 0u64;
+
+    let mut emit = |seg_index: usize, seg_offset: u64, rebase_type: u8| -> Result<()> {
+        if rebase_type != REBASE_TYPE_POINTER {
+            return Ok(());
+        }
+        emitted += 1;
+        if emitted > max_relocs {
+            return Err(malformed.into());
+        }
+        let &(vmaddr, _, _, _) = all_segments.get(seg_index).ok_or(malformed)?;
+        let slot_va = vmaddr.checked_add(seg_offset).ok_or(malformed)?;
+        let value = image.u64_at(slot_va);
+        relocated
+            .entry(slot_va)
+            .and_modify(|existing| *existing = None)
+            .or_insert(value);
+        Ok(())
+    };
+
+    while pos < stream.len() {
+        let byte = stream[pos];
+        pos += 1;
+        let opcode = byte & REBASE_OPCODE_MASK;
+        let imm = byte & REBASE_IMMEDIATE_MASK;
+        match opcode {
+            REBASE_OPCODE_DONE => break,
+            REBASE_OPCODE_SET_TYPE_IMM => rebase_type = imm,
+            REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB => {
+                seg_index = usize::from(imm);
+                seg_offset = decode_uleb128(stream, &mut pos).ok_or(malformed)?;
+            }
+            REBASE_OPCODE_ADD_ADDR_ULEB => {
+                let delta = decode_uleb128(stream, &mut pos).ok_or(malformed)?;
+                seg_offset = seg_offset.wrapping_add(delta);
+            }
+            REBASE_OPCODE_ADD_ADDR_IMM_SCALED => {
+                seg_offset = seg_offset.wrapping_add(u64::from(imm) * 8);
+            }
+            REBASE_OPCODE_DO_REBASE_IMM_TIMES => {
+                for _ in 0..imm {
+                    emit(seg_index, seg_offset, rebase_type)?;
+                    seg_offset = seg_offset.wrapping_add(8);
+                }
+            }
+            REBASE_OPCODE_DO_REBASE_ULEB_TIMES => {
+                let count = decode_uleb128(stream, &mut pos).ok_or(malformed)?;
+                if count > max_relocs {
+                    return Err(malformed.into());
+                }
+                for _ in 0..count {
+                    emit(seg_index, seg_offset, rebase_type)?;
+                    seg_offset = seg_offset.wrapping_add(8);
+                }
+            }
+            REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB => {
+                emit(seg_index, seg_offset, rebase_type)?;
+                let delta = decode_uleb128(stream, &mut pos).ok_or(malformed)?;
+                seg_offset = seg_offset.wrapping_add(8).wrapping_add(delta);
+            }
+            REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB => {
+                let count = decode_uleb128(stream, &mut pos).ok_or(malformed)?;
+                let skip = decode_uleb128(stream, &mut pos).ok_or(malformed)?;
+                if count > max_relocs {
+                    return Err(malformed.into());
+                }
+                for _ in 0..count {
+                    emit(seg_index, seg_offset, rebase_type)?;
+                    seg_offset = seg_offset.wrapping_add(8).wrapping_add(skip);
+                }
+            }
+            _ => return Err(malformed.into()),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -825,5 +1489,295 @@ mod tests {
         put(&mut combined, 0x300, &(BASE + 0x700).to_le_bytes());
         let image = Image::parse(&combined).expect("valid combined RELR + RELA");
         assert_eq!(image.pointer(BASE + 0x300), None);
+    }
+
+    fn write_fixed16(buf: &mut [u8], name: &str) {
+        let bytes = name.as_bytes();
+        let n = bytes.len().min(16);
+        buf[..n].copy_from_slice(&bytes[..n]);
+    }
+
+    fn encode_uleb128(mut value: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn build_macho_seg_cmd(
+        segname: &str,
+        vmaddr: u64,
+        vmsize: u64,
+        fileoff: u64,
+        filesize: u64,
+        initprot: u32,
+        sections: &[(&str, &str, u64, u64, u32, u32)],
+    ) -> Vec<u8> {
+        let cmdsize = (72 + sections.len() * 80) as u32;
+        let mut cmd = vec![0u8; cmdsize as usize];
+        cmd[0..4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+        cmd[4..8].copy_from_slice(&cmdsize.to_le_bytes());
+        write_fixed16(&mut cmd[8..24], segname);
+        cmd[24..32].copy_from_slice(&vmaddr.to_le_bytes());
+        cmd[32..40].copy_from_slice(&vmsize.to_le_bytes());
+        cmd[40..48].copy_from_slice(&fileoff.to_le_bytes());
+        cmd[48..56].copy_from_slice(&filesize.to_le_bytes());
+        cmd[56..60].copy_from_slice(&initprot.to_le_bytes());
+        cmd[60..64].copy_from_slice(&initprot.to_le_bytes());
+        cmd[64..68].copy_from_slice(&(sections.len() as u32).to_le_bytes());
+        for (i, &(sectname, sseg, addr, size, offset, flags)) in sections.iter().enumerate() {
+            let s = &mut cmd[72 + i * 80..72 + (i + 1) * 80];
+            write_fixed16(&mut s[0..16], sectname);
+            write_fixed16(&mut s[16..32], sseg);
+            s[32..40].copy_from_slice(&addr.to_le_bytes());
+            s[40..48].copy_from_slice(&size.to_le_bytes());
+            s[48..52].copy_from_slice(&offset.to_le_bytes());
+            s[64..68].copy_from_slice(&flags.to_le_bytes());
+        }
+        cmd
+    }
+
+    fn build_macho_file(cputype: u32, cmds: &[Vec<u8>], total_size: usize) -> Vec<u8> {
+        let mut all_cmds = Vec::new();
+        for cmd in cmds {
+            all_cmds.extend_from_slice(cmd);
+        }
+        let mut out = vec![0u8; total_size];
+        out[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+        out[4..8].copy_from_slice(&cputype.to_le_bytes());
+        out[12..16].copy_from_slice(&6u32.to_le_bytes());
+        out[16..20].copy_from_slice(&(cmds.len() as u32).to_le_bytes());
+        out[20..24].copy_from_slice(&(all_cmds.len() as u32).to_le_bytes());
+        out[32..32 + all_cmds.len()].copy_from_slice(&all_cmds);
+        out
+    }
+
+    #[test]
+    fn macho_chained_fixups_decodes_offset_abs_and_arm64e_userland() {
+        const TEXT_VA: u64 = 0x1_0000_0000;
+        const DATA_VA: u64 = TEXT_VA + 0x4000;
+        const DATA2_VA: u64 = TEXT_VA + 0x8000;
+
+        let mut fixups = vec![0u8; 28];
+        fixups[4..8].copy_from_slice(&28u32.to_le_bytes());
+        let starts_pos = fixups.len();
+        fixups.extend_from_slice(&3u32.to_le_bytes()); // 3 segments
+        fixups.resize(starts_pos + 16, 0);
+
+        // seg 1 (__DATA_CONST): DYLD_CHAINED_PTR_64_OFFSET
+        let seg1_rel = (fixups.len() - starts_pos) as u32;
+        fixups[starts_pos + 8..starts_pos + 12].copy_from_slice(&seg1_rel.to_le_bytes());
+        fixups.extend_from_slice(&24u32.to_le_bytes());
+        fixups.extend_from_slice(&0x4000u16.to_le_bytes());
+        fixups.extend_from_slice(&DYLD_CHAINED_PTR_64_OFFSET.to_le_bytes());
+        fixups.extend_from_slice(&0x4000u64.to_le_bytes());
+        fixups.extend_from_slice(&0u32.to_le_bytes());
+        fixups.extend_from_slice(&1u16.to_le_bytes());
+        fixups.extend_from_slice(&0u16.to_le_bytes());
+
+        // seg 2 (__DATA): DYLD_CHAINED_PTR_ARM64E_USERLAND
+        let seg2_rel = (fixups.len() - starts_pos) as u32;
+        fixups[starts_pos + 12..starts_pos + 16].copy_from_slice(&seg2_rel.to_le_bytes());
+        fixups.extend_from_slice(&24u32.to_le_bytes());
+        fixups.extend_from_slice(&0x4000u16.to_le_bytes());
+        fixups.extend_from_slice(&DYLD_CHAINED_PTR_ARM64E_USERLAND.to_le_bytes());
+        fixups.extend_from_slice(&0x8000u64.to_le_bytes());
+        fixups.extend_from_slice(&0u32.to_le_bytes());
+        fixups.extend_from_slice(&1u16.to_le_bytes());
+        fixups.extend_from_slice(&0u16.to_le_bytes());
+
+        let mut fixups_cmd = vec![0u8; 16];
+        fixups_cmd[0..4].copy_from_slice(&LC_DYLD_CHAINED_FIXUPS.to_le_bytes());
+        fixups_cmd[4..8].copy_from_slice(&16u32.to_le_bytes());
+        fixups_cmd[8..12].copy_from_slice(&0xc000u32.to_le_bytes());
+        fixups_cmd[12..16].copy_from_slice(&(fixups.len() as u32).to_le_bytes());
+
+        let cmds = vec![
+            build_macho_seg_cmd(
+                "__TEXT",
+                TEXT_VA,
+                0x4000,
+                0,
+                0x4000,
+                1 | VM_PROT_EXECUTE,
+                &[
+                    (
+                        "__text",
+                        "__TEXT",
+                        TEXT_VA + 0x1000,
+                        0x100,
+                        0x1000,
+                        S_ATTR_PURE_INSTRUCTIONS,
+                    ),
+                    (
+                        "il2cpp",
+                        "__TEXT",
+                        TEXT_VA + 0x1100,
+                        0x100,
+                        0x1100,
+                        S_ATTR_PURE_INSTRUCTIONS,
+                    ),
+                    ("__cstring", "__TEXT", TEXT_VA + 0x1200, 0x40, 0x1200, 0),
+                ],
+            ),
+            build_macho_seg_cmd(
+                "__DATA_CONST",
+                DATA_VA,
+                0x4000,
+                0x4000,
+                0x4000,
+                1 | VM_PROT_WRITE,
+                &[],
+            ),
+            build_macho_seg_cmd(
+                "__DATA",
+                DATA2_VA,
+                0x4000,
+                0x8000,
+                0x4000,
+                1 | VM_PROT_WRITE,
+                &[],
+            ),
+            fixups_cmd,
+        ];
+
+        let mut bytes = build_macho_file(CPU_TYPE_ARM64, &cmds, 0xc200);
+        put(&mut bytes, 0x1200, b"Assembly-CSharp.dll\0");
+        put(&mut bytes, 0xc000, &fixups);
+
+        // DYLD_CHAINED_PTR_64_OFFSET: rebase @ 0x4000 -> +0x1200, bind @ 0x4008, count 7 @ 0x4010
+        let p0: u64 = 0x1200 | (2u64 << 51);
+        let p1: u64 = 1u64 << 63;
+        put(&mut bytes, 0x4000, &p0.to_le_bytes());
+        put(&mut bytes, 0x4008, &p1.to_le_bytes());
+        put(&mut bytes, 0x4010, &7u64.to_le_bytes());
+
+        // DYLD_CHAINED_PTR_ARM64E_USERLAND: auth rebase @ 0x8000 -> +0x1100, non-auth rebase @ 0x8008 -> +0x1200
+        let a0: u64 = (1u64 << 63) | (1u64 << 51) | (0xabcd_u64 << 32) | 0x1100;
+        let a1: u64 = 0x1200;
+        put(&mut bytes, 0x8000, &a0.to_le_bytes());
+        put(&mut bytes, 0x8008, &a1.to_le_bytes());
+
+        let image = Image::parse(&bytes).expect("Mach-O parses");
+        assert_eq!(image.pointer(DATA_VA), Some(TEXT_VA + 0x1200));
+        assert_eq!(
+            image.c_string(TEXT_VA + 0x1200),
+            Some("Assembly-CSharp.dll")
+        );
+        assert_eq!(image.pointer(DATA_VA + 8), None);
+        assert_eq!(image.pointer(DATA_VA + 0x10), Some(7));
+        assert_eq!(image.words_equal(7), vec![DATA_VA + 0x10]);
+        assert_eq!(image.pointer(DATA2_VA), Some(TEXT_VA + 0x1100));
+        assert_eq!(image.pointer(DATA2_VA + 8), Some(TEXT_VA + 0x1200));
+        assert!(image.is_code(TEXT_VA + 0x1100));
+        assert!(image.is_code(TEXT_VA + 0x1004));
+        assert!(!image.is_code(TEXT_VA + 0x1200));
+        assert_eq!(image.code_end(TEXT_VA + 0x1104), Some(TEXT_VA + 0x1200));
+    }
+
+    #[test]
+    fn macho_dyld_info_and_fat_slices_and_x86_64_rejection() {
+        const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+        const TEXT_VA: u64 = 0x1_0000_0000;
+        const DATA_VA: u64 = TEXT_VA + 0x4000;
+
+        let mut rebase = Vec::new();
+        rebase.push(REBASE_OPCODE_SET_TYPE_IMM | REBASE_TYPE_POINTER);
+        rebase.push(REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | 2); // seg 2 after __PAGEZERO, __TEXT
+        encode_uleb128(0x08, &mut rebase);
+        rebase.push(REBASE_OPCODE_DO_REBASE_IMM_TIMES | 1);
+        rebase.push(REBASE_OPCODE_ADD_ADDR_IMM_SCALED | 1);
+        rebase.push(REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB);
+        encode_uleb128(2, &mut rebase);
+        encode_uleb128(0x08, &mut rebase);
+        rebase.push(REBASE_OPCODE_DONE);
+
+        let mut dyld_info = vec![0u8; 48];
+        dyld_info[0..4].copy_from_slice(&LC_DYLD_INFO_ONLY.to_le_bytes());
+        dyld_info[4..8].copy_from_slice(&48u32.to_le_bytes());
+        dyld_info[8..12].copy_from_slice(&0x8000u32.to_le_bytes());
+        dyld_info[12..16].copy_from_slice(&(rebase.len() as u32).to_le_bytes());
+
+        let cmds = vec![
+            build_macho_seg_cmd("__PAGEZERO", 0, TEXT_VA, 0, 0, 0, &[]),
+            build_macho_seg_cmd(
+                "__TEXT",
+                TEXT_VA,
+                0x4000,
+                0,
+                0x4000,
+                1 | VM_PROT_EXECUTE,
+                &[],
+            ),
+            build_macho_seg_cmd(
+                "__DATA",
+                DATA_VA,
+                0x4000,
+                0x4000,
+                0x4000,
+                1 | VM_PROT_WRITE,
+                &[],
+            ),
+            dyld_info,
+        ];
+        let mut arm64 = build_macho_file(CPU_TYPE_ARM64, &cmds, 0x8100);
+        put(&mut arm64, 0x8000, &rebase);
+        put(&mut arm64, 0x4008, &(TEXT_VA + 0x200).to_le_bytes());
+        put(&mut arm64, 0x4018, &(TEXT_VA + 0x210).to_le_bytes());
+        put(&mut arm64, 0x4028, &(TEXT_VA + 0x220).to_le_bytes());
+
+        let img = Image::parse(&arm64).expect("LC_DYLD_INFO_ONLY parses");
+        assert_eq!(img.pointer(DATA_VA + 0x08), Some(TEXT_VA + 0x200));
+        assert_eq!(img.pointer(DATA_VA + 0x18), Some(TEXT_VA + 0x210));
+        assert_eq!(img.pointer(DATA_VA + 0x28), Some(TEXT_VA + 0x220));
+
+        // Wrap x86_64 + arm64 into a universal FAT_MAGIC binary
+        let x86 = build_macho_file(
+            CPU_TYPE_X86_64,
+            &[build_macho_seg_cmd(
+                "__TEXT",
+                0,
+                0x1000,
+                0,
+                0x1000,
+                1 | VM_PROT_EXECUTE,
+                &[],
+            )],
+            0x1000,
+        );
+        assert!(Image::parse(&x86).is_err());
+
+        let arm64_off = 0x2000usize;
+        let mut fat = vec![0u8; arm64_off + arm64.len()];
+        put(&mut fat, 0, &FAT_MAGIC);
+        put(&mut fat, 4, &2u32.to_be_bytes());
+        put(&mut fat, 8, &CPU_TYPE_X86_64.to_be_bytes());
+        put(&mut fat, 16, &0x1000u32.to_be_bytes());
+        put(&mut fat, 20, &(x86.len() as u32).to_be_bytes());
+        put(&mut fat, 28, &CPU_TYPE_ARM64.to_be_bytes());
+        put(&mut fat, 36, &(arm64_off as u32).to_be_bytes());
+        put(&mut fat, 40, &(arm64.len() as u32).to_be_bytes());
+        put(&mut fat, 0x1000, &x86);
+        put(&mut fat, arm64_off, &arm64);
+
+        let fat_img = Image::parse(&fat).expect("fat Mach-O parses arm64 slice");
+        assert_eq!(fat_img.pointer(DATA_VA + 0x08), Some(TEXT_VA + 0x200));
+
+        // x86_64-only fat Mach-O must be rejected
+        let mut fat_x86_only = vec![0u8; 0x2000];
+        put(&mut fat_x86_only, 0, &FAT_MAGIC);
+        put(&mut fat_x86_only, 4, &1u32.to_be_bytes());
+        put(&mut fat_x86_only, 8, &CPU_TYPE_X86_64.to_be_bytes());
+        put(&mut fat_x86_only, 16, &0x1000u32.to_be_bytes());
+        put(&mut fat_x86_only, 20, &(x86.len() as u32).to_be_bytes());
+        put(&mut fat_x86_only, 0x1000, &x86);
+        assert!(Image::parse(&fat_x86_only).is_err());
     }
 }
