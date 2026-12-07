@@ -521,15 +521,33 @@ impl<'a> Emitter<'a> {
         }
         let bytes = self.metadata.default_data(data)?;
         let fixed = |n: usize| bytes.get(..n).map(<[u8]>::to_vec);
+        let compressed = self.metadata.version >= 29;
         let value = match k {
             kind::BOOLEAN | kind::I1 | kind::U1 => fixed(1)?,
             kind::CHAR | kind::I2 | kind::U2 => fixed(2)?,
-            kind::I4 => compressed_i32(bytes)?.to_le_bytes().to_vec(),
-            kind::U4 => compressed_u32(bytes)?.0.to_le_bytes().to_vec(),
+            kind::I4 => {
+                if compressed {
+                    compressed_i32(bytes)?.to_le_bytes().to_vec()
+                } else {
+                    fixed(4)?
+                }
+            }
+            kind::U4 => {
+                if compressed {
+                    compressed_u32(bytes)?.0.to_le_bytes().to_vec()
+                } else {
+                    fixed(4)?
+                }
+            }
             kind::I8 | kind::U8 | kind::R8 => fixed(8)?,
             kind::R4 => fixed(4)?,
             kind::STRING => {
-                let (length, used) = compressed_i32_len(bytes)?;
+                let (length, used) = if compressed {
+                    compressed_i32_len(bytes)?
+                } else {
+                    let b: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+                    (i32::from_le_bytes(b), 4)
+                };
                 let text =
                     std::str::from_utf8(bytes.get(used..used + usize::try_from(length).ok()?)?)
                         .ok()?;
@@ -1445,10 +1463,10 @@ fn vtable_implementations(
                 continue;
             };
             // Usage kind 3 is a method definition.
-            if encoded >> 29 != 3 {
+            let (usage_kind, body) = e.metadata.decode_encoded_index(encoded);
+            if usage_kind != 3 {
                 continue;
             }
-            let body = (encoded & 0x1fff_fffe) >> 1;
             if e.layout.method_owner.get(body as usize) != Some(&t) {
                 continue;
             }

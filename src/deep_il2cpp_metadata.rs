@@ -5,11 +5,22 @@ use object::read::elf::{Dyn, ElfFile64, ProgramHeader, SectionHeader};
 use object::{Architecture, Object, ObjectKind};
 
 const IL2CPP_MAGIC: u32 = 0xfab1_1baf;
-const VERSIONS: [u32; 2] = [31, 39];
+const VERSIONS: [u32; 5] = [24, 27, 29, 31, 39];
 const RELA_SIZE: usize = 24;
 const TYPE_INTERFACE: u32 = 0x20;
 const METHOD_STATIC: u16 = 0x10;
 const METHOD_VIRTUAL: u16 = 0x40;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Layout {
+    V24_0,
+    V24_1,
+    V24_2,
+    V27,
+    V29,
+    V31,
+    V39,
+}
 
 type Slot = (u64, u16);
 
@@ -37,6 +48,11 @@ pub(crate) fn resolve(
     let Some(metadata) = Metadata::parse(metadata) else {
         return BTreeMap::new();
     };
+    if metadata.version < 27 {
+        // Pre-v27 uses Il2CppMetadataRegistration.metadataUsages instead of
+        // encoded uninitialized GOT usage words.
+        return BTreeMap::new();
+    }
     let slots: BTreeSet<_> = slots.into_iter().collect();
     if slots.is_empty() {
         return BTreeMap::new();
@@ -127,6 +143,7 @@ impl<'a> Cursor<'a> {
 
 struct Metadata<'a> {
     version: u32,
+    layout: Layout,
     widths: Widths,
     strings: &'a [u8],
     methods: &'a [u8],
@@ -146,7 +163,13 @@ impl<'a> Metadata<'a> {
         }
         let v39 = version >= 39;
         let entry = if v39 { 12 } else { 8 };
-        let header_size = 8 + 31 * entry;
+        let first_offset = usize::try_from(number32(data, 8)?).ok()?;
+        let header_sections = if version == 24 {
+            if first_offset == 264 { 32 } else { 33 }
+        } else {
+            31
+        };
+        let header_size = 8 + header_sections * entry;
         let strings = table_range(data, 2, entry, header_size)?;
         let methods = table_range(data, 5, entry, header_size)?;
         let types = table_range(data, 19, entry, header_size)?;
@@ -179,14 +202,53 @@ impl<'a> Metadata<'a> {
                 parameter: 4,
             }
         };
-        let method_row_size = 20 + widths.def + widths.ty + widths.parameter + widths.container;
-        let type_row_size = if v39 {
-            68 + 3 * widths.ty + widths.container
-        } else {
-            88
-        };
         let methods = &data[methods];
         let types = &data[types];
+        let layout = match version {
+            24 if header_sections == 32 => Layout::V24_2,
+            24 => {
+                let v24_0_fits =
+                    methods.len().is_multiple_of(56) && types.len().is_multiple_of(104);
+                let v24_1_fits =
+                    methods.len().is_multiple_of(52) && types.len().is_multiple_of(100);
+                if v24_0_fits && !v24_1_fits {
+                    Layout::V24_0
+                } else if v24_1_fits && !v24_0_fits {
+                    Layout::V24_1
+                } else if v24_0_fits {
+                    let images = table_range(data, 21, entry, header_size).map(|r| &data[r]);
+                    if images.is_some_and(|img| {
+                        img.len().is_multiple_of(32)
+                            && img.chunks_exact(32).all(|r| number32(r, 28) == Some(1))
+                    }) {
+                        Layout::V24_0
+                    } else {
+                        Layout::V24_1
+                    }
+                } else {
+                    Layout::V24_1
+                }
+            }
+            27 => Layout::V27,
+            29 => Layout::V29,
+            31 => Layout::V31,
+            _ => Layout::V39,
+        };
+        let method_row_size = match layout {
+            Layout::V24_0 => 56,
+            Layout::V24_1 => 52,
+            Layout::V24_2 | Layout::V27 | Layout::V29 => 32,
+            Layout::V31 | Layout::V39 => {
+                20 + widths.def + widths.ty + widths.parameter + widths.container
+            }
+        };
+        let type_row_size = match layout {
+            Layout::V24_0 => 104,
+            Layout::V24_1 => 100,
+            Layout::V24_2 => 92,
+            Layout::V27 | Layout::V29 | Layout::V31 => 88,
+            Layout::V39 => 68 + 3 * widths.ty + widths.container,
+        };
         if !methods.len().is_multiple_of(method_row_size)
             || !types.len().is_multiple_of(type_row_size)
         {
@@ -200,6 +262,7 @@ impl<'a> Metadata<'a> {
         }
         Some(Self {
             version,
+            layout,
             widths,
             strings: &data[strings],
             methods,
@@ -228,6 +291,9 @@ impl<'a> Metadata<'a> {
             let row = self.type_row(index).expect("in-range type row");
             let mut c = Cursor::new(row);
             c.skip(8).expect("type row header");
+            if self.layout == Layout::V24_0 {
+                c.skip(4).expect("v24.0 custom attribute index");
+            }
             let byval_type = c
                 .index(self.widths.ty)
                 .expect("type row holds its by-value type index");
@@ -246,11 +312,20 @@ impl<'a> Metadata<'a> {
         let mut c = Cursor::new(row);
         let name_offset = c.u32()?;
         let namespace_offset = c.u32()?;
+        if self.layout == Layout::V24_0 {
+            c.skip(4)?; // customAttributeIndex
+        }
         let _byval_type = c.index(self.widths.ty)?;
+        if self.version == 24 {
+            c.skip(4)?; // byrefTypeIndex
+        }
         let declaring_type = c.index(self.widths.ty)?;
         let _parent_type = c.index(self.widths.ty)?;
         if self.version < 39 {
             let _element_type = c.index(self.widths.ty)?;
+        }
+        if matches!(self.layout, Layout::V24_0 | Layout::V24_1) {
+            c.skip(8)?; // rgctxStartIndex + rgctxCount
         }
         let generic_container = c.index(self.widths.container)?;
         let type_flags = c.u32()?;
@@ -274,9 +349,17 @@ impl<'a> Metadata<'a> {
             let m_name_offset = mc.u32()?;
             let m_declaring = mc.index(self.widths.def)?;
             let _return_type = mc.index(self.widths.ty)?;
-            mc.skip(4)?; // return_parameter_token
+            if self.version >= 31 {
+                mc.skip(4)?; // return_parameter_token
+            }
             let _parameter_start = mc.index(self.widths.parameter)?;
+            if self.layout == Layout::V24_0 {
+                mc.skip(4)?; // customAttributeIndex
+            }
             let m_generic = mc.index(self.widths.container)?;
+            if matches!(self.layout, Layout::V24_0 | Layout::V24_1) {
+                mc.skip(20)?; // methodIndex, invokerIndex, delegateWrapperIndex, rgctxStartIndex, rgctxCount
+            }
             let token = mc.u32()?;
             let flags = mc.u16()?;
             mc.skip(2)?; // iflags
@@ -707,9 +790,117 @@ mod tests {
         data
     }
 
+    fn fixture_pre_v31(version: u32, layout: Layout) -> Vec<u8> {
+        let sections = match layout {
+            Layout::V24_0 | Layout::V24_1 => 33,
+            Layout::V24_2 => 32,
+            _ => 31,
+        };
+        let header = 8 + sections * 8;
+        let method_row = match layout {
+            Layout::V24_0 => 56,
+            Layout::V24_1 => 52,
+            _ => 32,
+        };
+        let type_row = match layout {
+            Layout::V24_0 => 104,
+            Layout::V24_1 => 100,
+            Layout::V24_2 => 92,
+            _ => 88,
+        };
+        let strings_at = header;
+        let methods_at = strings_at + STRINGS.len();
+        let types_at = methods_at + method_row * 2;
+        let mut data = vec![0; types_at + type_row];
+        put32(&mut data, 0, IL2CPP_MAGIC);
+        put32(&mut data, 4, version);
+        put32(&mut data, 8, header as u32); // first_offset
+        for (table, offset, length) in [
+            (2, strings_at, STRINGS.len()),
+            (5, methods_at, method_row * 2),
+            (19, types_at, type_row),
+        ] {
+            put32(&mut data, 8 + table * 8, offset as u32);
+            put32(&mut data, 12 + table * 8, length as u32);
+        }
+        data[strings_at..methods_at].copy_from_slice(STRINGS);
+        let offset_of = |name: &[u8]| {
+            STRINGS
+                .windows(name.len())
+                .position(|window| window == name)
+                .unwrap() as u32
+        };
+        // TypeDef row
+        let mut t = types_at;
+        put32(&mut data, t, offset_of(b"IWorld"));
+        t += 4;
+        put32(&mut data, t, offset_of(b"Game.Simulation"));
+        t += 4;
+        if layout == Layout::V24_0 {
+            t += 4; // customAttributeIndex
+        }
+        put32(&mut data, t, 29735); // byval
+        t += 4;
+        if version == 24 {
+            t += 4; // byrefTypeIndex
+        }
+        put32(&mut data, t, u32::MAX); // declaringTypeIndex
+        t += 4;
+        put32(&mut data, t, u32::MAX); // parentIndex
+        t += 4;
+        put32(&mut data, t, u32::MAX); // elementTypeIndex
+        t += 4;
+        if matches!(layout, Layout::V24_0 | Layout::V24_1) {
+            t += 8; // rgctxStartIndex + rgctxCount
+        }
+        put32(&mut data, t, u32::MAX); // genericContainerIndex
+        t += 4;
+        put32(&mut data, t, TYPE_INTERFACE); // flags
+        t += 4;
+        t += 4; // fieldStart
+        put32(&mut data, t, 0); // methodStart
+        t += 4;
+        t += 24;
+        put16(&mut data, t, 2); // methodCount
+        // MethodDef rows
+        for (index, name, slot) in [(0, &b"get_Duration"[..], 0), (1, &b"Deliver"[..], 5)] {
+            let mut m = methods_at + index * method_row;
+            put32(&mut data, m, offset_of(name));
+            m += 4;
+            put32(&mut data, m, 0); // declaringType
+            m += 4;
+            m += 4; // returnType
+            m += 4; // parameterStart
+            if layout == Layout::V24_0 {
+                m += 4; // customAttributeIndex
+            }
+            put32(&mut data, m, u32::MAX); // genericContainerIndex
+            m += 4;
+            if matches!(layout, Layout::V24_0 | Layout::V24_1) {
+                m += 20; // methodIndex..rgctxCount
+            }
+            put32(&mut data, m, 0x0600_0001 + index as u32);
+            m += 4;
+            put16(&mut data, m, METHOD_VIRTUAL);
+            m += 4; // flags + iflags
+            put16(&mut data, m, slot);
+            m += 2;
+            put16(&mut data, m, index as u16);
+        }
+        data
+    }
+
     #[test]
     fn resolves_metadata_type_info_and_interface_slots() {
-        for data in [fixture(), fixture_v39()] {
+        for data in [
+            fixture_pre_v31(24, Layout::V24_0),
+            fixture_pre_v31(24, Layout::V24_1),
+            fixture_pre_v31(24, Layout::V24_2),
+            fixture_pre_v31(27, Layout::V27),
+            fixture_pre_v31(29, Layout::V29),
+            fixture(),
+            fixture_v39(),
+        ] {
             let metadata = Metadata::parse(&data).unwrap();
             let type_index = type_info_index(0x2000_e84f).unwrap();
             assert_eq!(
@@ -745,7 +936,7 @@ mod tests {
         put16(&mut data, METHODS + METHOD_RECORD_SIZE + 32, 0);
         assert_eq!(Metadata::parse(&data).unwrap().interface_slot(0, 0), None);
         assert!(Metadata::parse(&data[..data.len() - 1]).is_none());
-        put32(&mut data, 4, 29);
+        put32(&mut data, 4, 23);
         assert!(Metadata::parse(&data).is_none());
     }
 }

@@ -428,10 +428,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             }
                         }
                         (Base::MethodClass(_), _) => Sem::Ignore,
-                        (Base::MethodInfo, None) if a.offset == METHOD_KLASS => {
+                        (Base::MethodInfo, None) if a.offset == self.layout.method_klass => {
                             Sem::MethodOwnerClass
                         }
-                        (Base::MethodInfo, None) if a.offset == METHOD_RGCTX => Sem::Rgctx,
+                        (Base::MethodInfo, None) if a.offset == self.layout.method_rgctx => {
+                            Sem::Rgctx
+                        }
                         (Base::MethodOwnerClass, None)
                             if a.offset == self.layout.static_fields + 8
                                 && !self.class_rgctx.is_empty() =>
@@ -439,16 +441,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             Sem::ClassRgctx
                         }
                         (Base::MethodOwnerClass, None) => Sem::Ignore,
-                        (Base::MethodSpec(s), None) if a.offset == METHOD_KLASS => {
+                        (Base::MethodSpec(s), None) if a.offset == self.layout.method_klass => {
                             Sem::MethodClass(*s)
                         }
-                        (Base::MethodSpec(s), None) if a.offset == METHOD_SLOT => {
+                        (Base::MethodSpec(s), None) if a.offset == self.layout.method_slot => {
                             Sem::MethodSlot(*s)
                         }
-                        (Base::MethodSpec(s), None) if a.offset == METHOD_RGCTX => {
+                        (Base::MethodSpec(s), None) if a.offset == self.layout.method_rgctx => {
                             Sem::SpecRgctx(*s)
                         }
-                        (Base::MethodDef(m), None) if a.offset == METHOD_KLASS => {
+                        (Base::MethodDef(m), None) if a.offset == self.layout.method_klass => {
                             match self
                                 .e
                                 .layout
@@ -460,9 +462,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 None => Sem::Ignore,
                             }
                         }
-                        (Base::MethodDef(_), None) if a.offset == METHOD_RGCTX => Sem::Ignore,
+                        (Base::MethodDef(_), None) if a.offset == self.layout.method_rgctx => {
+                            Sem::Ignore
+                        }
                         (Base::GenericVirtual { object, spec }, None)
-                            if a.offset == 0 || a.offset == 8 =>
+                            if a.offset == 0
+                                || (self.layout.has_virtual_method_pointer && a.offset == 8) =>
                         {
                             Sem::GenericVirtual {
                                 object: *object,
@@ -485,7 +490,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         (Base::SpecClassRgctx(ty), None) if a.offset % 8 == 0 && a.offset >= 0 => {
                             self.spec_class_rgctx_entry(ty, (a.offset / 8) as usize)?
                         }
-                        (Base::RgctxMethod(spec), None) if a.offset == 0 || a.offset == 8 => {
+                        (Base::RgctxMethod(spec), None)
+                            if a.offset == 0
+                                || (self.layout.has_virtual_method_pointer && a.offset == 8) =>
+                        {
                             Sem::RgctxFn(spec.clone())
                         }
                         // A base library class the runtime keeps.

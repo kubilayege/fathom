@@ -183,6 +183,7 @@ struct Builder<'a> {
     metadata: &'a Metadata<'a>,
     types_table: u64,
     types_count: u64,
+    is_v27_2_plus: bool,
     names: HashMap<(u64, bool, bool), String>,
 }
 
@@ -201,22 +202,32 @@ impl<'a> Builder<'a> {
             T_PTR | T_SZARRAY | T_ARRAY | T_GENERICINST | T_FNPTR => self.image.pointer(pointer)?,
             _ => self.image.u64_at(pointer)?,
         };
+        let by_ref = if self.is_v27_2_plus {
+            bits >> 29 & 1 != 0
+        } else {
+            bits >> 30 & 1 != 0
+        };
         Some(Signature {
             kind,
             data,
             attrs: bits as u16,
-            by_ref: bits >> 29 & 1 != 0,
+            by_ref,
         })
     }
 
     /// The generic type definition and argument list of a generic instance.
     fn generic_class(&self, class: u64) -> Option<(u32, Vec<u64>)> {
-        let definition = self.signature(self.image.pointer(class)?)?;
-        if !matches!(definition.kind, T_CLASS | T_VALUETYPE) {
-            return None;
-        }
+        let def = if self.metadata.version() < 27 {
+            self.image.u32_at(class)?
+        } else {
+            let definition = self.signature(self.image.pointer(class)?)?;
+            if !matches!(definition.kind, T_CLASS | T_VALUETYPE) {
+                return None;
+            }
+            u32::try_from(definition.data).ok()?
+        };
         let arguments = self.generic_arguments(self.image.pointer(class + 8)?)?;
-        Some((u32::try_from(definition.data).ok()?, arguments))
+        Some((def, arguments))
     }
 
     fn generic_arguments(&self, instance: u64) -> Option<Vec<u64>> {
@@ -389,56 +400,111 @@ impl<'a> Builder<'a> {
 
 struct Registration {
     modules: HashMap<String, (u64, u64)>,
+    method_pointers: Option<(u64, u64)>,
     generic_pointers: (u64, u64),
     types: (u64, u64),
     field_offsets: u64,
     generic_table: (u64, u64),
+    generic_table_stride: u64,
+    is_v27_2_plus: bool,
     method_specs: (u64, u64),
     generic_instances: (u64, u64),
 }
 
 fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Registration> {
-    let image_names: HashSet<&str> = (0..metadata.image_count())
-        .filter_map(|index| Some(metadata.image(index)?.name))
-        .collect();
-    // Il2CppCodeRegistration ends with the module count and the module array.
-    let mut code = None;
-    for slot in image.words_equal(metadata.image_count() as u64) {
-        let Some(array) = image.pointer(slot + 8) else {
-            continue;
-        };
-        let modules: Option<HashMap<String, (u64, u64)>> = (0..metadata.image_count() as u64)
-            .map(|index| {
-                let module = image.pointer(array + 8 * index)?;
-                let name = image.c_string(image.pointer(module)?)?;
-                if !image_names.contains(name) {
-                    return None;
-                }
-                let count = image.u64_at(module + 8)?;
-                let pointers = image.pointer(module + 16)?;
-                Some((name.to_owned(), (pointers, count)))
-            })
+    let mut modules = HashMap::new();
+    let mut module_addrs = Vec::new();
+    let mut method_pointers = None;
+    let generic_candidates: Vec<(u64, u64)>;
+
+    if metadata.has_code_gen_modules() {
+        let image_names: HashSet<&str> = (0..metadata.image_count())
+            .filter_map(|index| Some(metadata.image(index)?.name))
             .collect();
-        let Some(modules) = modules.filter(|modules| modules.len() == image_names.len()) else {
-            continue;
-        };
-        // The fields between the generic method pointers and the module
-        // count differ between versions (later ones have two more tables of
-        // unresolved call stubs): both are candidates until the metadata
-        // registration says how many generic method pointers there are.
-        let generic: Vec<(u64, u64)> = [120u64, 104]
-            .iter()
-            .filter_map(|&back| {
-                let base = slot.checked_sub(back)?;
-                Some((image.pointer(base + 24)?, image.u64_at(base + 16)?))
-            })
-            .collect();
-        if code.replace((modules, generic)).is_some() {
-            return Err("The library has more than one IL2CPP code registration".into());
+        // Il2CppCodeRegistration ends with the module count and the module array.
+        let mut code = None;
+        for slot in image.words_equal(metadata.image_count() as u64) {
+            let Some(array) = image.pointer(slot + 8) else {
+                continue;
+            };
+            let found_modules: Option<Vec<(String, (u64, u64), u64)>> = (0..metadata.image_count()
+                as u64)
+                .map(|index| {
+                    let module = image.pointer(array + 8 * index)?;
+                    let name = image.c_string(image.pointer(module)?)?;
+                    if !image_names.contains(name) {
+                        return None;
+                    }
+                    let count = image.u64_at(module + 8)?;
+                    let pointers = image.pointer(module + 16)?;
+                    Some((name.to_owned(), (pointers, count), module))
+                })
+                .collect();
+            let Some(found_modules) =
+                found_modules.filter(|entries| entries.len() == image_names.len())
+            else {
+                continue;
+            };
+            let map: HashMap<String, (u64, u64)> = found_modules
+                .iter()
+                .map(|(n, p, _)| (n.clone(), *p))
+                .collect();
+            if map.len() != image_names.len() {
+                continue;
+            }
+            let addrs: Vec<u64> = found_modules.iter().map(|(_, _, m)| *m).collect();
+            let generic: Vec<(u64, u64)> = [120u64, 112, 104, 96]
+                .iter()
+                .filter_map(|&back| {
+                    let base = slot.checked_sub(back)?;
+                    Some((image.pointer(base + 24)?, image.u64_at(base + 16)?))
+                })
+                .collect();
+            if code.replace((map, addrs, generic)).is_some() {
+                return Err("The library has more than one IL2CPP code registration".into());
+            }
         }
+        let (map, addrs, cands) =
+            code.ok_or("Could not find the IL2CPP code registration for this metadata")?;
+        modules = map;
+        module_addrs = addrs;
+        generic_candidates = cands;
+    } else {
+        // v24.0 / v24.1: flat methodPointers at +0/+8, genericMethodPointers at +32/+40.
+        let max_method_idx = (0..metadata.method_count())
+            .filter_map(|i| metadata.method(i))
+            .filter(|m| m.method_index != NONE)
+            .map(|m| m.method_index)
+            .max();
+        let expected_count = max_method_idx.map_or(0, |m| u64::from(m) + 1);
+        let mut code = None;
+        for slot in image.words_equal(expected_count) {
+            let Some(ptrs) = image.pointer(slot + 8) else {
+                continue;
+            };
+            let (Some(gen_count), Some(gen_ptrs)) =
+                (image.u64_at(slot + 32), image.pointer(slot + 40))
+            else {
+                continue;
+            };
+            let sample_ok = (0..expected_count.min(8))
+                .all(|i| image.u64_at(ptrs + 8 * i).is_some())
+                && (expected_count == 0 || image.u64_at(ptrs + 8 * (expected_count - 1)).is_some());
+            if !sample_ok || gen_count >= (1 << 24) {
+                continue;
+            }
+            if code
+                .replace(((ptrs, expected_count), (gen_ptrs, gen_count)))
+                .is_some()
+            {
+                return Err("The library has more than one IL2CPP code registration".into());
+            }
+        }
+        let (m_ptrs, g_ptrs) =
+            code.ok_or("Could not find the IL2CPP code registration for this metadata")?;
+        method_pointers = Some(m_ptrs);
+        generic_candidates = vec![g_ptrs];
     }
-    let (modules, generic_candidates) =
-        code.ok_or("Could not find the IL2CPP code registration for this metadata")?;
 
     // Il2CppMetadataRegistration holds the type count twice in a row: once for the
     // field offset table and once for the type size table.
@@ -490,24 +556,90 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
     }
     let (generic_instances, generic_table, types, method_specs, field_offsets) =
         registration.ok_or("Could not find the IL2CPP metadata registration for this metadata")?;
-    // The generic method table indexes the pointers: the candidate that has
-    // all of them.
-    let needed = (0..generic_table.1)
-        .filter_map(|index| image.u32_at(generic_table.0 + 16 * index + 4))
-        .map(|pointer| u64::from(pointer) + 1)
-        .max()
-        .unwrap_or(0);
-    let generic_pointers = generic_candidates
-        .into_iter()
-        .filter(|&(_, count)| count >= needed && count < 1 << 24)
-        .min_by_key(|&(_, count)| count)
-        .ok_or("Could not find the IL2CPP generic method pointers")?;
+    let stride_candidates: &[u64] = if metadata.version() >= 29 {
+        &[16]
+    } else if !metadata.has_code_gen_modules() {
+        &[12]
+    } else {
+        &[16, 12]
+    };
+    let mut chosen = None;
+    for &stride in stride_candidates {
+        let mut valid = true;
+        let mut needed = 0u64;
+        for index in 0..generic_table.1 {
+            let Some(spec) = image.u32_at(generic_table.0 + stride * index) else {
+                valid = false;
+                break;
+            };
+            let Some(pointer) = image.u32_at(generic_table.0 + stride * index + 4) else {
+                valid = false;
+                break;
+            };
+            if u64::from(spec) >= method_specs.1 {
+                valid = false;
+                break;
+            }
+            needed = needed.max(u64::from(pointer) + 1);
+        }
+        if !valid {
+            continue;
+        }
+        if let Some(pair) = generic_candidates
+            .iter()
+            .copied()
+            .filter(|&(_, count)| count >= needed && count < 1 << 24)
+            .min_by_key(|&(_, count)| count)
+        {
+            chosen = Some((stride, pair));
+            break;
+        }
+    }
+    let (generic_table_stride, generic_pointers) =
+        chosen.ok_or("Could not find the IL2CPP generic method pointers")?;
+
+    let is_v27_2_plus = if metadata.version() >= 29 {
+        true
+    } else if metadata.version() < 27 || generic_table_stride == 12 {
+        false
+    } else {
+        let mut detected = None;
+        for &module in &module_addrs {
+            let (Some(count), Some(entries)) =
+                (image.u64_at(module + 80), image.pointer(module + 88))
+            else {
+                continue;
+            };
+            if count == 0 {
+                continue;
+            }
+            detected = Some(
+                image
+                    .pointer(entries + 8)
+                    .and_then(|d| image.u32_at(d))
+                    .is_some(),
+            );
+            break;
+        }
+        detected.unwrap_or_else(|| {
+            (0..types.1.min(2048)).any(|i| {
+                image
+                    .pointer(types.0 + 8 * i)
+                    .and_then(|p| image.u32_at(p + 8))
+                    .is_some_and(|bits| ((bits >> 16) as u8) == T_VALUETYPE && (bits >> 31) != 0)
+            })
+        })
+    };
+
     Ok(Registration {
         modules,
+        method_pointers,
         generic_pointers,
         types,
         field_offsets,
         generic_table,
+        generic_table_stride,
+        is_v27_2_plus,
         method_specs,
         generic_instances,
     })
@@ -523,6 +655,7 @@ impl Index {
             metadata: &metadata,
             types_table: registration.types.0,
             types_count: registration.types.1,
+            is_v27_2_plus: registration.is_v27_2_plus,
             names: HashMap::new(),
         };
 
@@ -652,11 +785,18 @@ impl Index {
                 let method = metadata
                     .method(method_index)
                     .ok_or("Truncated method table")?;
-                let rid = u64::from(method.token & 0x00ff_ffff);
-                let address = (rid != 0 && rid <= pointer_count)
-                    .then(|| image.pointer(pointers + 8 * (rid - 1)))
-                    .flatten()
-                    .filter(|&address| image.is_code(address));
+                let address = if let Some((flat_ptrs, flat_count)) = registration.method_pointers {
+                    (method.method_index != NONE && u64::from(method.method_index) < flat_count)
+                        .then(|| image.pointer(flat_ptrs + 8 * u64::from(method.method_index)))
+                        .flatten()
+                        .filter(|&address| image.is_code(address))
+                } else {
+                    let rid = u64::from(method.token & 0x00ff_ffff);
+                    (rid != 0 && rid <= pointer_count)
+                        .then(|| image.pointer(pointers + 8 * (rid - 1)))
+                        .flatten()
+                        .filter(|&address| image.is_code(address))
+                };
                 if let Some(address) = address {
                     starts.push(address);
                 }
@@ -734,10 +874,11 @@ impl Index {
         let (specs, spec_count) = registration.method_specs;
         let (instances, instance_count) = registration.generic_instances;
         let mut seen: HashSet<(u32, u64)> = HashSet::new();
+        let stride = registration.generic_table_stride;
         for row in 0..table_count {
             let (Some(spec), Some(pointer_index)) = (
-                image.u32_at(table + 16 * row),
-                image.u32_at(table + 16 * row + 4),
+                image.u32_at(table + stride * row),
+                image.u32_at(table + stride * row + 4),
             ) else {
                 continue;
             };

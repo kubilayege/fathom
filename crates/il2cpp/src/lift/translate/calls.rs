@@ -671,12 +671,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // A concrete slot holds a MethodDef (tag 3) or a generic MethodSpec
         // (tag 6). An unimplemented abstract slot has tag 0 (kMetadataUsageInvalid,
         // encoded as 0 or 1); the ancestor walk below finds its virtual declaration.
-        let mut found = match encoded >> 29 {
-            3 => Some((encoded & 0x1fff_fffe) >> 1),
+        let (usage_kind, usage_idx) = self.rt.metadata.decode_encoded_index(encoded);
+        let mut found = match usage_kind {
+            3 => Some(usage_idx),
             6 => self
                 .rt
                 .registration
-                .method_spec((encoded & 0x1fff_fffe) >> 1)
+                .method_spec(usage_idx)
                 .map(|s| s.method),
             0 => None,
             _ => return Ok(None),

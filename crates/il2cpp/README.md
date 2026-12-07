@@ -515,11 +515,13 @@ Status on December 5, 2026:
 
 ## Limits
 
-- Metadata versions 31 and 39. Of the 65 Android games in the sample:
-  - 22 are version 31.
-  - 25 are version 39 (Unity 6000.1 and later).
-  - 1 is version 29.
-  - The rest have encrypted metadata or keep it elsewhere.
+- Metadata versions 24 (24.0–24.5), 27 (27.0–27.2), 29 (29.0–29.1), 31, and 39.
+  - Versions 29, 31, and 39 are verified against real ARM64 Android builds.
+  - Versions 24 (24.0–24.5) and 27 (27.0–27.2) support metadata parsing, binary
+    registration, and lifting (including flat `methodPointers`, `metadataUsages`,
+    pre-v27.2 `Il2CppType` bitfields, and pre-v29 `MethodInfo` / default-value
+    layouts); custom attributes are omitted below v29 because IL2CPP stored
+    them in compiled C++ generator callbacks rather than `attributeData` blobs.
 - In some builds of both versions, Google Play PairIP adds a dependency on
   `libpairipcore.so`. It encrypts `0xc7b0` bytes of metadata usage variables
   on disk. A `DT_INIT` stub calls PairIP to decrypt them at load time.

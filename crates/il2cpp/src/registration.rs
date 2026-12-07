@@ -87,8 +87,22 @@ pub struct MethodSpec {
 pub struct Registration<'a> {
     pub image: &'a Image<'a>,
     metadata: &'a Metadata<'a>,
-    /// Image name to (method pointer array, count, Il2CppCodeGenModule).
+    /// Image name to (method pointer array, count, Il2CppCodeGenModule) for v24.2+.
     modules: HashMap<String, (u64, u64, u64)>,
+    /// Flat `methodPointers` array for v24.0/v24.1 (`!has_code_gen_modules`).
+    method_pointers: Option<(u64, u64)>,
+    /// `(image_name, method_token) -> method_index` for v24.0/v24.1.
+    v24_method_indices: HashMap<(String, u32), u32>,
+    /// `(image_name, token) -> (rgctx_start, rgctx_count)` for v24.0/v24.1.
+    v24_rgctx: HashMap<(String, u32), (u32, u32)>,
+    /// Whether `Il2CppGenericMethodIndices` and `Il2CppCodeGenModule` include
+    /// adjustor thunks (`v24.5`, `v27.1+`).
+    has_adjustor_thunks: bool,
+    /// Whether `Il2CppType` uses the v27.2+ bitfield (`byref` at bit 29) and
+    /// `Il2CppRGCTXDefinition` uses 16-byte pointer-indirect entries.
+    is_v27_2_plus: bool,
+    /// Pre-v27 `metadataUsages[dest]` virtual address -> `encoded_source_index`.
+    usage_by_addr: HashMap<u64, u32>,
     pub generic_method_pointers: (u64, u64),
     types: (u64, u64),
     field_offsets: (u64, u64),
@@ -102,49 +116,133 @@ pub struct Registration<'a> {
 
 impl<'a> Registration<'a> {
     pub fn find(image: &'a Image<'a>, metadata: &'a Metadata<'a>) -> Result<Self> {
-        let image_names: HashSet<&str> = (0..metadata.image_count())
-            .filter_map(|i| Some(metadata.image(i)?.name))
-            .collect();
-        // Il2CppCodeRegistration ends with the module count and the module array.
-        let mut code = None;
-        for slot in image.words_equal(u64::from(metadata.image_count())) {
-            let Some(array) = image.pointer(slot + 8) else {
-                continue;
-            };
-            let modules: Option<HashMap<String, (u64, u64, u64)>> =
-                (0..u64::from(metadata.image_count()))
-                    .map(|i| {
-                        let module = image.pointer(array + 8 * i)?;
-                        let name = image.c_string(image.pointer(module)?)?;
-                        if !image_names.contains(name) {
-                            return None;
-                        }
-                        let count = image.u64_at(module + 8)?;
-                        let pointers = image.pointer(module + 16)?;
-                        Some((name.to_owned(), (pointers, count, module)))
+        let mut modules = HashMap::default();
+        let mut method_pointers = None;
+        let mut v24_method_indices = HashMap::default();
+        let mut v24_rgctx = HashMap::default();
+        let generic_candidates: Vec<(u64, u64)>;
+
+        if metadata.has_code_gen_modules() {
+            let image_names: HashSet<&str> = (0..metadata.image_count())
+                .filter_map(|i| Some(metadata.image(i)?.name))
+                .collect();
+            // Il2CppCodeRegistration ends with the module count and the module array.
+            let mut code = None;
+            for slot in image.words_equal(u64::from(metadata.image_count())) {
+                let Some(array) = image.pointer(slot + 8) else {
+                    continue;
+                };
+                let found_modules: Option<HashMap<String, (u64, u64, u64)>> =
+                    (0..u64::from(metadata.image_count()))
+                        .map(|i| {
+                            let module = image.pointer(array + 8 * i)?;
+                            let name = image.c_string(image.pointer(module)?)?;
+                            if !image_names.contains(name) {
+                                return None;
+                            }
+                            let count = image.u64_at(module + 8)?;
+                            let pointers = image.pointer(module + 16)?;
+                            Some((name.to_owned(), (pointers, count, module)))
+                        })
+                        .collect();
+                let Some(found_modules) = found_modules.filter(|m| m.len() == image_names.len())
+                else {
+                    continue;
+                };
+                // Offset from `codeGenModulesCount` (`slot`) back to
+                // `genericMethodPointersCount` (`base + 16`):
+                //   v24.2: 80 (back=96)
+                //   v24.3/24.4: 96 (back=112)
+                //   v24.5: 104 (back=120)
+                //   v27.0: 80 (back=96)
+                //   v27.1/27.2/29.0: 88 (back=104)
+                //   v29.1/31/39: 104 (back=120)
+                let generic: Vec<(u64, u64)> = [120u64, 112, 104, 96]
+                    .iter()
+                    .filter_map(|&back| {
+                        let base = slot.checked_sub(back)?;
+                        Some((image.pointer(base + 24)?, image.u64_at(base + 16)?))
                     })
                     .collect();
-            let Some(modules) = modules.filter(|m| m.len() == image_names.len()) else {
-                continue;
-            };
-            // The fields between the generic method pointers and the
-            // module count differ between versions (later ones have two
-            // more tables of unresolved call stubs): both are candidates
-            // until the metadata registration says how many generic method
-            // pointers there are.
-            let generic: Vec<(u64, u64)> = [120u64, 104]
-                .iter()
-                .filter_map(|&back| {
-                    let base = slot.checked_sub(back)?;
-                    Some((image.pointer(base + 24)?, image.u64_at(base + 16)?))
-                })
-                .collect();
-            if code.replace((modules, generic)).is_some() {
-                return Err("The library has more than one IL2CPP code registration".into());
+                if code.replace((found_modules, generic)).is_some() {
+                    return Err("The library has more than one IL2CPP code registration".into());
+                }
             }
+            let (found_modules, cands) =
+                code.ok_or("Could not find the IL2CPP code registration for this metadata")?;
+            modules = found_modules;
+            generic_candidates = cands;
+        } else {
+            // v24.0 / v24.1: Il2CppCodeRegistration starts with
+            // `(methodPointersCount, methodPointers)` and has
+            // `(genericMethodPointersCount, genericMethodPointers)` at +32/+40.
+            let mut max_method_idx: Option<u32> = None;
+            for img_i in 0..metadata.image_count() {
+                let Some(img) = metadata.image(img_i) else {
+                    continue;
+                };
+                for t in img.type_start..img.type_start + img.type_count {
+                    let Some(td) = metadata.type_def(t) else {
+                        continue;
+                    };
+                    if td.rgctx_count > 0 && td.rgctx_start != NONE {
+                        v24_rgctx.insert(
+                            (img.name.to_owned(), td.token),
+                            (td.rgctx_start, td.rgctx_count),
+                        );
+                    }
+                    for m in td.method_start..td.method_start + u32::from(td.method_count) {
+                        let Some(md) = metadata.method(m) else {
+                            continue;
+                        };
+                        if md.method_index != NONE {
+                            max_method_idx = Some(
+                                max_method_idx
+                                    .map_or(md.method_index, |cur| cur.max(md.method_index)),
+                            );
+                            v24_method_indices
+                                .insert((img.name.to_owned(), md.token), md.method_index);
+                        }
+                        if md.rgctx_count > 0 && md.rgctx_start != NONE {
+                            v24_rgctx.insert(
+                                (img.name.to_owned(), md.token),
+                                (md.rgctx_start, md.rgctx_count),
+                            );
+                        }
+                    }
+                }
+            }
+            let expected_count = max_method_idx.map_or(0, |m| u64::from(m) + 1);
+            let mut code = None;
+            for slot in image.words_equal(expected_count) {
+                let Some(ptrs) = image.pointer(slot + 8) else {
+                    continue;
+                };
+                let (Some(gen_count), Some(gen_ptrs)) =
+                    (image.u64_at(slot + 32), image.pointer(slot + 40))
+                else {
+                    continue;
+                };
+                // Sanity-check that the method pointer table is readable across its extent.
+                let sample_ok = (0..expected_count.min(8))
+                    .all(|i| image.u64_at(ptrs + 8 * i).is_some())
+                    && (expected_count == 0
+                        || image.u64_at(ptrs + 8 * (expected_count - 1)).is_some());
+                if !sample_ok || gen_count >= (1 << 24) {
+                    continue;
+                }
+                if code
+                    .replace(((ptrs, expected_count), (gen_ptrs, gen_count)))
+                    .is_some()
+                {
+                    return Err("The library has more than one IL2CPP code registration".into());
+                }
+            }
+            let (m_ptrs, g_ptrs) =
+                code.ok_or("Could not find the IL2CPP code registration for this metadata")?;
+            method_pointers = Some(m_ptrs);
+            generic_candidates = vec![g_ptrs];
         }
-        let (modules, generic_candidates) =
-            code.ok_or("Could not find the IL2CPP code registration for this metadata")?;
 
         // Il2CppMetadataRegistration holds the type definition count twice in
         // a row: for the field offset table and for the type size table.
@@ -184,6 +282,11 @@ impl<'a> Registration<'a> {
             {
                 continue;
             }
+            let metadata_usages = if metadata.version < 27 {
+                read(112)
+            } else {
+                None
+            };
             if found
                 .replace((
                     generic_instances,
@@ -192,6 +295,7 @@ impl<'a> Registration<'a> {
                     method_specs,
                     field_offsets,
                     type_sizes,
+                    metadata_usages,
                 ))
                 .is_some()
             {
@@ -205,23 +309,119 @@ impl<'a> Registration<'a> {
             method_specs,
             field_offsets,
             type_sizes,
+            metadata_usages,
         ) = found.ok_or("Could not find the IL2CPP metadata registration for this metadata")?;
-        // The generic method table indexes the pointers: the candidate
-        // that has all of them.
-        let needed = (0..generic_method_table.1)
-            .filter_map(|i| image.u32_at(generic_method_table.0 + 16 * i + 4))
-            .map(|p| u64::from(p) + 1)
-            .max()
-            .unwrap_or(0);
-        let generic_method_pointers = generic_candidates
-            .into_iter()
-            .filter(|&(_, count)| count >= needed && count < 1 << 24)
-            .min_by_key(|&(_, count)| count)
-            .ok_or("Could not find the IL2CPP generic method pointers")?;
+
+        // Detect `Il2CppGenericMethodFunctionsDefinitions` row stride (16B with
+        // `adjustorThunk` in v24.5 and v27.1+, 12B in v24.0–24.4 and v27.0) and
+        // select the matching `genericMethodPointers` candidate.
+        let stride_candidates: &[u64] = if metadata.version >= 29 {
+            &[16]
+        } else if !metadata.has_code_gen_modules() {
+            &[12]
+        } else {
+            &[16, 12]
+        };
+        let mut chosen = None;
+        for &stride in stride_candidates {
+            let mut valid = true;
+            let mut needed = 0u64;
+            for i in 0..generic_method_table.1 {
+                let Some(spec) = image.u32_at(generic_method_table.0 + stride * i) else {
+                    valid = false;
+                    break;
+                };
+                let Some(ptr_idx) = image.u32_at(generic_method_table.0 + stride * i + 4) else {
+                    valid = false;
+                    break;
+                };
+                if u64::from(spec) >= method_specs.1 {
+                    valid = false;
+                    break;
+                }
+                needed = needed.max(u64::from(ptr_idx) + 1);
+            }
+            if !valid {
+                continue;
+            }
+            if let Some(pair) = generic_candidates
+                .iter()
+                .copied()
+                .filter(|&(_, count)| count >= needed && count < 1 << 24)
+                .min_by_key(|&(_, count)| count)
+            {
+                chosen = Some((stride == 16, pair));
+                break;
+            }
+        }
+        let (has_adjustor_thunks, generic_method_pointers) =
+            chosen.ok_or("Could not find the IL2CPP generic method pointers")?;
+
+        // Detect v27.2+ (`Il2CppType.byref` at bit 29 and 16-byte pointer-indirect
+        // `Il2CppRGCTXDefinition`).
+        let is_v27_2_plus = if metadata.version >= 29 {
+            true
+        } else if metadata.version < 27 || !has_adjustor_thunks {
+            false
+        } else {
+            // v27.1 vs v27.2: inspect the first non-empty module RGCTX table.
+            let mut detected = None;
+            for &(_, _, module) in modules.values() {
+                let (Some(count), Some(entries)) =
+                    (image.u64_at(module + 80), image.pointer(module + 88))
+                else {
+                    continue;
+                };
+                if count == 0 {
+                    continue;
+                }
+                detected = Some(
+                    image
+                        .pointer(entries + 8)
+                        .and_then(|d| image.u32_at(d))
+                        .is_some(),
+                );
+                break;
+            }
+            detected.unwrap_or_else(|| {
+                // Fallback when no module carries RGCTX entries: v27.2 uses bit 31
+                // for `valuetype` on `VALUETYPE` Il2CppTypes.
+                (0..types.1.min(2048)).any(|i| {
+                    image
+                        .pointer(types.0 + 8 * i)
+                        .and_then(|p| image.u32_at(p + 8))
+                        .is_some_and(|bits| {
+                            ((bits >> 16) as u8) == kind::VALUETYPE && (bits >> 31) != 0
+                        })
+                })
+            })
+        };
+
+        // Pre-v27 metadata usage variable addresses -> encoded source index.
+        let mut usage_by_addr = HashMap::default();
+        if metadata.version < 27
+            && let Some((usages_ptr, usages_count)) = metadata_usages
+        {
+            for (dest, encoded_src) in metadata.metadata_usage_pairs() {
+                if u64::from(dest) < usages_count
+                    && let Some(addr) = image.pointer(usages_ptr + 8 * u64::from(dest))
+                    && addr != 0
+                {
+                    usage_by_addr.insert(addr, encoded_src);
+                }
+            }
+        }
+
         let mut registration = Self {
             image,
             metadata,
             modules,
+            method_pointers,
+            v24_method_indices,
+            v24_rgctx,
+            has_adjustor_thunks,
+            is_v27_2_plus,
+            usage_by_addr,
             generic_method_pointers,
             types,
             field_offsets,
@@ -242,6 +442,13 @@ impl<'a> Registration<'a> {
         }
         registration.definitions = definitions;
         Ok(registration)
+    }
+
+    /// For pre-v27 builds, decodes the metadata usage bound to `address`
+    /// (from `Il2CppMetadataRegistration.metadataUsages`), returning `(kind, index)`.
+    pub fn usage_at(&self, address: u64) -> Option<(u8, u32)> {
+        let encoded = *self.usage_by_addr.get(&address)?;
+        Some(self.metadata.decode_encoded_index(encoded))
     }
 
     pub fn type_count(&self) -> u32 {
@@ -265,7 +472,12 @@ impl<'a> Registration<'a> {
             }
             _ => self.image.u64_at(pointer)?,
         };
-        Some((kind, data, bits as u16, bits >> 29 & 1 != 0))
+        let by_ref = if self.is_v27_2_plus {
+            bits >> 29 & 1 != 0
+        } else {
+            bits >> 30 & 1 != 0
+        };
+        Some((kind, data, bits as u16, by_ref))
     }
 
     /// The Il2CppType with index `index`.
@@ -335,15 +547,21 @@ impl<'a> Registration<'a> {
 
     /// An `Il2CppGenericClass`: its definition and the class instance.
     fn generic_class(&self, class: u64, depth: u32) -> Option<Ty> {
-        let definition = self.image.pointer(class)?;
-        let (def, value_type) = match self.definitions.get(&definition) {
-            Some(&found) => found,
-            None => {
-                let (k, data, _, _) = self.raw(definition)?;
-                if !matches!(k, kind::CLASS | kind::VALUETYPE) {
-                    return None;
+        let (def, value_type) = if self.metadata.version < 27 {
+            let def = self.image.u32_at(class)?;
+            let value_type = self.metadata.type_def(def)?.is_value_type();
+            (def, value_type)
+        } else {
+            let definition = self.image.pointer(class)?;
+            match self.definitions.get(&definition) {
+                Some(&found) => found,
+                None => {
+                    let (k, data, _, _) = self.raw(definition)?;
+                    if !matches!(k, kind::CLASS | kind::VALUETYPE) {
+                        return None;
+                    }
+                    (data as u32, k == kind::VALUETYPE)
                 }
-                (data as u32, k == kind::VALUETYPE)
             }
         };
         let args = self.generic_inst(self.image.pointer(class + 8)?, depth)?;
@@ -440,6 +658,18 @@ impl<'a> Registration<'a> {
 
     /// The native code of a method definition, by its image and token.
     pub fn method_pointer(&self, image_name: &str, token: u32) -> Option<u64> {
+        if let Some((pointers, count)) = self.method_pointers {
+            let idx = *self
+                .v24_method_indices
+                .get(&(image_name.to_owned(), token))?;
+            if u64::from(idx) >= count {
+                return None;
+            }
+            return self
+                .image
+                .pointer(pointers + 8 * u64::from(idx))
+                .filter(|&p| p != 0);
+        }
         let &(pointers, count, _) = self.modules.get(image_name)?;
         let rid = u64::from(token & 0x00ff_ffff);
         if rid == 0 || rid > count {
@@ -456,14 +686,23 @@ impl<'a> Registration<'a> {
     /// a class (both by Il2CppType index), 3 a method (by method spec
     /// index), 4 an array class, 5 a constrained call.
     pub fn rgctx(&self, image_name: &str, token: u32) -> Vec<(i32, u32)> {
+        if self.method_pointers.is_some() {
+            let Some(&(start, count)) = self.v24_rgctx.get(&(image_name.to_owned(), token)) else {
+                return Vec::new();
+            };
+            return (0..count)
+                .filter_map(|i| self.metadata.rgctx_entry(start + i))
+                .collect();
+        }
         let Some(&(_, _, module)) = self.modules.get(image_name) else {
             return Vec::new();
         };
+        let base = if self.has_adjustor_thunks { 64 } else { 48 };
         let (Some(range_count), Some(ranges), Some(count), Some(entries)) = (
-            self.image.u64_at(module + 64),
-            self.image.pointer(module + 72),
-            self.image.u64_at(module + 80),
-            self.image.pointer(module + 88),
+            self.image.u64_at(module + base),
+            self.image.pointer(module + base + 8),
+            self.image.u64_at(module + base + 16),
+            self.image.pointer(module + base + 24),
         ) else {
             return Vec::new();
         };
@@ -482,14 +721,21 @@ impl<'a> Registration<'a> {
                 if i >= count {
                     break;
                 }
-                let entry = entries + 16 * i;
-                let kind = self.image.u32_at(entry).map_or(0, |k| k as i32);
-                let data = self
-                    .image
-                    .pointer(entry + 8)
-                    .and_then(|d| self.image.u32_at(d))
-                    .unwrap_or(u32::MAX);
-                out.push((kind, data));
+                if self.is_v27_2_plus {
+                    let entry = entries + 16 * i;
+                    let kind = self.image.u32_at(entry).map_or(0, |k| k as i32);
+                    let data = self
+                        .image
+                        .pointer(entry + 8)
+                        .and_then(|d| self.image.u32_at(d))
+                        .unwrap_or(u32::MAX);
+                    out.push((kind, data));
+                } else {
+                    let entry = entries + 8 * i;
+                    let kind = self.image.u32_at(entry).map_or(0, |k| k as i32);
+                    let data = self.image.u32_at(entry + 4).unwrap_or(u32::MAX);
+                    out.push((kind, data));
+                }
             }
             break;
         }
@@ -499,9 +745,10 @@ impl<'a> Registration<'a> {
     /// (method spec index, native code) of every compiled generic method
     /// instance.
     pub fn generic_method_bodies(&self) -> Vec<(u32, u64)> {
+        let stride = if self.has_adjustor_thunks { 16 } else { 12 };
         let mut out = Vec::new();
         for i in 0..self.generic_method_table.1 {
-            let at = self.generic_method_table.0 + 16 * i;
+            let at = self.generic_method_table.0 + stride * i;
             let (Some(spec), Some(pointer_index)) =
                 (self.image.u32_at(at), self.image.u32_at(at + 4))
             else {

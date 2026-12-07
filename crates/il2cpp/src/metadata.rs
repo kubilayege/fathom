@@ -1,6 +1,7 @@
 //! `global-metadata.dat`: the definitions IL2CPP keeps from the assemblies
-//! it compiled. Versions 31 (Unity 2022.3 to 6000.0) and 39 (Unity 6000.1
-//! and later).
+//! it compiled. Versions 24 (24.0–24.5, Unity 2018.3–2020.1), 27 (Unity
+//! 2020.2–2021.1), 29 (Unity 2021.3–2022.2), 31 (Unity 2022.3–6000.0), and 39
+//! (Unity 6000.1 and later).
 //!
 //! Indices are positions in the tables below; `NONE` (all bits set) marks a
 //! missing index. Type references (`type_index`) point into the
@@ -22,8 +23,20 @@ use crate::Result;
 
 const MAGIC: u32 = 0xfab1_1baf;
 /// The metadata versions read.
-pub const VERSIONS: [u32; 2] = [31, 39];
+pub const VERSIONS: [u32; 5] = [24, 27, 29, 31, 39];
 pub const NONE: u32 = u32::MAX;
+
+/// The structural metadata layout variant detected from the header and tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Layout {
+    V24_0,
+    V24_1,
+    V24_2,
+    V27,
+    V29,
+    V31,
+    V39,
+}
 
 /// The bytes of the indices whose width varies (version 39).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,6 +123,8 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 pub struct Metadata<'a> {
     data: &'a [u8],
     pub version: u32,
+    pub layout: Layout,
+    has_assembly_hash_value: bool,
     widths: Widths,
     /// The Il2CppType index of `System.Enum` (version 39 writes an enum's
     /// underlying type where its base type would be).
@@ -133,8 +148,11 @@ pub struct Metadata<'a> {
     vtable_methods: Table<'a>,
     interface_offsets: Table<'a>,
     types: Table<'a>,
+    rgctx_entries: Table<'a>,
     images: Table<'a>,
     assemblies: Table<'a>,
+    metadata_usage_lists: Table<'a>,
+    metadata_usage_pairs: Table<'a>,
     field_refs: Table<'a>,
     referenced_assemblies: Table<'a>,
     attribute_data: &'a [u8],
@@ -149,6 +167,8 @@ pub struct TypeDef<'a> {
     pub declaring_type: u32,
     pub parent: u32,
     pub element_type: u32,
+    pub rgctx_start: u32,
+    pub rgctx_count: u32,
     pub generic_container: u32,
     pub flags: u32,
     pub field_start: u32,
@@ -199,6 +219,9 @@ pub struct MethodDef<'a> {
     pub return_parameter_token: u32,
     pub parameter_start: u32,
     pub generic_container: u32,
+    pub method_index: u32,
+    pub rgctx_start: u32,
+    pub rgctx_count: u32,
     pub token: u32,
     pub flags: u16,
     pub impl_flags: u16,
@@ -309,13 +332,25 @@ impl<'a> Metadata<'a> {
         let version = word(4)?;
         if !VERSIONS.contains(&version) {
             return Err(format!(
-                "IL2CPP metadata version {version} is not supported yet (versions 31, Unity 2022.3 \
-                 to 6000.0, and 39, Unity 6000.1 and later, are)"
+                "IL2CPP metadata version {version} is not supported yet (versions 24, 27, 29, 31, \
+                 and 39 are)"
             ));
         }
         // Each section: offset and size; version 39 adds the row count.
-        let entry = if version >= 39 { 12 } else { 8 };
-        let header = 8 + 31 * entry;
+        let v39 = version >= 39;
+        let entry = if v39 { 12 } else { 8 };
+        // Header section count varies in v24:
+        //   v24.0 / v24.1: 33 sections (272 bytes, has rgctxEntries at 20)
+        //   v24.2 - v24.5: 32 sections (264 bytes, first section at 264)
+        //   v27 / v29 / v31: 31 sections (256 bytes)
+        //   v39: 31 sections * 12 bytes + 8 = 380 bytes
+        let first_offset = word(8)? as usize;
+        let header_sections = if version == 24 {
+            if first_offset == 264 { 32 } else { 33 }
+        } else {
+            31
+        };
+        let header = 8 + header_sections * entry;
         let section = |index: usize| -> Result<&'a [u8]> {
             let start = word(8 + index * entry)? as usize;
             let size = word(12 + index * entry)? as usize;
@@ -326,7 +361,7 @@ impl<'a> Metadata<'a> {
                 .ok_or_else(|| format!("Metadata section {index} lies outside the file"))
         };
         let count = |index: usize| -> Result<usize> { Ok(word(16 + index * entry)? as usize) };
-        let widths = if version >= 39 {
+        let widths = if v39 {
             let parameters = count(10)?;
             Widths {
                 ty: section(10)?
@@ -347,8 +382,35 @@ impl<'a> Metadata<'a> {
                 parameter: 4,
             }
         };
+        let layout = match version {
+            24 if header_sections == 32 => Layout::V24_2,
+            24 => {
+                let images_bytes = section(21)?;
+                let methods_bytes = section(5)?;
+                let params_bytes = section(10)?;
+                let v24_0_fits = images_bytes.len().is_multiple_of(32)
+                    && methods_bytes.len().is_multiple_of(56)
+                    && params_bytes.len().is_multiple_of(16)
+                    && images_bytes.chunks_exact(32).all(|r| u32_at(r, 28) == 1);
+                let v24_1_fits = images_bytes.len().is_multiple_of(40)
+                    && methods_bytes.len().is_multiple_of(52)
+                    && params_bytes.len().is_multiple_of(12);
+                if v24_0_fits && !v24_1_fits {
+                    Layout::V24_0
+                } else if v24_1_fits && !v24_0_fits {
+                    Layout::V24_1
+                } else if v24_0_fits {
+                    Layout::V24_0
+                } else {
+                    Layout::V24_1
+                }
+            }
+            27 => Layout::V27,
+            29 => Layout::V29,
+            31 => Layout::V31,
+            _ => Layout::V39,
+        };
         let w = widths;
-        let v39 = version >= 39;
         let table = |index: usize, row: usize| -> Result<Table<'a>> {
             let bytes = section(index)?;
             let whole =
@@ -360,22 +422,88 @@ impl<'a> Metadata<'a> {
             }
             Ok(Table { bytes, row })
         };
+        let empty_table = |row: usize| Table { bytes: &[], row };
+        let v24_0 = layout == Layout::V24_0;
+        let has_rgctx_in_meta = matches!(layout, Layout::V24_0 | Layout::V24_1);
+        let shift = usize::from(has_rgctx_in_meta); // +1 after section 19 when rgctxEntries is at 20
+        let images_sec = 20 + shift;
+        let assemblies_sec = 21 + shift;
+        let images_row = if v24_0 { 32 } else { 32 + 2 * w.def };
+        let images = table(images_sec, images_row)?;
+        let assemblies_bytes = section(assemblies_sec)?;
+        let (assemblies_row, has_assembly_hash_value) = if v39 {
+            (68, false)
+        } else if version == 24 {
+            let img_count = images.len();
+            if v24_0 {
+                (68, true)
+            } else if img_count > 0 && assemblies_bytes.len() == img_count * 64 {
+                (64, false)
+            } else if assemblies_bytes.len().is_multiple_of(68) {
+                (68, true)
+            } else {
+                (64, false)
+            }
+        } else {
+            (64, false)
+        };
+        let assemblies = table(assemblies_sec, assemblies_row)?;
+        let rgctx_entries = if has_rgctx_in_meta {
+            table(20, 8)?
+        } else {
+            empty_table(8)
+        };
+        let (metadata_usage_lists, metadata_usage_pairs, field_refs_sec, ref_asms_sec) =
+            if version < 27 {
+                (
+                    table(22 + shift, 8)?,
+                    table(23 + shift, 8)?,
+                    24 + shift,
+                    25 + shift,
+                )
+            } else {
+                (empty_table(8), empty_table(8), 22, 23)
+            };
+        let (attribute_data, attribute_ranges) = if version >= 29 {
+            (section(24)?, table(25, 8)?)
+        } else {
+            (&[][..], empty_table(8))
+        };
+        let event_row = if v24_0 { 28 } else { 20 + w.ty };
+        let prop_row = if v24_0 { 24 } else { 20 };
+        let method_row = match layout {
+            Layout::V24_0 => 56,
+            Layout::V24_1 => 52,
+            Layout::V24_2 | Layout::V27 | Layout::V29 => 32,
+            Layout::V31 | Layout::V39 => 20 + w.def + w.ty + w.parameter + w.container,
+        };
+        let param_row = if v24_0 { 16 } else { 8 + w.ty };
+        let field_row = if v24_0 { 16 } else { 8 + w.ty };
+        let type_row = match layout {
+            Layout::V24_0 => 104,
+            Layout::V24_1 => 100,
+            Layout::V24_2 => 92,
+            Layout::V27 | Layout::V29 | Layout::V31 => 88,
+            Layout::V39 => 68 + 3 * w.ty + w.container,
+        };
         let mut metadata = Self {
             data,
             version,
+            layout,
+            has_assembly_hash_value,
             widths,
             enum_type: NONE,
             string_literals: table(0, if v39 { 4 } else { 8 })?,
             string_literal_data: section(1)?,
             strings: section(2)?,
-            events: table(3, 20 + w.ty)?,
-            properties: table(4, 20)?,
-            methods: table(5, 20 + w.def + w.ty + w.parameter + w.container)?,
+            events: table(3, event_row)?,
+            properties: table(4, prop_row)?,
+            methods: table(5, method_row)?,
             parameter_defaults: table(6, 4 + w.parameter + w.ty)?,
             field_defaults: table(7, 8 + w.ty)?,
             default_data: section(8)?,
-            parameters: table(10, 8 + w.ty)?,
-            fields: table(11, 8 + w.ty)?,
+            parameters: table(10, param_row)?,
+            fields: table(11, field_row)?,
             generic_parameters: table(12, 12 + w.container)?,
             generic_constraints: table(13, w.ty)?,
             generic_containers: table(14, 16)?,
@@ -383,13 +511,16 @@ impl<'a> Metadata<'a> {
             interfaces: table(16, w.ty)?,
             vtable_methods: table(17, 4)?,
             interface_offsets: table(18, 4 + w.ty)?,
-            types: table(19, if v39 { 68 + 3 * w.ty + w.container } else { 88 })?,
-            images: table(20, 32 + 2 * w.def)?,
-            assemblies: table(21, if v39 { 68 } else { 64 })?,
-            field_refs: table(22, 4 + w.ty)?,
-            referenced_assemblies: table(23, 4)?,
-            attribute_data: section(24)?,
-            attribute_ranges: table(25, 8)?,
+            types: table(19, type_row)?,
+            rgctx_entries,
+            images,
+            assemblies,
+            metadata_usage_lists,
+            metadata_usage_pairs,
+            field_refs: table(field_refs_sec, 4 + w.ty)?,
+            referenced_assemblies: table(ref_asms_sec, 4)?,
+            attribute_data,
+            attribute_ranges,
         };
         if v39 {
             metadata.enum_type = (0..metadata.type_count())
@@ -398,6 +529,51 @@ impl<'a> Metadata<'a> {
                 .map_or(NONE, |d| d.byval_type);
         }
         Ok(metadata)
+    }
+
+    /// Whether method pointers live per-assembly in `Il2CppCodeGenModule`
+    /// (`v24.2+`) rather than a single flat array in `Il2CppCodeRegistration`.
+    pub fn has_code_gen_modules(&self) -> bool {
+        self.layout >= Layout::V24_2
+    }
+
+    /// Decodes an `EncodedMethodIndex` (from `vtable_methods` or pre-v27
+    /// `metadataUsagePairs`) into `(kind, index)`.
+    pub fn decode_encoded_index(&self, encoded: u32) -> (u8, u32) {
+        let kind = (encoded >> 29) as u8;
+        let index = if self.version >= 27 {
+            (encoded & 0x1fff_fffe) >> 1
+        } else {
+            encoded & 0x1fff_ffff
+        };
+        (kind, index)
+    }
+
+    /// All `(destination_index, encoded_source_index)` pairs from pre-v27
+    /// `metadataUsageLists` / `metadataUsagePairs`.
+    pub fn metadata_usage_pairs(&self) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        for i in 0..self.metadata_usage_lists.len() as u32 {
+            let Some(list) = self.metadata_usage_lists.row(i) else {
+                continue;
+            };
+            let start = u32_at(list, 0);
+            let count = u32_at(list, 4);
+            for j in 0..count {
+                let Some(pair) = self.metadata_usage_pairs.row(start.wrapping_add(j)) else {
+                    break;
+                };
+                out.push((u32_at(pair, 0), u32_at(pair, 4)));
+            }
+        }
+        out
+    }
+
+    /// One `Il2CppRGCTXDefinition` from pre-v24.2 metadata (`v24.0`/`v24.1`),
+    /// as `(kind, data_index)`.
+    pub fn rgctx_entry(&self, index: u32) -> Option<(i32, u32)> {
+        let r = self.rgctx_entries.row(index)?;
+        Some((u32_at(r, 0) as i32, u32_at(r, 4)))
     }
 
     pub fn bytes(&self) -> &'a [u8] {
@@ -441,13 +617,24 @@ impl<'a> Metadata<'a> {
         let mut c = Cursor::new(self.types.row(index)?);
         let name = self.string(c.u32());
         let namespace = self.string(c.u32());
+        if self.layout == Layout::V24_0 {
+            let _custom_attribute_index = c.u32();
+        }
         let byval_type = c.index(w.ty);
+        if self.version == 24 {
+            let _byref_type = c.u32();
+        }
         let declaring_type = c.index(w.ty);
         let parent = c.index(w.ty);
         let element_type = if self.version >= 39 {
             NONE
         } else {
             c.index(w.ty)
+        };
+        let (rgctx_start, rgctx_count) = if matches!(self.layout, Layout::V24_0 | Layout::V24_1) {
+            (c.u32(), c.u32())
+        } else {
+            (NONE, 0)
         };
         let mut d = TypeDef {
             name,
@@ -456,6 +643,8 @@ impl<'a> Metadata<'a> {
             declaring_type,
             parent,
             element_type,
+            rgctx_start,
+            rgctx_count,
             generic_container: c.index(w.container),
             flags: c.u32(),
             field_start: c.u32(),
@@ -493,13 +682,36 @@ impl<'a> Metadata<'a> {
     pub fn method(&self, index: u32) -> Option<MethodDef<'a>> {
         let w = self.widths;
         let mut c = Cursor::new(self.methods.row(index)?);
+        let name = self.string(c.u32());
+        let declaring_type = c.index(w.def);
+        let return_type = c.index(w.ty);
+        let return_parameter_token = if self.version >= 31 { c.u32() } else { 0 };
+        let parameter_start = c.index(w.parameter);
+        if self.layout == Layout::V24_0 {
+            let _custom_attribute_index = c.u32();
+        }
+        let generic_container = c.index(w.container);
+        let (method_index, rgctx_start, rgctx_count) =
+            if matches!(self.layout, Layout::V24_0 | Layout::V24_1) {
+                let method_index = c.u32();
+                let _invoker_index = c.u32();
+                let _delegate_wrapper_index = c.u32();
+                let rgctx_start = c.u32();
+                let rgctx_count = c.u32();
+                (method_index, rgctx_start, rgctx_count)
+            } else {
+                (NONE, NONE, 0)
+            };
         Some(MethodDef {
-            name: self.string(c.u32()),
-            declaring_type: c.index(w.def),
-            return_type: c.index(w.ty),
-            return_parameter_token: c.u32(),
-            parameter_start: c.index(w.parameter),
-            generic_container: c.index(w.container),
+            name,
+            declaring_type,
+            return_type,
+            return_parameter_token,
+            parameter_start,
+            generic_container,
+            method_index,
+            rgctx_start,
+            rgctx_count,
             token: c.u32(),
             flags: c.u16(),
             impl_flags: c.u16(),
@@ -510,41 +722,66 @@ impl<'a> Metadata<'a> {
 
     pub fn parameter(&self, index: u32) -> Option<ParameterDef<'a>> {
         let mut c = Cursor::new(self.parameters.row(index)?);
+        let name = self.string(c.u32());
+        let token = c.u32();
+        if self.layout == Layout::V24_0 {
+            let _custom_attribute_index = c.u32();
+        }
         Some(ParameterDef {
-            name: self.string(c.u32()),
-            token: c.u32(),
+            name,
+            token,
             type_index: c.index(self.widths.ty),
         })
     }
 
     pub fn field(&self, index: u32) -> Option<FieldDef<'a>> {
         let mut c = Cursor::new(self.fields.row(index)?);
+        let name = self.string(c.u32());
+        let type_index = c.index(self.widths.ty);
+        if self.layout == Layout::V24_0 {
+            let _custom_attribute_index = c.u32();
+        }
         Some(FieldDef {
-            name: self.string(c.u32()),
-            type_index: c.index(self.widths.ty),
+            name,
+            type_index,
             token: c.u32(),
         })
     }
 
     pub fn property(&self, index: u32) -> Option<PropertyDef<'a>> {
-        let r = self.properties.row(index)?;
+        let mut c = Cursor::new(self.properties.row(index)?);
+        let name = self.string(c.u32());
+        let get = c.u32();
+        let set = c.u32();
+        let flags = c.u32();
+        if self.layout == Layout::V24_0 {
+            let _custom_attribute_index = c.u32();
+        }
         Some(PropertyDef {
-            name: self.string(u32_at(r, 0)),
-            get: u32_at(r, 4),
-            set: u32_at(r, 8),
-            flags: u32_at(r, 12),
-            token: u32_at(r, 16),
+            name,
+            get,
+            set,
+            flags,
+            token: c.u32(),
         })
     }
 
     pub fn event(&self, index: u32) -> Option<EventDef<'a>> {
         let mut c = Cursor::new(self.events.row(index)?);
+        let name = self.string(c.u32());
+        let type_index = c.index(self.widths.ty);
+        let add = c.u32();
+        let remove = c.u32();
+        let raise = c.u32();
+        if self.layout == Layout::V24_0 {
+            let _custom_attribute_index = c.u32();
+        }
         Some(EventDef {
-            name: self.string(c.u32()),
-            type_index: c.index(self.widths.ty),
-            add: c.u32(),
-            remove: c.u32(),
-            raise: c.u32(),
+            name,
+            type_index,
+            add,
+            remove,
+            raise,
             token: c.u32(),
         })
     }
@@ -599,51 +836,78 @@ impl<'a> Metadata<'a> {
     pub fn image(&self, index: u32) -> Option<Image<'a>> {
         let def = self.widths.def;
         let mut c = Cursor::new(self.images.row(index)?);
+        let name = self.string(c.u32());
+        let assembly = c.u32();
+        let type_start = c.index(def);
+        let type_count = c.u32();
+        let exported_type_start = c.index(def);
+        let exported_type_count = c.u32();
+        let entry_point = c.u32();
+        let token = c.u32();
+        let (attribute_start, attribute_count) = if self.layout == Layout::V24_0 {
+            (0, 0)
+        } else {
+            (c.u32(), c.u32())
+        };
         Some(Image {
-            name: self.string(c.u32()),
-            assembly: c.u32(),
-            type_start: c.index(def),
-            type_count: c.u32(),
-            exported_type_start: c.index(def),
-            exported_type_count: c.u32(),
-            entry_point: c.u32(),
-            token: c.u32(),
-            attribute_start: c.u32(),
-            attribute_count: c.u32(),
+            name,
+            assembly,
+            type_start,
+            type_count,
+            exported_type_start,
+            exported_type_count,
+            entry_point,
+            token,
+            attribute_start,
+            attribute_count,
         })
     }
 
     pub fn assembly(&self, index: u32) -> Option<AssemblyDef<'a>> {
         let row = self.assemblies.row(index)?;
-        // Version 39 has a module token after the assembly's: read the rest
-        // as if it were not there.
-        let mut shifted;
-        let r: &[u8] = if self.version >= 39 {
-            shifted = row[..8].to_vec();
-            shifted.extend_from_slice(&row[12..]);
-            &shifted
+        let mut c = Cursor::new(row);
+        let image = c.u32();
+        let token = if self.layout == Layout::V24_0 {
+            let _custom_attribute_index = c.u32();
+            0
         } else {
-            row
+            c.u32()
         };
+        if self.version >= 39 {
+            let _module_token = c.u32();
+        }
+        let referenced_start = c.u32();
+        let referenced_count = c.u32();
+        let name = self.string(c.u32());
+        let culture = self.string(c.u32());
+        if self.has_assembly_hash_value {
+            let _hash_value_index = c.u32();
+        }
+        let public_key_index = c.u32();
+        let hash_algorithm = c.u32();
+        let _hash_len = c.u32();
+        let flags = c.u32();
+        let version = [
+            c.u32() as u16,
+            c.u32() as u16,
+            c.u32() as u16,
+            c.u32() as u16,
+        ];
+        let public_key_token: [u8; 8] = row[c.at..c.at + 8].try_into().expect("eight bytes");
         Some(AssemblyDef {
-            image: u32_at(r, 0),
-            token: u32_at(r, 4),
-            referenced_start: u32_at(r, 8),
-            referenced_count: u32_at(r, 12),
-            name: self.string(u32_at(r, 16)),
-            culture: self.string(u32_at(r, 20)),
-            hash_algorithm: u32_at(r, 28),
-            flags: u32_at(r, 36),
-            version: [
-                u32_at(r, 40) as u16,
-                u32_at(r, 44) as u16,
-                u32_at(r, 48) as u16,
-                u32_at(r, 52) as u16,
-            ],
-            public_key_token: r[56..64].try_into().expect("eight bytes"),
+            image,
+            token,
+            referenced_start,
+            referenced_count,
+            name,
+            culture,
+            hash_algorithm,
+            flags,
+            version,
+            public_key_token,
             public_key: {
                 // A compressed length, then the key's bytes.
-                let at = u32_at(r, 24) as usize;
+                let at = public_key_index as usize;
                 let bytes = self.strings.get(at..).unwrap_or(&[]);
                 match bytes.first() {
                     Some(&first) if first < 0x80 => {
@@ -734,6 +998,9 @@ impl<'a> Metadata<'a> {
 
     /// The custom attribute blob of the token's owner in an image.
     pub fn attribute_blob(&self, image: &Image<'a>, token: u32) -> Option<&'a [u8]> {
+        if self.version < 29 {
+            return None;
+        }
         let start = image.attribute_start;
         let end = start.checked_add(image.attribute_count)?;
         let (mut low, mut high) = (start, end);
@@ -754,5 +1021,394 @@ impl<'a> Metadata<'a> {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push16(buf: &mut Vec<u8>, v: u16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    struct FixtureSpec {
+        version: u32,
+        layout: Layout,
+        has_asm_hash_value: bool,
+    }
+
+    fn build_fixture(spec: &FixtureSpec) -> Vec<u8> {
+        let sections = match spec.layout {
+            Layout::V24_0 | Layout::V24_1 => 33,
+            Layout::V24_2 => 32,
+            _ => 31,
+        };
+        let header_size = 8 + sections * 8;
+        let has_rgctx = matches!(spec.layout, Layout::V24_0 | Layout::V24_1);
+        let images_sec = if has_rgctx { 21 } else { 20 };
+        let assemblies_sec = if has_rgctx { 22 } else { 21 };
+
+        let strings = b"\0Game\0Player\0Jump\0speed\0hp\0Speed\0OnJump\0Assembly-CSharp.dll\0Assembly-CSharp\0en-US\0";
+        let off = |needle: &[u8]| -> u32 {
+            let mut pat = Vec::with_capacity(needle.len() + 2);
+            pat.push(0);
+            pat.extend_from_slice(needle);
+            pat.push(0);
+            strings
+                .windows(pat.len())
+                .position(|w| w == pat.as_slice())
+                .unwrap() as u32
+                + 1
+        };
+
+        let mut secs: Vec<Vec<u8>> = vec![Vec::new(); sections];
+        secs[2] = strings.to_vec();
+
+        // MethodDef (sec 5)
+        {
+            let m = &mut secs[5];
+            push32(m, off(b"Jump")); // name
+            push32(m, 0); // declaring_type
+            push32(m, 7); // return_type
+            if spec.version >= 31 {
+                push32(m, 0x0800_0001); // return_parameter_token
+            }
+            push32(m, 0); // parameter_start
+            if spec.layout == Layout::V24_0 {
+                push32(m, 0); // customAttributeIndex
+            }
+            push32(m, NONE); // generic_container
+            if has_rgctx {
+                push32(m, 42); // methodIndex
+                push32(m, 1); // invokerIndex
+                push32(m, NONE); // delegateWrapperIndex
+                push32(m, 0); // rgctxStartIndex
+                push32(m, 1); // rgctxCount
+            }
+            push32(m, 0x0600_0001); // token
+            push16(m, 0x0046); // flags (public virtual)
+            push16(m, 0x0000); // impl_flags
+            push16(m, 3); // slot
+            push16(m, 1); // parameter_count
+        }
+
+        // ParameterDef (sec 10)
+        {
+            let p = &mut secs[10];
+            push32(p, off(b"speed"));
+            push32(p, 0x0800_0002);
+            if spec.layout == Layout::V24_0 {
+                push32(p, 0); // customAttributeIndex
+            }
+            push32(p, 11); // type_index
+        }
+
+        // FieldDef (sec 11)
+        {
+            let f = &mut secs[11];
+            push32(f, off(b"hp"));
+            push32(f, 12); // type_index
+            if spec.layout == Layout::V24_0 {
+                push32(f, 0); // customAttributeIndex
+            }
+            push32(f, 0x0400_0001); // token
+        }
+
+        // PropertyDef (sec 4)
+        {
+            let pr = &mut secs[4];
+            push32(pr, off(b"Speed"));
+            push32(pr, 0); // get
+            push32(pr, NONE); // set
+            push32(pr, 0); // flags
+            if spec.layout == Layout::V24_0 {
+                push32(pr, 0); // customAttributeIndex
+            }
+            push32(pr, 0x1700_0001); // token
+        }
+
+        // EventDef (sec 3)
+        {
+            let ev = &mut secs[3];
+            push32(ev, off(b"OnJump"));
+            push32(ev, 13); // type_index
+            push32(ev, 0); // add
+            push32(ev, NONE); // remove
+            push32(ev, NONE); // raise
+            if spec.layout == Layout::V24_0 {
+                push32(ev, 0); // customAttributeIndex
+            }
+            push32(ev, 0x1400_0001); // token
+        }
+
+        // TypeDef (sec 19)
+        {
+            let t = &mut secs[19];
+            push32(t, off(b"Player"));
+            push32(t, off(b"Game"));
+            if spec.layout == Layout::V24_0 {
+                push32(t, 0); // customAttributeIndex
+            }
+            push32(t, 5); // byval_type
+            if spec.version == 24 {
+                push32(t, 6); // byref_type
+            }
+            push32(t, NONE); // declaring_type
+            push32(t, 1); // parent_type
+            push32(t, 5); // element_type
+            if has_rgctx {
+                push32(t, 0); // rgctxStartIndex
+                push32(t, 1); // rgctxCount
+            }
+            push32(t, NONE); // generic_container
+            push32(t, 0x0010_0001); // flags
+            push32(t, 0); // field_start
+            push32(t, 0); // method_start
+            push32(t, 0); // event_start
+            push32(t, 0); // property_start
+            push32(t, 0); // nested_start
+            push32(t, 0); // interfaces_start
+            push32(t, 0); // vtable_start
+            push32(t, 0); // interface_offsets_start
+            push16(t, 1); // method_count
+            push16(t, 1); // property_count
+            push16(t, 1); // field_count
+            push16(t, 1); // event_count
+            push16(t, 0); // nested_count
+            push16(t, 0); // vtable_count
+            push16(t, 0); // interfaces_count
+            push16(t, 0); // interface_offsets_count
+            push32(t, 1); // bitfield: valuetype=true
+            push32(t, 0x0200_0002); // token
+        }
+
+        // v24.0 / v24.1 RGCTX entries (sec 20)
+        if has_rgctx {
+            let r = &mut secs[20];
+            push32(r, 2); // Il2CppRGCTXDataType::Class
+            push32(r, 99); // data
+        }
+
+        // ImageDef
+        {
+            let img = &mut secs[images_sec];
+            push32(img, off(b"Assembly-CSharp.dll"));
+            push32(img, 0); // assembly
+            push32(img, 0); // type_start
+            push32(img, 1); // type_count
+            push32(img, 0); // exported_type_start
+            push32(img, 0); // exported_type_count
+            push32(img, NONE); // entry_point
+            push32(img, 1); // token
+            if spec.layout != Layout::V24_0 {
+                push32(img, 0); // attribute_start
+                push32(img, 1); // attribute_count
+            }
+        }
+
+        // AssemblyDef
+        {
+            let asm = &mut secs[assemblies_sec];
+            push32(asm, 0); // image
+            push32(
+                asm,
+                if spec.layout == Layout::V24_0 {
+                    0
+                } else {
+                    0x2000_0001
+                },
+            ); // customAttributeIndex / token
+            push32(asm, 0); // referenced_start
+            push32(asm, 0); // referenced_count
+            push32(asm, off(b"Assembly-CSharp")); // name
+            push32(asm, off(b"en-US")); // culture
+            if spec.has_asm_hash_value {
+                push32(asm, 0); // hashValueIndex
+            }
+            push32(asm, 0); // publicKeyIndex (points to \0 -> empty key)
+            push32(asm, 0x8004); // hash_algorithm
+            push32(asm, 0); // hash_len
+            push32(asm, 0); // flags
+            push32(asm, 1); // major
+            push32(asm, 2); // minor
+            push32(asm, 3); // build
+            push32(asm, 4); // revision
+            asm.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]); // public_key_token
+        }
+
+        // v24.x metadataUsageLists & metadataUsagePairs
+        if spec.version == 24 {
+            let lists_sec = if has_rgctx { 23 } else { 22 };
+            let pairs_sec = if has_rgctx { 24 } else { 23 };
+            push32(&mut secs[lists_sec], 0); // start
+            push32(&mut secs[lists_sec], 1); // count
+            push32(&mut secs[pairs_sec], 77); // destinationIndex
+            push32(&mut secs[pairs_sec], (1 << 29) | 5); // encodedSourceIndex (TypeInfo #5)
+        }
+
+        // v29+ custom attribute data & ranges
+        if spec.version >= 29 {
+            secs[24] = vec![0xaa, 0xbb, 0xcc];
+            push32(&mut secs[25], 0x0200_0002); // token
+            push32(&mut secs[25], 0); // start
+        }
+
+        // Assemble header + payload
+        let mut out = vec![0u8; header_size];
+        out[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+        out[4..8].copy_from_slice(&spec.version.to_le_bytes());
+        for (i, sec) in secs.iter().enumerate() {
+            let offset = out.len() as u32;
+            let len = sec.len() as u32;
+            out[8 + i * 8..12 + i * 8].copy_from_slice(&offset.to_le_bytes());
+            out[12 + i * 8..16 + i * 8].copy_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(sec);
+        }
+        out
+    }
+
+    #[test]
+    fn parses_all_pre_v39_layouts_and_fields() {
+        let specs = [
+            FixtureSpec {
+                version: 24,
+                layout: Layout::V24_0,
+                has_asm_hash_value: true,
+            },
+            FixtureSpec {
+                version: 24,
+                layout: Layout::V24_1,
+                has_asm_hash_value: true,
+            },
+            FixtureSpec {
+                version: 24,
+                layout: Layout::V24_2,
+                has_asm_hash_value: true,
+            },
+            FixtureSpec {
+                version: 24,
+                layout: Layout::V24_2,
+                has_asm_hash_value: false,
+            },
+            FixtureSpec {
+                version: 27,
+                layout: Layout::V27,
+                has_asm_hash_value: false,
+            },
+            FixtureSpec {
+                version: 29,
+                layout: Layout::V29,
+                has_asm_hash_value: false,
+            },
+            FixtureSpec {
+                version: 31,
+                layout: Layout::V31,
+                has_asm_hash_value: false,
+            },
+        ];
+        for spec in &specs {
+            let bytes = build_fixture(spec);
+            let meta = Metadata::parse(&bytes).expect("fixture parses");
+            assert_eq!(meta.version, spec.version);
+            assert_eq!(meta.layout, spec.layout);
+            assert_eq!(
+                meta.has_code_gen_modules(),
+                !matches!(spec.layout, Layout::V24_0 | Layout::V24_1)
+            );
+
+            let ty = meta.type_def(0).expect("type 0");
+            assert_eq!(ty.name, "Player");
+            assert_eq!(ty.namespace, "Game");
+            assert_eq!(ty.byval_type, 5);
+            assert_eq!(ty.parent, 1);
+            assert_eq!(ty.element_type, 5);
+            assert!(ty.is_value_type());
+            assert_eq!(ty.method_count, 1);
+            assert_eq!(ty.field_count, 1);
+            assert_eq!(ty.property_count, 1);
+            assert_eq!(ty.event_count, 1);
+            assert_eq!(ty.token, 0x0200_0002);
+
+            let m = meta.method(0).expect("method 0");
+            assert_eq!(m.name, "Jump");
+            assert_eq!(m.declaring_type, 0);
+            assert_eq!(m.return_type, 7);
+            assert_eq!(
+                m.return_parameter_token,
+                if spec.version >= 31 { 0x0800_0001 } else { 0 }
+            );
+            assert_eq!(m.token, 0x0600_0001);
+            assert_eq!(m.slot, 3);
+            assert_eq!(m.parameter_count, 1);
+            if matches!(spec.layout, Layout::V24_0 | Layout::V24_1) {
+                assert_eq!(m.method_index, 42);
+                assert_eq!(m.rgctx_start, 0);
+                assert_eq!(m.rgctx_count, 1);
+                assert_eq!(meta.rgctx_entry(0), Some((2, 99)));
+            } else {
+                assert_eq!(m.method_index, NONE);
+                assert_eq!(meta.rgctx_entry(0), None);
+            }
+
+            let p = meta.parameter(0).expect("param 0");
+            assert_eq!(p.name, "speed");
+            assert_eq!(p.token, 0x0800_0002);
+            assert_eq!(p.type_index, 11);
+
+            let f = meta.field(0).expect("field 0");
+            assert_eq!(f.name, "hp");
+            assert_eq!(f.type_index, 12);
+            assert_eq!(f.token, 0x0400_0001);
+
+            let pr = meta.property(0).expect("prop 0");
+            assert_eq!(pr.name, "Speed");
+            assert_eq!(pr.get, 0);
+            assert_eq!(pr.set, NONE);
+            assert_eq!(pr.token, 0x1700_0001);
+
+            let ev = meta.event(0).expect("event 0");
+            assert_eq!(ev.name, "OnJump");
+            assert_eq!(ev.type_index, 13);
+            assert_eq!(ev.token, 0x1400_0001);
+
+            let img = meta.image(0).expect("image 0");
+            assert_eq!(img.name, "Assembly-CSharp.dll");
+            assert_eq!(img.type_count, 1);
+            assert_eq!(img.token, 1);
+
+            let asm = meta.assembly(0).expect("assembly 0");
+            assert_eq!(asm.name, "Assembly-CSharp");
+            assert_eq!(asm.culture, "en-US");
+            assert_eq!(asm.hash_algorithm, 0x8004);
+            assert_eq!(asm.version, [1, 2, 3, 4]);
+            assert_eq!(asm.public_key_token, [1, 2, 3, 4, 5, 6, 7, 8]);
+
+            // Encoded index decoding differs between < 27 and >= 27
+            if spec.version < 27 {
+                assert_eq!(meta.decode_encoded_index((3 << 29) | 42), (3, 42));
+                assert_eq!(meta.metadata_usage_pairs(), vec![(77, (1 << 29) | 5)]);
+            } else {
+                assert_eq!(
+                    meta.decode_encoded_index((3 << 29) | (42 << 1) | 1),
+                    (3, 42)
+                );
+                assert!(meta.metadata_usage_pairs().is_empty());
+            }
+
+            // Custom attributes only available in v29+
+            if spec.version >= 29 {
+                assert_eq!(
+                    meta.attribute_blob(&img, 0x0200_0002),
+                    Some(&[0xaa, 0xbb, 0xcc][..])
+                );
+            } else {
+                assert_eq!(meta.attribute_blob(&img, 0x0200_0002), None);
+            }
+        }
     }
 }

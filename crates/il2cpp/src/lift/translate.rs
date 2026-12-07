@@ -70,11 +70,15 @@ mod stack_cleanup;
 mod tables;
 mod values;
 
-/// Where `Il2CppClass` keeps what compiled code reads.
+/// Where `Il2CppClass` and `MethodInfo` keep what compiled code reads.
 #[derive(Clone, Copy, Debug)]
 pub struct ClassLayout {
     pub static_fields: i64,
     pub vtable: i64,
+    pub method_klass: i64,
+    pub method_rgctx: i64,
+    pub method_slot: i64,
+    pub has_virtual_method_pointer: bool,
 }
 
 /// Request from the translator to re-analyse an indirect call at `callpoint`
@@ -165,11 +169,6 @@ pub struct Signature {
     /// A static constructor.
     pub class_constructor: bool,
 }
-
-/// `MethodInfo` field offsets in IL2CPP's 64-bit runtime layout.
-const METHOD_KLASS: i64 = 0x20;
-const METHOD_RGCTX: i64 = 0x38;
-const METHOD_SLOT: i64 = 0x50;
 
 /// How an interface dispatch names its interface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

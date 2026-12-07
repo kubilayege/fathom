@@ -1087,12 +1087,15 @@ impl<'a> Runtime<'a> {
     /// The usage a metadata usage variable at `global` holds before the
     /// runtime resolves it.
     pub fn usage(&self, global: u64) -> Option<Usage> {
-        let raw = self.image.u64_at(global)?;
-        if raw & 1 == 0 || raw >> 32 != 0 {
-            return None;
-        }
-        let kind = (raw >> 29) & 7;
-        let index = ((raw & 0x1fff_fffe) >> 1) as u32;
+        let (kind, index) = if self.metadata.version < 27 {
+            self.registration.usage_at(global)?
+        } else {
+            let raw = self.image.u64_at(global)?;
+            if raw & 1 == 0 || raw >> 32 != 0 {
+                return None;
+            }
+            (((raw >> 29) & 7) as u8, ((raw & 0x1fff_fffe) >> 1) as u32)
+        };
         Some(match kind {
             1 => Usage::Class(index),
             2 => Usage::Type(index),

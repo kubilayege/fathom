@@ -216,6 +216,7 @@ impl<'a> Lifter<'a> {
             .unwrap_or(0xb8);
         let vtable = runtime.vtable_offset().unwrap_or(0x138);
         let session = Self::session(&runtime, library)?;
+        let v29_plus = metadata.version >= 29;
         Ok(Self {
             session,
             runtime,
@@ -223,6 +224,10 @@ impl<'a> Lifter<'a> {
             layout: ClassLayout {
                 static_fields,
                 vtable,
+                method_klass: if v29_plus { 0x20 } else { 0x18 },
+                method_rgctx: if v29_plus { 0x38 } else { 0x30 },
+                method_slot: if v29_plus { 0x50 } else { 0x48 },
+                has_virtual_method_pointer: v29_plus,
             },
             stats: Stats::default(),
             templates: HashMap::default(),

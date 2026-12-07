@@ -1,5 +1,5 @@
-//! Typed rows of `global-metadata.dat`, metadata versions 31 (Unity 2022.3 and
-//! 6000.0) and 39 (Unity 6000.1 and later).
+//! Typed rows of `global-metadata.dat`, metadata versions 24 (24.0–24.5), 27,
+//! 29, 31, and 39.
 //!
 //! Version 39 gives each section a row count besides its offset and size, and
 //! writes some indices as narrowly as the table they index allows.
@@ -9,8 +9,19 @@ use std::collections::HashMap;
 use crate::inspect::Result;
 
 const MAGIC: u32 = 0xfab1_1baf;
-pub(crate) const VERSIONS: [u32; 2] = [31, 39];
+pub(crate) const VERSIONS: [u32; 5] = [24, 27, 29, 31, 39];
 pub(crate) const NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Layout {
+    V24_0,
+    V24_1,
+    V24_2,
+    V27,
+    V29,
+    V31,
+    V39,
+}
 
 pub(crate) const TYPE_INTERFACE: u32 = 0x20;
 pub(crate) const FIELD_STATIC: u16 = 0x10;
@@ -111,6 +122,7 @@ impl<'a> Cursor<'a> {
 
 pub(crate) struct Metadata<'a> {
     version: u32,
+    layout: Layout,
     widths: Widths,
     /// The Il2CppType index of `System.Enum` (version 39 writes an enum's
     /// underlying type where the base type goes).
@@ -156,6 +168,7 @@ pub(crate) struct MethodRow<'a> {
     pub(crate) name: &'a str,
     pub(crate) return_type: u32,
     pub(crate) parameter_start: u32,
+    pub(crate) method_index: u32,
     pub(crate) token: u32,
     pub(crate) flags: u16,
     pub(crate) parameter_count: u16,
@@ -192,14 +205,20 @@ impl<'a> Metadata<'a> {
         let version = u32_at(data, 4).unwrap_or(0);
         if !VERSIONS.contains(&version) {
             return Err(format!(
-                "IL2CPP metadata version {version} is not supported yet (versions 31, Unity 2022.3 to 6000.0, and 39, Unity 6000.1 and later, are)"
+                "IL2CPP metadata version {version} is not supported yet (versions 24, 27, 29, 31, and 39 are)"
             )
             .into());
         }
         let v39 = version >= 39;
         // Each section: offset and size; version 39 adds the row count.
         let entry = if v39 { 12 } else { 8 };
-        let header = 8 + 31 * entry;
+        let first_offset = u32_at(data, 8).ok_or("Truncated metadata header")? as usize;
+        let header_sections = if version == 24 {
+            if first_offset == 264 { 32 } else { 33 }
+        } else {
+            31
+        };
+        let header = 8 + header_sections * entry;
         let section = |index: usize| -> Result<&'a [u8]> {
             let start =
                 u32_at(data, 8 + index * entry).ok_or("Truncated metadata header")? as usize;
@@ -235,6 +254,36 @@ impl<'a> Metadata<'a> {
                 parameter: 4,
             }
         };
+        let layout = match version {
+            24 if header_sections == 32 => Layout::V24_2,
+            24 => {
+                let images_bytes = section(21)?;
+                let methods_bytes = section(5)?;
+                let params_bytes = section(10)?;
+                let v24_0_fits = images_bytes.len().is_multiple_of(32)
+                    && methods_bytes.len().is_multiple_of(56)
+                    && params_bytes.len().is_multiple_of(16)
+                    && images_bytes
+                        .chunks_exact(32)
+                        .all(|r| u32_at(r, 28) == Some(1));
+                let v24_1_fits = images_bytes.len().is_multiple_of(40)
+                    && methods_bytes.len().is_multiple_of(52)
+                    && params_bytes.len().is_multiple_of(12);
+                if v24_0_fits && !v24_1_fits {
+                    Layout::V24_0
+                } else if v24_1_fits && !v24_0_fits {
+                    Layout::V24_1
+                } else if v24_0_fits {
+                    Layout::V24_0
+                } else {
+                    Layout::V24_1
+                }
+            }
+            27 => Layout::V27,
+            29 => Layout::V29,
+            31 => Layout::V31,
+            _ => Layout::V39,
+        };
         let w = widths;
         let table = |index: usize, row: usize| -> Result<Table<'a>> {
             let bytes = section(index)?;
@@ -243,17 +292,34 @@ impl<'a> Metadata<'a> {
             }
             Ok(Table { bytes, row })
         };
+        let v24_0 = layout == Layout::V24_0;
+        let has_rgctx = matches!(layout, Layout::V24_0 | Layout::V24_1);
+        let images_sec = if has_rgctx { 21 } else { 20 };
+        let method_row = match layout {
+            Layout::V24_0 => 56,
+            Layout::V24_1 => 52,
+            Layout::V24_2 | Layout::V27 | Layout::V29 => 32,
+            Layout::V31 | Layout::V39 => 20 + w.def + w.ty + w.parameter + w.container,
+        };
+        let type_row = match layout {
+            Layout::V24_0 => 104,
+            Layout::V24_1 => 100,
+            Layout::V24_2 => 92,
+            Layout::V27 | Layout::V29 | Layout::V31 => 88,
+            Layout::V39 => 68 + 3 * w.ty + w.container,
+        };
         let mut metadata = Self {
             version,
+            layout,
             widths,
             enum_type: NONE,
             strings: section(2)?,
             default_data: section(8)?,
-            methods: table(5, 20 + w.def + w.ty + w.parameter + w.container)?,
-            parameters: table(10, 8 + w.ty)?,
-            fields: table(11, 8 + w.ty)?,
-            types: table(19, if v39 { 68 + 3 * w.ty + w.container } else { 88 })?,
-            images: table(20, 32 + 2 * w.def)?,
+            methods: table(5, method_row)?,
+            parameters: table(10, if v24_0 { 16 } else { 8 + w.ty })?,
+            fields: table(11, if v24_0 { 16 } else { 8 + w.ty })?,
+            types: table(19, type_row)?,
+            images: table(images_sec, if v24_0 { 32 } else { 32 + 2 * w.def })?,
             nested: table(15, 4)?,
             generic_parameters: table(12, 12 + w.container)?,
             field_defaults: HashMap::new(),
@@ -276,6 +342,10 @@ impl<'a> Metadata<'a> {
                 .map_or(NONE, |row| row.byval_type);
         }
         Ok(metadata)
+    }
+
+    pub(crate) fn has_code_gen_modules(&self) -> bool {
+        self.layout >= Layout::V24_2
     }
 
     pub(crate) fn string(&self, offset: u32) -> &'a str {
@@ -318,7 +388,13 @@ impl<'a> Metadata<'a> {
         let mut c = Cursor::new(self.types.get(index)?);
         let name = self.string(c.u32()?);
         let namespace = self.string(c.u32()?);
+        if self.layout == Layout::V24_0 {
+            c.skip(4); // customAttributeIndex
+        }
         let byval_type = c.index(w.ty)?;
+        if self.version == 24 {
+            c.skip(4); // byrefTypeIndex
+        }
         let _declaring_type = c.index(w.ty)?;
         let mut parent_type = c.index(w.ty)?;
         let mut element_type = if self.version >= 39 {
@@ -326,6 +402,9 @@ impl<'a> Metadata<'a> {
         } else {
             c.index(w.ty)?
         };
+        if matches!(self.layout, Layout::V24_0 | Layout::V24_1) {
+            c.skip(8); // rgctxStartIndex + rgctxCount
+        }
         let generic_container = c.index(w.container)?;
         let flags = c.u32()?;
         let field_start = c.u32()?;
@@ -376,9 +455,21 @@ impl<'a> Metadata<'a> {
         let name = self.string(c.u32()?);
         let _declaring_type = c.index(w.def)?;
         let return_type = c.index(w.ty)?;
-        c.skip(4);
+        if self.version >= 31 {
+            c.skip(4); // returnParameterToken
+        }
         let parameter_start = c.index(w.parameter)?;
+        if self.layout == Layout::V24_0 {
+            c.skip(4); // customAttributeIndex
+        }
         let _generic_container = c.index(w.container)?;
+        let method_index = if matches!(self.layout, Layout::V24_0 | Layout::V24_1) {
+            let idx = c.u32()?;
+            c.skip(16); // invokerIndex, delegateWrapperIndex, rgctxStartIndex, rgctxCount
+            idx
+        } else {
+            NONE
+        };
         let token = c.u32()?;
         let flags = c.u16()?;
         c.skip(4);
@@ -386,6 +477,7 @@ impl<'a> Metadata<'a> {
             name,
             return_type,
             parameter_start,
+            method_index,
             token,
             flags,
             parameter_count: c.u16()?,
@@ -395,7 +487,10 @@ impl<'a> Metadata<'a> {
     pub(crate) fn parameter(&self, index: usize) -> Option<ParameterRow<'a>> {
         let mut c = Cursor::new(self.parameters.get(index)?);
         let name = self.string(c.u32()?);
-        c.skip(4);
+        c.skip(4); // token
+        if self.layout == Layout::V24_0 {
+            c.skip(4); // customAttributeIndex
+        }
         Some(ParameterRow {
             name,
             type_index: c.index(self.widths.ty)?,
@@ -442,6 +537,7 @@ impl<'a> Metadata<'a> {
             return Some(Constant::Null);
         }
         let data = self.default_data.get(offset as usize..)?;
+        let compressed = self.version >= 29;
         Some(match kind {
             0x02 => Constant::Bool(*data.first()? != 0),
             0x03 => Constant::Char(u16_at(data, 0)?),
@@ -449,14 +545,26 @@ impl<'a> Metadata<'a> {
             0x05 => Constant::Unsigned(u64::from(*data.first()?)),
             0x06 => Constant::Integer(i64::from(u16_at(data, 0)? as i16)),
             0x07 => Constant::Unsigned(u64::from(u16_at(data, 0)?)),
-            0x08 => Constant::Integer(i64::from(compressed_i32(data)?.0)),
-            0x09 => Constant::Unsigned(u64::from(compressed_u32(data)?.0)),
+            0x08 => Constant::Integer(i64::from(if compressed {
+                compressed_i32(data)?.0
+            } else {
+                u32_at(data, 0)? as i32
+            })),
+            0x09 => Constant::Unsigned(u64::from(if compressed {
+                compressed_u32(data)?.0
+            } else {
+                u32_at(data, 0)?
+            })),
             0x0a => Constant::Integer(i64::from_le_bytes(data.get(..8)?.try_into().ok()?)),
             0x0b => Constant::Unsigned(u64::from_le_bytes(data.get(..8)?.try_into().ok()?)),
             0x0c => Constant::Single(f32::from_le_bytes(data.get(..4)?.try_into().ok()?)),
             0x0d => Constant::Double(f64::from_le_bytes(data.get(..8)?.try_into().ok()?)),
             0x0e => {
-                let (length, used) = compressed_i32(data)?;
+                let (length, used) = if compressed {
+                    compressed_i32(data)?
+                } else {
+                    (u32_at(data, 0)? as i32, 4)
+                };
                 let length = usize::try_from(length).ok()?;
                 let text = data.get(used..used.checked_add(length)?)?;
                 Constant::Text(String::from_utf8_lossy(text).into_owned())
@@ -546,5 +654,225 @@ mod tests {
         assert_eq!(compressed_i32(&[0x07]), Some((-4, 1)));
         assert_eq!(compressed_i32(&[0xff]), Some((i32::MIN, 1)));
         assert_eq!(compressed_u32(&[0x80]), None);
+    }
+
+    fn push32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push16(buf: &mut Vec<u8>, v: u16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn build_meta(version: u32, layout: Layout) -> Vec<u8> {
+        let sections = match layout {
+            Layout::V24_0 | Layout::V24_1 => 33,
+            Layout::V24_2 => 32,
+            _ => 31,
+        };
+        let header_size = 8 + sections * 8;
+        let has_rgctx = matches!(layout, Layout::V24_0 | Layout::V24_1);
+        let images_sec = if has_rgctx { 21 } else { 20 };
+
+        let strings = b"\0Game\0Hero\0Run\0dist\0hp\0Assembly-CSharp.dll\0";
+        let off = |needle: &[u8]| -> u32 {
+            strings
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .unwrap() as u32
+        };
+
+        let mut secs: Vec<Vec<u8>> = vec![Vec::new(); sections];
+        secs[2] = strings.to_vec();
+
+        // Default data (sec 8): I4(-7), U4(300), STRING("hi")
+        if version < 29 {
+            secs[8].extend_from_slice(&(-7i32).to_le_bytes()); // offset 0
+            secs[8].extend_from_slice(&300u32.to_le_bytes()); // offset 4
+            secs[8].extend_from_slice(&2u32.to_le_bytes()); // offset 8
+            secs[8].extend_from_slice(b"hi");
+        } else {
+            secs[8].push(0x0d); // compressed_i32(-7): ((-7 -> 6<<1 | 1) = 13) at offset 0
+            secs[8].extend_from_slice(&[0x81, 0x2c]); // compressed_u32(300) at offset 1
+            secs[8].push(0x04); // compressed_i32(2) at offset 3
+            secs[8].extend_from_slice(b"hi");
+        }
+
+        // MethodDef (sec 5)
+        {
+            let m = &mut secs[5];
+            push32(m, off(b"Run"));
+            push32(m, 0); // declaring
+            push32(m, 3); // return_type
+            if version >= 31 {
+                push32(m, 0x0800_0001);
+            }
+            push32(m, 0); // parameter_start
+            if layout == Layout::V24_0 {
+                push32(m, 0);
+            }
+            push32(m, NONE); // generic_container
+            if has_rgctx {
+                push32(m, 17); // methodIndex
+                push32(m, 0);
+                push32(m, 0);
+                push32(m, 0);
+                push32(m, 0);
+            }
+            push32(m, 0x0600_0001);
+            push16(m, METHOD_VIRTUAL);
+            push16(m, 0);
+            push16(m, 0);
+            push16(m, 1); // parameter_count
+        }
+
+        // ParameterDef (sec 10)
+        {
+            let p = &mut secs[10];
+            push32(p, off(b"dist"));
+            push32(p, 0x0800_0002);
+            if layout == Layout::V24_0 {
+                push32(p, 0);
+            }
+            push32(p, 9);
+        }
+
+        // FieldDef (sec 11)
+        {
+            let f = &mut secs[11];
+            push32(f, off(b"hp"));
+            push32(f, 8);
+            if layout == Layout::V24_0 {
+                push32(f, 0);
+            }
+            push32(f, 0x0400_0001);
+        }
+
+        // TypeDef (sec 19)
+        {
+            let t = &mut secs[19];
+            push32(t, off(b"Hero"));
+            push32(t, off(b"Game"));
+            if layout == Layout::V24_0 {
+                push32(t, 0);
+            }
+            push32(t, 5); // byval
+            if version == 24 {
+                push32(t, 6); // byref
+            }
+            push32(t, NONE); // declaring
+            push32(t, 1); // parent
+            push32(t, 5); // element
+            if has_rgctx {
+                push32(t, 0);
+                push32(t, 0);
+            }
+            push32(t, NONE); // generic_container
+            push32(t, 0); // flags
+            push32(t, 0); // field_start
+            push32(t, 0); // method_start
+            for _ in 0..6 {
+                push32(t, 0);
+            }
+            push16(t, 1); // method_count
+            push16(t, 0); // property_count
+            push16(t, 1); // field_count
+            push16(t, 0); // event_count
+            push16(t, 0); // nested_count
+            push16(t, 0);
+            push16(t, 0);
+            push16(t, 0);
+            push32(t, 1); // is_value_type
+            push32(t, 0x0200_0002); // token
+        }
+
+        // ImageDef
+        {
+            let img = &mut secs[images_sec];
+            push32(img, off(b"Assembly-CSharp.dll"));
+            push32(img, 0);
+            push32(img, 0);
+            push32(img, 1);
+            push32(img, 0);
+            push32(img, 0);
+            push32(img, NONE);
+            push32(img, 1);
+            if layout != Layout::V24_0 {
+                push32(img, 0);
+                push32(img, 0);
+            }
+        }
+
+        let mut out = vec![0u8; header_size];
+        out[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+        out[4..8].copy_from_slice(&version.to_le_bytes());
+        for (i, sec) in secs.iter().enumerate() {
+            let offset = out.len() as u32;
+            let len = sec.len() as u32;
+            out[8 + i * 8..12 + i * 8].copy_from_slice(&offset.to_le_bytes());
+            out[12 + i * 8..16 + i * 8].copy_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(sec);
+        }
+        out
+    }
+
+    #[test]
+    fn parses_v24_v27_v29_v31_rows_and_constants() {
+        for (version, layout) in [
+            (24, Layout::V24_0),
+            (24, Layout::V24_1),
+            (24, Layout::V24_2),
+            (27, Layout::V27),
+            (29, Layout::V29),
+            (31, Layout::V31),
+        ] {
+            let bytes = build_meta(version, layout);
+            let meta = Metadata::parse(&bytes).expect("parses metadata");
+            assert_eq!(meta.version(), version);
+            assert_eq!(
+                meta.has_code_gen_modules(),
+                !matches!(layout, Layout::V24_0 | Layout::V24_1)
+            );
+            let img = meta.image(0).unwrap();
+            assert_eq!(img.name, "Assembly-CSharp.dll");
+            assert_eq!(img.type_count, 1);
+
+            let ty = meta.type_row(0).unwrap();
+            assert_eq!(ty.name, "Hero");
+            assert_eq!(ty.namespace, "Game");
+            assert_eq!(ty.byval_type, 5);
+            assert!(ty.is_value_type);
+            assert_eq!(ty.method_count, 1);
+            assert_eq!(ty.field_count, 1);
+
+            let m = meta.method(0).unwrap();
+            assert_eq!(m.name, "Run");
+            assert_eq!(m.return_type, 3);
+            assert_eq!(m.token, 0x0600_0001);
+            assert_eq!(m.parameter_count, 1);
+            if matches!(layout, Layout::V24_0 | Layout::V24_1) {
+                assert_eq!(m.method_index, 17);
+            } else {
+                assert_eq!(m.method_index, NONE);
+            }
+
+            let p = meta.parameter(0).unwrap();
+            assert_eq!(p.name, "dist");
+            assert_eq!(p.type_index, 9);
+
+            let f = meta.field(0).unwrap();
+            assert_eq!(f.name, "hp");
+            assert_eq!(f.type_index, 8);
+
+            if version < 29 {
+                assert_eq!(meta.constant(0x08, 0), Some(Constant::Integer(-7)));
+                assert_eq!(meta.constant(0x09, 4), Some(Constant::Unsigned(300)));
+                assert_eq!(meta.constant(0x0e, 8), Some(Constant::Text("hi".into())));
+            } else {
+                assert_eq!(meta.constant(0x08, 0), Some(Constant::Integer(-7)));
+                assert_eq!(meta.constant(0x09, 1), Some(Constant::Unsigned(300)));
+                assert_eq!(meta.constant(0x0e, 3), Some(Constant::Text("hi".into())));
+            }
+        }
     }
 }

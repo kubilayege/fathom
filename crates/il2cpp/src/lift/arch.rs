@@ -562,8 +562,8 @@ impl Arch for Arm64 {
                 let Some(word) = code_word(image, addr + 4 * i) else {
                     break;
                 };
-                // ldr xD, [x0, #0x38]
-                if word & 0xffff_ffe0 == 0xf940_1c00 {
+                // ldr xD, [x0, #0x38] (v29+) or [x0, #0x30] (pre-v29)
+                if word & 0xffff_ffe0 == 0xf940_1c00 || word & 0xffff_ffe0 == 0xf940_1800 {
                     loaded_reg = Some(word & 0x1f);
                 } else if loaded_reg.is_some() && word & 0xffff_f0ff == 0xd503_30bf {
                     saw_dmb = true;

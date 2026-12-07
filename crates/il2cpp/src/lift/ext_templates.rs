@@ -1144,7 +1144,12 @@ fn resolve_rgctx_entry(
         return None;
     }
     let (mi_vn, mi_off) = split_ptr_offset(f, klass_def.get_in(1));
-    if mi_off != 0x20 {
+    let expected_klass = if rt.metadata.version >= 29 {
+        0x20
+    } else {
+        0x18
+    };
+    if mi_off != expected_klass {
         return None;
     }
     let mi_root = peel_class_init(f, rt, mi_vn);
