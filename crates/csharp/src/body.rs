@@ -5377,6 +5377,14 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
 
     /// The method's C# name, declaring type text and substituted signature.
     fn method_ref(&self, token: Token) -> Result<MethodRef, Unsupported> {
+        self.method_ref_with_args(token, &[])
+    }
+
+    fn method_ref_with_args(
+        &self,
+        token: Token,
+        method_args: &[TypeSig],
+    ) -> Result<MethodRef, Unsupported> {
         let module = self.universe.module(self.cx.universe_module);
         let strings = &module.metadata().strings;
         match token.table_id() {
@@ -5397,7 +5405,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 Ok((
                     name,
                     Some(self.ty(&owner_sig)?),
-                    signature,
+                    subst_method(&signature, &[], method_args),
                     Vec::new(),
                     Some(owner_sig),
                 ))
@@ -5432,7 +5440,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 Ok((
                     name,
                     owner,
-                    subst_method(&signature, &class_args, &[]),
+                    subst_method(&signature, &class_args, method_args),
                     Vec::new(),
                     owner_sig,
                 ))
@@ -5442,18 +5450,13 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     MethodSpecRow::read(self.tables(), token.rid()).map_err(|e| e.to_string())?;
                 let args = sig::method_spec(self.blobs(row.instantiation.0)?)
                     .map_err(|e| e.to_string())?;
-                let (name, owner, signature, _, owner_sig) = self.method_ref(row.method)?;
+                let (name, owner, signature, _, owner_sig) =
+                    self.method_ref_with_args(row.method, &args)?;
                 let arg_texts = args
                     .iter()
                     .map(|a| self.ty(a))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok((
-                    name,
-                    owner,
-                    subst_method(&signature, &[], &args),
-                    arg_texts,
-                    owner_sig,
-                ))
+                Ok((name, owner, signature, arg_texts, owner_sig))
             }
             _ => unsupported!("method token {:#010x}", token.0),
         }
