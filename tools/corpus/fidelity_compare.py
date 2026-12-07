@@ -343,6 +343,11 @@ def main():
     ap.add_argument("--csmethods", required=True, help="Path to csmethods binary")
     ap.add_argument("--out", required=True, help="Output directory")
     ap.add_argument(
+        "--title",
+        default="Bee Colony (com.joygame.beecolony 1.0.4 vs cube-colony@1cfb17f0) Fidelity Summary",
+        help="Summary title line",
+    )
+    ap.add_argument(
         "--triage", default="", help="Optional path to fidelity-triage.json"
     )
     args = ap.parse_args()
@@ -520,7 +525,7 @@ def main():
         json.dump({"summary": summary, "methods": records}, fp, indent=2)
 
     lines = [
-        "Bee Colony (com.joygame.beecolony 1.0.4 vs cube-colony@1cfb17f0) Fidelity Summary",
+        args.title,
         "================================================================================",
         f"Source files compiled: {selected_count} (.cs in Assembly-CSharp, 0 errors)",
         f"Orig decompiled:       {orig_stats}",

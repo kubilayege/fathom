@@ -7,8 +7,8 @@ the Android IL2CPP game corpus.
 
 Default root: `$FATHOM_CORPUS` (defaults to `~/.cache/fathom/corpus`).
 
-The 10 games are listed in `games.txt` as `<group> <package>`:
-- `corpus31`: 5 Unity metadata v31 games (including `com.joygame.beecolony`)
+The 11 games are listed in `games.txt` as `<group> <package>`:
+- `corpus31`: 6 Unity metadata v31 games (including `com.joygame.beecolony` and `com.joygame.packwars`)
 - `corpus39`: 5 Unity metadata v39 games
 
 Each game's extracted APK inputs live under:
@@ -56,6 +56,9 @@ $FATHOM_CORPUS/<group>/<package>/in/
   6. Writes `$FIDELITY_WORK/{fidelity.json,summary.txt,diffs/*.diff}` and
      re-checks `fidelity-triage.json`, flagging any triaged methods whose
      status or lifted body changed.
+- `fidelity-packwars.sh` — end-to-end Pack Wars (`com.joygame.packwars` vs
+  `pack-wars-io` at `5e603f07`) per-method fidelity harness (same pipeline as
+  `fidelity.sh`).
 - `bugshapes.py` — corpus-wide lint over every game's lifted
   `Assembly-CSharp.cs` for known miscompile shapes: (a) a zeroed field
   place used as a call receiver before reassignment, (b) a `default` local
