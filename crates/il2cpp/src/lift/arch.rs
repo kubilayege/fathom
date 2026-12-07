@@ -79,6 +79,44 @@ pub trait Arch: Sync {
         false
     }
 
+    /// Whether the code at `address` is `il2cpp_codegen_array_element_type_check(arr, val)`:
+    /// returns immediately when `val == null`, loads `arr->klass->element_class`,
+    /// calls `IsInst(val, element_class)`, and raises `ArrayTypeMismatchException` on null.
+    fn is_array_element_type_check(
+        &self,
+        _image: &Image,
+        _address: u64,
+        _is_isinst: &dyn Fn(u64) -> bool,
+        _is_mismatch: &dyn Fn(u64) -> bool,
+    ) -> bool {
+        false
+    }
+
+    /// Whether the code at `address` is an outlined `Array::SetAt(arr, idx, val)`:
+    /// unsigned bounds-check against `[x0, #0x18]` raising `IndexOutOfRangeException`,
+    /// stores `x2` to `[x0 + x1*8 + #0x20]`, and tail-branches/calls `WriteBarrier`.
+    fn is_array_set_at(
+        &self,
+        _image: &Image,
+        _address: u64,
+        _is_write_barrier: &dyn Fn(u64) -> bool,
+        _is_oob: &dyn Fn(u64) -> bool,
+    ) -> bool {
+        false
+    }
+
+    /// Whether the code at `address` is a statically-linked `_Unwind_Resume`:
+    /// never returns, references the `"_Unwind_Resume"` diagnostic string, and
+    /// ends by calling `abort`.
+    fn is_unwind_resume(
+        &self,
+        _image: &Image,
+        _address: u64,
+        _is_abort: &dyn Fn(u64) -> bool,
+    ) -> bool {
+        false
+    }
+
     /// The target of the call instruction at `address`, if it is one.
     fn call_at(&self, image: &Image, address: u64) -> Option<u64>;
 
@@ -996,6 +1034,230 @@ impl Arch for Arm64 {
     fn is_memory_barrier(&self, image: &Image, address: u64) -> bool {
         code_word(image, address).is_some_and(|w| w & 0xffff_f0ff == 0xd503_30bf)
             && code_word(image, address + 4) == Some(0xd65f_03c0)
+    }
+
+    fn is_array_element_type_check(
+        &self,
+        image: &Image,
+        address: u64,
+        is_isinst: &dyn Fn(u64) -> bool,
+        is_mismatch: &dyn Fn(u64) -> bool,
+    ) -> bool {
+        let cb_target = |w: u32, pc: u64| -> u64 {
+            let imm = (((w >> 5) & 0x7_ffff) as i32) << 13 >> 13;
+            pc.wrapping_add_signed(i64::from(imm) * 4)
+        };
+        let returns_quickly = |start: u64| -> bool {
+            for j in 0..4u64 {
+                let Some(w) = code_word(image, start + j * 4) else {
+                    return false;
+                };
+                if w & 0xffff_fc1f == 0xd65f_0000 {
+                    return true;
+                }
+                if is_b(w) || is_bl(w) {
+                    return false;
+                }
+            }
+            false
+        };
+        let mut saw_null_val_check = false;
+        let mut klass_reg: Option<u32> = None;
+        let mut saw_elem_klass = false;
+        let mut saw_isinst = false;
+        let mut fail_pc: Option<u64> = None;
+        for i in 0..14u64 {
+            let pc = address + i * 4;
+            let Some(w) = code_word(image, pc) else {
+                return false;
+            };
+            if w & 0xffff_fc1f == 0xd65f_0000 {
+                break;
+            }
+            // `cbz x1, ret_pc` (null value passes element type check).
+            if !saw_isinst && w & 0xff00_001f == 0xb400_0001 {
+                let t = cb_target(w, pc);
+                if t > pc && t <= address + 64 && returns_quickly(t) {
+                    saw_null_val_check = true;
+                }
+            } else if !saw_isinst && w & 0xffff_ffe0 == 0xf940_0000 {
+                // `ldr xR, [x0]` (array->klass)
+                klass_reg = Some(w & 0x1f);
+            } else if !saw_isinst
+                && let Some(kr) = klass_reg
+                && w & 0xffc0_03e0 == (0xf940_0000 | (kr << 5))
+            {
+                let imm = ((w >> 10) & 0xfff) * 8;
+                if (8..=0x80).contains(&imm) {
+                    saw_elem_klass = true;
+                }
+            } else if is_bl(w) {
+                if saw_isinst {
+                    return false;
+                }
+                let t = branch_target(w, pc);
+                if !is_isinst(t) {
+                    return false;
+                }
+                saw_isinst = true;
+            } else if saw_isinst && w & 0xff00_001f == 0xb400_0000 {
+                // `cbz x0, fail_pc`
+                fail_pc = Some(cb_target(w, pc));
+                break;
+            } else if saw_isinst && w & 0xff00_001f == 0xb500_0000 {
+                // `cbnz x0, ret_pc` followed by fail path
+                let t = cb_target(w, pc);
+                if returns_quickly(t) {
+                    fail_pc = Some(pc + 4);
+                    break;
+                }
+            } else if is_b(w) {
+                return false;
+            }
+        }
+        if !(saw_null_val_check && saw_elem_klass && saw_isinst) {
+            return false;
+        }
+        let Some(fail) = fail_pc else {
+            return false;
+        };
+        for j in 0..4u64 {
+            let pc = fail + j * 4;
+            let Some(w) = code_word(image, pc) else {
+                return false;
+            };
+            if w & 0xffff_fc1f == 0xd65f_0000 {
+                return false;
+            }
+            if (is_bl(w) || is_b(w)) && is_mismatch(branch_target(w, pc)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_array_set_at(
+        &self,
+        image: &Image,
+        address: u64,
+        is_write_barrier: &dyn Fn(u64) -> bool,
+        is_oob: &dyn Fn(u64) -> bool,
+    ) -> bool {
+        let Some(w0) = code_word(image, address) else {
+            return false;
+        };
+        // `ldr wR, [x0, #0x18]` (Il2CppArray.max_length)
+        if w0 & 0xffff_ffe0 != 0xb940_1800 {
+            return false;
+        }
+        let len_reg = w0 & 0x1f;
+        let Some(w1) = code_word(image, address + 4) else {
+            return false;
+        };
+        let Some(w2) = code_word(image, address + 8) else {
+            return false;
+        };
+        // `cmp w1, wR; b.hs fail` or `cmp wR, w1; b.ls fail`
+        let cmp_fwd = w1 == (0x6b00_003f | (len_reg << 16)) && w2 & 0xff00_001f == 0x5400_0002;
+        let cmp_rev = w1 == (0x6b01_001f | (len_reg << 5)) && w2 & 0xff00_001f == 0x5400_0009;
+        if !cmp_fwd && !cmp_rev {
+            return false;
+        }
+        let imm19 = (((w2 >> 5) & 0x7_ffff) as i32) << 13 >> 13;
+        let fail_pc = (address + 8).wrapping_add_signed(i64::from(imm19) * 4);
+        if fail_pc <= address + 12 || fail_pc > address + 48 {
+            return false;
+        }
+        let mut saw_scale = false;
+        let mut saw_store = false;
+        let mut saw_wb = false;
+        let mut pc = address + 12;
+        while pc < fail_pc {
+            let Some(w) = code_word(image, pc) else {
+                return false;
+            };
+            // `add xD, x0, x1, lsl #3` or `add xD, x0, w1, uxtw/sxtw #3`
+            if w & 0xffff_ffe0 == 0x8b01_0c00 || w & 0xffef_ffe0 == 0x8b21_4c00 {
+                saw_scale = true;
+            }
+            // 64-bit store of `x2` (`str x2, [xN, #0x20]!`, `str x2, [xN, #0x20]`,
+            // `str x2, [xN]`, or `str x2, [xN, x1/w1, lsl #3]`).
+            if w & 0xffff_fc1f == 0xf802_0c02
+                || w & 0xffff_fc1f == 0xf900_1002
+                || w & 0xffff_fc1f == 0xf900_0002
+                || (w & 0xffe0_ec1f == 0xf820_6802 && ((w >> 16) & 0x1f) == 1)
+            {
+                saw_store = true;
+                if w & 0xffe0_ec1f == 0xf820_6802 {
+                    saw_scale = true;
+                }
+            }
+            if is_b(w) {
+                saw_wb = is_write_barrier(branch_target(w, pc));
+                break;
+            }
+            if is_bl(w) {
+                if !is_write_barrier(branch_target(w, pc)) {
+                    return false;
+                }
+                saw_wb = true;
+            }
+            pc += 4;
+        }
+        if !(saw_scale && saw_store && saw_wb) {
+            return false;
+        }
+        // Fail path: optional frame save, then `b`/`bl` to IndexOutOfRangeException raiser.
+        for j in 0..4u64 {
+            let fpc = fail_pc + j * 4;
+            let Some(w) = code_word(image, fpc) else {
+                return false;
+            };
+            if w & 0xffff_fc1f == 0xd65f_0000 {
+                return false;
+            }
+            if (is_bl(w) || is_b(w)) && is_oob(branch_target(w, fpc)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_unwind_resume(
+        &self,
+        image: &Image,
+        address: u64,
+        is_abort: &dyn Fn(u64) -> bool,
+    ) -> bool {
+        let mut pages = [None::<u64>; 32];
+        let mut saw_unwind_str = false;
+        for i in 0..48u64 {
+            let at = address + 4 * i;
+            let Some(word) = code_word(image, at) else {
+                break;
+            };
+            if word & 0xffff_fc1f == 0xd65f_0000 {
+                return false;
+            }
+            if word & 0x9f00_0000 == 0x9000_0000 {
+                let rd = (word & 31) as usize;
+                let imm = i64::from((((word >> 5) & 0x7ffff) << 2) | ((word >> 29) & 3));
+                let page = (imm << 43) >> 43;
+                pages[rd] = (at & !0xfff).checked_add_signed(page * 4096);
+            } else if word & 0xffc0_0000 == 0x9100_0000 {
+                let rn = ((word >> 5) & 31) as usize;
+                let imm = u64::from((word >> 10) & 0xfff);
+                if let Some(base) = pages[rn]
+                    && let Some(text) = image.c_string(base + imm)
+                    && (text == "_Unwind_Resume" || text.starts_with("_Unwind_Resume("))
+                {
+                    saw_unwind_str = true;
+                }
+            } else if (is_bl(word) || is_b(word)) && is_abort(branch_target(word, at)) {
+                return saw_unwind_str;
+            }
+        }
+        false
     }
 
     fn is_clang_terminate(

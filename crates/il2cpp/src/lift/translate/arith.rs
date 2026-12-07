@@ -37,7 +37,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 | OpCode::FloatNotequal
                 | OpCode::FloatLess
                 | OpCode::FloatLessequal
-        );
+        ) || (op.code() == OpCode::Callother
+            && matches!(self.userop(op).as_str(), "NEON_fminnm" | "NEON_fmaxnm"));
         let int_op = matches!(
             op.code(),
             OpCode::IntAnd
@@ -765,7 +766,79 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             OpCode::FloatRound => {
                 self.emit_float_round(a, in_size, FloatRoundKind::NearestEven, size == 4)?;
             }
-            OpCode::Callother => fail!("p-code Callother {}", self.userop(op)),
+            OpCode::Callother => {
+                let name = self.userop(op);
+                if matches!(name.as_str(), "NEON_fminnm" | "NEON_fmaxnm")
+                    && op.num_input() == 3
+                    && matches!(size, 4 | 8)
+                {
+                    let is_max = name == "NEON_fmaxnm";
+                    let ty = Ty::Primitive(if size == 4 { kind::R4 } else { kind::R8 });
+                    let x = op.get_in(1);
+                    let y = op.get_in(2);
+                    let tx = self.temp(&ty);
+                    let ty_loc = self.temp(&ty);
+                    let res = self.temp(&ty);
+                    self.load(x, Some(&ty))?;
+                    self.asm.stloc(tx);
+                    self.load(y, Some(&ty))?;
+                    self.asm.stloc(ty_loc);
+                    // ARM64 `fminnm` / `fmaxnm` (IEEE-754 minNum/maxNum):
+                    // return the non-NaN operand if one is NaN, else min/max.
+                    let cmp_il = if is_max { 2 } else { 4 }; // cgt / clt
+                    let x_finite = self.is_finite_float_const(x);
+                    let y_finite = self.is_finite_float_const(y);
+                    let take_a = self.asm.label();
+                    let done = self.asm.label();
+                    if y_finite {
+                        // `y` is finite: if `x` is NaN, `cmp_il` is false and we pick `y`.
+                        self.asm.ldloc(tx);
+                        self.asm.ldloc(ty_loc);
+                        self.asm.compare(cmp_il);
+                        self.asm.brtrue(take_a);
+                        self.asm.ldloc(ty_loc);
+                        self.asm.stloc(res);
+                        self.asm.br(done);
+                        self.asm.place(take_a);
+                        self.asm.ldloc(tx);
+                        self.asm.stloc(res);
+                        self.asm.place(done);
+                    } else if x_finite {
+                        // `x` is finite: if `y` is NaN, `cmp_il` is false and we pick `x`.
+                        self.asm.ldloc(ty_loc);
+                        self.asm.ldloc(tx);
+                        self.asm.compare(cmp_il);
+                        self.asm.brtrue(take_a);
+                        self.asm.ldloc(tx);
+                        self.asm.stloc(res);
+                        self.asm.br(done);
+                        self.asm.place(take_a);
+                        self.asm.ldloc(ty_loc);
+                        self.asm.stloc(res);
+                        self.asm.place(done);
+                    } else {
+                        // Neither is known finite: take `x` if `x < y` (or `x > y`) or if `y` is NaN.
+                        self.asm.ldloc(tx);
+                        self.asm.ldloc(ty_loc);
+                        self.asm.compare(cmp_il);
+                        self.asm.brtrue(take_a);
+                        self.asm.ldloc(ty_loc);
+                        self.asm.ldloc(ty_loc);
+                        self.asm.compare(1); // ceq: false iff `ty_loc` is NaN
+                        self.asm.brfalse(take_a);
+                        self.asm.ldloc(ty_loc);
+                        self.asm.stloc(res);
+                        self.asm.br(done);
+                        self.asm.place(take_a);
+                        self.asm.ldloc(tx);
+                        self.asm.stloc(res);
+                        self.asm.place(done);
+                    }
+                    self.asm.ldloc(res);
+                } else {
+                    fail!("p-code Callother {name}");
+                }
+            }
             other => fail!("p-code {other:?}"),
         }
         // Narrow results keep their width.

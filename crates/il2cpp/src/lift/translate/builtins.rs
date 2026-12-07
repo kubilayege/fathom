@@ -704,6 +704,118 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             .collect();
         Ok(Some((d, invoke, dty, args)))
     }
+
+    /// Resolves `ptr` to a struct `Place` whose IL2CPP layout size equals `len`.
+    fn struct_place_of_size(&mut self, ptr: VarnodeId, len: i64) -> R<Option<(Place, Ty)>> {
+        let Some(addr) = self.addr_of(ptr)? else {
+            return Ok(None);
+        };
+        let Some(mut p) = self.place_at_any(addr)? else {
+            return Ok(None);
+        };
+        for _ in 0..8 {
+            let Some(ty) = self.place_ty(&p) else {
+                return Ok(None);
+            };
+            if !self.is_struct(&ty) {
+                return Ok(None);
+            }
+            let sz = self.size_of(&ty);
+            if sz == len {
+                return Ok(Some((p, ty)));
+            }
+            if sz < len {
+                return Ok(None);
+            }
+            let Some(inner) = self.inside_any(p, &ty, 0) else {
+                return Ok(None);
+            };
+            p = inner;
+        }
+        Ok(None)
+    }
+
+    /// Lowers constant-size struct `memset(dst, 0, size)` to `initobj` and
+    /// `memcpy(dst, src, size)` / `memmove(dst, src, size)` between matching
+    /// structs to whole-struct copy (`ldobj` + `stobj`). Fails closed when the
+    /// size, byte value, or struct types do not match.
+    pub(super) fn mem_helper_call(&mut self, op: &PcodeOp, helper: Helper) -> R<()> {
+        if op.num_input() < 4 {
+            fail!("{helper:?} with too few arguments");
+        }
+        if let Some(out) = op.get_out()
+            && self.is_needed(out)
+        {
+            fail!("{helper:?} return value used");
+        }
+        let Some(len) = self.constant(op.get_in(3)) else {
+            fail!("{helper:?} with non-constant size");
+        };
+        if len == 0 || len > i64::MAX as u64 {
+            fail!("{helper:?} with invalid size");
+        }
+        let len = len as i64;
+        match helper {
+            Helper::Memset => {
+                if self.constant(op.get_in(2)) != Some(0) {
+                    fail!("memset with non-zero byte");
+                }
+                let Some((dst_place, ty)) = self.struct_place_of_size(op.get_in(1), len)? else {
+                    fail!("memset destination not a matching struct");
+                };
+                self.writable(&dst_place)?;
+                self.store_default(&dst_place, &ty)
+            }
+            Helper::Memcpy | Helper::Memmove => {
+                let Some((dst_place, dst_ty)) = self.struct_place_of_size(op.get_in(1), len)?
+                else {
+                    fail!("{helper:?} destination not a matching struct");
+                };
+                let Some((src_place, src_ty)) = self.struct_place_of_size(op.get_in(2), len)?
+                else {
+                    fail!("{helper:?} source not a matching struct");
+                };
+                if dst_ty != src_ty {
+                    fail!("{helper:?} between different struct types");
+                }
+                self.writable(&dst_place)?;
+                self.load_struct(&src_place, &src_ty)?;
+                self.store_struct(&dst_place, &dst_ty)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Lowers outlined `Array::SetAt(arr, idx, val)` directly to `stelem`.
+    pub(super) fn array_set_at(&mut self, op: &PcodeOp) -> R<()> {
+        if op.num_input() < 4 {
+            fail!("ArraySetAt with too few arguments");
+        }
+        let arr = op.get_in(1);
+        let idx = op.get_in(2);
+        let val = op.get_in(3);
+        let element = match self.ty(arr)? {
+            Some(Ty::SzArray(elem)) => *elem,
+            _ => self
+                .tested(arr)
+                .into_iter()
+                .find_map(|k| match self.rt.registration.ty(k) {
+                    Ty::SzArray(elem) => Some(*elem),
+                    _ => None,
+                })
+                .ok_or("ArraySetAt on non-array")?,
+        };
+        if !is_ref(&element) && !matches!(element, Ty::Var(_) | Ty::MVar(_)) {
+            fail!("ArraySetAt on non-reference array");
+        }
+        let arr_ty = Ty::SzArray(Box::new(element.clone()));
+        self.load(arr, Some(&arr_ty))?;
+        self.load(idx, Some(&Ty::Primitive(kind::I4)))?;
+        self.load(val, Some(&element))?;
+        let token = self.e.type_def_or_ref(&element);
+        self.asm.stelem(token);
+        Ok(())
+    }
 }
 
 /// The out arguments of `sincos`/`sincosf` (sin's, then cos's) with the

@@ -408,6 +408,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         }
                         Some(
                             Helper::NullCheck
+                            | Helper::ArrayElementTypeCheck
                             | Helper::MemoryBarrier
                             | Helper::IsInst
                             | Helper::ClassInit

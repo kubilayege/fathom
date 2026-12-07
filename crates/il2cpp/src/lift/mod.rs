@@ -562,6 +562,22 @@ impl<'a> Lifter<'a> {
                         ret: Slot::Void,
                         params: vec![Slot::Pointer],
                     }),
+                    Some(Helper::Memcpy | Helper::Memmove) => Some(Proto {
+                        ret: Slot::Pointer,
+                        params: vec![Slot::Pointer, Slot::Pointer, Slot::Int(8)],
+                    }),
+                    Some(Helper::Memset) => Some(Proto {
+                        ret: Slot::Pointer,
+                        params: vec![Slot::Pointer, Slot::Int(4), Slot::Int(8)],
+                    }),
+                    Some(Helper::ArrayElementTypeCheck) => Some(Proto {
+                        ret: Slot::Void,
+                        params: vec![Slot::Pointer, Slot::Pointer],
+                    }),
+                    Some(Helper::ArraySetAt) => Some(Proto {
+                        ret: Slot::Void,
+                        params: vec![Slot::Pointer, Slot::Int(4), Slot::Pointer],
+                    }),
                     Some(Helper::Libm(m)) => Some(match m {
                         MathFn::Unary { single, .. } | MathFn::Abs { single } => {
                             let f = Slot::Float(if single { 4 } else { 8 });

@@ -1839,6 +1839,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             | OpCode::FloatRound
             | OpCode::FloatInt2float
             | OpCode::FloatFloat2float => float(size),
+            OpCode::Callother
+                if matches!(self.userop(op).as_str(), "NEON_fminnm" | "NEON_fmaxnm")
+                    && op.num_input() == 3 =>
+            {
+                float(size)
+            }
             OpCode::Load => match self.sem(op.get_in(1))? {
                 Sem::StringAddr => Some(Ty::Primitive(kind::STRING)),
                 Sem::PlaceAddr(ty) => Some(ty),
@@ -2107,6 +2113,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         8 => return Ok(Some(Ty::Primitive(kind::R8))),
                         _ => {}
                     },
+                    OpCode::Callother
+                        if matches!(self.userop(op).as_str(), "NEON_fminnm" | "NEON_fmaxnm")
+                            && op.num_input() == 3
+                            && (op.get_in(1) == m || op.get_in(2) == m) =>
+                    {
+                        match self.f.vn(m).get_size() {
+                            4 => return Ok(Some(Ty::Primitive(kind::R4))),
+                            8 => return Ok(Some(Ty::Primitive(kind::R8))),
+                            _ => {}
+                        }
+                    }
                     OpCode::Copy | OpCode::Cast | OpCode::Multiequal => {
                         if let Some(out) = op.get_out()
                             && self.key(out) != self.key(m)

@@ -1009,10 +1009,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 | Helper::ObjectNew
                 | Helper::WriteBarrier
                 | Helper::NullCheck
+                | Helper::ArrayElementTypeCheck
                 | Helper::MemoryBarrier
                 | Helper::MethodRgctxInit
                 | Helper::ClassInitReturn
                 | Helper::GetGenericVirtualMethod => Ok(()),
+                Helper::ArraySetAt => self.array_set_at(op),
+                Helper::Memcpy | Helper::Memset | Helper::Memmove => {
+                    self.mem_helper_call(op, helper)
+                }
                 Helper::Raise => {
                     // `ldnull; throw` is what the lifter writes after code
                     // that never returns, where nothing is thrown: a throw of

@@ -245,6 +245,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     | Helper::MetadataInit
                     | Helper::MetadataInitInline
                     | Helper::NullCheck
+                    | Helper::ArrayElementTypeCheck
                     | Helper::MemoryBarrier
             )
         ) {

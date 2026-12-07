@@ -70,6 +70,16 @@ pub enum Helper {
     Terminate,
     /// `abort()` (noreturn).
     Abort,
+    /// `memcpy(void* dst, const void* src, size_t n) -> void*`.
+    Memcpy,
+    /// `memset(void* dst, int val, size_t n) -> void*`.
+    Memset,
+    /// `memmove(void* dst, const void* src, size_t n) -> void*`.
+    Memmove,
+    /// `il2cpp_codegen_array_element_type_check(Il2CppArray* arr, Il2CppObject* val)`.
+    ArrayElementTypeCheck,
+    /// Outlined `Array::SetAt(Il2CppArray* arr, int32_t idx, Il2CppObject* val)`.
+    ArraySetAt,
     /// A C `libm` function reached through a PLT stub.
     Libm(MathFn),
 }
@@ -496,6 +506,9 @@ impl<'a> Runtime<'a> {
             ("_Unwind_Resume", Helper::UnwindResume),
             ("_ZSt9terminatev", Helper::Terminate),
             ("abort", Helper::Abort),
+            ("memcpy", Helper::Memcpy),
+            ("memset", Helper::Memset),
+            ("memmove", Helper::Memmove),
         ];
         let runtime_symbols = image.dynamic_symbols();
         for &(name, address) in &runtime_symbols {
@@ -849,6 +862,32 @@ impl<'a> Runtime<'a> {
                     self.exception_name(callee, 0, &mut visited) == Some("NullReferenceException")
                 }) {
                     Some(Helper::NullCheck)
+                } else if self.arch.is_array_element_type_check(
+                    self.image,
+                    inner,
+                    &|callee| self.is_isinst(self.unwrap(callee)),
+                    &|callee| {
+                        let mut visited = BTreeSet::new();
+                        self.exception_name(callee, 0, &mut visited)
+                            == Some("ArrayTypeMismatchException")
+                    },
+                ) {
+                    Some(Helper::ArrayElementTypeCheck)
+                } else if self.arch.is_array_set_at(
+                    self.image,
+                    inner,
+                    &|callee| {
+                        let unwrapped = self.unwrap(callee);
+                        self.write_barrier == Some(unwrapped)
+                            || self.internals.get(&unwrapped) == Some(&Helper::WriteBarrier)
+                    },
+                    &|callee| {
+                        let mut visited = BTreeSet::new();
+                        self.exception_name(callee, 0, &mut visited)
+                            == Some("IndexOutOfRangeException")
+                    },
+                ) {
+                    Some(Helper::ArraySetAt)
                 } else if self.arch.is_memory_barrier(self.image, inner) {
                     Some(Helper::MemoryBarrier)
                 } else if self.arch.is_class_init_guard(self.image, inner, &|callee| {
@@ -858,6 +897,14 @@ impl<'a> Runtime<'a> {
                     Some(Helper::ClassInit)
                 } else if self.is_cxa_raise(inner) {
                     Some(Helper::Raise)
+                } else if self.arch.is_unwind_resume(self.image, inner, &|callee| {
+                    let unwrapped = self.arch.unwrap(self.image, callee);
+                    self.internals
+                        .get(&unwrapped)
+                        .or_else(|| self.internals.get(&callee))
+                        == Some(&Helper::Abort)
+                }) {
+                    Some(Helper::UnwindResume)
                 } else if self.arch.is_clang_terminate(
                     self.image,
                     inner,
