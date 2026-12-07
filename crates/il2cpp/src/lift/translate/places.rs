@@ -1024,6 +1024,50 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         false
     }
 
+    /// Whether same-image type `def` (and all of its enclosing nested types)
+    /// is accessible from `self.owner`.
+    pub(super) fn type_accessible_same_image(&self, mut def: u32) -> bool {
+        let mut self_chain = [NONE; 16];
+        let mut len = 0;
+        let mut cur = self.owner;
+        while len < 16 {
+            self_chain[len] = cur;
+            len += 1;
+            match self.e.layout.enclosing.get(cur as usize) {
+                Some(&outer) if outer != NONE => cur = outer,
+                _ => break,
+            }
+        }
+        for _ in 0..16 {
+            let outer = self
+                .e
+                .layout
+                .enclosing
+                .get(def as usize)
+                .copied()
+                .unwrap_or(NONE);
+            if outer == NONE {
+                return true;
+            }
+            if self_chain[..len].contains(&outer) {
+                return true;
+            }
+            let (_, type_rid) = self.e.layout.types[def as usize];
+            let flags = self
+                .e
+                .builder
+                .get(Token::new(TableId::TypeDef, type_rid), 0)
+                & 7;
+            match flags {
+                2 | 5 | 7 => {}
+                4 if self.derives_from(outer) => {}
+                _ => return false,
+            }
+            def = outer;
+        }
+        false
+    }
+
     /// Whether code of the method's type may use a member of `owner` with
     /// access `access` (the low three bits of its flags).
     pub(super) fn accessible(&self, owner: u32, access: u32) -> bool {
@@ -1038,7 +1082,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         let same_image = self.e.layout.types[owner as usize].0 == self.e.image;
-        if !same_image && !self.type_visible_external(owner) {
+        if same_image {
+            if !self.type_accessible_same_image(owner) {
+                return false;
+            }
+        } else if !self.type_visible_external(owner) {
             return false;
         }
         match access {
@@ -1525,6 +1573,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 fail!("inlined code uses a private field of another assembly");
             }
+            self.widen_type(&Ty::Def {
+                def: owner,
+                value_type: false,
+            });
             self.widen(Token::new(TableId::Field, rid), 0);
             // The field's type must be as visible as the field now is.
             if let Some(field_ty) = self

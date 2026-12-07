@@ -729,9 +729,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if image == self.e.image {
                     let token = Token::new(TableId::TypeDef, type_rid);
                     let flags = self.e.builder.get(token, 0);
-                    // NestedPrivate and NestedFamANDAssem become NestedAssembly.
-                    if matches!(flags & 7, 3 | 6) {
-                        self.e.builder.set(token, 0, (flags & !7) | 5);
+                    // NestedPrivate and NestedFamANDAssem become NestedAssembly;
+                    // NestedFamily becomes NestedFamORAssem.
+                    let wider = match flags & 7 {
+                        3 | 6 => Some(5),
+                        4 => Some(7),
+                        _ => None,
+                    };
+                    if let Some(wider) = wider {
+                        self.e.builder.set(token, 0, (flags & !7) | wider);
                         // What its visible fields hold must now be visible too.
                         if let Some(d) = self.rt.metadata.type_def(*def) {
                             for f in 0..u32::from(d.field_count) {
@@ -744,6 +750,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 }
                             }
                         }
+                    }
+                    if let Some(&outer) = self.e.layout.enclosing.get(*def as usize)
+                        && outer != NONE
+                    {
+                        self.widen_type(&Ty::Def {
+                            def: outer,
+                            value_type: false,
+                        });
                     }
                 }
             }
@@ -792,6 +806,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if image != self.e.image {
             fail!("inlined code calls a private method of another assembly");
         }
+        self.widen_type(&Ty::Def {
+            def: owner,
+            value_type: false,
+        });
         // Its return and parameter types must be as visible as it now is.
         if let Some(m) = self.rt.metadata.method(method) {
             let mut types = vec![m.return_type];
