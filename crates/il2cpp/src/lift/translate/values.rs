@@ -299,6 +299,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Sem::ClassRgctx => self.class_rgctx_entry(0)?,
                     Sem::SpecClassRgctx(ty) => self.spec_class_rgctx_entry(&ty, 0)?,
                     Sem::RgctxMethod(spec) => Sem::RgctxFn(spec),
+                    Sem::Usage(Usage::MethodSpec(s)) => match self.rt.registration.method_spec(s) {
+                        Some(spec) => Sem::RgctxFn(spec),
+                        None => Sem::Ignore,
+                    },
                     Sem::GenericVirtual {
                         object,
                         spec,
@@ -441,6 +445,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             Sem::ClassRgctx
                         }
                         (Base::MethodOwnerClass, None) => Sem::Ignore,
+                        (Base::MethodSpec(s), None)
+                            if a.offset == 0
+                                || (self.layout.has_virtual_method_pointer && a.offset == 8) =>
+                        {
+                            match self.rt.registration.method_spec(*s) {
+                                Some(spec) => Sem::RgctxFn(spec),
+                                None => Sem::Ignore,
+                            }
+                        }
                         (Base::MethodSpec(s), None) if a.offset == self.layout.method_klass => {
                             Sem::MethodClass(*s)
                         }

@@ -541,7 +541,8 @@ impl<'a> Lifter<'a> {
                         params: vec![Slot::Pointer],
                     }),
                     Some(
-                        Helper::CxaEndCatch
+                        Helper::MemoryBarrier
+                        | Helper::CxaEndCatch
                         | Helper::CxaRethrow
                         | Helper::Terminate
                         | Helper::Abort,

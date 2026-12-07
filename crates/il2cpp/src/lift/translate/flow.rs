@@ -160,6 +160,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         OpCode::IntEqual
                             | OpCode::IntNotequal
                             | OpCode::IntAnd
+                            | OpCode::IntOr
+                            | OpCode::IntRight
+                            | OpCode::IntSright
+                            | OpCode::Subpiece
                             | OpCode::BoolNegate
                             | OpCode::Copy
                             | OpCode::Cast
@@ -174,15 +178,68 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
+        // Ops inside `ops` whose output feeds only a `MetadataInit` call's
+        // arguments (e.g. pre-v27 `ldr w0, [xGOT]` loading the `uint32_t`
+        // metadata usage list index for `il2cpp_codegen_initialize_method`).
+        let mut meta_arg_ops: HashSet<OpId> = HashSet::default();
+        let mut meta_work: Vec<VarnodeId> = Vec::new();
+        for &o in ops {
+            let op = self.op(o);
+            if op.code() == OpCode::Call && self.is_metadata_init(op)? {
+                meta_arg_ops.insert(o);
+                for i in 1..op.num_input() {
+                    meta_work.push(op.get_in(i));
+                }
+            }
+        }
+        while let Some(v) = meta_work.pop() {
+            if let Some(d) = self.f.vn(v).get_def()
+                && ops.contains(&d)
+                && self
+                    .f
+                    .vn(v)
+                    .descend()
+                    .iter()
+                    .all(|u| meta_arg_ops.contains(u))
+            {
+                let dop = self.op(d);
+                let ok = match dop.code() {
+                    OpCode::Copy | OpCode::Cast | OpCode::IntZext => true,
+                    OpCode::Load => {
+                        let ptr = dop.get_in(1);
+                        self.constant(ptr).is_some()
+                            || matches!(self.sem(ptr)?, Sem::Global(_) | Sem::UsageAddr(_))
+                    }
+                    _ => false,
+                };
+                if ok && meta_arg_ops.insert(d) {
+                    for i in 0..dop.num_input() {
+                        meta_work.push(dop.get_in(i));
+                    }
+                }
+            }
+        }
         let mut init = false;
         for &o in ops {
             if cond_ops.contains(&o) {
                 continue;
             }
             let op = self.op(o);
+            if op.code() != OpCode::Call && meta_arg_ops.contains(&o) {
+                continue;
+            }
             match op.code() {
                 OpCode::Indirect | OpCode::Multiequal | OpCode::Branch => {}
                 OpCode::Copy if op.get_out().is_some_and(|out| self.space(out) == "ram") => {
+                    init = true;
+                }
+                OpCode::Store
+                    if op.num_input() >= 3
+                        && self.f.vn(op.get_in(2)).get_size() == 1
+                        && self.constant(op.get_in(2)) == Some(1)
+                        && (self.constant(op.get_in(1)).is_some()
+                            || matches!(self.sem(op.get_in(1))?, Sem::Global(_))) =>
+                {
                     init = true;
                 }
                 OpCode::Call => {
@@ -206,7 +263,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 Helper::ClassInit
                                     | Helper::MethodRgctxInit
                                     | Helper::ClassInitReturn
-                                    | Helper::NullCheck,
+                                    | Helper::NullCheck
+                                    | Helper::MemoryBarrier,
                             )
                         )
                     {
@@ -574,6 +632,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.ty_memo.clear();
         self.find_inductions(&merges, false)?;
         let mut transferred_eh_seeds: HashMap<i32, i32> = HashMap::default();
+        let mut init_forced: HashSet<i32> = HashSet::default();
         for &b in &blocks {
             let index = self.block_index(b);
             let fb = f.block(b);
@@ -933,6 +992,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     };
                     if raise_block.is_some() || skip_to_keep {
                         forced.insert(index, keep);
+                        if skip_to_keep {
+                            init_forced.insert(index);
+                        }
                         if let Some(rb) = raise_block
                             && let Some((_, ref eh_seed_lps, _, _)) = eh_detected
                             && let Some(&lp) = eh_seed_lps.get(&rb)
@@ -1009,9 +1071,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         // Collapse nested and multi-block skippable init chains (e.g. metadata
-        // or class init split across synthetic EH blocks inside a `try`, or
-        // followed by a redundant post-call field reload into `keep`).
-        for _ in 0..8 {
+        // or class init split across synthetic EH blocks inside a `try`,
+        // two-stage `has_cctor` -> `cctor_finished` -> `ClassInit` guards, or
+        // init followed by a redundant post-call field reload into `keep`).
+        for _ in 0..16 {
             let mut changed = false;
             let empty = Vec::new();
             for &b in &blocks {
@@ -1068,7 +1131,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             cb_forced,
                             Some((keep, index, slow_pred, &by_index)),
                         )? {
-                            Some(is_init) => has_init |= is_init,
+                            Some(is_init) => {
+                                has_init |= is_init || init_forced.contains(&cb);
+                            }
                             None => {
                                 all_skippable = false;
                                 break;
@@ -1077,6 +1142,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     if all_skippable && has_init {
                         forced.insert(index, keep);
+                        init_forced.insert(index);
                         if let Some((_, ref eh_seed_lps, _, _)) = eh_detected {
                             for &cb in &chain {
                                 if let Some(&lp) = eh_seed_lps.get(&cb) {

@@ -46,6 +46,9 @@ pub enum Helper {
     /// Outlined `NullCheck(Il2CppObject*)` that returns when non-null and
     /// raises `NullReferenceException` when null.
     NullCheck,
+    /// `il2cpp_codegen_memory_barrier()` (`dmb ish; ret`), emitted around
+    /// `volatile` field accesses.
+    MemoryBarrier,
     /// 64-bit atomic compare-exchange `(location, value, comparand) -> prev`
     /// (`il2cpp_codegen_atomic_compare_exchange_pointer` and `long` CAS).
     CompareExchange64,
@@ -335,6 +338,10 @@ pub struct Runtime<'a> {
     /// The address of `il2cpp_defaults`, the runtime's table of the base
     /// library's classes.
     pub defaults: Option<u64>,
+    /// Pre-v27 metadata usages at `dest >= metadataUsagesCount` (in Unity 2019
+    /// v24 builds `metadataUsagesCount` equals `metadataUsageListsCount`, which
+    /// can be smaller than the highest `dest` index in `metadataUsagePairs`).
+    extra_usages: HashMap<u64, (u8, u32)>,
     noreturn: RefCell<HashMap<u64, bool>>,
     /// Clang's `__clang_call_terminate`, found by its role in the exception
     /// tables (see [`Self::terminate_by_role`]).
@@ -535,6 +542,7 @@ impl<'a> Runtime<'a> {
             write_barrier: None,
             cas8: None,
             defaults: None,
+            extra_usages: Self::find_extra_v24_usages(image, metadata, registration),
             noreturn: RefCell::new(HashMap::default()),
             terminate_role: std::cell::OnceCell::new(),
             library: RefCell::new(HashMap::default()),
@@ -841,6 +849,8 @@ impl<'a> Runtime<'a> {
                     self.exception_name(callee, 0, &mut visited) == Some("NullReferenceException")
                 }) {
                     Some(Helper::NullCheck)
+                } else if self.arch.is_memory_barrier(self.image, inner) {
+                    Some(Helper::MemoryBarrier)
                 } else if self.arch.is_class_init_guard(self.image, inner, &|callee| {
                     let unwrapped = self.arch.unwrap(self.image, callee);
                     self.internals.get(&unwrapped) == Some(&Helper::ClassInit)
@@ -1095,11 +1105,78 @@ impl<'a> Runtime<'a> {
         self.arch.calls(self.image, address, end)
     }
 
+    /// Recovers pre-v27 metadata usages whose destination index is at or above
+    /// `Il2CppMetadataRegistration.metadataUsagesCount` (in Unity 2019 v24
+    /// builds, `metadataUsagesCount` equals `metadataUsageListsCount` even when
+    /// `metadataUsagePairs` references higher destination indices).
+    fn find_extra_v24_usages(
+        image: &Image,
+        metadata: &Metadata,
+        registration: &Registration,
+    ) -> HashMap<u64, (u8, u32)> {
+        let mut extra = HashMap::default();
+        if metadata.version >= 27 {
+            return extra;
+        }
+        let pairs = metadata.metadata_usage_pairs();
+        let Some(max_dest) = pairs.iter().map(|&(d, _)| d).max() else {
+            return extra;
+        };
+        let type_count = u64::from(metadata.type_count());
+        if type_count == 0 {
+            return extra;
+        }
+        let mut usages_table = None;
+        for at in image.words_equal(type_count) {
+            if image.u64_at(at + 16) != Some(type_count) {
+                continue;
+            }
+            let Some(usages_count) = image.u64_at(at + 32) else {
+                continue;
+            };
+            if u64::from(max_dest) < usages_count {
+                continue;
+            }
+            let Some(usages_ptr) = image.pointer(at + 40) else {
+                continue;
+            };
+            let verified = pairs
+                .iter()
+                .filter(|&&(d, _)| u64::from(d) < usages_count)
+                .find_map(|&(d, enc)| {
+                    let a = image.pointer(usages_ptr + 8 * u64::from(d))?;
+                    (a != 0).then(|| (a, enc))
+                })
+                .is_some_and(|(a, enc)| {
+                    registration.usage_at(a) == Some(metadata.decode_encoded_index(enc))
+                });
+            if verified {
+                usages_table = Some((usages_ptr, usages_count));
+                break;
+            }
+        }
+        let Some((usages_ptr, usages_count)) = usages_table else {
+            return extra;
+        };
+        for (dest, encoded_src) in pairs {
+            if u64::from(dest) >= usages_count
+                && let Some(addr) = image.pointer(usages_ptr + 8 * u64::from(dest))
+                && addr != 0
+                && registration.usage_at(addr).is_none()
+            {
+                extra.insert(addr, metadata.decode_encoded_index(encoded_src));
+            }
+        }
+        extra
+    }
+
     /// The usage a metadata usage variable at `global` holds before the
     /// runtime resolves it.
     pub fn usage(&self, global: u64) -> Option<Usage> {
         let (kind, index) = if self.metadata.version < 27 {
-            self.registration.usage_at(global)?
+            self.registration
+                .usage_at(global)
+                .or_else(|| self.extra_usages.get(&global).copied())?
         } else {
             let raw = self.image.u64_at(global)?;
             if raw & 1 == 0 || raw >> 32 != 0 {

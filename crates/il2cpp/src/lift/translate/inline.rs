@@ -919,6 +919,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             | Helper::ObjectNew
                             | Helper::WriteBarrier
                             | Helper::NullCheck
+                            | Helper::MemoryBarrier
                             | Helper::MethodRgctxInit
                             | Helper::ClassInitReturn
                             | Helper::GetGenericVirtualMethod
@@ -1159,6 +1160,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                     | Helper::ObjectNew
                                     | Helper::WriteBarrier
                                     | Helper::NullCheck
+                                    | Helper::MemoryBarrier
                                     | Helper::MethodRgctxInit
                                     | Helper::ClassInitReturn
                                     | Helper::GetGenericVirtualMethod
@@ -1245,7 +1247,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if uop.code() == OpCode::Call {
                     if matches!(
                         self.rt.helper(self.target(uop)),
-                        Some(Helper::NullCheck | Helper::WriteBarrier | Helper::ClassInit)
+                        Some(
+                            Helper::NullCheck
+                                | Helper::MemoryBarrier
+                                | Helper::WriteBarrier
+                                | Helper::ClassInit,
+                        )
                     ) {
                         continue;
                     }

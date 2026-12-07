@@ -199,6 +199,7 @@ pub fn extract(
                                 | Helper::MetadataInit
                                 | Helper::MetadataInitInline
                                 | Helper::NullCheck
+                                | Helper::MemoryBarrier
                                 | Helper::WriteBarrier
                                 | Helper::RaiseNamed(_),
                             ) => {}

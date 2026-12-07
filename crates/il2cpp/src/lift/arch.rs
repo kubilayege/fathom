@@ -74,6 +74,11 @@ pub trait Arch: Sync {
     /// `is_raiser` when `x0 == 0`.
     fn is_null_check(&self, image: &Image, address: u64, is_raiser: &dyn Fn(u64) -> bool) -> bool;
 
+    /// Whether the code at `address` is `il2cpp_codegen_memory_barrier()` (`dmb ...; ret`).
+    fn is_memory_barrier(&self, _image: &Image, _address: u64) -> bool {
+        false
+    }
+
     /// The target of the call instruction at `address`, if it is one.
     fn call_at(&self, image: &Image, address: u64) -> Option<u64>;
 
@@ -458,6 +463,40 @@ impl Arch for Arm64 {
                     }
                 }
             }
+            // Frame-pointer wrapper (older NDK/Clang builds):
+            // `stp x29, x30, [sp, #-16]!; [mov x29, sp]; [arg setup]; bl X`
+            // followed immediately by `[dmb]; ldp x29, x30, [sp], #16; ret`, or
+            // ending at `bl X` for a noreturn wrapper (`il2cpp_raise_exception`
+            // / `il2cpp_codegen_raise_exception`).
+            if first == 0xa9bf_7bfd {
+                for k in 1..=3u64 {
+                    let at = address + 4 * k;
+                    let Some(word) = code_word(image, at) else {
+                        break 'outer;
+                    };
+                    if is_bl(word) {
+                        let next = code_word(image, at + 4);
+                        let returns = next == Some(0xa8c1_7bfd)
+                            && code_word(image, at + 8) == Some(0xd65f_03c0);
+                        let barrier_returns = next.is_some_and(|w| w & 0xffff_f0ff == 0xd503_30bf)
+                            && code_word(image, at + 8) == Some(0xa8c1_7bfd)
+                            && code_word(image, at + 12) == Some(0xd65f_03c0);
+                        let noreturn_end = !next.is_some_and(is_bl)
+                            && (next.is_some_and(is_b)
+                                || image
+                                    .eh_info(address)
+                                    .is_some_and(|e| e.pc_begin == address && e.pc_end == at + 4));
+                        if returns || barrier_returns || noreturn_end {
+                            address = branch_target(word, at);
+                            continue 'outer;
+                        }
+                        break 'outer;
+                    }
+                    if word & 0x7c00_0000 == 0x1400_0000 || word & 0xfe00_0000 == 0xd600_0000 {
+                        break 'outer;
+                    }
+                }
+            }
             break;
         }
         address
@@ -524,37 +563,66 @@ impl Arch for Arm64 {
     /// Whether the code at `address` is `MetadataCache::InitializeRuntimeMetadata`
     /// (v27+: 3-bit kind at bit 29 and 28-bit index at bit 1) or pre-v27
     /// `MetadataCache::InitializeMethodMetadata` (3-bit kind at bit 29 and
-    /// 29-bit index via `& 0x1fff_ffff` / `ubfx #0, #29`).
+    /// 29-bit index via `& 0x1fff_ffff` / `ubfx #0, #29`, directly or through
+    /// its first call `InitializeMethodMetadataRange`).
     fn is_metadata_init(&self, image: &Image, address: u64, pre_v27: bool) -> bool {
-        let (mut kind_extract, mut index_extract) = (false, false);
-        let limit = if pre_v27 { 48u64 } else { 24u64 };
-        for i in 0..limit {
-            let Some(word) = code_word(image, address + 4 * i) else {
-                break;
-            };
-            // ubfx xD/wD, xN/wN, #29, #3 (or lsr xD, xN, #29)
-            if matches!(word & 0xffff_fc00, 0xd35d_7c00 | 0x531d_7c00 | 0xd35d_fc00) {
-                kind_extract = true;
-            }
-            if pre_v27 {
-                // and wD/xD, wN/xN, #0x1fffffff or ubfx wD/xD, wN/xN, #0, #29
-                if matches!(
-                    word & 0xffff_fc00,
-                    0x1200_7000 | 0x9240_7000 | 0x5300_7000 | 0xd340_7000
-                ) {
-                    index_extract = true;
+        let scan = |addr: u64, limit: u64| -> bool {
+            let (mut kind_extract, mut index_extract) = (false, false);
+            for i in 0..limit {
+                let Some(word) = code_word(image, addr + 4 * i) else {
+                    break;
+                };
+                // ubfx xD/wD, xN/wN, #29, #3 (or lsr xD, xN, #29)
+                if matches!(word & 0xffff_fc00, 0xd35d_7c00 | 0x531d_7c00 | 0xd35d_fc00) {
+                    kind_extract = true;
                 }
-            } else {
-                // ubfx xD/wD, xN/wN, #1, #28
-                if matches!(word & 0xffff_fc00, 0xd341_7000 | 0x5301_7000) {
-                    index_extract = true;
+                if pre_v27 {
+                    // and wD/xD, wN/xN, #0x1fffffff or ubfx wD/xD, wN/xN, #0, #29
+                    if matches!(
+                        word & 0xffff_fc00,
+                        0x1200_7000 | 0x9240_7000 | 0x5300_7000 | 0xd340_7000
+                    ) {
+                        index_extract = true;
+                    }
+                } else {
+                    // ubfx xD/wD, xN/wN, #1, #28
+                    if matches!(word & 0xffff_fc00, 0xd341_7000 | 0x5301_7000) {
+                        index_extract = true;
+                    }
+                }
+                if kind_extract && index_extract {
+                    return true;
+                }
+                if word == 0xd65f_03c0 {
+                    break;
                 }
             }
-            if kind_extract && index_extract {
-                return true;
-            }
-            if word == 0xd65f_03c0 {
-                break;
+            false
+        };
+        if scan(address, if pre_v27 { 64 } else { 24 }) {
+            return true;
+        }
+        // Pre-v27 `MetadataCache::InitializeMethodMetadata(uint32_t index)`
+        // indexes `metadataUsageLists[index]` (`uxtw #3` / `ldp w0, w1, [xN]`)
+        // and calls `InitializeMethodMetadataRange(start, count, ...)` where
+        // the kind/index extraction loop lives.
+        if pre_v27 {
+            let mut saw_list_index = false;
+            for i in 0..24u64 {
+                let at = address + 4 * i;
+                let Some(word) = code_word(image, at) else {
+                    break;
+                };
+                if word == 0xd65f_03c0 {
+                    break;
+                }
+                // `ldp w0, w1, [xN]` or `add xD, xN, w0, uxtw #3`
+                if word & 0xffff_fc1f == 0x2940_0400 || word & 0xffff_fc00 == 0x8b20_4c00 {
+                    saw_list_index = true;
+                }
+                if is_bl(word) {
+                    return saw_list_index && scan(branch_target(word, at), 64);
+                }
             }
         }
         false
@@ -562,9 +630,14 @@ impl Arch for Arm64 {
 
     fn is_void_metadata_init_wrapper(&self, image: &Image, address: u64) -> bool {
         // `str x30, [sp, #-16]!; bl target; dmb ish; ldr x30, [sp], #16; ret`
-        code_word(image, address) == Some(0xf81f_0ffe)
+        // or frame-pointer form `stp x29, x30, [sp, #-16]!; mov x29, sp; bl target; dmb ish; ...`
+        (code_word(image, address) == Some(0xf81f_0ffe)
             && code_word(image, address + 4).is_some_and(is_bl)
-            && code_word(image, address + 8).is_some_and(|w| w & 0xffff_f0ff == 0xd503_30bf)
+            && code_word(image, address + 8).is_some_and(|w| w & 0xffff_f0ff == 0xd503_30bf))
+            || (code_word(image, address) == Some(0xa9bf_7bfd)
+                && code_word(image, address + 4) == Some(0x9100_03fd)
+                && code_word(image, address + 8).is_some_and(is_bl)
+                && code_word(image, address + 12).is_some_and(|w| w & 0xffff_f0ff == 0xd503_30bf))
     }
 
     fn is_method_rgctx_init(&self, image: &Image, address: u64) -> bool {
@@ -628,7 +701,7 @@ impl Arch for Arm64 {
     fn is_class_init_return(&self, image: &Image, address: u64, raise: u64) -> bool {
         let mut saved_reg: Option<u32> = None;
         let mut saw_call = false;
-        let mut loaded_exc = false;
+        let mut exc_reg: Option<u32> = None;
         let mut raise_block: Option<u64> = None;
         let mut restored = false;
         for i in 0..14u64 {
@@ -671,13 +744,24 @@ impl Arch for Arm64 {
                 saw_call = true;
             } else if let Some(sr) = saved_reg
                 && saw_call
-                && !loaded_exc
-                && word & 0xffc0_03ff == 0xf940_0000 | (sr << 5)
+                && exc_reg.is_none()
+                && matches!(word & 0xffc0_03e0, w if w == (0xf940_0000 | (sr << 5))
+                    || w == (0xb940_0000 | (sr << 5))
+                    || w == (0x3940_0000 | (sr << 5)))
             {
-                loaded_exc = true;
-            } else if loaded_exc && raise_block.is_none() && word & 0xff00_001f == 0xb500_0000 {
-                let imm19 = (i64::from((word >> 5) & 0x7_ffff) << 45) >> 45;
-                raise_block = at.checked_add_signed(imm19 * 4);
+                exc_reg = Some(word & 0x1f);
+            } else if let Some(er) = exc_reg
+                && raise_block.is_none()
+            {
+                if word & 0x7f00_001f == (0x3500_0000 | er) {
+                    // cbnz wR/xR, target
+                    let imm19 = (i64::from((word >> 5) & 0x7_ffff) << 45) >> 45;
+                    raise_block = at.checked_add_signed(imm19 * 4);
+                } else if word & 0x7f00_001f == (0x3700_0000 | er) {
+                    // tbnz wR/xR, #bit, target
+                    let imm14 = (i64::from((word >> 5) & 0x3fff) << 50) >> 50;
+                    raise_block = at.checked_add_signed(imm14 * 4);
+                }
             }
         }
         false
@@ -822,22 +906,39 @@ impl Arch for Arm64 {
             if word == 0xd503_3bbf {
                 has_dmb = true;
             }
-            // Inline LL/SC: ldaxr xD, [x0]; cmp xD, x2; stlxr wS, x1, [x0].
-            if word & 0xffff_ffe0 == 0xc85f_fc00 {
-                ldaxr_reg = Some(word & 0x1f);
+            // Inline LL/SC: ldaxr xD, [xBase]; cmp xD, xComp; stlxr wS, xVal, [xBase]
+            // where xBase holds incoming x0, xVal holds incoming x1, xComp holds incoming x2.
+            if word & 0xffff_fc00 == 0xc85f_fc00 {
+                let rn = ((word >> 5) & 0x1f) as usize;
+                if rn < 31 && src[rn] == 0 {
+                    ldaxr_reg = Some(word & 0x1f);
+                }
             }
             if let Some(d) = ldaxr_reg
-                && (word == (0xeb02_001f | (d << 5)) || word == (0xeb00_005f | (d << 16)))
+                && word & 0xffe0_fc1f == 0xeb00_001f
             {
-                has_cmp = true;
+                let rn = ((word >> 5) & 0x1f) as usize;
+                let rm = ((word >> 16) & 0x1f) as usize;
+                if (rn == d as usize && rm < 31 && src[rm] == 2)
+                    || (rm == d as usize && rn < 31 && src[rn] == 2)
+                {
+                    has_cmp = true;
+                }
             }
-            if ldaxr_reg.is_some() && word & 0xffe0_ffff == 0xc800_fc01 {
-                has_stlxr = true;
+            if ldaxr_reg.is_some() && word & 0xffe0_fc00 == 0xc800_fc00 {
+                let rn = ((word >> 5) & 0x1f) as usize;
+                let rt = (word & 0x1f) as usize;
+                if rn < 31 && rt < 31 && src[rn] == 0 && src[rt] == 1 {
+                    has_stlxr = true;
+                }
             }
-            // Inline LSE: casal xS, x1, [x0] where xS holds incoming x2.
-            if word & 0xffe0_ffff == 0xc8e0_fc01 {
+            // Inline LSE: casal xS, xVal, [xBase] where xBase holds incoming x0,
+            // xS holds incoming x2, xVal holds incoming x1.
+            if word & 0xffe0_fc00 == 0xc8e0_fc00 {
                 let rs = ((word >> 16) & 0x1f) as usize;
-                if rs < 31 && src[rs] == 2 {
+                let rn = ((word >> 5) & 0x1f) as usize;
+                let rt = (word & 0x1f) as usize;
+                if rs < 31 && rn < 31 && rt < 31 && src[rs] == 2 && src[rn] == 0 && src[rt] == 1 {
                     has_casal = true;
                 }
             }
@@ -852,38 +953,49 @@ impl Arch for Arm64 {
         let Some(w0) = code_word(image, address) else {
             return false;
         };
-        let is_str_lr = |w: u32| w == 0xf81f_0ffe; // str x30, [sp, #-16]!
         let raises_at = |at: u64| -> bool {
             let Some(w) = code_word(image, at) else {
                 return false;
             };
-            let (call_at, call_w) = if is_str_lr(w) {
+            let (call_at, call_w) = if w == 0xf81f_0ffe {
+                // `str x30, [sp, #-16]!`
                 let Some(next) = code_word(image, at + 4) else {
                     return false;
                 };
                 (at + 4, next)
+            } else if w == 0xa9bf_7bfd && code_word(image, at + 4) == Some(0x9100_03fd) {
+                // `stp x29, x30, [sp, #-16]!; mov x29, sp`
+                let Some(next) = code_word(image, at + 8) else {
+                    return false;
+                };
+                (at + 8, next)
             } else {
                 (at, w)
             };
             (call_w & 0x7c00_0000 == 0x1400_0000) && is_raiser(branch_target(call_w, call_at))
         };
-        // Form A: `cbz x0, +8; ret; [str x30, [sp, #-16]!]; b/bl raiser`
+        // Form A: `cbz x0, +8; ret; [prologue]; b/bl raiser`
         if w0 & 0xff00_001f == 0xb400_0000 {
             let imm = (((w0 >> 5) & 0x7_ffff) as i32) << 13 >> 13;
             if imm == 2 && code_word(image, address + 4) == Some(0xd65f_03c0) {
                 return raises_at(address + 8);
             }
         }
-        // Form B: `cbnz x0, +8/+12; [str x30, [sp, #-16]!]; b/bl raiser; ret`
+        // Form B: `cbnz x0, +8/+12/+16; [prologue]; b/bl raiser; ret`
         if w0 & 0xff00_001f == 0xb500_0000 {
             let imm = (((w0 >> 5) & 0x7_ffff) as i32) << 13 >> 13;
-            if matches!(imm, 2 | 3)
+            if matches!(imm, 2 | 3 | 4)
                 && code_word(image, address + (imm as u64) * 4) == Some(0xd65f_03c0)
             {
                 return raises_at(address + 4);
             }
         }
         false
+    }
+
+    fn is_memory_barrier(&self, image: &Image, address: u64) -> bool {
+        code_word(image, address).is_some_and(|w| w & 0xffff_f0ff == 0xd503_30bf)
+            && code_word(image, address + 4) == Some(0xd65f_03c0)
     }
 
     fn is_clang_terminate(
@@ -2354,5 +2466,176 @@ mod tests {
                 is_nm: true,
             })
         );
+    }
+
+    fn elf_with_code(words: &[u32]) -> Vec<u8> {
+        // Minimal 64-bit AArch64 ELF with one PT_LOAD (PF_R | PF_X) covering [0, size).
+        // Code starts at vaddr 0x100.
+        let code_off = 0x100usize;
+        let size = code_off + words.len() * 4;
+        let mut data = vec![0u8; size];
+        data[..16].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let put64 = |buf: &mut [u8], off: usize, vals: &[u64]| {
+            for (i, &v) in vals.iter().enumerate() {
+                buf[off + i * 8..off + (i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        // e_type = ET_DYN (3), e_machine = EM_AARCH64 (183)
+        put64(&mut data, 0x10, &[3 | (183u64 << 16)]);
+        put64(&mut data, 0x20, &[0x40]); // e_phoff
+        data[0x36..0x3a].copy_from_slice(&[56, 0, 1, 0]); // e_phentsize=56, e_phnum=1
+        // PT_LOAD (1), PF_R|PF_X (5)
+        put64(
+            &mut data,
+            0x40,
+            &[1 | (5u64 << 32), 0, 0, 0, size as u64, size as u64],
+        );
+        for (i, &w) in words.iter().enumerate() {
+            let off = code_off + i * 4;
+            data[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn recognizes_v24_v27_arm64_runtime_helpers() {
+        let bl = |from: u64, to: u64| -> u32 {
+            let imm = ((to as i64 - from as i64) >> 2) as u32 & 0x03ff_ffff;
+            0x9400_0000 | imm
+        };
+        let b = |from: u64, to: u64| -> u32 {
+            let imm = ((to as i64 - from as i64) >> 2) as u32 & 0x03ff_ffff;
+            0x1400_0000 | imm
+        };
+
+        // Layout inside code section starting at 0x100:
+        // 0x100: returning frame-pointer wrapper (like il2cpp_object_new) -> bl 0x140
+        // 0x114: noreturn frame-pointer wrapper (like il2cpp_raise_exception) -> bl 0x144, next is `b`
+        // 0x124: next stub (`b 0x140`)
+        // 0x128: non-wrapper (`stp; mov; bl 0x140; mvn w8, w0; and w0, w8, #1; ldp; ret`)
+        // 0x144: dummy raise target (`ret`)
+        // 0x148: v24 InitializeMethodMetadata -> bl 0x160
+        // 0x160: v24 InitializeMethodMetadataRange (`ubfx x8, x0, #29, #3; and x8, x0, #0x1fffffff; ret`)
+        // 0x170: v27 ClassInitReturn (`mov x19, x0; bl 0x140; ldrb w8, [x19, #0x133]; tbnz w8, #4, 0x188; mov x0, x19; ret; bl 0x144`)
+        // 0x190: CompareExchange64 with `mov x8, x0`
+        // 0x1b8: frame-pointer NullCheck (`cbz x0, +8; ret; stp; mov; bl 0x144`)
+        // 0x1cc: MemoryBarrier (`dmb ish; ret`)
+        let mut words = vec![0xd503_201f_u32; 0x38]; // nop padding (0x100..0x1e0)
+        let mut put = |addr: u64, seq: &[u32]| {
+            let idx = ((addr - 0x100) / 4) as usize;
+            words[idx..idx + seq.len()].copy_from_slice(seq);
+        };
+
+        // 0x100: il2cpp_object_new wrapper
+        put(
+            0x100,
+            &[
+                0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+                0x9100_03fd, // mov x29, sp
+                bl(0x108, 0x140),
+                0xa8c1_7bfd, // ldp x29, x30, [sp], #16
+                0xd65f_03c0, // ret
+            ],
+        );
+        // 0x114: noreturn il2cpp_raise_exception wrapper, immediately followed by `b`
+        put(
+            0x114,
+            &[
+                0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+                0x9100_03fd, // mov x29, sp
+                0xaa1f_03e1, // mov x1, xzr
+                bl(0x120, 0x144),
+                b(0x124, 0x140),
+            ],
+        );
+        // 0x128: non-wrapper mutating return value
+        put(
+            0x128,
+            &[
+                0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+                0x9100_03fd, // mov x29, sp
+                bl(0x130, 0x140),
+                0x2a20_03e8, // mvn w8, w0
+                0x1200_0100, // and w0, w8, #1
+                0xa8c1_7bfd, // ldp x29, x30, [sp], #16
+                0xd65f_03c0, // ret
+            ],
+        );
+        put(0x144, &[0xd65f_03c0]); // ret
+        // 0x148: v24 InitializeMethodMetadata
+        put(
+            0x148,
+            &[
+                0x8b20_4d08, // add x8, x8, w0, uxtw #3
+                0x2940_0500, // ldp w0, w1, [x8]
+                bl(0x150, 0x160),
+                0xd65f_03c0, // ret
+            ],
+        );
+        // 0x160: v24 InitializeMethodMetadataRange
+        put(
+            0x160,
+            &[
+                0xd35d_7c08, // ubfx x8, x0, #29, #3
+                0x9240_7008, // and x8, x0, #0x1fffffff
+                0xd65f_03c0, // ret
+            ],
+        );
+        // 0x170: v27 ClassInitReturn
+        put(
+            0x170,
+            &[
+                0xaa00_03f3, // mov x19, x0
+                bl(0x174, 0x140),
+                0x3944_ce68, // ldrb w8, [x19, #0x133]
+                0x3720_0068, // tbnz w8, #4, 0x188 (+3 instrs)
+                0xaa13_03e0, // mov x0, x19
+                0xd65f_03c0, // ret
+                bl(0x188, 0x144),
+            ],
+        );
+        // 0x190: CompareExchange64 with `mov x8, x0`
+        put(
+            0x190,
+            &[
+                0xaa00_03e8, // mov x8, x0
+                0xc85f_fd00, // ldaxr x0, [x8]
+                0xeb02_001f, // cmp x0, x2
+                0x5400_0081, // b.ne +4
+                0xc809_fd01, // stlxr w9, x1, [x8]
+                0x35ff_ff89, // cbnz w9, -4
+                0x1400_0002, // b +2
+                0xd503_3f5f, // clrex
+                0xd503_3bbf, // dmb ish
+                0xd65f_03c0, // ret
+            ],
+        );
+        // 0x1b8: frame-pointer NullCheck
+        put(
+            0x1b8,
+            &[
+                0xb400_0040, // cbz x0, +2 (0x1c0)
+                0xd65f_03c0, // ret
+                0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+                0x9100_03fd, // mov x29, sp
+                bl(0x1c8, 0x144),
+            ],
+        );
+        // 0x1cc: MemoryBarrier
+        put(0x1cc, &[0xd503_3bbf, 0xd65f_03c0]);
+
+        let bytes = elf_with_code(&words);
+        let image = Image::parse(&bytes).unwrap();
+
+        assert_eq!(Arm64.unwrap(&image, 0x100), 0x140);
+        assert_eq!(Arm64.unwrap(&image, 0x114), 0x144);
+        assert_eq!(Arm64.unwrap(&image, 0x128), 0x128);
+        assert!(Arm64.is_metadata_init(&image, 0x148, true));
+        assert!(!Arm64.is_metadata_init(&image, 0x148, false));
+        assert!(Arm64.is_class_init_return(&image, 0x170, 0x144));
+        assert!(Arm64.is_compare_exchange64(&image, 0x190, None));
+        assert!(Arm64.is_null_check(&image, 0x1b8, &|t| t == 0x144));
+        assert!(Arm64.is_memory_barrier(&image, 0x1cc));
+        assert!(!Arm64.is_memory_barrier(&image, 0x144));
     }
 }
