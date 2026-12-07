@@ -421,7 +421,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 };
                                 let ret =
                                     subst(&self.rt.registration.ty(dm.return_type), &class, &[]);
-                                if self.passes(&ret) == abi::Pass::Indirect
+                                if self.passes_ret(&ret) == abi::Pass::Indirect
                                     && op.num_input() > 1
                                     && let Some(slot) = stack_at(self, op.get_in(1))
                                 {
@@ -464,7 +464,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 // The memory a struct result (or fully shared return buffer) goes to.
                 let shared_ret =
                     op.code() == OpCode::Call && self.rt.fully_shared_ret(self.target(op), method);
-                let hidden = !shared_ret && self.passes(&ret) == abi::Pass::Indirect;
+                let hidden = !shared_ret && self.passes_ret(&ret) == abi::Pass::Indirect;
                 if hidden
                     && op.num_input() > 1
                     && let Some(slot) = stack_at(self, op.get_in(1))
@@ -1791,7 +1791,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     .get(&op_key(op))
                     .map_or(callee.method, |(_, orig)| *orig);
                 let hidden = !self.rt.fully_shared_ret(self.target(op), abi_method)
-                    && self.passes(&callee.ret) == abi::Pass::Indirect;
+                    && self.passes_ret(&callee.ret) == abi::Pass::Indirect;
                 let recv_slot = 1 + i32::from(hidden);
                 if recv_slot >= op.num_input() {
                     continue;
@@ -1823,9 +1823,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                 }
 
+                let ptr_sz = self.layout.ptr_size as i32;
+                let ptr_u64 = self.layout.ptr_size as u64;
+                let hdr_u64 = self.layout.object_header as u64;
                 // 1. Check `slot + 0x00` holds `Il2CppClass*` of a value type `T`.
                 let Some((klass_vn, klass_ops)) =
-                    self.find_fake_box_write(ops, pos, &ind_by_off, slot, Some(8))
+                    self.find_fake_box_write(ops, pos, &ind_by_off, slot, Some(ptr_sz))
                 else {
                     continue;
                 };
@@ -1844,30 +1847,40 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     continue;
                 }
 
-                // 2. Check `slot + 0x08` holds monitor sentinel `-1L` (or `0`).
-                let Some((mon_vn, mon_ops)) =
-                    self.find_fake_box_write(ops, pos, &ind_by_off, slot.wrapping_add(8), Some(8))
-                else {
+                // 2. Check `slot + ptr_size` holds monitor sentinel `-1` (or `0`).
+                let Some((mon_vn, mon_ops)) = self.find_fake_box_write(
+                    ops,
+                    pos,
+                    &ind_by_off,
+                    slot.wrapping_add(ptr_u64),
+                    Some(ptr_sz),
+                ) else {
                     continue;
                 };
-                if !matches!(self.constant(mon_vn), Some(u64::MAX | 0)) {
+                let neg_one = if ptr_sz == 4 {
+                    u64::from(u32::MAX)
+                } else {
+                    u64::MAX
+                };
+                if !matches!(self.constant(mon_vn), Some(c) if c == 0 || c == neg_one || c == u64::MAX)
+                {
                     continue;
                 }
 
-                // 3. Check `slot + 0x10` holds the payload value of size `val_size`.
+                // 3. Check `slot + object_header` holds the payload value of size `val_size`.
                 let Some((val_vn, val_ops)) = self.find_fake_box_write(
                     ops,
                     pos,
                     &ind_by_off,
-                    slot.wrapping_add(16),
+                    slot.wrapping_add(hdr_u64),
                     Some(val_size),
                 ) else {
                     continue;
                 };
                 if self.space(val_vn) == "stack"
-                    && self.f.vn(val_vn).get_offset() == slot.wrapping_add(16)
+                    && self.f.vn(val_vn).get_offset() == slot.wrapping_add(hdr_u64)
                 {
-                    // Uninitialized stack slot at +0x10; not a real value.
+                    // Uninitialized stack slot at +header; not a real value.
                     continue;
                 }
 

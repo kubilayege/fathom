@@ -4,6 +4,7 @@
 
 pub mod abi;
 pub mod arch;
+pub mod arch_arm32;
 pub mod ctors;
 pub mod dump;
 pub mod ext_templates;
@@ -154,10 +155,12 @@ pub fn slot(layouts: &Layouts, t: &TypeUse) -> Slot {
 /// when they overlap or its layout is unknown.
 fn struct_slot(layouts: &Layouts, ty: &Ty, name: String) -> Option<Slot> {
     let l = layouts.of(ty)?;
+    let header = layouts.header_size();
+    let ptr_size = layouts.ptr_size();
     let mut fields = Vec::new();
     for (_, offset, fty) in &l.fields {
         // Offsets of value types' fields count the boxed object's header.
-        let offset = offset.checked_sub(0x10)?;
+        let offset = offset.checked_sub(header)?;
         let s = slot(
             layouts,
             &TypeUse {
@@ -166,7 +169,7 @@ fn struct_slot(layouts: &Layouts, ty: &Ty, name: String) -> Option<Slot> {
                 attrs: 0,
             },
         );
-        let width = slot_size(&s)?;
+        let width = slot_size(&s, ptr_size)?;
         if offset + width > l.size {
             return None;
         }
@@ -178,22 +181,22 @@ fn struct_slot(layouts: &Layouts, ty: &Ty, name: String) -> Option<Slot> {
         if *offset < end {
             return None;
         }
-        end = offset + slot_size(s)?;
+        end = offset + slot_size(s, ptr_size)?;
     }
     if fields.is_empty() {
         // C++ / IL2CPP gives an empty value type (such as `UniTaskVoid`,
         // `ValueTuple`, or an empty event struct) a 1-byte dummy member so it
-        // passes and returns in a single 1-byte integer register under AAPCS64.
+        // passes and returns in a single 1-byte integer register.
         return (l.size == 1).then(|| Slot::Struct(name, vec![(0, Slot::Int(1))], 1));
     }
     Some(Slot::Struct(name, fields, l.size))
 }
 
-/// The bytes a value of slot `s` takes.
-pub fn slot_size(s: &Slot) -> Option<u32> {
+/// The bytes a value of slot `s` takes for a target with pointer size `ptr_size`.
+pub fn slot_size(s: &Slot, ptr_size: u32) -> Option<u32> {
     match s {
         Slot::Int(n) | Slot::Float(n) => Some(u32::from(*n)),
-        Slot::Pointer => Some(8),
+        Slot::Pointer => Some(ptr_size),
         Slot::Struct(_, fields, size) if !fields.is_empty() => Some(*size),
         _ => None,
     }
@@ -207,35 +210,64 @@ impl<'a> Lifter<'a> {
         registration: &'a Registration<'a>,
     ) -> crate::Result<Self> {
         let runtime = Runtime::new(image, metadata, registration);
+        let is_32bit = image.is_32bit();
+        let ptr_size = image.pointer_size() as i64;
+        let v29_plus = metadata.version >= 29;
         // `il2cpp_class_get_static_field_data` reads the static fields.
         let static_fields = image
             .dynamic_symbols()
             .into_iter()
             .find(|(n, _)| *n == "il2cpp_class_get_static_field_data")
             .and_then(|(_, a)| runtime.arch.static_fields_offset(image, runtime.unwrap(a)))
-            .unwrap_or(
-                if matches!(
-                    metadata.layout,
-                    crate::metadata::Layout::V24_0 | crate::metadata::Layout::V24_1
-                ) {
-                    0xa8
-                } else {
-                    0xb8
-                },
-            );
-        let vtable = runtime.vtable_offset().unwrap_or(0x138);
+            .unwrap_or(if is_32bit {
+                0x5c
+            } else if matches!(
+                metadata.layout,
+                crate::metadata::Layout::V24_0 | crate::metadata::Layout::V24_1
+            ) {
+                0xa8
+            } else {
+                0xb8
+            });
+        let vtable = runtime.vtable_offset().unwrap_or(if is_32bit {
+            if v29_plus { 0xc0 } else { 0xbc }
+        } else {
+            0x138
+        });
         let session = Self::session(&runtime, library)?;
-        let v29_plus = metadata.version >= 29;
         Ok(Self {
             session,
             runtime,
             defined: HashSet::default(),
             layout: ClassLayout {
+                ptr_size,
+                object_header: 2 * ptr_size,
+                array_length: 3 * ptr_size,
+                array_elements: 4 * ptr_size,
+                vtable_entry: 2 * ptr_size,
                 static_fields,
                 vtable,
-                method_klass: if v29_plus { 0x20 } else { 0x18 },
-                method_rgctx: if v29_plus { 0x38 } else { 0x30 },
-                method_slot: if v29_plus {
+                method_klass: if is_32bit {
+                    if v29_plus { 0x10 } else { 0x0c }
+                } else if v29_plus {
+                    0x20
+                } else {
+                    0x18
+                },
+                method_rgctx: if is_32bit {
+                    if v29_plus { 0x1c } else { 0x18 }
+                } else if v29_plus {
+                    0x38
+                } else {
+                    0x30
+                },
+                method_slot: if is_32bit {
+                    if v29_plus || metadata.layout == crate::metadata::Layout::V24_0 {
+                        0x2c
+                    } else {
+                        0x28
+                    }
+                } else if v29_plus {
                     0x50
                 } else if metadata.layout == crate::metadata::Layout::V24_0 {
                     0x4c
@@ -476,6 +508,7 @@ impl<'a> Lifter<'a> {
                     None
                 }
             });
+            let ptr_bytes = self.runtime.image.pointer_size() as u8;
             let proto = match (first, instances) {
                 (Some(m), _) => self.proto(m),
                 (None, Some(instance)) => instance,
@@ -502,7 +535,7 @@ impl<'a> Lifter<'a> {
                     }),
                     Some(Helper::NewArray) => Some(Proto {
                         ret: Slot::Pointer,
-                        params: vec![Slot::Pointer, Slot::Int(8)],
+                        params: vec![Slot::Pointer, Slot::Int(ptr_bytes)],
                     }),
                     Some(Helper::MetadataInit) => Some(Proto {
                         ret: Slot::Void,
@@ -552,7 +585,7 @@ impl<'a> Lifter<'a> {
                     }),
                     Some(Helper::CxaAllocateException) => Some(Proto {
                         ret: Slot::Pointer,
-                        params: vec![Slot::Int(8)],
+                        params: vec![Slot::Int(ptr_bytes)],
                     }),
                     Some(Helper::CxaThrow) => Some(Proto {
                         ret: Slot::Void,
@@ -564,11 +597,11 @@ impl<'a> Lifter<'a> {
                     }),
                     Some(Helper::Memcpy | Helper::Memmove) => Some(Proto {
                         ret: Slot::Pointer,
-                        params: vec![Slot::Pointer, Slot::Pointer, Slot::Int(8)],
+                        params: vec![Slot::Pointer, Slot::Pointer, Slot::Int(ptr_bytes)],
                     }),
                     Some(Helper::Memset) => Some(Proto {
                         ret: Slot::Pointer,
-                        params: vec![Slot::Pointer, Slot::Int(4), Slot::Int(8)],
+                        params: vec![Slot::Pointer, Slot::Int(4), Slot::Int(ptr_bytes)],
                     }),
                     Some(Helper::ArrayElementTypeCheck) => Some(Proto {
                         ret: Slot::Void,
@@ -613,11 +646,12 @@ impl<'a> Lifter<'a> {
             };
             // A struct whose layout is unknown leaves the callee's
             // prototype to Ghidra.
+            let ptr_size = self.runtime.layouts.ptr_size();
             let known = |p: &Proto| {
                 p.params
                     .iter()
                     .chain([&p.ret])
-                    .all(|s| !matches!(s, Slot::Struct(..)) || slot_size(s).is_some())
+                    .all(|s| !matches!(s, Slot::Struct(..)) || slot_size(s, ptr_size).is_some())
             };
             let proto = proto.filter(known);
             self.session
@@ -649,11 +683,12 @@ impl<'a> Lifter<'a> {
                 protos.into_iter().next().flatten()?
             }
         };
+        let ptr_size = self.runtime.layouts.ptr_size();
         let known = proto
             .params
             .iter()
             .chain([&proto.ret])
-            .all(|s| !matches!(s, Slot::Struct(..)) || slot_size(s).is_some());
+            .all(|s| !matches!(s, Slot::Struct(..)) || slot_size(s, ptr_size).is_some());
         known.then_some(proto)
     }
 
@@ -663,17 +698,18 @@ impl<'a> Lifter<'a> {
         if length == 0 || length > 2048 {
             return None;
         }
+        let thumb = self.runtime.is_thumb(address);
         let (targets, tails) =
             self.runtime
                 .arch
-                .calls(self.runtime.image, address, address + length);
+                .calls_in_mode(self.runtime.image, address, address + length, thumb);
         self.define_callees(targets).ok()?;
         self.session
             .define(address, &format!("f_{address:x}"), Some(proto))
             .ok()?;
         let runtime = &self.runtime;
         self.session
-            .analyze(address, length, &tails, &[], |f, _, _| {
+            .analyze(address, length, thumb, &tails, &[], |f, _, _| {
                 outlined::signature(f, runtime)
             })
             .ok()
@@ -821,18 +857,20 @@ impl<'a> Lifter<'a> {
             .type_def(owner)
             .map(|d| self.runtime.registration.rgctx(image.name, d.token))
             .unwrap_or_default();
+        let ptr_size = self.runtime.layouts.ptr_size();
         let sig = self.signature(method).ok_or("signature")?;
         if sig
             .params
             .iter()
-            .any(|p| matches!(p.slot, Slot::Struct(..)) && slot_size(&p.slot).is_none())
+            .any(|p| matches!(p.slot, Slot::Struct(..)) && slot_size(&p.slot, ptr_size).is_none())
         {
             return Err("a struct parameter of unknown layout".into());
         }
         let ret = slot(&self.runtime.layouts, &sig.ret);
-        if matches!(ret, Slot::Struct(..)) && slot_size(&ret).is_none() {
+        if matches!(ret, Slot::Struct(..)) && slot_size(&ret, ptr_size).is_none() {
             return Err("a struct return of unknown layout".into());
         }
+        let thumb = self.runtime.is_thumb(address);
         let (targets, tails) = self.runtime.calls(address);
         self.define_callees(targets)?;
         let proto = self.proto(method).ok_or("prototype")?;
@@ -858,34 +896,39 @@ impl<'a> Lifter<'a> {
             });
             let started = std::time::Instant::now();
             let mut call_proto_req: Option<translate::CallProtoRequest> = None;
-            let result =
-                self.session
-                    .analyze(address, length, &tails, &eh_sites, |f, arch, calls| {
-                        if dump {
-                            eprintln!("== {} at {address:#x}\n{}", m.name, dump::function(f, arch));
-                        }
-                        Translator::new(
-                            f,
-                            arch,
-                            e,
-                            runtime,
-                            &sig,
-                            layout,
-                            templates,
-                            ext_templates,
-                            owner,
-                            method,
-                            calls,
-                            shared,
-                            &rgctx,
-                            &class_rgctx,
-                            &fixed,
-                            &eh_sites,
-                            &mut call_proto_req,
-                        )
-                        .with_unwind_only(&eh_unwind_only)
-                        .run()
-                    })?;
+            let result = self.session.analyze(
+                address,
+                length,
+                thumb,
+                &tails,
+                &eh_sites,
+                |f, arch, calls| {
+                    if dump {
+                        eprintln!("== {} at {address:#x}\n{}", m.name, dump::function(f, arch));
+                    }
+                    Translator::new(
+                        f,
+                        arch,
+                        e,
+                        runtime,
+                        &sig,
+                        layout,
+                        templates,
+                        ext_templates,
+                        owner,
+                        method,
+                        calls,
+                        shared,
+                        &rgctx,
+                        &class_rgctx,
+                        &fixed,
+                        &eh_sites,
+                        &mut call_proto_req,
+                    )
+                    .with_unwind_only(&eh_unwind_only)
+                    .run()
+                },
+            )?;
             let kind = match &result {
                 Err(r) if r.starts_with("NEEDCTOR:") => "asked for constructor templates",
                 Err(r) if r.starts_with("NEEDEXT:") => "asked for external method templates",
@@ -946,7 +989,7 @@ impl<'a> Lifter<'a> {
                         .params
                         .iter()
                         .chain([&proto.ret])
-                        .any(|s| matches!(s, Slot::Struct(..)) && slot_size(s).is_none())
+                        .any(|s| matches!(s, Slot::Struct(..)) && slot_size(s, ptr_size).is_none())
                     {
                         return Err("a virtual call that passes a struct of unknown layout".into());
                     }
@@ -972,7 +1015,7 @@ impl<'a> Lifter<'a> {
                         .params
                         .iter()
                         .chain([&proto.ret])
-                        .any(|s| matches!(s, Slot::Struct(..)) && slot_size(s).is_none())
+                        .any(|s| matches!(s, Slot::Struct(..)) && slot_size(s, ptr_size).is_none())
                     {
                         return Err("a virtual call that passes a struct of unknown layout".into());
                     }
@@ -1031,6 +1074,7 @@ impl<'a> Lifter<'a> {
         {
             return Ok(None);
         }
+        let thumb = self.runtime.is_thumb(address);
         let (targets, tails) = self.runtime.calls(address);
         self.define_callees(targets)?;
         let proto = self.proto(method).ok_or("prototype")?;
@@ -1042,7 +1086,7 @@ impl<'a> Lifter<'a> {
         let started = std::time::Instant::now();
         let template = self
             .session
-            .analyze(address, length, &tails, &[], |f, arch, _| {
+            .analyze(address, length, thumb, &tails, &[], |f, arch, _| {
                 ctors::extract(f, arch, &sig, runtime)
             });
         let entry = self
@@ -1142,14 +1186,16 @@ impl<'a> Lifter<'a> {
             if length == 0 || length > 2048 {
                 continue;
             }
+            let ptr_size = self.runtime.layouts.ptr_size();
             if proto
                 .params
                 .iter()
                 .chain([&proto.ret])
-                .any(|s| matches!(s, Slot::Struct(..)) && slot_size(s).is_none())
+                .any(|s| matches!(s, Slot::Struct(..)) && slot_size(s, ptr_size).is_none())
             {
                 continue;
             }
+            let thumb = self.runtime.is_thumb(address);
             let (targets, tails) = self.runtime.calls(address);
             if self.define_callees(targets).is_err() {
                 continue;
@@ -1167,7 +1213,7 @@ impl<'a> Lifter<'a> {
             let started = std::time::Instant::now();
             let tmpl = self
                 .session
-                .analyze(address, length, &tails, &[], |f, arch, _| {
+                .analyze(address, length, thumb, &tails, &[], |f, arch, _| {
                     ext_templates::extract(
                         f,
                         arch,

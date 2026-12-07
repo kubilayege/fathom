@@ -121,6 +121,10 @@ enum Dest<'s> {
 
 fn register_input(f: &Funcdata, arch: &Architecture, name: &str) -> Option<VarnodeId> {
     let translate = arch.translate.as_ref()?;
+    let ptr_size = arch
+        .manager
+        .get_default_code_space()
+        .map_or(8, |s| s.get_addr_size() as i32);
     let mut id = f.begin_op_alive();
     let mut found = None;
     while let Some(op) = id {
@@ -129,10 +133,10 @@ fn register_input(f: &Funcdata, arch: &Architecture, name: &str) -> Option<Varno
             let v = o.get_in(i);
             let n = f.vn(v);
             if n.is_input()
-                && n.get_size() == 8
+                && n.get_size() == ptr_size
                 && n.get_space().is_some_and(|s| {
                     s.get_name() == "register"
-                        && translate.get_register_name(s, n.get_offset(), 8) == name
+                        && translate.get_register_name(s, n.get_offset(), ptr_size) == name
                 })
             {
                 found = Some(v);
@@ -325,6 +329,7 @@ impl<'a> Lifter<'a> {
         if length == 0 || length > 2048 {
             return None;
         }
+        let thumb = self.runtime.is_thumb(address);
         let (targets, tails) = self.runtime.calls(address);
         self.define_callees(targets).ok()?;
         self.session
@@ -333,7 +338,7 @@ impl<'a> Lifter<'a> {
         self.defined.insert(address);
         let runtime = &self.runtime;
         self.session
-            .analyze(address, length, &tails, &[], |f, arch, _| {
+            .analyze(address, length, thumb, &tails, &[], |f, arch, _| {
                 if std::env::var_os("FATHOM_UNITASK_DEBUG").is_some() {
                     eprintln!(
                         "method {method} at {address:#x} {proto:?}\n{}",
@@ -395,7 +400,8 @@ impl<'a> Lifter<'a> {
         // A generic definition has no layout of its own: its instances'
         // are checked where they are used.
         let generic = def.generic_container != crate::metadata::NONE;
-        let at_start = generic || registration.field_offset(pair.awaiter, k)? == 0x10;
+        let header = i32::try_from(self.runtime.layouts.header_size()).ok()?;
+        let at_start = generic || registration.field_offset(pair.awaiter, k)? == header;
         (is_task && !ty.by_ref && at_start).then_some(k)
     }
 
@@ -447,23 +453,32 @@ impl<'a> Lifter<'a> {
                 return false;
             }
             let size = *size as i64;
-            // A struct of up to 16 bytes comes back in registers, a
-            // larger one through the buffer x8 points at.
-            let dest = if size <= 16 {
-                Dest::Returned
+            let indirect = rt.arch.return_pass(&proto.ret) == super::abi::Pass::Indirect;
+            let (src, dest) = if indirect {
+                let src_reg = if rt.arch.sret_in_arg0() {
+                    rt.arch.second_arg_register()
+                } else {
+                    rt.arch.first_arg_register()
+                };
+                (src_reg, Dest::Memory(rt.arch.result_address_register()))
             } else {
-                Dest::Memory("x8")
+                (rt.arch.first_arg_register(), Dest::Returned)
             };
-            copies(f, arch, "x0", dest, size, &|op| harmless(rt, op, f))
+            copies(f, arch, src, dest, size, &|op| harmless(rt, op, f))
         })?;
         let size = match self.some_body(pair.task, get)?.2.ret {
             Slot::Struct(_, _, size) => size as i64,
             _ => return None,
         };
         let built = self.read_body(pair.awaiter, ctor, |f, arch, rt, _| {
-            copies(f, arch, "x1", Dest::Memory("x0"), size, &|op| {
-                harmless(rt, op, f)
-            })
+            copies(
+                f,
+                arch,
+                rt.arch.second_arg_register(),
+                Dest::Memory(rt.arch.first_arg_register()),
+                size,
+                &|op| harmless(rt, op, f),
+            )
         })?;
         (returned && built).then_some((get, ctor))
     }

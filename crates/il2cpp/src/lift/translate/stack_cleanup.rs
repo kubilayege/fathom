@@ -307,7 +307,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     .get(&op_key(op))
                     .map_or(c.method, |(_, orig)| *orig);
                 let shared_ret = self.rt.fully_shared_ret(target, abi_method);
-                let hidden = !shared_ret && self.passes(&c.ret) == abi::Pass::Indirect;
+                let hidden = !shared_ret && self.passes_ret(&c.ret) == abi::Pass::Indirect;
                 let end = if op.num_input() > 1 {
                     op.num_input() - 1
                 } else {

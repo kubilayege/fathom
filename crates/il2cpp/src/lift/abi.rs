@@ -151,6 +151,153 @@ pub fn stack_offsets(params: &[Slot]) -> (Vec<Option<(u64, u32)>>, u64) {
     (offsets, nsaa)
 }
 
+/// Natural alignment of `s` under AAPCS32 (capped at 8).
+fn arm32_natural_align(s: &Slot) -> u64 {
+    match s {
+        Slot::Void => 1,
+        Slot::Int(n) | Slot::Float(n) => u64::from(*n).clamp(1, 8),
+        Slot::Pointer => 4,
+        Slot::Struct(_, fields, _) => fields
+            .iter()
+            .map(|(_, f)| arm32_natural_align(f))
+            .max()
+            .unwrap_or(1)
+            .min(8),
+    }
+}
+
+/// Byte size of `s` under AAPCS32 (4-byte pointers).
+fn arm32_slot_bytes(s: &Slot) -> u32 {
+    match s {
+        Slot::Void => 0,
+        Slot::Int(n) | Slot::Float(n) => u32::from(*n),
+        Slot::Pointer => 4,
+        Slot::Struct(_, _, size) => *size,
+    }
+}
+
+/// How a parameter travels under AAPCS32 softfp (`r0`–`r3` and stack).
+///
+/// Composite types (structs) are passed by value in consecutive core
+/// registers (spilling onto the stack past `r3`), never by caller pointer.
+pub fn arm32_pass(s: &Slot) -> Pass {
+    match s {
+        Slot::Void => Pass::None,
+        Slot::Int(8) | Slot::Float(8) => Pass::Ints(2),
+        Slot::Int(_) | Slot::Float(_) | Slot::Pointer => Pass::Int,
+        Slot::Struct(_, fields, size) => {
+            if fields.is_empty() && *size == 0 {
+                Pass::None
+            } else {
+                let words = size.div_ceil(4).max(1);
+                if words == 1 {
+                    Pass::Int
+                } else {
+                    Pass::Ints(words)
+                }
+            }
+        }
+    }
+}
+
+/// How a return value travels under AAPCS32 softfp: 32-bit scalars, pointers,
+/// `float`, and structs up to 4 bytes return in `r0`; 64-bit scalars (`i64`,
+/// `u64`, `double`) return in `r0:r1`; structs larger than 4 bytes return via
+/// a hidden sret pointer passed by the caller in `r0`.
+pub fn arm32_return_pass(s: &Slot) -> Pass {
+    match s {
+        Slot::Void => Pass::None,
+        Slot::Int(8) | Slot::Float(8) => Pass::Ints(2),
+        Slot::Int(_) | Slot::Float(_) | Slot::Pointer => Pass::Int,
+        Slot::Struct(_, fields, size) => {
+            if fields.is_empty() && *size == 0 {
+                Pass::None
+            } else if *size <= 4 {
+                Pass::Int
+            } else {
+                Pass::Indirect
+            }
+        }
+    }
+}
+
+/// Assigns AAPCS32 softfp core registers (`r0`–`r3`) and incoming stack
+/// locations `(stack_offset, stack_bytes, rel_offset_in_param)` for `params`,
+/// plus the next stack offset (`NSAA`).
+fn arm32_layout(params: &[Slot]) -> (Vec<Option<(bool, u32)>>, Vec<Option<(u64, u32, u64)>>, u64) {
+    let mut ncrn = 0u32;
+    let mut nsaa = 0u64;
+    let mut regs = Vec::with_capacity(params.len());
+    let mut stacks = Vec::with_capacity(params.len());
+    for p in params {
+        if matches!(arm32_pass(p), Pass::None) {
+            regs.push(None);
+            stacks.push(None);
+            continue;
+        }
+        let size = arm32_slot_bytes(p);
+        let align = arm32_natural_align(p);
+        let words = size.div_ceil(4).max(1);
+        // Double-word aligned arguments align NCRN to an even register.
+        if align >= 8 && ncrn < 4 {
+            ncrn = (ncrn + 1) & !1;
+        }
+        if ncrn < 4 && nsaa == 0 {
+            let start_reg = ncrn;
+            if ncrn + words <= 4 {
+                ncrn += words;
+                regs.push(Some((false, start_reg)));
+                stacks.push(None);
+            } else {
+                // Composite split across remaining core registers and stack[0..].
+                let in_regs = 4 - ncrn;
+                let reg_bytes = u64::from(in_regs) * 4;
+                let spill_words = words - in_regs;
+                let spill_bytes = size.saturating_sub(in_regs * 4);
+                let stack_at = nsaa;
+                nsaa += u64::from(spill_words) * 4;
+                ncrn = 4;
+                regs.push(Some((false, start_reg)));
+                stacks.push(Some((stack_at, spill_bytes.max(1), reg_bytes)));
+            }
+        } else {
+            ncrn = 4;
+            let stack_align = align.max(4);
+            let at = (nsaa + stack_align - 1) & !(stack_align - 1);
+            let step = u64::from(words) * 4;
+            nsaa = at + step;
+            regs.push(None);
+            stacks.push(Some((at, size, 0)));
+        }
+    }
+    (regs, stacks, nsaa)
+}
+
+pub fn arm32_assign(params: &[Slot]) -> Vec<Option<(bool, u32)>> {
+    arm32_layout(params).0
+}
+
+pub fn arm32_stack_parts(params: &[Slot]) -> (Vec<Option<(u64, u32, u64)>>, u64) {
+    let (_, stacks, nsaa) = arm32_layout(params);
+    (stacks, nsaa)
+}
+
+pub fn arm32_stack_offsets(params: &[Slot]) -> (Vec<Option<(u64, u32)>>, u64) {
+    let (regs, stacks, nsaa) = arm32_layout(params);
+    let offs = regs
+        .into_iter()
+        .zip(stacks)
+        .map(|(r, s)| {
+            if r.is_some() {
+                None
+            } else {
+                s.map(|(a, sz, _)| (a, sz))
+            }
+        })
+        .collect();
+    (offs, nsaa)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +422,63 @@ mod tests {
         assert_eq!(offs[8], Some((0, 4)));
         assert!(offs[..8].iter().all(Option::is_none));
         assert_eq!(nsaa, 8);
+    }
+
+    #[test]
+    fn arm32_softfp_classes_and_registers() {
+        let vec2 = st(vec![(0, Slot::Float(4)), (4, Slot::Float(4))], 8);
+        let vec3 = st(
+            vec![
+                (0, Slot::Float(4)),
+                (4, Slot::Float(4)),
+                (8, Slot::Float(4)),
+            ],
+            12,
+        );
+        let small = st(vec![(0, Slot::Int(4))], 4);
+        assert_eq!(arm32_pass(&Slot::Float(4)), Pass::Int);
+        assert_eq!(arm32_pass(&Slot::Float(8)), Pass::Ints(2));
+        assert_eq!(arm32_pass(&Slot::Int(8)), Pass::Ints(2));
+        assert_eq!(arm32_pass(&small), Pass::Int);
+        assert_eq!(arm32_pass(&vec2), Pass::Ints(2));
+        assert_eq!(arm32_pass(&vec3), Pass::Ints(3));
+
+        // Return values: <= 4B structs in r0, > 4B structs indirect via r0, 64-bit scalars in r0:r1.
+        assert_eq!(arm32_return_pass(&small), Pass::Int);
+        assert_eq!(arm32_return_pass(&vec2), Pass::Indirect);
+        assert_eq!(arm32_return_pass(&vec3), Pass::Indirect);
+        assert_eq!(arm32_return_pass(&Slot::Float(4)), Pass::Int);
+        assert_eq!(arm32_return_pass(&Slot::Float(8)), Pass::Ints(2));
+        assert_eq!(arm32_return_pass(&Slot::Int(8)), Pass::Ints(2));
+
+        // (this: ptr, d: double, x: int) -> this=r0, skips r1, d=(r2,r3), x=stack[0]
+        let (regs, stacks, nsaa) = arm32_layout(&[Slot::Pointer, Slot::Float(8), Slot::Int(4)]);
+        assert_eq!(regs, vec![Some((false, 0)), Some((false, 2)), None]);
+        assert_eq!(stacks, vec![None, None, Some((0, 4, 0))]);
+        assert_eq!(nsaa, 4);
+
+        // (this: ptr, a: int, v: Vector3) -> this=r0, a=r1, v=(r2, r3, stack[0..4])
+        let (regs, stacks, nsaa) = arm32_layout(&[Slot::Pointer, Slot::Int(4), vec3.clone()]);
+        assert_eq!(
+            regs,
+            vec![Some((false, 0)), Some((false, 1)), Some((false, 2))]
+        );
+        assert_eq!(stacks, vec![None, None, Some((0, 4, 8))]);
+        assert_eq!(nsaa, 4);
+
+        // 8-byte aligned stack arg after 4-byte stack arg aligns to +8.
+        let (regs, stacks, nsaa) = arm32_layout(&[
+            Slot::Pointer,
+            Slot::Int(4),
+            Slot::Int(4),
+            Slot::Int(4),
+            Slot::Int(4),
+            Slot::Int(8),
+        ]);
+        assert_eq!(regs[4], None);
+        assert_eq!(regs[5], None);
+        assert_eq!(stacks[4], Some((0, 4, 0)));
+        assert_eq!(stacks[5], Some((8, 8, 0)));
+        assert_eq!(nsaa, 16);
     }
 }

@@ -103,13 +103,6 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
     };
 
     let (game, index) = fathom::load_index(options)?;
-    if index.is_32bit() {
-        return Err(
-            "C# lifting (`decompile --csharp`) currently requires a 64-bit ARM64 binary; \
-             for 32-bit armeabi-v7a binaries, `info`, `methods`, `types`, and pseudocode `decompile` (without `--csharp`) are supported"
-                .into(),
-        );
-    }
     // The types to write: the selected ones, with a selected method when
     // methods are named. Each goes with its outermost declaring type.
     let wanted: Vec<bool> = index

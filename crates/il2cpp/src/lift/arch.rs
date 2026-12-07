@@ -11,8 +11,25 @@ use fathom_cil::det::HashMap;
 
 /// A target processor.
 pub trait Arch: Sync {
-    /// How a value of slot `s` travels in a call.
+    /// Pointer width in bytes (8 for ARM64, 4 for ARM32).
+    fn pointer_size(&self) -> u32 {
+        8
+    }
+
+    /// How a parameter value of slot `s` travels in a call.
     fn pass(&self, s: &Slot) -> Pass;
+
+    /// How a return value of slot `s` travels in a call.
+    fn return_pass(&self, s: &Slot) -> Pass {
+        self.pass(s)
+    }
+
+    /// Whether an indirect struct return address consumes the first argument
+    /// register (`r0` on AAPCS32, shifting parameters), as opposed to using a
+    /// dedicated register (`x8` on AAPCS64).
+    fn sret_in_arg0(&self) -> bool {
+        false
+    }
 
     /// The first register of each parameter, as (float, number), or None
     /// for one passed on the stack.
@@ -21,6 +38,19 @@ pub trait Arch: Sync {
     /// The incoming stack `(offset, byte_size)` of each stack-passed
     /// parameter, plus the next stack offset (`NSAA`).
     fn stack_offsets(&self, params: &[Slot]) -> (Vec<Option<(u64, u32)>>, u64);
+
+    /// Incoming stack slices `(stack_offset, stack_bytes, rel_offset_in_param)`
+    /// for each parameter that has bytes on the stack (including composites
+    /// split across registers and stack on AAPCS32), plus `NSAA`.
+    fn stack_parts(&self, params: &[Slot]) -> (Vec<Option<(u64, u32, u64)>>, u64) {
+        let (offs, nsaa) = self.stack_offsets(params);
+        (
+            offs.into_iter()
+                .map(|o| o.map(|(at, sz)| (at, sz, 0)))
+                .collect(),
+            nsaa,
+        )
+    }
 
     /// An argument register Ghidra names `name`: (float, number), or None.
     fn argument_register(&self, name: &str) -> Option<(bool, u32)>;
@@ -38,9 +68,30 @@ pub trait Arch: Sync {
     /// The register a caller passes the memory for a struct result in.
     fn result_address_register(&self) -> &'static str;
 
+    /// First scalar argument register name (`x0` / `r0`).
+    fn first_arg_register(&self) -> &'static str {
+        "x0"
+    }
+
+    /// Second scalar argument register name (`x1` / `r1`).
+    fn second_arg_register(&self) -> &'static str {
+        "x1"
+    }
+
     /// The call targets in the code from `address` to `end`, with tail
     /// branches out of it: (targets, tail branch sites).
     fn calls(&self, image: &Image, address: u64, end: u64) -> (Vec<u64>, Vec<u64>);
+
+    /// Like [`Self::calls`], with explicit Thumb mode for ARM32 targets.
+    fn calls_in_mode(
+        &self,
+        image: &Image,
+        address: u64,
+        end: u64,
+        _thumb: bool,
+    ) -> (Vec<u64>, Vec<u64>) {
+        self.calls(image, address, end)
+    }
 
     /// Where a thin wrapper (a jump, or a frame around one call) leads.
     fn unwrap(&self, image: &Image, address: u64) -> u64;

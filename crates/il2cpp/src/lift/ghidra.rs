@@ -10,6 +10,7 @@ use ghidra_decompiler::database::{Database, SymbolId};
 use ghidra_decompiler::flow::{ERROR_BADDATA, ERROR_UNIMPLEMENTED, FlowInfo};
 use ghidra_decompiler::fspec::{FuncProto, PrototypePieces};
 use ghidra_decompiler::funcdata::Funcdata;
+use ghidra_decompiler::marshal::{Decoder, XmlDecode};
 use ghidra_decompiler::op::{OpId, PcodeOp};
 use ghidra_decompiler::opcodes::OpCode;
 use ghidra_decompiler::program::Program;
@@ -22,6 +23,72 @@ pub const EH_COND_ADDR: u64 = 0xffff_0000_0000_0010;
 /// Sentinel unmapped RAM address loaded into `x0` at the entry of each
 /// landing pad to decouple the incoming unwind exception from normal values.
 pub const EH_EX_ADDR: u64 = 0xffff_0000_0000_0018;
+/// 32-bit equivalents of [`EH_COND_ADDR`] and [`EH_EX_ADDR`].
+pub const EH_COND_ADDR_32: u64 = 0xffff_0010;
+pub const EH_EX_ADDR_32: u64 = 0xffff_0018;
+
+pub fn is_eh_cond_addr(addr: u64) -> bool {
+    matches!(addr, EH_COND_ADDR | EH_COND_ADDR_32)
+}
+
+/// AAPCS32 softfp-with-VFP prototype model for Android `armeabi-v7a`:
+/// matches Ghidra's `__stdcall_softfp` parameter/return rules (core `r0`–`r3`
+/// + 4-byte stack, 8-byte alignment, `r0:r1` 64-bit return, `r0` hidden sret
+/// for structs > 4 bytes) while preserving VFP callee-saved `d8`–`d15`, `lr`,
+/// `pc` as unaffected and caller-saved `d0`–`d7` as killed by call.
+const AAPCS32_SOFTFP_XML: &str = r#"<prototype name="__aapcs32_softfp_vfp" extrapop="0" stackshift="0">
+  <input>
+    <pentry minsize="1" maxsize="4"><register name="r0"/></pentry>
+    <pentry minsize="1" maxsize="4"><register name="r1"/></pentry>
+    <pentry minsize="1" maxsize="4"><register name="r2"/></pentry>
+    <pentry minsize="1" maxsize="4"><register name="r3"/></pentry>
+    <pentry minsize="1" maxsize="500" align="4"><addr offset="0" space="stack"/></pentry>
+    <rule><datatype name="any"/><join align="true"/></rule>
+  </input>
+  <output>
+    <pentry minsize="1" maxsize="4" extension="inttype"><register name="r0"/></pentry>
+    <pentry minsize="1" maxsize="4" extension="inttype"><register name="r1"/></pentry>
+    <rule><datatype name="struct" minsize="5"/><hidden_return/></rule>
+    <rule><datatype name="union" minsize="5"/><hidden_return/></rule>
+    <rule><datatype name="any"/><join/></rule>
+  </output>
+  <unaffected>
+    <register name="r4"/>
+    <register name="r5"/>
+    <register name="r6"/>
+    <register name="r7"/>
+    <register name="r8"/>
+    <register name="r9"/>
+    <register name="r10"/>
+    <register name="r11"/>
+    <register name="d8"/>
+    <register name="d9"/>
+    <register name="d10"/>
+    <register name="d11"/>
+    <register name="d12"/>
+    <register name="d13"/>
+    <register name="d14"/>
+    <register name="d15"/>
+    <register name="sp"/>
+    <register name="lr"/>
+    <register name="pc"/>
+  </unaffected>
+  <killedbycall>
+    <register name="r0"/>
+    <register name="r1"/>
+    <register name="r2"/>
+    <register name="r3"/>
+    <register name="r12"/>
+    <register name="d0"/>
+    <register name="d1"/>
+    <register name="d2"/>
+    <register name="d3"/>
+    <register name="d4"/>
+    <register name="d5"/>
+    <register name="d6"/>
+    <register name="d7"/>
+  </killedbycall>
+</prototype>"#;
 
 /// How a value travels in a call, as far as register assignment goes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -78,6 +145,8 @@ fn call_registers(f: &Funcdata, arch: &Architecture) -> CallRegisters {
 
 pub struct Session {
     program: Program,
+    is_32bit: bool,
+    ptr_size: i32,
     defined: HashMap<u64, SymbolId>,
     types: HashMap<Slot, TypeId>,
     /// Prototypes for indirect calls, by function and call address.
@@ -92,6 +161,38 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+fn install_arm32_softfp_model(architecture: &mut Architecture) -> Result<()> {
+    let manager = architecture.manager.clone();
+    let trans = architecture.translate.clone();
+    let mut decoder = XmlDecode::new(Some(&manager), 0);
+    decoder.set_translate(trans.as_deref());
+    decoder
+        .ingest_stream(&mut AAPCS32_SOFTFP_XML.as_bytes())
+        .map_err(err)?;
+    let model_id = architecture.decode_proto(&mut decoder).map_err(err)?;
+    architecture.set_default_model(model_id);
+    Ok(())
+}
+
+fn set_arm_tmode(architecture: &mut Architecture, address: u64, length: u64, thumb: bool) {
+    let Some(space) = architecture.manager.get_default_code_space() else {
+        return;
+    };
+    let Some(ctx) = architecture.context.as_ref() else {
+        return;
+    };
+    let Ok(mut ctx) = ctx.lock() else {
+        return;
+    };
+    let start = Address::new(space, address);
+    let end = if length > 0 {
+        start.add(length as i64)
+    } else {
+        Address::invalid()
+    };
+    let _ = ctx.set_variable_region("TMode", &start, &end, u32::from(thumb));
+}
+
 impl Session {
     pub fn new(library: Vec<u8>) -> Result<Self> {
         let mut program = Program::from_image("libil2cpp", library, None).map_err(err)?;
@@ -99,8 +200,22 @@ impl Session {
         architecture.max_instructions = 100_000;
         architecture.flowoptions |= ERROR_BADDATA | ERROR_UNIMPLEMENTED;
         architecture.readonlypropagate = true;
+        let ptr_size = architecture
+            .manager
+            .get_default_code_space()
+            .map_or(8, |s| s.get_addr_size() as i32);
+        let is_32bit = ptr_size == 4;
+        if is_32bit {
+            if install_arm32_softfp_model(architecture).is_err()
+                && let Some(softfp) = architecture.get_model("__stdcall_softfp")
+            {
+                architecture.set_default_model(softfp);
+            }
+        }
         Ok(Self {
             program,
+            is_32bit,
+            ptr_size,
             defined: HashMap::default(),
             types: HashMap::default(),
             call_protos: HashMap::default(),
@@ -130,9 +245,10 @@ impl Session {
                 .get_base(i32::from(*size), TypeMetatype::Float)
                 .map_err(err)?,
             Slot::Pointer => {
+                let ptr_size = self.ptr_size;
                 let types = architecture.types_mut().map_err(err)?;
                 let byte = types.get_base(1, TypeMetatype::Unknown).map_err(err)?;
-                types.get_type_pointer(8, byte, 1).map_err(err)?
+                types.get_type_pointer(ptr_size, byte, 1).map_err(err)?
             }
             Slot::Struct(name, fields, size) => {
                 let field_types: Vec<(u32, TypeId)> = fields
@@ -286,6 +402,7 @@ impl Session {
         &mut self,
         address: u64,
         length: u64,
+        thumb: bool,
         tail_calls: &[u64],
         eh_sites: &[EhSite],
         read: impl FnOnce(&Funcdata, &Architecture, &CallRegisters) -> R,
@@ -313,11 +430,15 @@ impl Session {
                 },
             ));
         }
+        let is_32bit = self.is_32bit;
         let architecture = self.program.architecture();
+        if is_32bit {
+            set_arm_tmode(architecture, address, length, thumb);
+        }
         let space = architecture
             .manager
             .get_default_code_space()
-            .ok_or("Missing ARM64 address space")?;
+            .ok_or("Missing code address space")?;
         let first = Address::new(space.clone(), address);
         let sites: Vec<Address> = tail_calls
             .iter()
@@ -431,7 +552,10 @@ fn has_eh_sentinel(f: &Funcdata) -> bool {
         for i in 0..op.num_input() {
             let vn = f.vn(op.get_in(i));
             if vn.get_space().is_some_and(|s| s.get_name() == "ram")
-                && matches!(vn.get_offset(), EH_COND_ADDR | EH_EX_ADDR)
+                && matches!(
+                    vn.get_offset(),
+                    EH_COND_ADDR | EH_EX_ADDR | EH_COND_ADDR_32 | EH_EX_ADDR_32
+                )
             {
                 return true;
             }
@@ -493,19 +617,29 @@ fn follow_flow_with_eh(
     }
     function.baseaddr = first.clone();
 
-    // Register locations for incoming unwind arguments (x0 = exception object,
-    // x1/w1 = type selector).
+    let ptr_size = space.get_addr_size() as i32;
+    let is_32bit = ptr_size == 4;
+    let eh_cond = if is_32bit {
+        EH_COND_ADDR_32
+    } else {
+        EH_COND_ADDR
+    };
+    let eh_ex = if is_32bit { EH_EX_ADDR_32 } else { EH_EX_ADDR };
+    let (r0_name, r1_name) = if is_32bit { ("r0", "r1") } else { ("x0", "x1") };
+
+    // Register locations for incoming unwind arguments (x0/r0 = exception object,
+    // x1/r1 = type selector).
     let (x0_addr, x1_addr) = {
         let tr = architecture.translate.as_ref().ok_or_else(|| {
             ghidra_decompiler::error::Error::Lowlevel("missing translator".into())
         })?;
-        let r0 = tr.get_register("x0")?;
-        let r1 = tr.get_register("x1")?;
+        let r0 = tr.get_register(r0_name)?;
+        let r1 = tr.get_register(r1_name)?;
         let s0 = r0.space.ok_or_else(|| {
-            ghidra_decompiler::error::Error::Lowlevel("missing x0 register space".into())
+            ghidra_decompiler::error::Error::Lowlevel("missing r0/x0 register space".into())
         })?;
         let s1 = r1.space.ok_or_else(|| {
-            ghidra_decompiler::error::Error::Lowlevel("missing x1 register space".into())
+            ghidra_decompiler::error::Error::Lowlevel("missing r1/x1 register space".into())
         })?;
         (Address::new(s0, r0.offset), Address::new(s1, r1.offset))
     };
@@ -533,16 +667,16 @@ fn follow_flow_with_eh(
         let load_ex = function.new_op(2, &lp_addr);
         function.op_set_opcode(load_ex, OpCode::Load, architecture);
         let ram_vn = function.new_varnode_space(&ram, architecture);
-        let ex_addr_vn = function.new_constant(8, EH_EX_ADDR, architecture);
+        let ex_addr_vn = function.new_constant(ptr_size, eh_ex, architecture);
         function.op_set_input(load_ex, ram_vn, 0)?;
         function.op_set_input(load_ex, ex_addr_vn, 1)?;
-        let _ = function.new_varnode_out(8, &x0_addr, load_ex, architecture)?;
+        let _ = function.new_varnode_out(ptr_size, &x0_addr, load_ex, architecture)?;
 
         let set_sel = function.new_op(1, &lp_addr);
         function.op_set_opcode(set_sel, OpCode::Copy, architecture);
-        let one_vn = function.new_constant(8, 1, architecture);
+        let one_vn = function.new_constant(ptr_size, 1, architecture);
         function.op_set_input(set_sel, one_vn, 0)?;
-        let _ = function.new_varnode_out(8, &x1_addr, set_sel, architecture)?;
+        let _ = function.new_varnode_out(ptr_size, &x1_addr, set_sel, architecture)?;
 
         function.op_dead_insert_after(load_ex, prev_op)?;
         function.op_dead_insert_after(set_sel, load_ex)?;
@@ -609,7 +743,7 @@ fn follow_flow_with_eh(
         let cond_op = function.new_op(2, &call_addr);
         function.op_set_opcode(cond_op, OpCode::Load, architecture);
         let ram_vn = function.new_varnode_space(&ram, architecture);
-        let cond_addr_vn = function.new_constant(8, EH_COND_ADDR, architecture);
+        let cond_addr_vn = function.new_constant(ptr_size, eh_cond, architecture);
         function.op_set_input(cond_op, ram_vn, 0)?;
         function.op_set_input(cond_op, cond_addr_vn, 1)?;
         let cond_out = function.new_unique_out(1, cond_op, architecture)?;

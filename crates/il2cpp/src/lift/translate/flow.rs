@@ -1388,7 +1388,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 };
                                 if self.fixed_calls.contains(&op.get_addr().get_offset())
                                     && let Some(dm) = self.rt.metadata.method(invoke)
-                                    && self.passes(&subst(
+                                    && self.passes_ret(&subst(
                                         &self.rt.registration.ty(dm.return_type),
                                         &class,
                                         &[],

@@ -231,7 +231,8 @@ pub fn float_struct_lane_count(rt: &Runtime, ty: &Ty) -> Option<usize> {
         if tu.ty != Ty::Primitive(kind::R4) {
             return None;
         }
-        let off = i64::from(rt.registration.field_offset(def, fi)?) - 0x10;
+        let off =
+            i64::from(rt.registration.field_offset(def, fi)?) - i64::from(rt.layouts.header_size());
         lanes.push(off);
     }
     lanes.sort_unstable();
@@ -956,7 +957,7 @@ fn x0_offset(f: &Funcdata, arch: &Architecture, ptr: VarnodeId) -> Option<i64> {
     let mut delta: i64 = 0;
     for _ in 0..10 {
         let r = root(f, cur);
-        if f.vn(r).is_input() && reg_name(f, arch, r).as_deref() == Some("x0") {
+        if f.vn(r).is_input() && matches!(reg_name(f, arch, r).as_deref(), Some("x0" | "r0")) {
             return Some(delta);
         }
         let def = f.vn(r).get_def()?;
@@ -999,8 +1000,9 @@ fn field_path_at(
 ) -> Option<FieldPath> {
     let def = rt.layouts.def_of(owner_ty)?;
     let l = rt.layouts.of(owner_ty)?;
+    let header = i64::from(rt.layouts.header_size());
     for (fi, raw_off, fty) in &l.fields {
-        let start = i64::from(*raw_off) - 0x10;
+        let start = i64::from(*raw_off) - header;
         if start == offset && want_ty.is_some_and(|w| w == fty) {
             return Some(vec![(def, *fi)]);
         }
@@ -1126,17 +1128,18 @@ fn resolve_rgctx_entry(
     if load_op.code() != OpCode::Load {
         return None;
     }
+    let ptr_size = rt.image.pointer_size() as i64;
     let (rgctx_base, byte_off) = split_ptr_offset(f, load_op.get_in(1));
-    if byte_off < 0 || byte_off % 8 != 0 {
+    if byte_off < 0 || byte_off % ptr_size != 0 {
         return None;
     }
-    let idx = (byte_off / 8) as usize;
+    let idx = (byte_off / ptr_size) as usize;
     let rgctx_load = f.op(f.vn(peel_class_init(f, rt, rgctx_base)).get_def()?);
     if rgctx_load.code() != OpCode::Load {
         return None;
     }
     let (klass_vn, klass_off) = split_ptr_offset(f, rgctx_load.get_in(1));
-    if klass_off != static_fields_off + 8 {
+    if klass_off != static_fields_off + ptr_size {
         return None;
     }
     let klass_def = f.op(f.vn(peel_class_init(f, rt, klass_vn)).get_def()?);
@@ -1144,7 +1147,13 @@ fn resolve_rgctx_entry(
         return None;
     }
     let (mi_vn, mi_off) = split_ptr_offset(f, klass_def.get_in(1));
-    let expected_klass = if rt.metadata.version >= 29 {
+    let expected_klass = if rt.image.is_32bit() {
+        if rt.metadata.version >= 29 {
+            0x10
+        } else {
+            0x0c
+        }
+    } else if rt.metadata.version >= 29 {
         0x20
     } else {
         0x18
@@ -1567,7 +1576,7 @@ fn extract_guarded_iface(
                     let op = f.op(o);
                     if op.code() == OpCode::Copy
                         && let Some(out) = op.get_out()
-                        && matches!(reg_name(f, arch, out).as_deref(), Some("w0" | "x0"))
+                        && matches!(reg_name(f, arch, out).as_deref(), Some("w0" | "x0" | "r0"))
                         && f.vn(op.get_in(0)).is_constant()
                     {
                         null_ret_const = Some(f.vn(op.get_in(0)).get_offset());

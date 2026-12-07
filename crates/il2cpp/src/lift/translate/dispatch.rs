@@ -73,7 +73,7 @@ impl Translator<'_, '_, '_, '_> {
                             // before it is scaled: the runtime's answer is
                             // the one taken.
                             offset >= self.layout.vtable
-                                && (offset - self.layout.vtable) % 16 == 0
+                                && (offset - self.layout.vtable) % self.layout.vtable_entry == 0
                                 && self.key(self.root(k)) == self.key(self.root(object))
                         }
                         _ => false,

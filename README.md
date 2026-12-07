@@ -22,9 +22,10 @@ fathom types INPUT... --json               # fields with offsets, enum values, b
 
 `INPUT` is any of:
 
-- an APK, or the base APK plus the `arm64-v8a` split of a split install
+- an Android APK, or the base APK plus the `arm64-v8a` / `armeabi-v7a` split of a split install
 - a folder that holds those APKs, or an XAPK or APKS bundle of them
-- `libil2cpp.so` together with its `global-metadata.dat`, or a folder with both
+- an iOS `.ipa` archive, an extracted `.app` bundle, or `UnityFramework` together with `global-metadata.dat`
+- `libil2cpp.so` (ARM64 or `armeabi-v7a`) together with its `global-metadata.dat`, or a folder with both
 
 `decompile` writes into the output folder (`<input name>.fathom` when `-o` is absent):
 
@@ -68,9 +69,9 @@ Each of these comes from a fact checked against the binary. Where the check fail
 
 ### Limits
 
-- ARM64 only (`lib/arm64-v8a/libil2cpp.so`). A build with only 32-bit ARM or x86 libraries is rejected with a message that says so.
-- IL2CPP metadata versions 24 (24.0–24.5, Unity 2019–2020.1), 27 (27.0–27.2, Unity 2020.2–2021.1), 29 (29.0–29.1, Unity 2021.3–2022.2), 31 (Unity 2022.3 and 6000.0), and 39 (Unity 6000.1 and later). Other versions are rejected with their version number. On v24/v27, custom attributes are recovered from metadata attribute-type tables and ARM64 `customAttributeGenerators` callbacks. Inline pseudocode interface-call naming supports v29, v31, and v39 (plus v27 where layouts match).
-- Plain `RELA` relocations. `RELR` is read from the file bytes and has not been tried on a real build. Android packed relocations (`DT_ANDROID_RELA`) are rejected.
+- Android ARM64 (`lib/arm64-v8a/libil2cpp.so`), Android 32-bit ARM / Thumb-2 (`lib/armeabi-v7a/libil2cpp.so`, used automatically when `arm64-v8a` is absent or passed directly), and iOS ARM64 Mach-O (`UnityFramework` / thin or universal `.ipa` and `.app` bundles, including `LC_DYLD_CHAINED_FIXUPS` and `LC_DYLD_INFO_ONLY`). x86/x86_64 builds are rejected with a message that says so.
+- IL2CPP metadata versions 24 (24.0–24.5, Unity 2019–2020.1), 27 (27.0–27.2, Unity 2020.2–2021.1), 29 (29.0–29.1, Unity 2021.3–2022.2), 31 (Unity 2022.3 and 6000.0), and 39 (Unity 6000.1 and later). Other versions are rejected with their version number. On v24/v27, custom attributes are recovered from metadata attribute-type tables and ARM64 `customAttributeGenerators` callbacks (on `armeabi-v7a`, parameterless constructors are recovered from metadata). Inline pseudocode interface-call naming supports v29, v31, and v39 (plus v27 where layouts match).
+- ELF relocations: `DT_RELA`, `DT_REL` (ARM32), `DT_RELR` / `DT_ANDROID_RELR` / `SHT_RELR`, and Android `APS2` packed relocations (`DT_ANDROID_RELA` / `DT_ANDROID_REL`).
 - An encrypted or obfuscated `global-metadata.dat` is not recovered.
 - Mono builds have no `libil2cpp.so` and are out of scope.
 - The helper fingerprints were taken from Unity 6000.0.68f1. On other Unity versions a helper that does not match stays an unnamed `func_0x…` call.

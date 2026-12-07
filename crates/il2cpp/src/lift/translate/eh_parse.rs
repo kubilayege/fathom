@@ -794,7 +794,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         if let Some(c) = self.constant(ptr) {
                             Invariant::Usage(self.rt.usage(c)?)
                         } else if self.space(ptr) == "ram"
-                            && self.f.vn(ptr).get_size() == 8
+                            && i64::from(self.f.vn(ptr).get_size()) == self.layout.ptr_size
                             && let Some(target) = self.rt.image.pointer(self.f.vn(ptr).get_offset())
                         {
                             Invariant::Usage(self.rt.usage(target)?)

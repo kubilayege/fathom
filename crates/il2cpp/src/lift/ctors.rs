@@ -82,13 +82,15 @@ fn source(
     }
     if n.is_input() {
         if n.get_space().is_some_and(|s| s.get_name() == "stack") && (n.get_offset() as i64) >= 0 {
-            return match param_of_stack(machine, sig, n.get_offset(), n.get_size() as u32).ok()? {
+            return match param_of_stack(machine, sig, n.get_offset(), n.get_size() as u32, false)
+                .ok()?
+            {
                 StackParam::Whole(a) => Some(Source::Param(a)),
                 _ => None,
             };
         }
         let name = register_name(f, arch, r)?;
-        return param_of_register(machine, sig, &name)
+        return param_of_register(machine, sig, &name, false)
             .ok()
             .flatten()
             .map(Source::Param);

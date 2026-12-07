@@ -94,8 +94,9 @@ fn main() {
                 }
                 let length = runtime.extent(address);
                 let eh_sites = image.eh_info(address).map(|e| e.sites).unwrap_or_default();
+                let thumb = runtime.is_thumb(address);
                 let text = session
-                    .analyze(address, length, &tails, &eh_sites, |f, a, _| {
+                    .analyze(address, length, thumb, &tails, &eh_sites, |f, a, _| {
                         fathom_il2cpp::lift::dump::function(f, a)
                     })
                     .unwrap();

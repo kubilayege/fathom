@@ -58,10 +58,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if !self.is_x(o, xs) {
             return false;
         }
+        let header = self.layout.object_header;
+        let arr_elems = self.layout.array_elements;
         let Some((at, adjust)) = at else {
-            return offset >= 0x10 || index.is_some();
+            return offset >= header || index.is_some();
         };
-        if offset < 0x20 && index.is_none() {
+        if offset < arr_elems && index.is_none() {
             return false;
         }
         let checked = self
@@ -77,7 +79,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 // field of the element.
                 let (i, added) = self.linear_index(i);
                 let (at, checked) = self.linear_index(at);
-                added + (offset - 0x20).div_euclid(scale) == checked + adjust
+                added + (offset - arr_elems).div_euclid(scale) == checked + adjust
                     && self.same_index(i, at, 4)
             }
             Some((Index::Value(_), _)) => false,
@@ -88,7 +90,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     return false;
                 };
                 let size = self.element_size(&element);
-                size > 0 && checked.is_some_and(|c| ((offset - 0x20) / size) as u64 >= c)
+                size > 0 && checked.is_some_and(|c| ((offset - arr_elems) / size) as u64 >= c)
             }
         }
     }
@@ -115,14 +117,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         else {
             return Ok(false);
         };
-        if (offset < 0x10 && index.is_none()) || self.is_x(o, xs) {
+        if (offset < self.layout.object_header && index.is_none()) || self.is_x(o, xs) {
             return Ok(false);
         }
         Ok(match at {
             Some(_) => self.is_x(o, nulls),
             None => {
                 let array = matches!(self.ty(o)?, Some(Ty::SzArray(_)));
-                (index.is_some() || (array && offset >= 0x20)) && self.is_x(o, bounds)
+                (index.is_some() || (array && offset >= self.layout.array_elements))
+                    && self.is_x(o, bounds)
             }
         })
     }
@@ -262,9 +265,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 && load.code() == OpCode::Load
                 && let Some(Addr {
                     base: Base::Object(array),
-                    offset: 0x18,
+                    offset,
                     index: None,
                 }) = self.address(load.get_in(1))?
+                && offset == self.layout.array_length
             {
                 return Ok(Some((array, at, adjust)));
             }

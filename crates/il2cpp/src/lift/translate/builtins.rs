@@ -683,7 +683,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         types.push(pointer);
         let slots = if fixed {
-            let hidden = self.passes(&ret) == abi::Pass::Indirect;
+            let hidden = self.passes_ret(&ret) == abi::Pass::Indirect;
             let first = 1 + i32::from(hidden);
             let slots: Vec<i32> = (first..first + types.len() as i32).collect();
             if slots.last().is_some_and(|&s| s >= op.num_input()) {

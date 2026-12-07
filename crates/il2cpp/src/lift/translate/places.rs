@@ -57,7 +57,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let fields = l
             .fields
             .iter()
-            .map(|(i, offset, ty)| (*i, i64::from(*offset) - 0x10, ty.clone()))
+            .map(|(i, offset, ty)| {
+                (
+                    *i,
+                    i64::from(*offset) - self.layout.object_header,
+                    ty.clone(),
+                )
+            })
             .collect();
         Some((def, fields))
     }
@@ -1040,24 +1046,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let ty = self.generic_param_constraint(&raw_ty).unwrap_or(raw_ty);
                 match &ty {
                     Ty::SzArray(element) => {
-                        if addr.offset == 0x18 && addr.index.is_none() {
+                        let arr_len = self.layout.array_length;
+                        let arr_elems = self.layout.array_elements;
+                        if addr.offset == arr_len && addr.index.is_none() {
                             Some(Place::Length(*o))
-                        } else if addr.offset < 0x20
+                        } else if addr.offset < arr_elems
                             && let Some((i @ Index::Value(_), scale)) = addr.index
                             && scale == self.element_size(element)
-                            && (0x20 - addr.offset) % scale == 0
+                            && (arr_elems - addr.offset) % scale == 0
                         {
                             // Clang folds the array header into the index
-                            // (`v` counting from `0x20 / size`, say):
+                            // (`v` counting from `arr_elems / size`, say):
                             // `arr + offset + v * size` is element
-                            // `v - (0x20 - offset) / size`.
+                            // `v - (arr_elems - offset) / size`.
                             Some(Place::Element {
                                 array: *o,
                                 index: Some(i),
-                                constant: (addr.offset - 0x20) / scale,
+                                constant: (addr.offset - arr_elems) / scale,
                                 element: (**element).clone(),
                             })
-                        } else if addr.offset >= 0x20 {
+                        } else if addr.offset >= arr_elems {
                             let size = self.element_size(element);
                             let (index, scale) = match addr.index {
                                 Some((i, s)) => (Some(i), s),
@@ -1070,10 +1078,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             let at = Place::Element {
                                 array: *o,
                                 index,
-                                constant: (addr.offset - 0x20) / size,
+                                constant: (addr.offset - arr_elems) / size,
                                 element: element.clone(),
                             };
-                            let rest = (addr.offset - 0x20) % size;
+                            let rest = (addr.offset - arr_elems) % size;
                             if rest == 0 {
                                 Some(at)
                             } else if self.is_struct(&element) {
@@ -1493,7 +1501,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         first: u32,
     ) -> Option<Vec<(bool, u32, i64, i32)>> {
         let size = self.size_of(ty);
-        let mut expected: Vec<(bool, u32, i64, i32)> = match self.passes(ty) {
+        let p = self.layout.ptr_size;
+        let pass = if first == 0 {
+            self.passes_ret(ty)
+        } else {
+            self.passes(ty)
+        };
+        let mut expected: Vec<(bool, u32, i64, i32)> = match pass {
             abi::Pass::Int => vec![(false, first, offset, size as i32)],
             abi::Pass::Float => vec![(true, 0, offset, size as i32)],
             abi::Pass::Floats(n) => {
@@ -1504,8 +1518,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             abi::Pass::Ints(n) => (0..n)
                 .map(|k| {
-                    let at = i64::from(k) * 8;
-                    (false, first + k, offset + at, (size - at).min(8) as i32)
+                    let at = i64::from(k) * p;
+                    (false, first + k, offset + at, (size - at).min(p) as i32)
                 })
                 .collect(),
             abi::Pass::Indirect | abi::Pass::None => return None,
@@ -1574,7 +1588,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // A struct's method gets the address of the value, which has no
         // object header.
         if d.is_value_type() {
-            offset -= 0x10;
+            offset -= self.layout.object_header;
         }
         let declared =
             self.rt
@@ -1644,7 +1658,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         continue;
                     };
                     if d.is_value_type() {
-                        rep_offset -= 0x10;
+                        rep_offset -= self.layout.object_header;
                     }
                     let Some(rep_expected) =
                         self.value_registers(&rep_field_ty, rep_offset, u32::from(setter))

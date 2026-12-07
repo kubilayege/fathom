@@ -1710,13 +1710,18 @@ impl Translator<'_, '_, '_, '_> {
                         freg += n;
                     }
                     abi::Pass::Ints(n) => {
-                        if ireg + n > 8 {
+                        let pwidth = self.layout.ptr_size;
+                        let max_regs = if pwidth == 4 { 4 } else { 8 };
+                        if ireg + n > max_regs {
                             abi_ok = false;
                             break;
                         }
                         for k in 0..n {
-                            let at = i64::from(k) * 8;
-                            reg_map.insert((false, ireg + k), (p, at, (psize - at).min(8) as i32));
+                            let at = i64::from(k) * pwidth;
+                            reg_map.insert(
+                                (false, ireg + k),
+                                (p, at, (psize - at).min(pwidth) as i32),
+                            );
                         }
                         ireg += n;
                     }

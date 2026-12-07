@@ -332,7 +332,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if scale != elem_size || !self.same_vn(self.peel_int(idx), self.peel_int(size_vn)) {
             return Ok(false);
         }
-        Ok(addr.offset >= 0x20 && addr.offset + store_size <= 0x20 + elem_size)
+        let arr_elems = self.layout.array_elements;
+        Ok(addr.offset >= arr_elems && addr.offset + store_size <= arr_elems + elem_size)
     }
 
     /// Whether a non-struct value stored in the fast arm matches the `item`

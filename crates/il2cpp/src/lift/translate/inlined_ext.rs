@@ -259,7 +259,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     .registration
                     .field_offset(def, fi)
                     .ok_or("field offset")?,
-            ) - 0x10;
+            ) - self.layout.object_header;
             field_by_off.insert(off, td.field_start + fi);
         }
         let local = self.temp(ty);

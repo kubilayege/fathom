@@ -68,6 +68,9 @@ impl InlineCopyIndex {
     pub fn build(rt: &Runtime) -> Self {
         let mut by_fp: HashMap<Vec<Tok>, Vec<u64>> = HashMap::default();
         let mut by_anchors: HashMap<u64, Vec<u64>> = HashMap::default();
+        if rt.image.is_32bit() {
+            return Self { by_fp, by_anchors };
+        }
         let mut seen_addr = HashSet::with_capacity_and_hasher(
             rt.methods.len() + rt.specs.len(),
             Default::default(),
@@ -93,7 +96,7 @@ impl InlineCopyIndex {
     /// metadata as the code at `target`: candidates for a copy that the
     /// exact fingerprint missed (other registers, scheduling or GOT use).
     pub fn candidates(&self, rt: &Runtime, target: u64) -> Vec<u64> {
-        if !rt.image.is_code(target) {
+        if rt.image.is_32bit() || !rt.image.is_code(target) {
             return Vec::new();
         }
         fingerprint(rt, target)
@@ -105,7 +108,7 @@ impl InlineCopyIndex {
 
     /// Looks up an unknown call target against indexed canonical functions.
     pub fn lookup(&self, rt: &Runtime, target: u64) -> Option<InlineMatch> {
-        if !rt.image.is_code(target) {
+        if rt.image.is_32bit() || !rt.image.is_code(target) {
             return None;
         }
         let fp = fingerprint(rt, target)?;

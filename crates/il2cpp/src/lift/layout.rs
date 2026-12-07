@@ -20,8 +20,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 const NONE: u32 = u32::MAX;
-/// The size of an object's header (`Il2CppObject`: its class and monitor).
-const HEADER: u32 = 0x10;
 
 /// The instance fields of a type.
 #[derive(Debug)]
@@ -138,24 +136,35 @@ impl<'a> Layouts<'a> {
         Some(subst(&self.registration.ty(d.parent), &args, &[]))
     }
 
+    /// Pointer width in bytes (4 on 32-bit, 8 on 64-bit).
+    pub fn ptr_size(&self) -> u32 {
+        if self.registration.is_32bit() { 4 } else { 8 }
+    }
+
+    /// Size of an `Il2CppObject` header (`klass` + `monitor`): 8 on 32-bit, 16 on 64-bit.
+    pub fn header_size(&self) -> u32 {
+        2 * self.ptr_size()
+    }
+
     /// The (size, alignment) of a value of type `ty` kept in a field, an
     /// array element or a local: a reference for a class.
     pub fn size_align(&self, ty: &Ty) -> Option<(u32, u32)> {
+        let p = self.ptr_size();
         Some(match ty {
             Ty::Primitive(kind::BOOLEAN | kind::I1 | kind::U1) => (1, 1),
             Ty::Primitive(kind::CHAR | kind::I2 | kind::U2) => (2, 2),
             Ty::Primitive(kind::I4 | kind::U4 | kind::R4) => (4, 4),
             Ty::Primitive(kind::I8 | kind::U8 | kind::R8) => (8, 8),
             Ty::Primitive(kind::TYPEDBYREF | kind::VOID) | Ty::Unknown => return None,
-            Ty::Primitive(_) | Ty::Ptr(_) | Ty::FnPtr | Ty::SzArray(_) | Ty::Array(..) => (8, 8),
+            Ty::Primitive(_) | Ty::Ptr(_) | Ty::FnPtr | Ty::SzArray(_) | Ty::Array(..) => (p, p),
             // A parameter left open stands for a reference.
-            Ty::Var(_) | Ty::MVar(_) => (8, 8),
+            Ty::Var(_) | Ty::MVar(_) => (p, p),
             Ty::Def {
                 value_type: false, ..
             }
             | Ty::GenericInst {
                 value_type: false, ..
-            } => (8, 8),
+            } => (p, p),
             Ty::Def {
                 def,
                 value_type: true,
@@ -241,11 +250,12 @@ impl<'a> Layouts<'a> {
             actual = offset + size.max(1);
             align = align.max(a);
         }
+        let header = self.header_size();
         let size = if value_type {
             if fields.is_empty() {
                 1
             } else {
-                align_to(actual, align) - HEADER
+                align_to(actual, align) - header
             }
         } else {
             align_to(actual, align)
@@ -261,20 +271,22 @@ impl<'a> Layouts<'a> {
     /// Where the fields of a type start, and the alignment its base type
     /// sets.
     fn start(&self, ty: &Ty, value_type: bool) -> Option<(u32, u32)> {
+        let header = self.header_size();
         if value_type {
-            return Some((HEADER, 1));
+            return Some((header, 1));
         }
         match self.parent(ty) {
             Some(p) => {
                 let base = self.of(&p)?;
                 (base.align != 0).then_some((base.actual, base.align))
             }
-            None => Some((HEADER, 8)),
+            None => Some((header, self.ptr_size())),
         }
     }
 
     /// The layout the registration has for a type definition.
     fn registered(&self, ty: &Ty, def: u32, instance: Vec<(u32, Ty)>) -> Option<Layout> {
+        let header = self.header_size();
         let d = self.metadata.type_def(def)?;
         let (instance_size, ..) = self.registration.type_size(def)?;
         let value_type = d.is_value_type();
@@ -282,7 +294,7 @@ impl<'a> Layouts<'a> {
         // out after one are not either.
         let (mut actual, mut align, mut exact) = match self.start(ty, value_type) {
             Some((actual, align)) => (actual, align, d.flags & 0x18 != 0x10),
-            None => (HEADER, 0, false),
+            None => (header, 0, false),
         };
         let packing = d.packing().filter(|&p| p != 0).map(u32::from);
         let mut fields = Vec::new();
@@ -301,7 +313,7 @@ impl<'a> Layouts<'a> {
             align = 0;
         }
         let size = if value_type {
-            instance_size.checked_sub(HEADER)?
+            instance_size.checked_sub(header)?
         } else {
             instance_size
         };

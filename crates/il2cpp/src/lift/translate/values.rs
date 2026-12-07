@@ -40,7 +40,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 return Ok(Sem::Usage(u));
             }
             // A GOT slot holding a usage variable's address.
-            if n.get_size() == 8
+            if i64::from(n.get_size()) == self.layout.ptr_size
                 && let Some(target) = self.rt.image.pointer(address)
                 && self.rt.usage(target).is_some()
             {
@@ -346,8 +346,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             let delta = a.offset - self.layout.vtable;
                             Sem::VSlot {
                                 object: *o,
-                                slot: delta / 16,
-                                method: delta % 16 == 8,
+                                slot: delta / self.layout.vtable_entry,
+                                method: delta % self.layout.vtable_entry == self.layout.ptr_size,
                                 interface: None,
                             }
                         }
@@ -360,21 +360,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 slot,
                             },
                             None,
-                        ) if a.offset == 0 || a.offset == 8 => Sem::VSlot {
+                        ) if a.offset == 0 || a.offset == self.layout.ptr_size => Sem::VSlot {
                             object: *object,
                             slot: *slot,
-                            method: a.offset == 8,
+                            method: a.offset == self.layout.ptr_size,
                             interface: Some(*interface),
                         },
                         (Base::Klass(o), None)
-                            if a.offset == self.layout.static_fields + 8
+                            if a.offset == self.layout.static_fields + self.layout.ptr_size
                                 && !self.class_rgctx.is_empty()
                                 && !self.sig.is_static
                                 && self.input_arg(self.root(*o)).ok().flatten() == Some(0) =>
                         {
                             Sem::ClassRgctx
                         }
-                        (Base::Klass(o), None) if a.offset == self.layout.static_fields + 8 => {
+                        (Base::Klass(o), None)
+                            if a.offset == self.layout.static_fields + self.layout.ptr_size =>
+                        {
                             if let Ok(Some(ty @ Ty::GenericInst { .. })) = self.ty(*o) {
                                 Sem::SpecClassRgctx(ty)
                             } else {
@@ -391,7 +393,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         (Base::Class(t), None) if a.offset == self.layout.static_fields => {
                             Sem::Statics(self.rt.registration.ty(*t))
                         }
-                        (Base::Class(t), None) if a.offset == self.layout.static_fields + 8 => {
+                        (Base::Class(t), None)
+                            if a.offset == self.layout.static_fields + self.layout.ptr_size =>
+                        {
                             let ty = self.rt.registration.ty(*t);
                             if matches!(ty, Ty::GenericInst { .. }) {
                                 Sem::SpecClassRgctx(ty)
@@ -411,7 +415,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             Sem::Statics(ty.clone())
                         }
                         (Base::ClassTy(ty), None)
-                            if a.offset == self.layout.static_fields + 8
+                            if a.offset == self.layout.static_fields + self.layout.ptr_size
                                 && matches!(ty, Ty::GenericInst { .. }) =>
                         {
                             Sem::SpecClassRgctx(ty.clone())
@@ -424,7 +428,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             }
                         }
                         (Base::MethodClass(s), None)
-                            if a.offset == self.layout.static_fields + 8 =>
+                            if a.offset == self.layout.static_fields + self.layout.ptr_size =>
                         {
                             match self.method_spec_owner_ty(*s) {
                                 Some(ty @ Ty::GenericInst { .. }) => Sem::SpecClassRgctx(ty),
@@ -439,7 +443,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             Sem::Rgctx
                         }
                         (Base::MethodOwnerClass, None)
-                            if a.offset == self.layout.static_fields + 8
+                            if a.offset == self.layout.static_fields + self.layout.ptr_size
                                 && !self.class_rgctx.is_empty() =>
                         {
                             Sem::ClassRgctx
@@ -447,7 +451,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         (Base::MethodOwnerClass, None) => Sem::Ignore,
                         (Base::MethodSpec(s), None)
                             if a.offset == 0
-                                || (self.layout.has_virtual_method_pointer && a.offset == 8) =>
+                                || (self.layout.has_virtual_method_pointer
+                                    && a.offset == self.layout.ptr_size) =>
                         {
                             match self.rt.registration.method_spec(*s) {
                                 Some(spec) => Sem::RgctxFn(spec),
@@ -480,7 +485,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         }
                         (Base::GenericVirtual { object, spec }, None)
                             if a.offset == 0
-                                || (self.layout.has_virtual_method_pointer && a.offset == 8) =>
+                                || (self.layout.has_virtual_method_pointer
+                                    && a.offset == self.layout.ptr_size) =>
                         {
                             Sem::GenericVirtual {
                                 object: *object,
@@ -491,21 +497,33 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         // An entry of the runtime generic context: what
                         // the generic definition's code names by type
                         // parameter.
-                        (Base::Rgctx, None) if a.offset % 8 == 0 && a.offset >= 0 => {
-                            self.rgctx_entry((a.offset / 8) as usize)?
+                        (Base::Rgctx, None)
+                            if a.offset % self.layout.ptr_size == 0 && a.offset >= 0 =>
+                        {
+                            self.rgctx_entry((a.offset / self.layout.ptr_size) as usize)?
                         }
-                        (Base::SpecRgctx(s), None) if a.offset % 8 == 0 && a.offset >= 0 => {
-                            self.spec_rgctx_entry(*s, (a.offset / 8) as usize)?
+                        (Base::SpecRgctx(s), None)
+                            if a.offset % self.layout.ptr_size == 0 && a.offset >= 0 =>
+                        {
+                            self.spec_rgctx_entry(*s, (a.offset / self.layout.ptr_size) as usize)?
                         }
-                        (Base::ClassRgctx, None) if a.offset % 8 == 0 && a.offset >= 0 => {
-                            self.class_rgctx_entry((a.offset / 8) as usize)?
+                        (Base::ClassRgctx, None)
+                            if a.offset % self.layout.ptr_size == 0 && a.offset >= 0 =>
+                        {
+                            self.class_rgctx_entry((a.offset / self.layout.ptr_size) as usize)?
                         }
-                        (Base::SpecClassRgctx(ty), None) if a.offset % 8 == 0 && a.offset >= 0 => {
-                            self.spec_class_rgctx_entry(ty, (a.offset / 8) as usize)?
+                        (Base::SpecClassRgctx(ty), None)
+                            if a.offset % self.layout.ptr_size == 0 && a.offset >= 0 =>
+                        {
+                            self.spec_class_rgctx_entry(
+                                ty,
+                                (a.offset / self.layout.ptr_size) as usize,
+                            )?
                         }
                         (Base::RgctxMethod(spec), None)
                             if a.offset == 0
-                                || (self.layout.has_virtual_method_pointer && a.offset == 8) =>
+                                || (self.layout.has_virtual_method_pointer
+                                    && a.offset == self.layout.ptr_size) =>
                         {
                             Sem::RgctxFn(spec.clone())
                         }
@@ -521,7 +539,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 None => Sem::Ignore,
                             }
                         }
-                        (Base::ClassTable(o, _), Some((Index::Value(x), 8))) if a.offset == -8 => {
+                        (Base::ClassTable(o, _), Some((Index::Value(x), scale)))
+                            if scale == self.layout.ptr_size
+                                && a.offset == -self.layout.ptr_size =>
+                        {
                             match self.sem(x)? {
                                 Sem::ClassField {
                                     of: ClassOf::Type(t),
@@ -959,7 +980,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     pub(super) fn is_pairip_usage_address(&mut self, ptr: VarnodeId) -> bool {
         let image = self.rt.image;
         let address = self.constant(ptr).or_else(|| match self.sem(ptr) {
-            Ok(Sem::Global(g)) if self.f.vn(ptr).get_size() == 8 && image.is_relocated(g) => {
+            Ok(Sem::Global(g))
+                if i64::from(self.f.vn(ptr).get_size()) == self.layout.ptr_size
+                    && image.is_relocated(g) =>
+            {
                 image.pointer(g)
             }
             _ => None,

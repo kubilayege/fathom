@@ -5,7 +5,7 @@
 use super::*;
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
-    /// How a value of type `ty` travels in a call.
+    /// How a parameter of type `ty` travels in a call.
     pub(super) fn passes(&self, ty: &Ty) -> abi::Pass {
         let slot = crate::lift::slot(
             &self.rt.layouts,
@@ -15,10 +15,30 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 attrs: 0,
             },
         );
-        if matches!(slot, Slot::Struct(..)) && crate::lift::slot_size(&slot).is_none() {
+        if matches!(slot, Slot::Struct(..))
+            && crate::lift::slot_size(&slot, self.rt.layouts.ptr_size()).is_none()
+        {
             return abi::Pass::None;
         }
         self.rt.arch.pass(&slot)
+    }
+
+    /// How a return value of type `ty` travels in a call.
+    pub(super) fn passes_ret(&self, ty: &Ty) -> abi::Pass {
+        let slot = crate::lift::slot(
+            &self.rt.layouts,
+            &TypeUse {
+                ty: ty.clone(),
+                by_ref: false,
+                attrs: 0,
+            },
+        );
+        if matches!(slot, Slot::Struct(..))
+            && crate::lift::slot_size(&slot, self.rt.layouts.ptr_size()).is_none()
+        {
+            return abi::Pass::None;
+        }
+        self.rt.arch.return_pass(&slot)
     }
 
     /// The declared types of a call's arguments, `this` first, with the
@@ -163,7 +183,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 .get(&op_key(op))
                                 .map_or(Ty::Primitive(kind::VOID), |(c, _)| c.ret.clone()),
                         };
-                        self.passes(&ret) == abi::Pass::Indirect
+                        self.passes_ret(&ret) == abi::Pass::Indirect
                     }
                     None => false,
                 }
@@ -175,7 +195,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             .get(&op_key(op))
                             .map_or(c.method, |(_, orig)| *orig);
                         !self.rt.fully_shared_ret(self.target(op), abi_method)
-                            && self.passes(&c.ret) == abi::Pass::Indirect
+                            && self.passes_ret(&c.ret) == abi::Pass::Indirect
                     }
                     _ => false,
                 }
@@ -204,16 +224,25 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 registers.push((false, u32::MAX, i));
             }
         }
-        let (mut ints, mut floats) = (0u32, 0u32);
+        let param_slots: Vec<Slot> = types
+            .iter()
+            .map(|t| {
+                crate::lift::slot(
+                    &self.rt.layouts,
+                    &TypeUse {
+                        ty: t.clone(),
+                        by_ref: false,
+                        attrs: 0,
+                    },
+                )
+            })
+            .collect();
+        let assigned_regs = self.rt.arch.assign(&param_slots);
         let mut slots = Vec::new();
-        for t in types {
-            let float = matches!(t, Ty::Primitive(kind::R4 | kind::R8));
-            let number = if float { floats } else { ints };
-            if float {
-                floats += 1;
-            } else {
-                ints += 1;
-            }
+        for reg in assigned_regs {
+            let Some((float, number)) = reg else {
+                fail!("an indirect call with a parameter on the stack");
+            };
             match registers
                 .iter()
                 .find(|(f, n, _)| *f == float && *n == number)
@@ -632,7 +661,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             fail!("NEEDPROTO:{target}:{}", spec.method);
         }
         let instance = m.flags & 0x10 == 0;
-        let hidden = self.passes(&ret) == abi::Pass::Indirect;
+        let hidden = self.passes_ret(&ret) == abi::Pass::Indirect;
         Ok(op.num_input() as usize
             == usize::from(m.parameter_count) + usize::from(instance) + usize::from(hidden) + 2)
     }
@@ -1243,7 +1272,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let shared_ret = self.rt.fully_shared_ret(target, abi_method);
         // A struct result too big for registers goes to memory the first
         // argument points to (`x8`).
-        let hidden = !shared_ret && self.passes(&callee.ret) == abi::Pass::Indirect;
+        let hidden = !shared_ret && self.passes_ret(&callee.ret) == abi::Pass::Indirect;
         let first = 1 + i32::from(hidden);
         let mut args: Vec<VarnodeId> = (first..op.num_input()).map(|i| op.get_in(i)).collect();
         // The hidden MethodInfo argument.
@@ -1297,7 +1326,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         for t in [&callee.ret] {
-            if self.is_struct(t) && self.passes(t) == abi::Pass::None {
+            if self.is_struct(t) && self.passes_ret(t) == abi::Pass::None {
                 fail!("a call that passes or returns a struct of unknown layout");
             }
         }
@@ -1975,12 +2004,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 _ => Vec::new(),
             };
             let ret = subst(&self.rt.registration.ty(m.return_type), &class, &[]);
-            if self.is_struct(&ret) && self.passes(&ret) == abi::Pass::None {
+            if self.is_struct(&ret) && self.passes_ret(&ret) == abi::Pass::None {
                 fail!("a delegate that returns a struct of unknown layout");
             }
             let callpoint = op.get_addr().get_offset();
             let fixed = self.fixed_calls.contains(&callpoint);
-            let hidden = fixed && self.passes(&ret) == abi::Pass::Indirect;
+            let hidden = fixed && self.passes_ret(&ret) == abi::Pass::Indirect;
             self.load(d, Some(&dty))?;
             for (p, &arg) in args.iter().enumerate() {
                 let param = self
@@ -2082,8 +2111,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let fixed = self.fixed_calls.contains(&callpoint);
         let param_skip = usize::from(!is_static);
         let need_rgctx_proto = is_rgctx_fn && op.num_input() < declared.len() as i32 + 2;
+        let need_arm32_proto = self.rt.arch.pointer_size() == 4
+            && (declared.len() > 3
+                || declared.iter().chain([&ret_ty]).any(|t| {
+                    matches!(t, Ty::Primitive(kind::I8 | kind::U8 | kind::R4 | kind::R8))
+                }));
         if !fixed
             && (need_rgctx_proto
+                || need_arm32_proto
                 || declared
                     .iter()
                     .skip(param_skip)
@@ -2096,7 +2131,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             *self.call_proto_req = Some((callpoint, m, class_args, method_args));
             fail!("NEEDCALLPROTO:{callpoint}:{m}");
         }
-        let hidden = fixed && self.passes(&ret_ty) == abi::Pass::Indirect;
+        let hidden = fixed && self.passes_ret(&ret_ty) == abi::Pass::Indirect;
         let slots = self.arg_slots(self.current.ok_or("no current op")?, &declared)?;
         if slots.iter().any(|&s| s >= op.num_input()) {
             fail!("a virtual call with fewer inputs than parameters");
@@ -2168,7 +2203,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             };
             self.method_token(m, Some(&spec))
         };
-        if self.is_struct(&ret_ty) && self.passes(&ret_ty) == abi::Pass::None {
+        if self.is_struct(&ret_ty) && self.passes_ret(&ret_ty) == abi::Pass::None {
             fail!("a virtual call that returns a struct of unknown layout");
         }
         let returns = ret_ty != Ty::Primitive(kind::VOID);

@@ -9,6 +9,7 @@
 //! are found by the exception class name they look up.
 
 use super::arch::{Arch, Arm64};
+use super::arch_arm32::Arm32;
 use crate::image::Image;
 use crate::metadata::{Metadata, NONE};
 use crate::registration::{Registration, Ty, kind};
@@ -333,6 +334,9 @@ pub struct Runtime<'a> {
     pub fully_shared_bodies: HashMap<u32, u64>,
     /// Every known function start, sorted.
     pub(super) starts: Vec<u64>,
+    /// Normalized addresses of ARM32 Thumb-2 functions (bit 0 was set in the
+    /// raw method / generic method pointer).
+    thumb_addrs: HashSet<u64>,
     internals: HashMap<u64, Helper>,
     helpers: RefCell<HashMap<u64, Option<Helper>>>,
     /// The internal `Class::IsAssignableFrom` that
@@ -392,6 +396,7 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
+        let mut thumb_addrs: HashSet<u64> = HashSet::default();
         for t in 0..metadata.type_count() {
             let Some(def) = metadata.type_def(t) else {
                 continue;
@@ -401,8 +406,12 @@ impl<'a> Runtime<'a> {
             };
             for m in def.method_start..def.method_start + u32::from(def.method_count) {
                 if let Some(method) = metadata.method(m)
-                    && let Some(address) = registration.method_pointer(image_name, method.token)
+                    && let Some(raw) = registration.method_pointer_raw(image_name, method.token)
                 {
+                    let address = if image.is_32bit() { raw & !1 } else { raw };
+                    if image.is_thumb(raw) {
+                        thumb_addrs.insert(address);
+                    }
                     methods.entry(address).or_default().push(m);
                 }
             }
@@ -441,7 +450,11 @@ impl<'a> Runtime<'a> {
         let mut instance_code = HashMap::default();
         let mut generic_class_method_rep: HashMap<u32, (Vec<Ty>, u64)> = HashMap::default();
         let mut rep_non_shared: HashSet<u32> = HashSet::default();
-        for (spec, address) in registration.generic_method_bodies() {
+        for (spec, raw) in registration.generic_method_bodies_raw() {
+            let address = if image.is_32bit() { raw & !1 } else { raw };
+            if image.is_thumb(raw) {
+                thumb_addrs.insert(address);
+            }
             specs.entry(address).or_default().push(spec);
             if let Some(s) = registration.method_spec(spec)
                 && s.class_args
@@ -530,11 +543,12 @@ impl<'a> Runtime<'a> {
             .iter()
             .flat_map(|(&a, ms)| ms.iter().map(move |&m| (m, a)))
             .collect();
+        let arch: &'static dyn Arch = if image.is_32bit() { &Arm32 } else { &Arm64 };
         let mut runtime = Self {
             image,
             metadata,
             registration,
-            arch: &Arm64,
+            arch,
             layouts: super::layout::Layouts::new(metadata, registration),
             method_addresses,
             shared_bodies,
@@ -548,6 +562,7 @@ impl<'a> Runtime<'a> {
             fully_shared_specs,
             fully_shared_bodies,
             starts: starts.into_iter().collect(),
+            thumb_addrs,
             internals: HashMap::default(),
             helpers: RefCell::new(HashMap::default()),
             assignable: None,
@@ -780,15 +795,16 @@ impl<'a> Runtime<'a> {
             kind::CHAR,
             kind::STRING,
         ];
+        let p = self.image.pointer_size() as i64;
         let base = if self.metadata.version >= 29 {
-            0x10
+            2 * p
         } else {
-            0x08
+            p
         };
-        if offset < base || offset % 8 != 0 {
+        if offset < base || offset % p != 0 {
             return None;
         }
-        ORDER.get(((offset - base) / 8) as usize).copied()
+        ORDER.get(((offset - base) / p) as usize).copied()
     }
 
     /// Whether the code at `address` is `Object::IsInst`: it returns a
@@ -1145,11 +1161,17 @@ impl<'a> Runtime<'a> {
             .min(512 * 1024)
     }
 
+    /// Whether the function at normalized `address` is compiled in Thumb-2 mode.
+    pub fn is_thumb(&self, address: u64) -> bool {
+        self.thumb_addrs.contains(&address)
+    }
+
     /// The call targets in the code of the function at `address`, with
     /// tail branches out of it: (targets, tail branch sites).
     pub fn calls(&self, address: u64) -> (Vec<u64>, Vec<u64>) {
         let end = address + self.extent(address);
-        self.arch.calls(self.image, address, end)
+        self.arch
+            .calls_in_mode(self.image, address, end, self.is_thumb(address))
     }
 
     /// Recovers pre-v27 metadata usages whose destination index is at or above
@@ -1173,25 +1195,26 @@ impl<'a> Runtime<'a> {
         if type_count == 0 {
             return extra;
         }
+        let p = image.pointer_size();
         let mut usages_table = None;
         for at in image.words_equal(type_count) {
-            if image.u64_at(at + 16) != Some(type_count) {
+            if image.word_at(at + 2 * p) != Some(type_count) {
                 continue;
             }
-            let Some(usages_count) = image.u64_at(at + 32) else {
+            let Some(usages_count) = image.word_at(at + 4 * p) else {
                 continue;
             };
             if u64::from(max_dest) < usages_count {
                 continue;
             }
-            let Some(usages_ptr) = image.pointer(at + 40) else {
+            let Some(usages_ptr) = image.pointer(at + 5 * p) else {
                 continue;
             };
             let verified = pairs
                 .iter()
                 .filter(|&&(d, _)| u64::from(d) < usages_count)
                 .find_map(|&(d, enc)| {
-                    let a = image.pointer(usages_ptr + 8 * u64::from(d))?;
+                    let a = image.pointer(usages_ptr + p * u64::from(d))?;
                     (a != 0).then(|| (a, enc))
                 })
                 .is_some_and(|(a, enc)| {
@@ -1207,7 +1230,7 @@ impl<'a> Runtime<'a> {
         };
         for (dest, encoded_src) in pairs {
             if u64::from(dest) >= usages_count
-                && let Some(addr) = image.pointer(usages_ptr + 8 * u64::from(dest))
+                && let Some(addr) = image.pointer(usages_ptr + p * u64::from(dest))
                 && addr != 0
                 && registration.usage_at(addr).is_none()
             {
@@ -1225,7 +1248,7 @@ impl<'a> Runtime<'a> {
                 .usage_at(global)
                 .or_else(|| self.extra_usages.get(&global).copied())?
         } else {
-            let raw = self.image.u64_at(global)?;
+            let raw = self.image.word_at(global)?;
             if raw & 1 == 0 || raw >> 32 != 0 {
                 return None;
             }

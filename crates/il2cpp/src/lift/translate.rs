@@ -70,9 +70,15 @@ mod stack_cleanup;
 mod tables;
 mod values;
 
-/// Where `Il2CppClass` and `MethodInfo` keep what compiled code reads.
+/// Where `Il2CppClass`, `Il2CppObject`, `Il2CppArray`, and `MethodInfo` keep
+/// what compiled code reads (parameterized for 64-bit vs 32-bit targets).
 #[derive(Clone, Copy, Debug)]
 pub struct ClassLayout {
+    pub ptr_size: i64,
+    pub object_header: i64,
+    pub array_length: i64,
+    pub array_elements: i64,
+    pub vtable_entry: i64,
     pub static_fields: i64,
     pub vtable: i64,
     pub method_klass: i64,
@@ -470,14 +476,32 @@ fn is_primitive_def(d: &crate::metadata::TypeDef) -> bool {
         )
 }
 
+/// Builds the calling-convention slot list for `sig`, prepending a synthetic
+/// `Slot::Pointer` when `sret` is true and the target passes the indirect
+/// return buffer in argument register 0 (`r0` on AAPCS32).
+fn abi_slots(target: &dyn Arch, sig: &Signature, sret: bool) -> (Vec<Slot>, usize) {
+    let shift = usize::from(sret && target.sret_in_arg0());
+    let mut slots = Vec::with_capacity(sig.params.len() + shift);
+    if shift == 1 {
+        slots.push(Slot::Pointer);
+    }
+    slots.extend(sig.params.iter().map(|p| p.slot.clone()));
+    (slots, shift)
+}
+
 /// The IL argument an input register holds under the target's assignment
 /// of `sig`'s parameters, or None for the hidden `MethodInfo*` and
 /// registers past the parameters.
-pub fn param_of_register(target: &dyn Arch, sig: &Signature, name: &str) -> R<Option<u16>> {
+pub fn param_of_register(
+    target: &dyn Arch,
+    sig: &Signature,
+    name: &str,
+    sret: bool,
+) -> R<Option<u16>> {
     let Some((float, number)) = target.argument_register(name) else {
         fail!("input register {name}")
     };
-    let slots: Vec<Slot> = sig.params.iter().map(|p| p.slot.clone()).collect();
+    let (slots, shift) = abi_slots(target, sig, sret);
     let mut ints = 0;
     for (i, (first, p)) in target.assign(&slots).into_iter().zip(&slots).enumerate() {
         let Some((is_float, at)) = first else {
@@ -491,10 +515,13 @@ pub fn param_of_register(target: &dyn Arch, sig: &Signature, name: &str) -> R<Op
             ints = ints.max(at + count);
         }
         if is_float == float && (at..at + count).contains(&number) {
+            if i < shift {
+                fail!("input {name} is the indirect return buffer");
+            }
             if number != at {
                 fail!("input {name}, a later register of a struct parameter");
             }
-            return Ok(Some(i as u16));
+            return Ok(Some((i - shift) as u16));
         }
     }
     // The hidden MethodInfo, or a register a tail call leaves as it
@@ -518,30 +545,41 @@ pub enum StackParam {
 
 /// The IL argument an incoming stack varnode (`offset >= 0`, `size` bytes)
 /// holds under the target's calling convention.
-pub fn param_of_stack(target: &dyn Arch, sig: &Signature, offset: u64, size: u32) -> R<StackParam> {
-    let slots: Vec<Slot> = sig.params.iter().map(|p| p.slot.clone()).collect();
-    let (offsets, nsaa) = target.stack_offsets(&slots);
-    for (i, (loc, p)) in offsets.into_iter().zip(&sig.params).enumerate() {
-        let Some((at, param_size)) = loc else {
+pub fn param_of_stack(
+    target: &dyn Arch,
+    sig: &Signature,
+    offset: u64,
+    size: u32,
+    sret: bool,
+) -> R<StackParam> {
+    let (slots, shift) = abi_slots(target, sig, sret);
+    let (parts, nsaa) = target.stack_parts(&slots);
+    for (i, loc) in parts.into_iter().enumerate() {
+        if i < shift {
+            continue;
+        }
+        let Some((at, stack_size, rel_base)) = loc else {
             continue;
         };
+        let p = &sig.params[i - shift];
+        let arg = (i - shift) as u16;
         let struct_by_val = !p.ty.by_ref
             && matches!(
                 target.pass(&p.slot),
                 abi::Pass::Floats(_) | abi::Pass::Ints(_)
             );
-        if struct_by_val {
-            if offset == at && size == param_size {
-                return Ok(StackParam::Whole(i as u16));
+        if struct_by_val || rel_base > 0 {
+            if rel_base == 0 && offset == at && size == stack_size {
+                return Ok(StackParam::Whole(arg));
             }
-            if offset >= at && offset + u64::from(size) <= at + u64::from(param_size) {
+            if offset >= at && offset + u64::from(size) <= at + u64::from(stack_size) {
                 return Ok(StackParam::Part {
-                    arg: i as u16,
-                    rel: offset - at,
+                    arg,
+                    rel: rel_base + (offset - at),
                 });
             }
         } else if offset == at && size <= 8 {
-            return Ok(StackParam::Whole(i as u16));
+            return Ok(StackParam::Whole(arg));
         }
     }
     if offset >= nsaa {
@@ -1107,6 +1145,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.sig,
             n.get_offset(),
             n.get_size() as u32,
+            self.returns_indirect(),
         )?))
     }
 
@@ -1116,24 +1155,27 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if (at as i64) < 0 {
             return None;
         }
-        let slots: Vec<Slot> = self.sig.params.iter().map(|p| p.slot.clone()).collect();
-        let (offsets, _) = self.rt.arch.stack_offsets(&slots);
-        for (i, loc) in offsets.into_iter().enumerate() {
-            let Some((start, size)) = loc else {
+        let (slots, shift) = abi_slots(self.rt.arch, self.sig, self.returns_indirect());
+        let (parts, _) = self.rt.arch.stack_parts(&slots);
+        for (i, loc) in parts.into_iter().enumerate() {
+            if i < shift {
+                continue;
+            }
+            let Some((start, size, rel_base)) = loc else {
                 continue;
             };
             if at >= start && at < start + u64::from(size.max(1)) {
-                return Some((i as u16, at - start));
+                return Some(((i - shift) as u16, rel_base + (at - start)));
             }
         }
         None
     }
 
     /// Whether this method returns a struct through memory its caller
-    /// passes in `x8`.
+    /// passes in `x8` (AAPCS64) or `r0` (AAPCS32).
     fn returns_indirect(&self) -> bool {
         let ret = super::slot(&self.rt.layouts, &self.sig.ret);
-        self.rt.arch.pass(&ret) == abi::Pass::Indirect
+        self.rt.arch.return_pass(&ret) == abi::Pass::Indirect
     }
 
     fn space(&self, v: VarnodeId) -> String {
@@ -1149,16 +1191,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if let Some(&known) = self.arg_of_input.get(&v) {
             return Ok(known);
         }
+        let sret = self.returns_indirect();
         let found = if self.is_stack_input(v) {
             let n = self.f.vn(v);
-            match param_of_stack(self.rt.arch, self.sig, n.get_offset(), n.get_size() as u32)? {
+            match param_of_stack(
+                self.rt.arch,
+                self.sig,
+                n.get_offset(),
+                n.get_size() as u32,
+                sret,
+            )? {
                 StackParam::Whole(a) => Some(a),
                 StackParam::MethodInfo => None,
                 StackParam::Part { .. } => fail!("a parameter passed on the stack"),
             }
         } else {
             let name = self.register(v).ok_or("an input that is not a register")?;
-            match param_of_register(self.rt.arch, self.sig, &name) {
+            match param_of_register(self.rt.arch, self.sig, &name, sret) {
                 Ok(found) => found,
                 // A float register no parameter is in: first fix the
                 // prototypes of indirect calls, whose struct results

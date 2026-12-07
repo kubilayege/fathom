@@ -578,20 +578,21 @@ impl Translator<'_, '_, '_, '_> {
                 };
                 let ty = self.generic_param_constraint(&raw_ty).unwrap_or(raw_ty);
                 match &ty {
-                    Ty::SzArray(element) if addr.offset >= 0x20 => {
+                    Ty::SzArray(element) if addr.offset >= self.layout.array_elements => {
+                        let arr_elems = self.layout.array_elements;
                         let elem_size = self.element_size(element);
                         let (index, scale) = match addr.index {
                             Some((i, s)) => (Some(i), s),
                             None => (None, elem_size),
                         };
                         if scale == elem_size && self.is_struct(element) {
-                            let rest = (addr.offset - 0x20) % elem_size;
+                            let rest = (addr.offset - arr_elems) % elem_size;
                             let element = (**element).clone();
                             Some((
                                 Place::Element {
                                     array: *o,
                                     index,
-                                    constant: (addr.offset - 0x20) / elem_size,
+                                    constant: (addr.offset - arr_elems) / elem_size,
                                     element: element.clone(),
                                 },
                                 element,

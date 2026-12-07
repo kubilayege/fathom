@@ -1043,9 +1043,14 @@ impl<'a> Registration<'a> {
         out
     }
 
-    /// (method spec index, native code) of every compiled generic method
-    /// instance (with any ARM32 Thumb interworking bit cleared).
-    pub fn generic_method_bodies(&self) -> Vec<(u32, u64)> {
+    /// Whether the underlying IL2CPP library is 32-bit (e.g. `armeabi-v7a`).
+    pub fn is_32bit(&self) -> bool {
+        self.image.is_32bit()
+    }
+
+    /// (method spec index, raw native code pointer) of every compiled generic
+    /// method instance, preserving the ARM32 Thumb interworking bit (bit 0).
+    pub fn generic_method_bodies_raw(&self) -> Vec<(u32, u64)> {
         let p = self.image.pointer_size();
         let stride = if self.has_adjustor_thunks { 16 } else { 12 };
         let mut out = Vec::new();
@@ -1064,10 +1069,19 @@ impl<'a> Registration<'a> {
                 .pointer(self.generic_method_pointers.0 + p * u64::from(pointer_index))
                 .filter(|&ptr| ptr != 0)
             {
-                out.push((spec, self.normalize_code_ptr(pointer)));
+                out.push((spec, pointer));
             }
         }
         out
+    }
+
+    /// (method spec index, native code) of every compiled generic method
+    /// instance (with any ARM32 Thumb interworking bit cleared).
+    pub fn generic_method_bodies(&self) -> Vec<(u32, u64)> {
+        self.generic_method_bodies_raw()
+            .into_iter()
+            .map(|(spec, ptr)| (spec, self.normalize_code_ptr(ptr)))
+            .collect()
     }
 }
 

@@ -8,7 +8,7 @@
 //! Silently dropping handlers is never permitted.
 
 use super::*;
-use crate::lift::ghidra::EH_COND_ADDR;
+use crate::lift::ghidra::is_eh_cond_addr;
 use std::collections::{BTreeMap, VecDeque};
 
 macro_rules! eh_fail {
@@ -145,7 +145,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if !visited.insert(v) {
                 continue;
             }
-            if self.space(v) == "ram" && self.f.vn(v).get_offset() == EH_COND_ADDR {
+            if self.space(v) == "ram" && is_eh_cond_addr(self.f.vn(v).get_offset()) {
                 if let Some(d) = self.def(v) {
                     match d.code() {
                         OpCode::Multiequal if d.num_input() > 0 => {
@@ -196,7 +196,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         work.push((op.get_in(i), depth + 1));
                     }
                 }
-                OpCode::Load if self.constant(op.get_in(1)) == Some(EH_COND_ADDR) => {
+                OpCode::Load if self.constant(op.get_in(1)).is_some_and(is_eh_cond_addr) => {
                     found_leaf = true;
                     if let Some(p) = op.get_parent() {
                         sources.push(self.block_index(p));
@@ -344,7 +344,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             | OpCode::IntNotequal
                             | OpCode::IntAnd
                     ) || (op.code() == OpCode::Load
-                        && self.constant(op.get_in(1)) == Some(EH_COND_ADDR))
+                        && self.constant(op.get_in(1)).is_some_and(is_eh_cond_addr))
                         || (op.code() == OpCode::Call
                             && self.rt.helper(self.target(op)) == Some(Helper::CxaEndCatch))
                 });
