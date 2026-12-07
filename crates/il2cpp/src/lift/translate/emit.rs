@@ -405,7 +405,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     None => None,
                 };
-                let want = if self.f.vn(src).is_constant()
+                let is_zero_const = self.constant(src) == Some(0);
+                let want = if is_zero_const
                     && let Some(ht) = holder_ty.as_ref()
                     && (self.is_struct(ht) || matches!(ht, Ty::Var(_) | Ty::MVar(_)) || is_ref(ht))
                 {
@@ -425,10 +426,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     return Ok(false);
                 }
                 match want {
-                    // A struct variable given the bytes of a struct (constants go
-                    // through `load`, which emits `initobj` for zero).
+                    // A struct variable given the bytes of a struct (zero
+                    // constants go through `load`, which emits `initobj`;
+                    // non-zero constants still go through `build_struct` for
+                    // single-field wrapper structs).
                     Some(t)
-                        if !self.f.vn(src).is_constant()
+                        if !is_zero_const
                             && self.is_struct(&t)
                             && self.struct_value(src)?.as_ref() != Some(&t) =>
                     {
