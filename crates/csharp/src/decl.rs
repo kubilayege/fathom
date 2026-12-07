@@ -3669,7 +3669,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             let name = string(self.universe, base.module, ctor_row.name);
             let access = ctor_row.flags & 7;
             let visible = match access {
-                1 => false,
+                1 => base.module == self.module && self.is_nested_in(owner, base.rid),
                 2 | 3 => base.module == self.module,
                 _ => true,
             };
@@ -3686,7 +3686,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         }
         let fewest = ctors.iter().min_by_key(|c| c.params.len())?;
         let count = fewest.params.len();
-        let ambiguous = ctors.iter().filter(|c| c.params.len() == count).count() > 1;
+        let same_arity = ctors.iter().filter(|c| c.params.len() == count).count() > 1;
+        let ambiguous = ctors.len() > 1;
         let namer = TypeNamer {
             universe: self.universe,
             module: base.module,
@@ -3694,10 +3695,10 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         let mut args = Vec::new();
         for param in &fewest.params {
             let generic = format!("{param:?}").contains("Var(");
-            if matches!(param, TypeSig::ByRef(_)) || (ambiguous && generic) {
+            if matches!(param, TypeSig::ByRef(_)) || (same_arity && generic) {
                 return None;
             }
-            args.push(if ambiguous {
+            args.push(if ambiguous && !generic {
                 format!("default({})", namer.ty(param, &Generics::default()).ok()?)
             } else {
                 "default".to_string()
@@ -5906,6 +5907,88 @@ while (!(flag));";
         assert!(
             code.contains("public int Clean { get; set; }"),
             "clean auto-property should still collapse:\n{code}"
+        );
+    }
+
+    #[test]
+    fn fallback_initializer_handles_nested_private_and_overloaded_base_ctors() {
+        use fathom_cil::write::Builder;
+
+        let mut b = Builder::new();
+        let mod_name = b.string("Test.dll");
+        let guid = b.guid([2; 16]);
+        b.add(TableId::Module, &[0, mod_name, guid, 0, 0]);
+        let asm_name = b.string("Test");
+        let empty = b.string("");
+        b.add(
+            TableId::Assembly,
+            &[0x8004, 1, 0, 0, 0, 0, 0, asm_name, empty],
+        );
+        let corlib = b.string("mscorlib");
+        let asm_ref = b.add(TableId::AssemblyRef, &[4, 0, 0, 0, 0, 0, corlib, empty, 0]);
+        let sys_ns = b.string("System");
+        let obj_name = b.string("Object");
+        let obj_ref = b.add(TableId::TypeRef, &[asm_ref.0, obj_name, sys_ns]);
+        let module_name = b.string("<Module>");
+        b.add(TableId::TypeDef, &[0, module_name, empty, 0, 1, 1]);
+
+        let ns = b.string("Demo");
+        let ctor_name = b.string(".ctor");
+        let sig_str = b.blob(&[0x20, 0x01, 0x01, 0x0e]); // instance void(string)
+        let sig_int_str = b.blob(&[0x20, 0x02, 0x01, 0x08, 0x0e]); // instance void(int, string)
+
+        // Base with 2 ctors of different arities: (string) and (int, string).
+        let base_name = b.string("Base");
+        let base_td = b.add(
+            TableId::TypeDef,
+            &[0x0010_0001, base_name, ns, obj_ref.0, 1, 1],
+        );
+        b.add(TableId::MethodDef, &[0, 0, 0x1886, ctor_name, sig_str, 1]);
+        b.add(
+            TableId::MethodDef,
+            &[0, 0, 0x1886, ctor_name, sig_int_str, 1],
+        );
+
+        // Derived extends Base, with an unlifted ctor.
+        let der_name = b.string("Derived");
+        b.add(
+            TableId::TypeDef,
+            &[0x0010_0001, der_name, ns, base_td.0, 1, 3],
+        );
+        let der_ctor = b.add(TableId::MethodDef, &[0, 0, 0x1886, ctor_name, sig_str, 1]);
+
+        // Outer with a single private ctor(int, string), and nested Inner : Outer.
+        let outer_name = b.string("Outer");
+        let outer_td = b.add(
+            TableId::TypeDef,
+            &[0x0010_0001, outer_name, ns, obj_ref.0, 1, 4],
+        );
+        b.add(
+            TableId::MethodDef,
+            &[0, 0, 0x1881, ctor_name, sig_int_str, 1],
+        );
+        let inner_name = b.string("Inner");
+        let inner_td = b.add(
+            TableId::TypeDef,
+            &[0x0010_0002, inner_name, empty, outer_td.0, 1, 5],
+        );
+        let inner_ctor = b.add(TableId::MethodDef, &[0, 0, 0x1886, ctor_name, sig_str, 1]);
+        b.add(TableId::NestedClass, &[inner_td.rid(), outer_td.rid()]);
+
+        let bytes = b.finish(Token(0));
+        let files = vec![fathom_cil::LoadedFile {
+            path: std::path::PathBuf::from("Test.dll"),
+            bytes,
+        }];
+        let universe = Universe::new(&files);
+        let writer = ModuleWriter::new(&universe, ModuleId(0));
+        assert_eq!(
+            writer.fallback_initializer(der_ctor.rid()).as_deref(),
+            Some("base(default(string))")
+        );
+        assert_eq!(
+            writer.fallback_initializer(inner_ctor.rid()).as_deref(),
+            Some("base(default, default)")
         );
     }
 }
