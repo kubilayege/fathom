@@ -512,6 +512,10 @@ pub struct ModuleWriter<'u, 'a> {
     /// (backing field, property) of every collapsed auto-property, for
     /// code elsewhere that names the field.
     collapsed: Vec<(String, String)>,
+    /// IL accesses to each `<Name>k__BackingField` field row in this module.
+    backing_uses: HashMap<u32, Vec<BackingFieldUse>>,
+    /// Number of `<Name>k__BackingField` fields in this module with each C# identifier.
+    backing_name_counts: HashMap<String, usize>,
     /// The type being written has async methods, which cannot be in an
     /// unsafe context: its other members are marked unsafe one by one.
     safe_type: bool,
@@ -555,6 +559,19 @@ pub struct ModuleWriter<'u, 'a> {
     body_inlined: HashMap<u32, Vec<u32>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackingAccessKind {
+    Read,
+    Write,
+    Address,
+}
+
+struct BackingFieldUse {
+    caller_method: u32,
+    caller_owner: u32,
+    kind: BackingAccessKind,
+}
+
 /// A property whose accessors the compiler generated around a backing
 /// field, written in lines `start..end`, which may be written as
 /// `{ get; set; }` instead.
@@ -565,6 +582,11 @@ struct AutoProperty {
     end: usize,
     /// The backing field's name as written (`___Name_k__BackingField`).
     backing: String,
+    field_rid: Option<u32>,
+    owner_rid: u32,
+    getter: Option<u32>,
+    setter: Option<u32>,
+    is_init: bool,
     name: String,
     /// The declaration up to the accessors (`public int Name`).
     head: String,
@@ -743,6 +765,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         for list in nested.values_mut() {
             list.sort_unstable();
         }
+        let (backing_uses, backing_name_counts) = Self::scan_backing_fields(universe, module);
         Self {
             universe,
             module,
@@ -760,6 +783,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             safe_type: false,
             auto_properties: Vec::new(),
             collapsed: Vec::new(),
+            backing_uses,
+            backing_name_counts,
             field_initializers: HashMap::default(),
             closure_fields: Default::default(),
             generated: Vec::new(),
@@ -776,6 +801,162 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
 
     fn tables(&self) -> &Tables<'a> {
         &self.universe.module(self.module).metadata().tables
+    }
+
+    fn scan_backing_fields(
+        universe: &Universe<'a>,
+        module: ModuleId,
+    ) -> (HashMap<u32, Vec<BackingFieldUse>>, HashMap<String, usize>) {
+        let loaded = universe.module(module);
+        let metadata = loaded.metadata();
+        let tables = &metadata.tables;
+        let mut backing_fields = HashSet::default();
+        let mut backing_name_counts: HashMap<String, usize> = HashMap::default();
+        for rid in 1..=tables.row_count(TableId::Field) {
+            let Ok(row) = FieldRow::read(tables, rid) else {
+                continue;
+            };
+            if string(universe, module, row.name).ends_with("k__BackingField") {
+                backing_fields.insert(rid);
+                *backing_name_counts
+                    .entry(field_name(universe, module, rid))
+                    .or_insert(0) += 1;
+            }
+        }
+        let mut uses: HashMap<u32, Vec<BackingFieldUse>> = HashMap::default();
+        if backing_fields.is_empty() {
+            return (uses, backing_name_counts);
+        }
+        for method_rid in 1..=tables.row_count(TableId::MethodDef) {
+            let Ok(row) = MethodDefRow::read(tables, method_rid) else {
+                continue;
+            };
+            if row.rva == 0 {
+                continue;
+            }
+            let Ok(body) = loaded.assembly.method_body(row.rva) else {
+                continue;
+            };
+            let Ok(ops) = fathom_cil::opcodes::decode(body.code) else {
+                continue;
+            };
+            let caller_owner = loaded
+                .relations
+                .method_owner
+                .get(&method_rid)
+                .copied()
+                .unwrap_or(0);
+            for (idx, inst) in ops.iter().enumerate() {
+                let kind = match inst.opcode.value {
+                    0x7b | 0x7e => BackingAccessKind::Read,
+                    0x7d | 0x80 => BackingAccessKind::Write,
+                    0x7c | 0x7f => match ops.get(idx + 1).map(|n| n.opcode.value) {
+                        Some(0xfe15) => BackingAccessKind::Write,
+                        Some(0x7b | 0x71) => BackingAccessKind::Read,
+                        _ => BackingAccessKind::Address,
+                    },
+                    _ => continue,
+                };
+                let fathom_cil::opcodes::Operand::Token(token) = inst.operand else {
+                    continue;
+                };
+                let field_rid = match token.table_id() {
+                    Some(TableId::Field) => Some(token.rid()),
+                    Some(TableId::MemberRef) => {
+                        match universe.resolve_member_ref(module, token.rid()) {
+                            Ok(MemberTarget::Member(MemberDef::Field(f))) if f.module == module => {
+                                Some(f.rid)
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(field_rid) = field_rid
+                    && backing_fields.contains(&field_rid)
+                {
+                    uses.entry(field_rid).or_default().push(BackingFieldUse {
+                        caller_method: method_rid,
+                        caller_owner,
+                        kind,
+                    });
+                }
+            }
+        }
+        (uses, backing_name_counts)
+    }
+
+    fn is_nested_in(&self, mut inner: u32, outer: u32) -> bool {
+        let enclosing = &self.universe.module(self.module).relations.enclosing_type;
+        for _ in 0..32 {
+            let Some(&parent) = enclosing.get(&inner) else {
+                return false;
+            };
+            if parent == outer {
+                return true;
+            }
+            inner = parent;
+        }
+        false
+    }
+
+    fn derives_from_in_module(&self, mut sub: u32, base: u32) -> bool {
+        for _ in 0..64 {
+            let Ok(row) = TypeDefRow::read(self.tables(), sub) else {
+                return false;
+            };
+            if row.extends.is_null() {
+                return false;
+            }
+            let next = match row.extends.table_id() {
+                Some(TableId::TypeDef) => Some(row.extends.rid()),
+                Some(TableId::TypeSpec) => TypeSpecRow::read(self.tables(), row.extends.rid())
+                    .ok()
+                    .and_then(|spec| sig::type_spec(self.blob(spec.signature)).ok())
+                    .and_then(|s| match unmodified(&s) {
+                        TypeSig::GenericInst(g, _) => match unmodified(g) {
+                            TypeSig::Type(_, t) if t.table_id() == Some(TableId::TypeDef) => {
+                                Some(t.rid())
+                            }
+                            _ => None,
+                        },
+                        TypeSig::Type(_, t) if t.table_id() == Some(TableId::TypeDef) => {
+                            Some(t.rid())
+                        }
+                        _ => None,
+                    }),
+                _ => None,
+            };
+            let Some(parent) = next else {
+                return false;
+            };
+            if parent == base {
+                return true;
+            }
+            sub = parent;
+        }
+        false
+    }
+
+    fn accessor_accessible(&self, accessor: u32, owner_rid: u32, caller_owner: u32) -> bool {
+        if caller_owner == owner_rid || self.is_nested_in(caller_owner, owner_rid) {
+            return true;
+        }
+        let Ok(row) = MethodDefRow::read(self.tables(), accessor) else {
+            return false;
+        };
+        match row.flags & 7 {
+            3 | 5 | 6 => true,
+            4 => self.derives_from_in_module(caller_owner, owner_rid),
+            _ => false,
+        }
+    }
+
+    fn is_ctor_method(&self, method_rid: u32) -> bool {
+        MethodDefRow::read(self.tables(), method_rid).is_ok_and(|row| {
+            let name = self.string(row.name);
+            name == ".ctor" || name == ".cctor"
+        })
     }
 
     fn string(&self, index: StringIndex) -> String {
@@ -1858,6 +2039,68 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             };
             let access = format!(".{}", auto.backing);
             let mut safe = true;
+            let mut has_external_use = false;
+            if let Some(field_rid) = auto.field_rid
+                && let Some(il_uses) = self.backing_uses.get(&field_rid)
+            {
+                for u in il_uses {
+                    if Some(u.caller_method) == auto.getter || Some(u.caller_method) == auto.setter
+                    {
+                        continue;
+                    }
+                    if u.caller_owner != auto.owner_rid {
+                        has_external_use = true;
+                    }
+                    match u.kind {
+                        BackingAccessKind::Address => safe = false,
+                        BackingAccessKind::Write => {
+                            if !auto.has_setter || auto.is_init {
+                                if u.caller_owner != auto.owner_rid
+                                    || !self.is_ctor_method(u.caller_method)
+                                {
+                                    safe = false;
+                                }
+                            } else if let Some(set_rid) = auto.setter {
+                                if !self.accessor_accessible(
+                                    set_rid,
+                                    auto.owner_rid,
+                                    u.caller_owner,
+                                ) {
+                                    safe = false;
+                                }
+                            } else {
+                                safe = false;
+                            }
+                        }
+                        BackingAccessKind::Read => {
+                            if let Some(get_rid) = auto.getter {
+                                if !self.accessor_accessible(
+                                    get_rid,
+                                    auto.owner_rid,
+                                    u.caller_owner,
+                                ) {
+                                    safe = false;
+                                }
+                            } else {
+                                safe = false;
+                            }
+                        }
+                    }
+                }
+            }
+            if has_external_use
+                && self
+                    .backing_name_counts
+                    .get(&auto.backing)
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+            {
+                safe = false;
+            }
+            if !safe {
+                continue;
+            }
             let mut uses = Vec::new();
             for line in (start..end).filter(|&l| own(l) && l != field_line) {
                 if (auto.start..auto.end).contains(&line) {
@@ -1950,7 +2193,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 self.out[line] = REMOVED_LINE.into();
             }
             let renamed = format!(".{}", auto.name);
-            self.collapsed.push((access.clone(), renamed.clone()));
+            if has_external_use {
+                self.collapsed.push((access.clone(), renamed.clone()));
+            }
             for line in uses {
                 let text = std::mem::take(&mut self.out[line]);
                 let mut out = String::with_capacity(text.len());
@@ -4672,6 +4917,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             && !explicit
             && !interface;
         let mut auto_accessors = Vec::new();
+        let mut is_init = false;
         for (accessor, keyword, setter_flag) in [(getter, "get", false), (setter, "set", true)] {
             let Some(accessor) = accessor else { continue };
             let Ok(accessor_row) = MethodDefRow::read(self.tables(), accessor) else {
@@ -4707,6 +4953,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                             n.last().is_some_and(|l| *l == b"IsExternalInit")
                         })))
                 }) {
+                is_init = true;
                 "init"
             } else {
                 keyword
@@ -4735,11 +4982,36 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         self.line("}");
         let _ = value_type;
         if auto {
+            let owner_rid = self
+                .universe
+                .module(self.module)
+                .relations
+                .method_owner
+                .get(&primary)
+                .copied()
+                .unwrap_or(0);
+            let backing_raw = format!("<{raw}>k__BackingField");
+            let field_rid = self
+                .universe
+                .module(self.module)
+                .metadata()
+                .type_fields(owner_rid)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|&f| {
+                    FieldRow::read(self.tables(), f)
+                        .is_ok_and(|fr| self.string(fr.name) == backing_raw)
+                });
             self.auto_properties.push(AutoProperty {
                 start,
                 head_at,
                 end: self.out.len(),
-                backing: ident(&format!("<{raw}>k__BackingField")),
+                backing: ident(&backing_raw),
+                field_rid,
+                owner_rid,
+                getter,
+                setter,
+                is_init,
                 name: name.clone(),
                 head,
                 accessors: auto_accessors.join(" "),
@@ -5452,5 +5724,188 @@ while (!(flag));";
         }
         // Anything else (here `nop`) is not read.
         assert_eq!(simple_il(&[0x00]), None);
+    }
+
+    #[test]
+    fn auto_property_collapse_respects_cross_type_backing_uses() {
+        use fathom_cil::write::{Body, Builder};
+
+        let mut b = Builder::new();
+        let mod_name = b.string("Test.dll");
+        let guid = b.guid([1; 16]);
+        b.add(TableId::Module, &[0, mod_name, guid, 0, 0]);
+        let asm_name = b.string("Test");
+        let empty = b.string("");
+        b.add(
+            TableId::Assembly,
+            &[0x8004, 1, 0, 0, 0, 0, 0, asm_name, empty],
+        );
+        let corlib = b.string("mscorlib");
+        let asm_ref = b.add(TableId::AssemblyRef, &[4, 0, 0, 0, 0, 0, corlib, empty, 0]);
+        let sys_ns = b.string("System");
+        let obj_name = b.string("Object");
+        let obj_ref = b.add(TableId::TypeRef, &[asm_ref.0, obj_name, sys_ns]);
+        let cg_ns = b.string("System.Runtime.CompilerServices");
+        let cg_name = b.string("CompilerGeneratedAttribute");
+        let cg_ref = b.add(TableId::TypeRef, &[asm_ref.0, cg_name, cg_ns]);
+        let void_sig = b.blob(&[0x20, 0x00, 0x01]); // instance void()
+        let cg_ctor_name = b.string(".ctor");
+        let cg_ctor = b.add(TableId::MemberRef, &[cg_ref.0, cg_ctor_name, void_sig]);
+        let empty_attr = b.blob(&[0x01, 0x00, 0x00, 0x00]);
+
+        let module_name = b.string("<Module>");
+        b.add(TableId::TypeDef, &[0, module_name, empty, 0, 1, 1]);
+
+        let i4_field = b.blob(&[0x06, 0x08]); // FIELD I4
+        let get_i4_sig = b.blob(&[0x20, 0x00, 0x08]); // instance int()
+        let set_i4_sig = b.blob(&[0x20, 0x01, 0x01, 0x08]); // instance void(int)
+        let prop_i4_sig = b.blob(&[0x28, 0x00, 0x08]); // HASTHIS PROPERTY int()
+
+        // Type A: get-only auto-property `ReadOnly` (field 1), address-taken `Addr` (field 2),
+        // and clean `Clean` (field 3).
+        let ns = b.string("Demo");
+        let a_name = b.string("A");
+        let type_a = b.add(
+            TableId::TypeDef,
+            &[0x0010_0001, a_name, ns, obj_ref.0, 1, 1],
+        );
+        let f_ro_name = b.string("<ReadOnly>k__BackingField");
+        let f_ro = b.add(TableId::Field, &[0x0003, f_ro_name, i4_field]); // internal
+        let f_addr_name = b.string("<Addr>k__BackingField");
+        let f_addr = b.add(TableId::Field, &[0x0003, f_addr_name, i4_field]);
+        let f_clean_name = b.string("<Clean>k__BackingField");
+        let f_clean = b.add(TableId::Field, &[0x0001, f_clean_name, i4_field]);
+
+        let getter_body = |field: Token| -> Body {
+            let mut code = vec![0x02, 0x7b]; // ldarg.0; ldfld
+            code.extend_from_slice(&field.0.to_le_bytes());
+            code.push(0x2a); // ret
+            Body {
+                code,
+                max_stack: 2,
+                locals: 0,
+                init_locals: false,
+                clauses: Vec::new(),
+            }
+        };
+        let setter_body = |field: Token| -> Body {
+            let mut code = vec![0x02, 0x03, 0x7d]; // ldarg.0; ldarg.1; stfld
+            code.extend_from_slice(&field.0.to_le_bytes());
+            code.push(0x2a); // ret
+            Body {
+                code,
+                max_stack: 2,
+                locals: 0,
+                init_locals: false,
+                clauses: Vec::new(),
+            }
+        };
+
+        let rva_get_ro = b.body(&getter_body(f_ro));
+        let m_get_ro_name = b.string("get_ReadOnly");
+        let m_get_ro = b.add(
+            TableId::MethodDef,
+            &[rva_get_ro, 0, 0x0806, m_get_ro_name, get_i4_sig, 1],
+        );
+        let rva_get_addr = b.body(&getter_body(f_addr));
+        let m_get_addr_name = b.string("get_Addr");
+        let m_get_addr = b.add(
+            TableId::MethodDef,
+            &[rva_get_addr, 0, 0x0806, m_get_addr_name, get_i4_sig, 1],
+        );
+        let rva_set_addr = b.body(&setter_body(f_addr));
+        let m_set_addr_name = b.string("set_Addr");
+        let m_set_addr = b.add(
+            TableId::MethodDef,
+            &[rva_set_addr, 0, 0x0806, m_set_addr_name, set_i4_sig, 1],
+        );
+        let rva_get_clean = b.body(&getter_body(f_clean));
+        let m_get_clean_name = b.string("get_Clean");
+        let m_get_clean = b.add(
+            TableId::MethodDef,
+            &[rva_get_clean, 0, 0x0806, m_get_clean_name, get_i4_sig, 1],
+        );
+        let rva_set_clean = b.body(&setter_body(f_clean));
+        let m_set_clean_name = b.string("set_Clean");
+        let m_set_clean = b.add(
+            TableId::MethodDef,
+            &[rva_set_clean, 0, 0x0806, m_set_clean_name, set_i4_sig, 1],
+        );
+        for m in [m_get_ro, m_get_addr, m_set_addr, m_get_clean, m_set_clean] {
+            b.add(TableId::CustomAttribute, &[m.0, cg_ctor.0, empty_attr]);
+        }
+
+        b.add(TableId::PropertyMap, &[type_a.rid(), 1]);
+        let p_ro_name = b.string("ReadOnly");
+        let p_ro = b.add(TableId::Property, &[0, p_ro_name, prop_i4_sig]);
+        b.add(TableId::MethodSemantics, &[0x2, m_get_ro.rid(), p_ro.0]);
+        let p_addr_name = b.string("Addr");
+        let p_addr = b.add(TableId::Property, &[0, p_addr_name, prop_i4_sig]);
+        b.add(TableId::MethodSemantics, &[0x2, m_get_addr.rid(), p_addr.0]);
+        b.add(TableId::MethodSemantics, &[0x1, m_set_addr.rid(), p_addr.0]);
+        let p_clean_name = b.string("Clean");
+        let p_clean = b.add(TableId::Property, &[0, p_clean_name, prop_i4_sig]);
+        b.add(
+            TableId::MethodSemantics,
+            &[0x2, m_get_clean.rid(), p_clean.0],
+        );
+        b.add(
+            TableId::MethodSemantics,
+            &[0x1, m_set_clean.rid(), p_clean.0],
+        );
+
+        // Type B: writes A.<ReadOnly>k__BackingField and takes address of A.<Addr>k__BackingField.
+        let b_name = b.string("B");
+        b.add(
+            TableId::TypeDef,
+            &[0x0010_0001, b_name, ns, obj_ref.0, 4, 6],
+        );
+        let mut use_code = vec![
+            0x02, // ldarg.0 (A)
+            0x17, // ldc.i4.1
+            0x7d, // stfld A.<ReadOnly>k__BackingField
+        ];
+        use_code.extend_from_slice(&f_ro.0.to_le_bytes());
+        use_code.extend_from_slice(&[
+            0x02, // ldarg.0 (A)
+            0x7c, // ldflda A.<Addr>k__BackingField
+        ]);
+        use_code.extend_from_slice(&f_addr.0.to_le_bytes());
+        use_code.extend_from_slice(&[0x26, 0x2a]); // pop; ret
+        let rva_use = b.body(&Body {
+            code: use_code,
+            max_stack: 3,
+            locals: 0,
+            init_locals: false,
+            clauses: Vec::new(),
+        });
+        let mut sig_use = vec![0x00, 0x01, 0x01, 0x12]; // static void(class A)
+        fathom_cil::write::compressed_u32(type_a.rid() << 2, &mut sig_use);
+        let sig_use_blob = b.blob(&sig_use);
+        let m_use_name = b.string("Use");
+        b.add(
+            TableId::MethodDef,
+            &[rva_use, 0, 0x0016, m_use_name, sig_use_blob, 1],
+        );
+
+        let bytes = b.finish(Token(0));
+        let files = vec![fathom_cil::LoadedFile {
+            path: std::path::PathBuf::from("Test.dll"),
+            bytes,
+        }];
+        let universe = Universe::new(&files);
+        let (code, _) = ModuleWriter::new(&universe, ModuleId(0)).write();
+        assert!(
+            code.contains("___ReadOnly_k__BackingField"),
+            "external write to get-only auto-property must keep backing field:\n{code}"
+        );
+        assert!(
+            code.contains("___Addr_k__BackingField"),
+            "external address-take of auto-property must keep backing field:\n{code}"
+        );
+        assert!(
+            code.contains("public int Clean { get; set; }"),
+            "clean auto-property should still collapse:\n{code}"
+        );
     }
 }
