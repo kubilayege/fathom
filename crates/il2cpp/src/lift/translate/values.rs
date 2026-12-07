@@ -1411,11 +1411,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if self.assignable_ref(want, have)
             || self.is_interface_ty(have)
             || self.is_interface_ty(want)
+            || matches!(have, Ty::Var(_) | Ty::MVar(_))
+            || matches!(want, Ty::Var(_) | Ty::MVar(_))
+            || matches!(
+                (have, want),
+                (Ty::SzArray(_), Ty::SzArray(_)) | (Ty::Array(..), Ty::Array(..))
+            )
         {
             let token = self.e.type_def_or_ref(want);
             self.asm.castclass(token);
+            return Ok(());
         }
-        Ok(())
+        fail!("a reference of an unrelated class")
     }
 
     /// After pushing `v`, casts it down to `want` when `want` is a class
