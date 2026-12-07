@@ -238,6 +238,7 @@ pub struct Body {
 }
 
 /// Rows, heaps and bodies of one module being built.
+#[derive(Clone)]
 pub struct Builder {
     strings: Vec<u8>,
     string_map: HashMap<String, u32>,

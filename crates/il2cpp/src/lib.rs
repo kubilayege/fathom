@@ -164,6 +164,237 @@ pub fn write_assemblies_lifting(
     })
 }
 
+/// Like [`write_assemblies_lifting`], starting from top-level metadata types
+/// `tops` and closing `tops` over same-assembly type references in metadata and
+/// lifted method bodies so each selected assembly is self-contained.
+pub(crate) fn write_assemblies_lifting_closed(
+    library: &[u8],
+    metadata: &[u8],
+    tops: &mut fathom_cil::det::HashSet<u32>,
+    top_of: &[u32],
+    type_by_row: &fathom_cil::det::HashMap<(u32, u32), u32>,
+) -> Result<Lifted> {
+    let image = image::Image::parse(library)?;
+    let parsed = metadata::Metadata::parse(metadata)?;
+    let registration = registration::Registration::find(&image, &parsed)?;
+    let layout = Layout::new(&parsed)?;
+
+    let mut chosen: Vec<u32> = tops
+        .iter()
+        .filter_map(|&t| layout.types.get(t as usize).map(|&(img, _)| img))
+        .collect();
+    chosen.sort_unstable();
+    chosen.dedup();
+
+    // 1. Metadata closure before screening/lifting: pull in same-assembly types
+    //    referenced by signatures, base types, interfaces, constraints, and
+    //    attributes so they are screened and lifted in the first pass.
+    for &i in &chosen {
+        let stub = assemblies::write(&parsed, &registration, &layout, i, &mut |_, _| None)?;
+        let initial_rids: fathom_cil::det::HashSet<u32> = tops
+            .iter()
+            .filter_map(|&t| {
+                let &(img, rid) = layout.types.get(t as usize)?;
+                (img == i).then_some(rid)
+            })
+            .collect();
+        let closed_rids = csharp::close_module_types(&stub.bytes, &initial_rids, false);
+        for rid in closed_rids {
+            if let Some(&t) = type_by_row.get(&(i, rid)) {
+                tops.insert(t);
+            }
+        }
+    }
+
+    let method_in_tops = |m: u32, cur: &fathom_cil::det::HashSet<u32>| -> bool {
+        layout
+            .method_owner
+            .get(m as usize)
+            .and_then(|&owner| top_of.get(owner as usize))
+            .is_some_and(|top| cur.contains(top))
+    };
+
+    let sequential = std::env::var_os("FATHOM_LIFT_SEQUENTIAL").is_some();
+    let mut failures: fathom_cil::det::HashMap<u32, String> = fathom_cil::det::HashMap::default();
+    if !sequential {
+        let lifted_vec: Vec<bool> = (0..parsed.method_count() as usize)
+            .map(|m| method_in_tops(m as u32, tops))
+            .collect();
+        for (m, reason) in screen(
+            library,
+            &image,
+            &parsed,
+            &registration,
+            &layout,
+            &chosen,
+            &|m| lifted_vec[m as usize],
+        )? {
+            failures.insert(m, reason);
+        }
+    }
+
+    let record_lift = |e: &mut assemblies::Emitter<'_>,
+                       m: u32,
+                       lifter: &mut lift::Lifter<'_>,
+                       outcomes: &mut fathom_cil::det::HashMap<u32, Option<lift::Failure>>|
+     -> Option<fathom_cil::write::Body> {
+        let before = (lifter.stats.failures.len(), lifter.stats.uncompiled.len());
+        let body = lifter.body(e, m);
+        let failure = match body {
+            Some(_) => None,
+            None => Some(
+                lifter.stats.failures[before.0..]
+                    .last()
+                    .or(lifter.stats.uncompiled[before.1..].last())
+                    .cloned()
+                    .unwrap_or_else(|| lift::Failure {
+                        assembly: String::new(),
+                        type_name: String::new(),
+                        method: String::new(),
+                        signature: String::new(),
+                        token: parsed.method(m).map_or(0, |d| d.token),
+                        address: None,
+                        code_size: 0,
+                        reason: "not lifted on request (FATHOM_LIFT_ONLY)".into(),
+                    }),
+            ),
+        };
+        outcomes.insert(m, failure);
+        body
+    };
+
+    let mut lifter = lift::Lifter::new(library, &image, &parsed, &registration)?;
+    let mut failure_list: Vec<(u32, String)> =
+        failures.iter().map(|(&m, r)| (m, r.clone())).collect();
+    failure_list.sort_by_key(|(m, _)| *m);
+    for (m, reason) in failure_list {
+        lifter.known_failure(m, reason);
+    }
+    let proven = lifter.unitask_facts();
+    let chosen_set: fathom_cil::det::HashSet<u32> = chosen.iter().copied().collect();
+    let mut written: Vec<Option<Written>> = (0..parsed.image_count()).map(|_| None).collect();
+    let mut pending: fathom_cil::det::HashMap<u32, assemblies::Pending<'_>> =
+        fathom_cil::det::HashMap::default();
+    let mut outcomes = fathom_cil::det::HashMap::default();
+    for i in 0..parsed.image_count() {
+        let mut cb = |e: &mut assemblies::Emitter<'_>, m: u32| {
+            if method_in_tops(m, tops) {
+                record_lift(e, m, &mut lifter, &mut outcomes)
+            } else {
+                proven.get(&m).and_then(|p| lifter.proven_body(e, p))
+            }
+        };
+        if chosen_set.contains(&i) {
+            pending.insert(
+                i,
+                assemblies::start(&parsed, &registration, &layout, i, &mut cb)?,
+            );
+        } else {
+            written[i as usize] = Some(assemblies::write(
+                &parsed,
+                &registration,
+                &layout,
+                i,
+                &mut cb,
+            )?);
+        }
+    }
+
+    // 2. Post-lift body closure: lifted IL bodies may call or reference
+    //    same-assembly types absent from metadata signatures (e.g. static
+    //    extension methods or helper classes). Pull those in, screen only the
+    //    new methods, and patch only the newly added method bodies into the
+    //    affected pending assemblies so already-lifted methods are never
+    //    re-lifted.
+    let mut to_check = chosen.clone();
+    loop {
+        let mut newly_added_tops = fathom_cil::det::HashSet::default();
+        let mut changed_images = Vec::new();
+        for &i in &to_check {
+            let initial_rids: fathom_cil::det::HashSet<u32> = tops
+                .iter()
+                .filter_map(|&t| {
+                    let &(img, rid) = layout.types.get(t as usize)?;
+                    (img == i).then_some(rid)
+                })
+                .collect();
+            let snapshot = pending[&i].snapshot();
+            let closed_rids = csharp::close_module_types(&snapshot, &initial_rids, true);
+            let mut image_changed = false;
+            for rid in closed_rids {
+                if !initial_rids.contains(&rid)
+                    && let Some(&t) = type_by_row.get(&(i, rid))
+                    && tops.insert(t)
+                {
+                    newly_added_tops.insert(t);
+                    image_changed = true;
+                }
+            }
+            if image_changed {
+                changed_images.push(i);
+            }
+        }
+        if changed_images.is_empty() {
+            break;
+        }
+        let mut new_methods_by_image: fathom_cil::det::HashMap<u32, Vec<u32>> =
+            fathom_cil::det::HashMap::default();
+        for m in 0..parsed.method_count() {
+            if method_in_tops(m, &newly_added_tops)
+                && let Some(&(img, _)) = layout.methods.get(m as usize)
+            {
+                new_methods_by_image.entry(img).or_default().push(m);
+            }
+        }
+        if !sequential {
+            let new_methods: Vec<bool> = (0..parsed.method_count() as usize)
+                .map(|m| method_in_tops(m as u32, &newly_added_tops))
+                .collect();
+            let mut new_failures = screen(
+                library,
+                &image,
+                &parsed,
+                &registration,
+                &layout,
+                &changed_images,
+                &|m| new_methods[m as usize],
+            )?;
+            new_failures.sort_by_key(|(m, _)| *m);
+            for (m, reason) in new_failures {
+                failures.insert(m, reason.clone());
+                lifter.known_failure(m, reason);
+            }
+        }
+        for &i in &changed_images {
+            let Some(methods) = new_methods_by_image.get(&i) else {
+                continue;
+            };
+            if let Some(p) = pending.get_mut(&i) {
+                p.patch_methods(methods, &mut |e, m| {
+                    record_lift(e, m, &mut lifter, &mut outcomes)
+                });
+            }
+        }
+        to_check = changed_images;
+    }
+
+    for &i in &chosen {
+        if let Some(p) = pending.remove(&i) {
+            written[i as usize] = Some(p.finish());
+        }
+    }
+    let written: Vec<Written> = written
+        .into_iter()
+        .map(|w| w.expect("every image"))
+        .collect();
+
+    Ok(Lifted {
+        written,
+        stats: lifter.stats,
+        outcomes,
+    })
+}
+
 /// Code this long (in bytes) takes long enough to analyse to start first.
 const BIG: u64 = 4096;
 

@@ -617,6 +617,50 @@ pub struct Written {
     pub bytes: Vec<u8>,
 }
 
+/// An assembly whose tables have been emitted and whose method bodies can still
+/// be patched in before serializing the PE image.
+pub(crate) struct Pending<'a> {
+    e: Emitter<'a>,
+    name: String,
+    entry: Token,
+}
+
+impl<'a> Pending<'a> {
+    /// Replaces the bodies of `methods` (metadata method indices in this image)
+    /// when `bodies` produces one, leaving already-written bodies untouched.
+    pub(crate) fn patch_methods(&mut self, methods: &[u32], bodies: &mut Bodies) {
+        for &index in methods {
+            let Some(method) = self.e.metadata.method(index) else {
+                continue;
+            };
+            let no_body = method.flags & attrs::METHOD_ABSTRACT != 0
+                || method.flags & attrs::METHOD_PINVOKE != 0
+                || method.impl_flags & (attrs::IMPL_INTERNAL_CALL | attrs::IMPL_RUNTIME) != 0;
+            if no_body {
+                continue;
+            }
+            if let Some(body) = bodies(&mut self.e, index) {
+                let rva = self.e.builder.body(&body);
+                let token = Token::new(TableId::MethodDef, self.e.layout.methods[index as usize].1);
+                self.e.builder.set(token, 0, rva);
+            }
+        }
+    }
+
+    /// Serializes a snapshot of the assembly so far without consuming `self`.
+    pub(crate) fn snapshot(&self) -> Vec<u8> {
+        self.e.builder.clone().finish(self.entry)
+    }
+
+    /// Consumes `self` and emits the final PE assembly bytes.
+    pub(crate) fn finish(self) -> Written {
+        Written {
+            name: self.name,
+            bytes: self.e.builder.finish(self.entry),
+        }
+    }
+}
+
 /// Writes image `image` of the build.
 pub fn write(
     metadata: &Metadata,
@@ -625,6 +669,18 @@ pub fn write(
     image: u32,
     bodies: &mut Bodies,
 ) -> Result<Written> {
+    Ok(start(metadata, registration, layout, image, bodies)?.finish())
+}
+
+/// Emits image `image` into a [`Pending`] builder ready for optional body
+/// patching before [`Pending::finish`].
+pub(crate) fn start<'a>(
+    metadata: &'a Metadata<'a>,
+    registration: &'a Registration<'a>,
+    layout: &'a Layout,
+    image: u32,
+    bodies: &mut Bodies,
+) -> Result<Pending<'a>> {
     let info = metadata.image(image).ok_or("image index")?;
     let mut e = Emitter::new(metadata, registration, layout, image);
     let assembly = metadata.assembly(info.assembly).ok_or("assembly index")?;
@@ -893,9 +949,10 @@ pub fn write(
     } else {
         Token(0)
     };
-    Ok(Written {
+    Ok(Pending {
+        e,
         name: info.name.to_string(),
-        bytes: e.builder.finish(entry),
+        entry,
     })
 }
 

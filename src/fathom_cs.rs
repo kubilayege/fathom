@@ -152,10 +152,14 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
     // The build keeps the metadata it reads; the game goes to the engine.
     let metadata = game.metadata.bytes.clone();
     let accept = |t: u32| wanted.get(t as usize).copied().unwrap_or(false);
-    let build =
-        csharp::build(&game.library.bytes, &metadata, Lift::Types(&accept)).map_err(|error| {
-            format!("No C# for this build: {error}. Without --csharp, decompile writes pseudocode")
-        })?;
+    let lift = if selection.narrowed() {
+        Lift::Types(&accept)
+    } else {
+        Lift::TypesClosed(&accept)
+    };
+    let build = csharp::build(&game.library.bytes, &metadata, lift).map_err(|error| {
+        format!("No C# for this build: {error}. Without --csharp, decompile writes pseudocode")
+    })?;
     let lift_seconds = lift_started.elapsed().as_secs_f64();
     if let Some(error) = &build.lift_error {
         note(&format!("nothing lifted: {error}"));

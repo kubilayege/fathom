@@ -13,7 +13,14 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use fathom_cil::det::{HashMap, HashSet};
-use fathom_cil::{LoadedFile, Universe};
+use fathom_cil::opcodes::{self, Operand};
+use fathom_cil::sig::{self, MethodSig, SigKind, TypeSig};
+use fathom_cil::tables::{
+    CustomAttributeRow, EventRow, FieldRow, GenericParamConstraintRow, InterfaceImplRow,
+    MemberRefRow, MethodDefRow, MethodImplRow, MethodSpecRow, PropertyRow, StandAloneSigRow,
+    TypeDefRow, TypeSpecRow,
+};
+use fathom_cil::{Assembly, ClauseKind, LoadedFile, Relations, TableId, Token, Universe};
 
 use crate::metadata::{Metadata, NONE};
 use crate::{Layout, Result, Written, lift};
@@ -28,6 +35,10 @@ pub enum Lift<'a> {
     /// index) or that hold a type it accepts, nested types included: the
     /// types [`Files::Types`] writes.
     Types(&'a (dyn Fn(u32) -> bool + Sync)),
+    /// Like [`Lift::Types`], closing the chosen top-level types over
+    /// same-assembly type references in metadata and lifted bodies so every
+    /// emitted assembly compiles on its own.
+    TypesClosed(&'a (dyn Fn(u32) -> bool + Sync)),
 }
 
 /// An IL2CPP build's assemblies, with the bodies [`build`] was asked to
@@ -104,8 +115,8 @@ pub fn build<'a>(library: &[u8], metadata: &'a [u8], lift: Lift) -> Result<Build
                 .to_string()
         })
         .collect();
-    let (tops, lifted): (Option<HashSet<u32>>, Vec<bool>) = match lift {
-        Lift::Nothing => (None, vec![false; parsed.method_count() as usize]),
+    let (tops, close_same_assembly, lifted): (Option<HashSet<u32>>, bool, Vec<bool>) = match lift {
+        Lift::Nothing => (None, false, vec![false; parsed.method_count() as usize]),
         Lift::Images(accept) => {
             let images: Vec<bool> = image_names.iter().map(|n| accept(n)).collect();
             let lifted = (0..parsed.method_count() as usize)
@@ -116,9 +127,10 @@ pub fn build<'a>(library: &[u8], metadata: &'a [u8], lift: Lift) -> Result<Build
                         .is_some_and(|&(image, _)| images.get(image as usize) == Some(&true))
                 })
                 .collect();
-            (None, lifted)
+            (None, false, lifted)
         }
-        Lift::Types(accept) => {
+        Lift::Types(accept) | Lift::TypesClosed(accept) => {
+            let close = matches!(lift, Lift::TypesClosed(_));
             let tops: HashSet<u32> = (0..type_count as u32)
                 .filter(|&t| accept(t))
                 .map(|t| top_of[t as usize])
@@ -132,7 +144,7 @@ pub fn build<'a>(library: &[u8], metadata: &'a [u8], lift: Lift) -> Result<Build
                         .is_some_and(|top| tops.contains(top))
                 })
                 .collect();
-            (Some(tops), lifted)
+            (Some(tops), close, lifted)
         }
     };
     let mut build = Build {
@@ -148,7 +160,78 @@ pub fn build<'a>(library: &[u8], metadata: &'a [u8], lift: Lift) -> Result<Build
         type_by_row,
         elapsed: Duration::ZERO,
     };
-    if lifted.iter().any(|&l| l) {
+    if close_same_assembly {
+        let mut closed_tops = build.tops.take().unwrap_or_default();
+        if !closed_tops.is_empty() {
+            match crate::write_assemblies_lifting_closed(
+                library,
+                metadata,
+                &mut closed_tops,
+                &build.top_of,
+                &build.type_by_row,
+            ) {
+                Ok(done) => {
+                    build.assemblies = done.written;
+                    build.stats = Some(done.stats);
+                    build.outcomes = done.outcomes;
+                }
+                Err(error) => {
+                    build.assemblies = crate::write_assemblies(library, metadata)?;
+                    let mut chosen: Vec<u32> = closed_tops
+                        .iter()
+                        .filter_map(|&t| build.layout.types.get(t as usize).map(|&(img, _)| img))
+                        .collect();
+                    chosen.sort_unstable();
+                    chosen.dedup();
+                    for i in chosen {
+                        let initial_rids: HashSet<u32> = closed_tops
+                            .iter()
+                            .filter_map(|&t| {
+                                let &(img, rid) = build.layout.types.get(t as usize)?;
+                                (img == i).then_some(rid)
+                            })
+                            .collect();
+                        if let Some(w) = build.assemblies.get(i as usize) {
+                            for rid in close_module_types(&w.bytes, &initial_rids, false) {
+                                if let Some(&t) = build.type_by_row.get(&(i, rid)) {
+                                    closed_tops.insert(t);
+                                }
+                            }
+                        }
+                    }
+                    for m in 0..build.metadata.method_count() {
+                        let in_tops = build
+                            .layout
+                            .method_owner
+                            .get(m as usize)
+                            .and_then(|&owner| build.top_of.get(owner as usize))
+                            .is_some_and(|top| closed_tops.contains(top));
+                        if !in_tops {
+                            continue;
+                        }
+                        let token = build.metadata.method(m).map_or(0, |d| d.token);
+                        build.outcomes.insert(
+                            m,
+                            Some(lift::Failure {
+                                assembly: String::new(),
+                                type_name: String::new(),
+                                method: String::new(),
+                                signature: String::new(),
+                                token,
+                                address: None,
+                                code_size: 0,
+                                reason: format!("the lifter could not start: {error}"),
+                            }),
+                        );
+                    }
+                    build.lift_error = Some(error);
+                }
+            }
+        } else {
+            build.assemblies = crate::write_assemblies(library, metadata)?;
+        }
+        build.tops = Some(closed_tops);
+    } else if lifted.iter().any(|&l| l) {
         match crate::write_assemblies_lifting(library, metadata, &|m| lifted[m as usize]) {
             Ok(done) => {
                 build.assemblies = done.written;
@@ -691,6 +774,422 @@ fn fallback_body(reason: &str, pseudocode: &std::result::Result<String, String>)
     body
 }
 
+/// Closes `initial_tops` (top-level `TypeDef` row IDs in `bytes`) over all
+/// same-assembly `TypeDef`s referenced by their metadata (and, when
+/// `include_bodies` is true, their IL method bodies).
+pub(crate) fn close_module_types(
+    bytes: &[u8],
+    initial_tops: &HashSet<u32>,
+    include_bodies: bool,
+) -> HashSet<u32> {
+    let Ok(asm) = Assembly::parse(bytes) else {
+        return initial_tops.clone();
+    };
+    let meta = &asm.metadata;
+    let tables = &meta.tables;
+    let relations = Relations::build(meta);
+
+    let mut nested_of: HashMap<u32, Vec<u32>> = HashMap::default();
+    for (&nested, &enclosing) in &relations.enclosing_type {
+        nested_of.entry(enclosing).or_default().push(nested);
+    }
+    let top_of = |mut rid: u32| -> u32 {
+        let mut hops = 0;
+        while let Some(&outer) = relations.enclosing_type.get(&rid) {
+            if outer == 0 || hops > 64 {
+                break;
+            }
+            rid = outer;
+            hops += 1;
+        }
+        rid
+    };
+    let is_module = |rid: u32| -> bool {
+        TypeDefRow::read(tables, rid).is_ok_and(|row| {
+            meta.strings.get(row.name.0).ok().as_deref() == Some("<Module>")
+                && meta
+                    .strings
+                    .get(row.namespace.0)
+                    .ok()
+                    .as_deref()
+                    .unwrap_or("")
+                    .is_empty()
+        })
+    };
+
+    // Reflection names (`Namespace.Type`, `Namespace.Outer+Inner`) for scanning
+    // `typeof(...)` strings in CustomAttribute blobs.
+    let mut reflection_to_top: HashMap<String, u32> = HashMap::default();
+    let type_count = tables.row_count(TableId::TypeDef);
+    for rid in 1..=type_count {
+        if is_module(rid) {
+            continue;
+        }
+        let mut chain = Vec::new();
+        let mut cur = rid;
+        let mut hops = 0;
+        while cur != 0 && hops <= 64 {
+            chain.push(cur);
+            match relations.enclosing_type.get(&cur) {
+                Some(&outer) if outer != 0 => {
+                    cur = outer;
+                    hops += 1;
+                }
+                _ => break,
+            }
+        }
+        chain.reverse();
+        let mut full = String::new();
+        for (idx, &td) in chain.iter().enumerate() {
+            let Ok(row) = TypeDefRow::read(tables, td) else {
+                full.clear();
+                break;
+            };
+            let name = meta.strings.get(row.name.0).unwrap_or_default();
+            if idx == 0 {
+                let ns = meta.strings.get(row.namespace.0).unwrap_or_default();
+                if !ns.is_empty() {
+                    full.push_str(&ns);
+                    full.push('.');
+                }
+            } else {
+                full.push('+');
+            }
+            full.push_str(&name);
+        }
+        if !full.is_empty() {
+            reflection_to_top.insert(full, top_of(rid));
+        }
+    }
+
+    struct Walker<'a> {
+        asm: &'a Assembly<'a>,
+        relations: &'a Relations,
+        reflection_to_top: &'a HashMap<String, u32>,
+        visited: HashSet<u32>,
+        queue: Vec<u32>,
+        seen_specs: HashSet<Token>,
+    }
+
+    impl<'a> Walker<'a> {
+        fn top_of(&self, mut rid: u32) -> u32 {
+            let mut hops = 0;
+            while let Some(&outer) = self.relations.enclosing_type.get(&rid) {
+                if outer == 0 || hops > 64 {
+                    break;
+                }
+                rid = outer;
+                hops += 1;
+            }
+            rid
+        }
+
+        fn enqueue_typedef(&mut self, rid: u32) {
+            if rid == 0 {
+                return;
+            }
+            let top = self.top_of(rid);
+            if top == 0 {
+                return;
+            }
+            let tables = &self.asm.metadata.tables;
+            if TypeDefRow::read(tables, top).is_ok_and(|row| {
+                self.asm.metadata.strings.get(row.name.0).ok().as_deref() == Some("<Module>")
+                    && self
+                        .asm
+                        .metadata
+                        .strings
+                        .get(row.namespace.0)
+                        .ok()
+                        .as_deref()
+                        .unwrap_or("")
+                        .is_empty()
+            }) {
+                return;
+            }
+            if self.visited.insert(top) {
+                self.queue.push(top);
+            }
+        }
+
+        fn visit_type_sig(&mut self, ty: &TypeSig) {
+            match ty {
+                TypeSig::Primitive(_) | TypeSig::Var(_) | TypeSig::MVar(_) => {}
+                TypeSig::Type(_, tok) => self.visit_token(*tok),
+                TypeSig::GenericInst(base, args) => {
+                    self.visit_type_sig(base);
+                    for a in args {
+                        self.visit_type_sig(a);
+                    }
+                }
+                TypeSig::Ptr(inner)
+                | TypeSig::ByRef(inner)
+                | TypeSig::SzArray(inner)
+                | TypeSig::Array(inner, _)
+                | TypeSig::Pinned(inner) => self.visit_type_sig(inner),
+                TypeSig::FnPtr(ms) => self.visit_method_sig(ms),
+                TypeSig::Modified { modifier, ty, .. } => {
+                    self.visit_type_sig(modifier);
+                    self.visit_type_sig(ty);
+                }
+            }
+        }
+
+        fn visit_method_sig(&mut self, ms: &MethodSig) {
+            self.visit_type_sig(&ms.ret);
+            for p in &ms.params {
+                self.visit_type_sig(p);
+            }
+        }
+
+        fn visit_token(&mut self, tok: Token) {
+            if tok.is_null() {
+                return;
+            }
+            let Some(table) = TableId::from_u8(tok.table()) else {
+                return;
+            };
+            let rid = tok.rid();
+            let meta = &self.asm.metadata;
+            let tables = &meta.tables;
+            match table {
+                TableId::TypeDef => self.enqueue_typedef(rid),
+                TableId::MethodDef => {
+                    if let Some(&owner) = self.relations.method_owner.get(&rid) {
+                        self.enqueue_typedef(owner);
+                    }
+                }
+                TableId::Field => {
+                    if let Some(&owner) = self.relations.field_owner.get(&rid) {
+                        self.enqueue_typedef(owner);
+                    }
+                }
+                TableId::TypeSpec => {
+                    if !self.seen_specs.insert(tok) {
+                        return;
+                    }
+                    if let Ok(row) = TypeSpecRow::read(tables, rid)
+                        && let Ok(blob) = meta.blobs.get(row.signature.0)
+                        && let Ok(ty) = sig::type_spec(blob)
+                    {
+                        self.visit_type_sig(&ty);
+                    }
+                }
+                TableId::MemberRef => {
+                    if !self.seen_specs.insert(tok) {
+                        return;
+                    }
+                    if let Ok(row) = MemberRefRow::read(tables, rid) {
+                        self.visit_token(row.class);
+                        if let Ok(blob) = meta.blobs.get(row.signature.0) {
+                            match SigKind::of_blob(blob) {
+                                Ok(SigKind::Field) => {
+                                    if let Ok(ty) = sig::field(blob) {
+                                        self.visit_type_sig(&ty);
+                                    }
+                                }
+                                Ok(SigKind::Method) => {
+                                    if let Ok(ms) = sig::method(blob) {
+                                        self.visit_method_sig(&ms);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                TableId::MethodSpec => {
+                    if !self.seen_specs.insert(tok) {
+                        return;
+                    }
+                    if let Ok(row) = MethodSpecRow::read(tables, rid) {
+                        self.visit_token(row.method);
+                        if let Ok(blob) = meta.blobs.get(row.instantiation.0)
+                            && let Ok(args) = sig::method_spec(blob)
+                        {
+                            for a in args {
+                                self.visit_type_sig(&a);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn visit_custom_attrs(&mut self, parent: Token) {
+            let Some(rows) = self.relations.custom_attributes.get(&parent) else {
+                return;
+            };
+            let meta = &self.asm.metadata;
+            let tables = &meta.tables;
+            for &ca_rid in rows {
+                let Ok(row) = CustomAttributeRow::read(tables, ca_rid) else {
+                    continue;
+                };
+                self.visit_token(row.constructor);
+                // Scan printable tokens inside the attribute blob for reflection
+                // type names (`typeof(SomeType)` arguments).
+                if let Ok(blob) = meta.blobs.get(row.value.0) {
+                    let mut i = 0;
+                    while i < blob.len() {
+                        let start = i;
+                        while i < blob.len()
+                            && (blob[i].is_ascii_alphanumeric()
+                                || matches!(blob[i], b'.' | b'_' | b'+' | b'`' | b'<' | b'>'))
+                        {
+                            i += 1;
+                        }
+                        if i > start
+                            && let Ok(s) = std::str::from_utf8(&blob[start..i])
+                            && let Some(&top) = self.reflection_to_top.get(s)
+                        {
+                            self.enqueue_typedef(top);
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        fn visit_generic_params(&mut self, owner: Token) {
+            let Some(gps) = self.relations.generic_params.get(&owner) else {
+                return;
+            };
+            let tables = &self.asm.metadata.tables;
+            for &gp_rid in gps {
+                self.visit_custom_attrs(Token::new(TableId::GenericParam, gp_rid));
+                if let Some(constraints) = self.relations.generic_param_constraints.get(&gp_rid) {
+                    for &c_rid in constraints {
+                        if let Ok(row) = GenericParamConstraintRow::read(tables, c_rid) {
+                            self.visit_token(row.constraint);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut walker = Walker {
+        asm: &asm,
+        relations: &relations,
+        reflection_to_top: &reflection_to_top,
+        visited: HashSet::default(),
+        queue: Vec::new(),
+        seen_specs: HashSet::default(),
+    };
+    for &rid in initial_tops {
+        walker.enqueue_typedef(rid);
+    }
+
+    let mut idx = 0;
+    while idx < walker.queue.len() {
+        let top = walker.queue[idx];
+        idx += 1;
+        // Collect `top` and all its nested types.
+        let mut family = vec![top];
+        let mut fi = 0;
+        while fi < family.len() {
+            let cur = family[fi];
+            fi += 1;
+            if let Some(children) = nested_of.get(&cur) {
+                family.extend_from_slice(children);
+            }
+        }
+        for td in family {
+            if let Ok(row) = TypeDefRow::read(tables, td) {
+                walker.visit_token(row.extends);
+            }
+            if let Some(ifaces) = relations.interface_impls.get(&td) {
+                for &ii_rid in ifaces {
+                    if let Ok(row) = InterfaceImplRow::read(tables, ii_rid) {
+                        walker.visit_token(row.interface);
+                    }
+                }
+            }
+            if let Some(mimpls) = relations.method_impls.get(&td) {
+                for &mi_rid in mimpls {
+                    if let Ok(row) = MethodImplRow::read(tables, mi_rid) {
+                        walker.visit_token(row.body);
+                        walker.visit_token(row.declaration);
+                    }
+                }
+            }
+            walker.visit_custom_attrs(Token::new(TableId::TypeDef, td));
+            walker.visit_generic_params(Token::new(TableId::TypeDef, td));
+
+            for f in meta.type_fields(td).unwrap_or_default() {
+                if let Ok(row) = FieldRow::read(tables, f)
+                    && let Ok(blob) = meta.blobs.get(row.signature.0)
+                    && let Ok(ty) = sig::field(blob)
+                {
+                    walker.visit_type_sig(&ty);
+                }
+                walker.visit_custom_attrs(Token::new(TableId::Field, f));
+            }
+            for p in meta.type_properties(td).unwrap_or_default() {
+                if let Ok(row) = PropertyRow::read(tables, p)
+                    && let Ok(blob) = meta.blobs.get(row.signature.0)
+                    && let Ok(ms) = sig::property(blob)
+                {
+                    walker.visit_method_sig(&ms);
+                }
+                walker.visit_custom_attrs(Token::new(TableId::Property, p));
+            }
+            for e in meta.type_events(td).unwrap_or_default() {
+                if let Ok(row) = EventRow::read(tables, e) {
+                    walker.visit_token(row.event_type);
+                }
+                walker.visit_custom_attrs(Token::new(TableId::Event, e));
+            }
+            for m in meta.type_methods(td).unwrap_or_default() {
+                let Ok(row) = MethodDefRow::read(tables, m) else {
+                    continue;
+                };
+                if let Ok(blob) = meta.blobs.get(row.signature.0)
+                    && let Ok(ms) = sig::method(blob)
+                {
+                    walker.visit_method_sig(&ms);
+                }
+                walker.visit_custom_attrs(Token::new(TableId::MethodDef, m));
+                walker.visit_generic_params(Token::new(TableId::MethodDef, m));
+                for par in meta.method_params(m).unwrap_or_default() {
+                    walker.visit_custom_attrs(Token::new(TableId::Param, par));
+                }
+                if include_bodies
+                    && row.rva != 0
+                    && let Ok(body) = asm.method_body(row.rva)
+                {
+                    if !body.local_signature.is_null()
+                        && let Ok(sig_row) =
+                            StandAloneSigRow::read(tables, body.local_signature.rid())
+                        && let Ok(blob) = meta.blobs.get(sig_row.signature.0)
+                        && let Ok(locals) = sig::locals(blob)
+                    {
+                        for l in locals {
+                            walker.visit_type_sig(&l);
+                        }
+                    }
+                    for clause in &body.clauses {
+                        if clause.kind() == ClauseKind::Catch && clause.class_token_or_filter != 0 {
+                            walker.visit_token(Token(clause.class_token_or_filter));
+                        }
+                    }
+                    if let Ok(insns) = opcodes::decode(body.code) {
+                        for insn in insns {
+                            if let Operand::Token(tok) = insn.operand {
+                                walker.visit_token(tok);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    walker.visited
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,5 +1228,102 @@ mod tests {
             body,
             "// fathom: not lifted: a b\n// fathom: no pseudocode: none here\n"
         );
+    }
+
+    #[test]
+    fn close_module_types_follows_metadata_and_body_refs() {
+        use fathom_cil::sig::{Primitive, TypeKind};
+        use fathom_cil::write::{Body, Builder, field_blob, method_blob};
+
+        let mut b = Builder::new();
+        let name = b.string("Test");
+        let file = b.string("Test.dll");
+        let mvid = b.guid([1; 16]);
+        b.add(TableId::Module, &[0, file, mvid, 0, 0]);
+        b.add(TableId::Assembly, &[0x8004, 1, 0, 0, 0, 0, 0, name, 0]);
+        let corlib = b.string("mscorlib");
+        let scope = b.add(TableId::AssemblyRef, &[4, 0, 0, 0, 0, 0, corlib, 0, 0]);
+        let obj_name = b.string("Object");
+        let sys_ns = b.string("System");
+        let object = b.add(TableId::TypeRef, &[scope.0, obj_name, sys_ns]);
+
+        let mod_name = b.string("<Module>");
+        b.add(TableId::TypeDef, &[0, mod_name, 0, 0, 1, 1]);
+
+        // Pre-compute TypeDef tokens (rid 2 = A, 3 = B, 4 = C, 5 = D, 6 = E).
+        let tok_b = Token::new(TableId::TypeDef, 3);
+        let tok_c = Token::new(TableId::TypeDef, 4);
+        let tok_helper = Token::new(TableId::MethodDef, 2);
+
+        // Field on A of type B (field rid 1).
+        let f_sig = b.blob(&field_blob(&TypeSig::Type(TypeKind::Class, tok_b)));
+        let f_name = b.string("b");
+        b.add(TableId::Field, &[0x0001, f_name, f_sig]);
+
+        // Method 1 on A: `call D::Helper; ret`
+        let m_sig = b.blob(&method_blob(&MethodSig {
+            header: 0,
+            generic_param_count: 0,
+            ret: TypeSig::Primitive(Primitive::Void),
+            params: vec![],
+            required_param_count: 0,
+        }));
+        let mut code = vec![0x28]; // call
+        code.extend_from_slice(&tok_helper.0.to_le_bytes());
+        code.push(0x2a); // ret
+        let rva_a = b.body(&Body {
+            code,
+            max_stack: 1,
+            ..Default::default()
+        });
+        let rva_d = b.body(&Body {
+            code: vec![0x2a],
+            max_stack: 1,
+            ..Default::default()
+        });
+        let run_name = b.string("Run");
+        let helper_name = b.string("Helper");
+        b.add(TableId::MethodDef, &[rva_a, 0, 0x96, run_name, m_sig, 1]);
+        b.add(TableId::MethodDef, &[rva_d, 0, 0x96, helper_name, m_sig, 1]);
+
+        let ns_app = b.string("App");
+        let ns_lib = b.string("com.lib");
+        let (na, nb, nc, nd, ne) = (
+            b.string("A"),
+            b.string("B"),
+            b.string("C"),
+            b.string("D"),
+            b.string("E"),
+        );
+        // rid 2: A (field 1, method 1)
+        b.add(TableId::TypeDef, &[0x100001, na, ns_app, object.0, 1, 1]);
+        // rid 3: B extends C (no fields, no methods)
+        b.add(TableId::TypeDef, &[0x100001, nb, ns_lib, tok_c.0, 2, 2]);
+        // rid 4: C extends Object
+        b.add(TableId::TypeDef, &[0x100001, nc, ns_lib, object.0, 2, 2]);
+        // rid 5: D extends Object (method 2)
+        b.add(TableId::TypeDef, &[0x100001, nd, ns_lib, object.0, 2, 2]);
+        // rid 6: E extends Object (unrelated)
+        b.add(TableId::TypeDef, &[0x100001, ne, ns_lib, object.0, 2, 3]);
+
+        let image = b.finish(Token(0));
+        let mut initial = HashSet::default();
+        initial.insert(2); // A
+
+        // Metadata-only closure pulls in B and C, not D (body-only) or E.
+        let meta_only = close_module_types(&image, &initial, false);
+        assert!(meta_only.contains(&2));
+        assert!(meta_only.contains(&3));
+        assert!(meta_only.contains(&4));
+        assert!(!meta_only.contains(&5));
+        assert!(!meta_only.contains(&6));
+
+        // Body-inclusive closure also pulls in D, still excluding E.
+        let with_bodies = close_module_types(&image, &initial, true);
+        assert!(with_bodies.contains(&2));
+        assert!(with_bodies.contains(&3));
+        assert!(with_bodies.contains(&4));
+        assert!(with_bodies.contains(&5));
+        assert!(!with_bodies.contains(&6));
     }
 }
