@@ -1428,10 +1428,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             && let Sem::Uninit(alloc_ty) = self.sem(args[0])?
         {
             let ctor_owner = self.e.layout.method_owner[callee.method as usize];
-            let alloc_def = match &alloc_ty {
-                Ty::Def { def, .. } | Ty::GenericInst { def, .. } => Some(*def),
-                _ => None,
-            };
+            let alloc_def = self.rt.layouts.def_of(&alloc_ty);
             if alloc_def != Some(ctor_owner) {
                 fail!("an inlined constructor calls a base constructor on an allocated subclass");
             }
