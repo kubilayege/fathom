@@ -1128,6 +1128,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         work.push(d.get_in(i));
                     }
                 }
+                OpCode::Piece => {
+                    let hi = d.get_in(0);
+                    let lo = d.get_in(1);
+                    let lo_sz = self.f.vn(lo).get_size() as u64;
+                    let lo_off = self.same_stack_origin(lo)?;
+                    let hi_off = self.same_stack_origin(hi)?;
+                    if hi_off != lo_off.wrapping_add(lo_sz) {
+                        return None;
+                    }
+                    match origin {
+                        None => origin = Some(lo_off),
+                        Some(prev) if prev == lo_off => {}
+                        Some(_) => return None,
+                    }
+                }
                 _ => return None,
             }
         }

@@ -1531,6 +1531,7 @@ fn extract_guarded_iface(
     let mut null_ret_const: Option<u64> = None;
     let mut null_ret_field_path: Option<FieldPath> = None;
 
+    let mut handled_bool_ne_zero = false;
     if ret_ty == Ty::Primitive(kind::VOID) {
         if ci_op
             .get_out()
@@ -1538,72 +1539,72 @@ fn extract_guarded_iface(
         {
             return None;
         }
-    } else if ret_ty == Ty::Primitive(kind::BOOLEAN) {
+    } else {
         if null_store.is_some() {
             return None;
         }
         let ci_out = ci_op.get_out()?;
-        for &o in by_block.get(&ci_blk).map(Vec::as_slice).unwrap_or(&[]) {
-            let op = f.op(o);
-            if op.code() == OpCode::IntNotequal
-                && ((root(f, op.get_in(0)) == ci_out
-                    && f.vn(root(f, op.get_in(1))).is_constant()
-                    && f.vn(root(f, op.get_in(1))).get_offset() == 0)
-                    || (root(f, op.get_in(1)) == ci_out
-                        && f.vn(root(f, op.get_in(0))).is_constant()
-                        && f.vn(root(f, op.get_in(0))).get_offset() == 0))
-            {
-                returns_bool_ne_zero = true;
-            }
-        }
-        if !returns_bool_ne_zero {
-            return None;
-        }
-        // Locate the constant returned on the `null_branch_blocks` path.
-        for &nb in &null_branch_blocks {
-            for &o in by_block.get(&nb).map(Vec::as_slice).unwrap_or(&[]) {
+        if ret_ty == Ty::Primitive(kind::BOOLEAN) {
+            for &o in by_block.get(&ci_blk).map(Vec::as_slice).unwrap_or(&[]) {
                 let op = f.op(o);
-                if op.code() == OpCode::Copy
-                    && let Some(out) = op.get_out()
-                    && matches!(reg_name(f, arch, out).as_deref(), Some("w0" | "x0"))
-                    && f.vn(op.get_in(0)).is_constant()
+                if op.code() == OpCode::IntNotequal
+                    && ((root(f, op.get_in(0)) == ci_out
+                        && f.vn(root(f, op.get_in(1))).is_constant()
+                        && f.vn(root(f, op.get_in(1))).get_offset() == 0)
+                        || (root(f, op.get_in(1)) == ci_out
+                            && f.vn(root(f, op.get_in(0))).is_constant()
+                            && f.vn(root(f, op.get_in(0))).get_offset() == 0))
                 {
-                    null_ret_const = Some(f.vn(op.get_in(0)).get_offset());
-                } else if op.code() == OpCode::Return
-                    && op.num_input() >= 2
-                    && f.vn(root(f, op.get_in(1))).is_constant()
-                {
-                    null_ret_const = Some(f.vn(root(f, op.get_in(1))).get_offset());
+                    returns_bool_ne_zero = true;
                 }
             }
         }
-        if null_ret_const.is_none()
-            && let Some(jb) = null_join
-        {
-            for &o in by_block.get(&jb).map(Vec::as_slice).unwrap_or(&[]) {
-                let op = f.op(o);
-                if op.code() == OpCode::Return && op.num_input() >= 2 {
-                    let rv = root(f, op.get_in(1));
-                    if let Some(d) = f.vn(rv).get_def()
-                        && f.op(d).code() == OpCode::Multiequal
+        if returns_bool_ne_zero {
+            handled_bool_ne_zero = true;
+            // Locate the constant returned on the `null_branch_blocks` path.
+            for &nb in &null_branch_blocks {
+                for &o in by_block.get(&nb).map(Vec::as_slice).unwrap_or(&[]) {
+                    let op = f.op(o);
+                    if op.code() == OpCode::Copy
+                        && let Some(out) = op.get_out()
+                        && matches!(reg_name(f, arch, out).as_deref(), Some("w0" | "x0"))
+                        && f.vn(op.get_in(0)).is_constant()
                     {
-                        let mop = f.op(d);
-                        for i in 0..mop.num_input() {
-                            let inp = root(f, mop.get_in(i));
-                            if f.vn(inp).is_constant() {
-                                null_ret_const = Some(f.vn(inp).get_offset());
+                        null_ret_const = Some(f.vn(op.get_in(0)).get_offset());
+                    } else if op.code() == OpCode::Return
+                        && op.num_input() >= 2
+                        && f.vn(root(f, op.get_in(1))).is_constant()
+                    {
+                        null_ret_const = Some(f.vn(root(f, op.get_in(1))).get_offset());
+                    }
+                }
+            }
+            if null_ret_const.is_none()
+                && let Some(jb) = null_join
+            {
+                for &o in by_block.get(&jb).map(Vec::as_slice).unwrap_or(&[]) {
+                    let op = f.op(o);
+                    if op.code() == OpCode::Return && op.num_input() >= 2 {
+                        let rv = root(f, op.get_in(1));
+                        if let Some(d) = f.vn(rv).get_def()
+                            && f.op(d).code() == OpCode::Multiequal
+                        {
+                            let mop = f.op(d);
+                            for i in 0..mop.num_input() {
+                                let inp = root(f, mop.get_in(i));
+                                if f.vn(inp).is_constant() {
+                                    null_ret_const = Some(f.vn(inp).get_offset());
+                                }
                             }
                         }
                     }
                 }
             }
+            null_ret_const?;
         }
-        null_ret_const?;
-    } else {
-        // Non-void, non-bool return (e.g. `UniTask<T>+Awaiter.GetResult()`).
-        if null_store.is_some() {
-            return None;
-        }
+    }
+    if ret_ty != Ty::Primitive(kind::VOID) && !handled_bool_ne_zero {
+        // Non-void return (e.g. `UniTask<T>+Awaiter.GetResult()`, `UniTask.get_Status()`).
         let ci_out = ci_op.get_out()?;
         // Find the value returned on the `null_branch_blocks` path.
         let mut null_ret_vn: Option<VarnodeId> = None;

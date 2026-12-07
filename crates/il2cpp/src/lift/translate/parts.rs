@@ -290,6 +290,25 @@ impl Translator<'_, '_, '_, '_> {
                 {
                     return self.part(op.get_in(0), offset, size);
                 }
+                {
+                    let mut inner = v;
+                    for _ in 0..4 {
+                        let Some(op) = self.def(inner) else { break };
+                        if matches!(op.code(), OpCode::Copy | OpCode::Cast) {
+                            inner = op.get_in(0);
+                        } else {
+                            break;
+                        }
+                    }
+                    if inner != v
+                        && self.space(inner) == "stack"
+                        && self.f.vn(inner).get_size() == n.get_size()
+                        && self.struct_slot_for_vn(inner).is_some()
+                        && let Some(p) = self.part(inner, offset, size)?
+                    {
+                        return Ok(Some(p));
+                    }
+                }
                 if offset == 0 && size == width {
                     return Ok(Some(Part::Value(v)));
                 }
@@ -1294,6 +1313,62 @@ impl Translator<'_, '_, '_, '_> {
                 return Ok(StructOf::At(whole));
             }
         }
+        // Single-leaf wrapper struct (e.g. `LayerMask` with private `m_Mask`
+        // and public `get_value`) loaded directly from a place of type `ty`
+        // in the same block with no intervening writes or calls: read `whole`
+        // directly rather than going through its field getter + wrapper conversion.
+        if leaves.len() == 1
+            && leaves[0].0 == 0
+            && self.size_of(ty) == self.size_of(&leaves[0].2)
+            && let [Part::Value(u)] = parts.as_slice()
+            && let Some(cur_id) = self.current
+            && let Some(cur_blk) = self.op(cur_id).get_parent()
+        {
+            let mut cur_v = *u;
+            let mut load_id = None;
+            for _ in 0..6 {
+                let Some(d) = self.f.vn(cur_v).get_def() else {
+                    break;
+                };
+                match self.op(d).code() {
+                    OpCode::Load => {
+                        load_id = Some(d);
+                        break;
+                    }
+                    OpCode::Copy | OpCode::Cast => cur_v = self.op(d).get_in(0),
+                    _ => break,
+                }
+            }
+            if let Some(lid) = load_id
+                && self.op(lid).get_parent() == Some(cur_blk)
+                && let Some(p) = self.place_of(self.op(lid).get_in(1))?
+                && let Some(whole) = self.enclosing(&p, ty)
+                && self.inside(whole.clone(), ty, 0).as_ref() == Some(&p)
+                && self.place_ty(&p).as_ref() == Some(&leaves[0].2)
+            {
+                let mut safe = true;
+                let mut scan = self.f.obank.next_in_list(lid, PcodeOp::BASIC_LIST);
+                while let Some(mo) = scan {
+                    if mo == cur_id {
+                        break;
+                    }
+                    scan = self.f.obank.next_in_list(mo, PcodeOp::BASIC_LIST);
+                    if self.dropped.contains(&mo) {
+                        continue;
+                    }
+                    if matches!(
+                        self.op(mo).code(),
+                        OpCode::Store | OpCode::Call | OpCode::Callind | OpCode::Callother
+                    ) {
+                        safe = false;
+                        break;
+                    }
+                }
+                if safe {
+                    return Ok(StructOf::At(whole));
+                }
+            }
+        }
         Ok(StructOf::Fields(parts))
     }
 
@@ -1864,6 +1939,65 @@ impl Translator<'_, '_, '_, '_> {
                             .map(Some);
                     }
                 }
+            }
+        }
+        // Single-field wrapper struct with an accessible identity conversion
+        // operator (`static S op_Implicit(T)` / `op_Explicit(T)` whose compiled
+        // code returns its argument unchanged, e.g. `UnityEngine.LayerMask`).
+        if leaves.len() == 1
+            && parts.len() == 1
+            && leaves[0].0 == 0
+            && self.size_of(ty) == self.size_of(&leaves[0].2)
+        {
+            let leaf_ty = &leaves[0].2;
+            for mi in d.method_start..d.method_start + u32::from(d.method_count) {
+                let Some(m) = self.rt.metadata.method(mi) else {
+                    continue;
+                };
+                if mi == self.method
+                    || !matches!(m.name, "op_Implicit" | "op_Explicit")
+                    || m.flags & 0x10 == 0
+                    || m.parameter_count != 1
+                    || !self.accessible(owner, u32::from(m.flags & 7))
+                {
+                    continue;
+                }
+                let ret_ty = subst(&self.rt.registration.ty(m.return_type), &class_args, &[]);
+                if &ret_ty != ty {
+                    continue;
+                }
+                let Some(param) = self.rt.metadata.parameter(m.parameter_start) else {
+                    continue;
+                };
+                if param.type_index == NONE {
+                    continue;
+                }
+                let raw = self.rt.registration.type_use(param.type_index);
+                if raw.by_ref || subst(&raw.ty, &class_args, &[]) != *leaf_ty {
+                    continue;
+                }
+                let Some(addr) = self.code_of(mi, &class_args) else {
+                    continue;
+                };
+                if !self.rt.arch.is_identity_ret(self.rt.image, addr) {
+                    continue;
+                }
+                self.fill_stack.push(ty.clone());
+                let res = (|| -> R<u16> {
+                    self.emit_part(&parts[0], Some(leaf_ty))?;
+                    let spec = (!class_args.is_empty()).then(|| crate::registration::MethodSpec {
+                        method: mi,
+                        class_args: class_args.clone(),
+                        method_args: Vec::new(),
+                    });
+                    let token = self.method_token(mi, spec.as_ref());
+                    self.asm.call(token, false, 1, true);
+                    let local = self.temp(ty);
+                    self.asm.stloc(local);
+                    Ok(local)
+                })();
+                self.fill_stack.pop();
+                return res.map(Some);
             }
         }
         Ok(None)

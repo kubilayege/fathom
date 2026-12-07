@@ -117,6 +117,13 @@ pub trait Arch: Sync {
         false
     }
 
+    /// Whether the code at `address` is a pure identity pass-through returning
+    /// its first scalar argument unchanged (e.g. `LayerMask.op_Implicit(int)`
+    /// compiled to a single `ret`).
+    fn is_identity_ret(&self, _image: &Image, _address: u64) -> bool {
+        false
+    }
+
     /// The target of the call instruction at `address`, if it is one.
     fn call_at(&self, image: &Image, address: u64) -> Option<u64>;
 
@@ -1258,6 +1265,22 @@ impl Arch for Arm64 {
             }
         }
         false
+    }
+
+    fn is_identity_ret(&self, image: &Image, address: u64) -> bool {
+        let Some(w0) = code_word(image, address) else {
+            return false;
+        };
+        if w0 == 0xd65f_03c0 {
+            return true;
+        }
+        // Optional `bti c` (0xd503_245f) or `mov w0, w0` (0x2a00_03e0) or
+        // `mov x0, x0` (0xaa00_03e0) or `fmov s0, s0` (0x1e20_4000) or
+        // `fmov d0, d0` (0x1e60_4000) followed by `ret`.
+        matches!(
+            w0,
+            0xd503_245f | 0x2a00_03e0 | 0xaa00_03e0 | 0x1e20_4000 | 0x1e60_4000
+        ) && code_word(image, address + 4) == Some(0xd65f_03c0)
     }
 
     fn is_clang_terminate(

@@ -357,10 +357,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let (Some(out), value) = (op.get_out(), op.get_in(0)) else {
             return false;
         };
+        let out_off = self.f.vn(out).get_offset();
         self.space(out) == "stack"
             && !self.f.vn(value).is_constant()
-            && (self.space(value) != "stack"
-                || self.f.vn(value).get_offset() != self.f.vn(out).get_offset())
+            && (self.space(value) != "stack" || self.f.vn(value).get_offset() != out_off)
+            && !(self.f.vn(value).get_size() == self.f.vn(out).get_size()
+                && self.same_stack_origin(value) == Some(out_off))
     }
 
     /// Whether `v` is this method's `this`, through copies and casts.

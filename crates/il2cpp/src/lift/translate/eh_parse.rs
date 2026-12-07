@@ -911,8 +911,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 && self.tests_active_ex(self.op(last).get_in(1), &ex_highs)
             {
                 let (o0, o1) = (bouts[0], bouts[1]);
-                let r0 = self.is_raise_block(by_block.get(&o0).unwrap_or(&empty));
-                let r1 = self.is_raise_block(by_block.get(&o1).unwrap_or(&empty));
+                let r0 = !normal_reached.contains(&o0)
+                    && self.is_raise_block(by_block.get(&o0).unwrap_or(&empty));
+                let r1 = !normal_reached.contains(&o1)
+                    && self.is_raise_block(by_block.get(&o1).unwrap_or(&empty));
                 match (r0, r1) {
                     (true, false) => {
                         forced_edges.push((b, o0));
