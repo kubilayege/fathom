@@ -58,7 +58,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     offset,
                     index: None,
                 }) => {
-                    if let Some(k) = Runtime::default_class(offset) {
+                    if let Some(k) = self.rt.default_class(offset) {
                         return Ok(Ty::Primitive(k));
                     }
                 }
@@ -74,7 +74,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         offset,
                         index: None,
                     }) = self.sem(ptr)?
-                        && let Some(k) = Runtime::default_class(offset)
+                        && let Some(k) = self.rt.default_class(offset)
                     {
                         return Ok(Ty::Primitive(k));
                     }

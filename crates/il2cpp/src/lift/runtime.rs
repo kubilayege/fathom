@@ -735,10 +735,11 @@ impl<'a> Runtime<'a> {
     }
 
     /// The base library class `il2cpp_defaults` keeps at `offset`, by its
-    /// primitive kind: the table starts with the corlib images, then
+    /// primitive kind: the table starts with the corlib image(s) (`corlib` +
+    /// `corlib_gen` on v29+, or `corlib` alone on pre-v29), then
     /// object, byte, void, boolean, sbyte, short, ushort, int, uint,
     /// IntPtr, UIntPtr, long, ulong, float, double, char and string.
-    pub fn default_class(offset: i64) -> Option<u8> {
+    pub fn default_class(&self, offset: i64) -> Option<u8> {
         const ORDER: [u8; 17] = [
             kind::OBJECT,
             kind::U1,
@@ -758,10 +759,15 @@ impl<'a> Runtime<'a> {
             kind::CHAR,
             kind::STRING,
         ];
-        if offset < 0x10 || offset % 8 != 0 {
+        let base = if self.metadata.version >= 29 {
+            0x10
+        } else {
+            0x08
+        };
+        if offset < base || offset % 8 != 0 {
             return None;
         }
-        ORDER.get(((offset - 0x10) / 8) as usize).copied()
+        ORDER.get(((offset - base) / 8) as usize).copied()
     }
 
     /// Whether the code at `address` is `Object::IsInst`: it returns a
@@ -807,8 +813,13 @@ impl<'a> Runtime<'a> {
                 }
                 if self.is_isinst(inner) {
                     Some(Helper::IsInst)
-                } else if self.arch.is_metadata_init(self.image, inner) {
-                    if self.arch.is_void_metadata_init_wrapper(self.image, target) {
+                } else if self
+                    .arch
+                    .is_metadata_init(self.image, inner, self.metadata.version < 27)
+                {
+                    if self.metadata.version < 27
+                        || self.arch.is_void_metadata_init_wrapper(self.image, target)
+                    {
                         Some(Helper::MetadataInit)
                     } else {
                         Some(Helper::MetadataInitInline)

@@ -52,8 +52,9 @@ pub trait Arch: Sync {
     /// address of `Class::IsAssignableFrom`.
     fn is_isinst(&self, image: &Image, address: u64, assignable: u64) -> bool;
 
-    /// Whether the code at `address` is `MetadataCache::InitializeRuntimeMetadata`.
-    fn is_metadata_init(&self, image: &Image, address: u64) -> bool;
+    /// Whether the code at `address` is `MetadataCache::InitializeRuntimeMetadata`
+    /// (v27+) or `MetadataCache::InitializeMethodMetadata` (`pre_v27`).
+    fn is_metadata_init(&self, image: &Image, address: u64, pre_v27: bool) -> bool;
 
     /// Whether `address` is the void `il2cpp_codegen_initialize_runtime_metadata`
     /// wrapper (`str x30; bl ...; dmb ish; ldr x30; ret`), as opposed to the
@@ -61,7 +62,7 @@ pub trait Arch: Sync {
     fn is_void_metadata_init_wrapper(&self, image: &Image, address: u64) -> bool;
 
     /// Whether the code at `address` is `il2cpp_codegen_initialize_method_rgctx`
-    /// or `InitMethodRgctx` (loads `[x0, #0x38]`, `dmb`, `cbnz`).
+    /// or `InitMethodRgctx` (loads `[x0, #0x38]` or `[x0, #0x30]`, `dmb`, `cbnz`).
     fn is_method_rgctx_init(&self, image: &Image, address: u64) -> bool;
 
     /// Whether the code at `address` is `il2cpp_codegen_class_init(Il2CppClass*) -> Il2CppClass*`
@@ -520,22 +521,34 @@ impl Arch for Arm64 {
         null_return && class_load && asks
     }
 
-    /// Whether the code at `address` is `MetadataCache::InitializeRuntimeMetadata`:
-    /// near its start it extracts the 3-bit metadata usage kind at bit 29
-    /// and the 28-bit usage index at bit 1.
-    fn is_metadata_init(&self, image: &Image, address: u64) -> bool {
+    /// Whether the code at `address` is `MetadataCache::InitializeRuntimeMetadata`
+    /// (v27+: 3-bit kind at bit 29 and 28-bit index at bit 1) or pre-v27
+    /// `MetadataCache::InitializeMethodMetadata` (3-bit kind at bit 29 and
+    /// 29-bit index via `& 0x1fff_ffff` / `ubfx #0, #29`).
+    fn is_metadata_init(&self, image: &Image, address: u64, pre_v27: bool) -> bool {
         let (mut kind_extract, mut index_extract) = (false, false);
-        for i in 0..24u64 {
+        let limit = if pre_v27 { 48u64 } else { 24u64 };
+        for i in 0..limit {
             let Some(word) = code_word(image, address + 4 * i) else {
                 break;
             };
-            // ubfx xD/wD, xN/wN, #29, #3
-            if matches!(word & 0xffff_fc00, 0xd35d_7c00 | 0x531d_7c00) {
+            // ubfx xD/wD, xN/wN, #29, #3 (or lsr xD, xN, #29)
+            if matches!(word & 0xffff_fc00, 0xd35d_7c00 | 0x531d_7c00 | 0xd35d_fc00) {
                 kind_extract = true;
             }
-            // ubfx xD/wD, xN/wN, #1, #28
-            if matches!(word & 0xffff_fc00, 0xd341_7000 | 0x5301_7000) {
-                index_extract = true;
+            if pre_v27 {
+                // and wD/xD, wN/xN, #0x1fffffff or ubfx wD/xD, wN/xN, #0, #29
+                if matches!(
+                    word & 0xffff_fc00,
+                    0x1200_7000 | 0x9240_7000 | 0x5300_7000 | 0xd340_7000
+                ) {
+                    index_extract = true;
+                }
+            } else {
+                // ubfx xD/wD, xN/wN, #1, #28
+                if matches!(word & 0xffff_fc00, 0xd341_7000 | 0x5301_7000) {
+                    index_extract = true;
+                }
             }
             if kind_extract && index_extract {
                 return true;
@@ -1853,16 +1866,23 @@ impl Arch for Arm64 {
         let mut shifted = None;
         for i in 0..96u64 {
             let word = code_word(image, start + 4 * i)?;
+            let extended = previous & 0xffe0_0000 == 0x8b20_0000 && (previous >> 10) & 7 == 4;
+            let plain = previous & 0xff20_0000 == 0x8b00_0000 && (previous >> 10) & 0x3f == 4;
             // add xd, xn, #imm after an index scaled by 16.
             if word & 0xffc0_0000 == 0x9100_0000 {
                 let imm = i64::from((word >> 10) & 0xfff);
-                let extended = previous & 0xffe0_0000 == 0x8b20_0000 && (previous >> 10) & 7 == 4;
-                let plain = previous & 0xff20_0000 == 0x8b00_0000 && (previous >> 10) & 0x3f == 4;
                 if extended {
                     return Some(imm);
                 }
                 if plain && shifted.is_none() {
                     // That one reads `.method`, 8 bytes in.
+                    shifted = Some(imm - 8);
+                }
+            } else if word & 0xffc0_0000 == 0xf940_0000 && (extended || plain) && shifted.is_none()
+            {
+                // Folded `ldr xD, [xN, #(vtable + 8)]` reading `.method` directly (v24).
+                let imm = i64::from((word >> 10) & 0xfff) * 8;
+                if imm >= 8 {
                     shifted = Some(imm - 8);
                 }
             }

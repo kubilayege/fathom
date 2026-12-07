@@ -498,7 +498,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         }
                         // A base library class the runtime keeps.
                         (Base::Defaults, None) => {
-                            match Runtime::default_class(a.offset)
+                            match self
+                                .rt
+                                .default_class(a.offset)
                                 .and_then(|k| self.e.layout.primitives.get(&k))
                                 .and_then(|&d| self.rt.metadata.type_def(d))
                             {

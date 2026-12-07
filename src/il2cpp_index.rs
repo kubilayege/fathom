@@ -411,11 +411,57 @@ struct Registration {
     generic_instances: (u64, u64),
 }
 
+fn is_code_ptr_table(image: &Image<'_>, ptr: u64, count: u64) -> bool {
+    if count >= (1 << 24) {
+        return false;
+    }
+    if count == 0 {
+        return ptr == 0 || (ptr >= 0x40 && ptr.is_multiple_of(8) && image.bytes(ptr, 8).is_some());
+    }
+    if ptr == 0 || !ptr.is_multiple_of(8) {
+        return false;
+    }
+    (0..count.min(8)).all(|i| {
+        image
+            .pointer(ptr + 8 * i)
+            .is_some_and(|p| p == 0 || image.is_code(p))
+    }) && image
+        .pointer(ptr + 8 * (count - 1))
+        .is_some_and(|p| p == 0 || image.is_code(p))
+}
+
+fn module_rgctx_plausible(image: &Image<'_>, module: u64, has_adjustor_thunks: bool) -> bool {
+    let base = if has_adjustor_thunks { 64 } else { 48 };
+    let (Some(range_count), Some(ranges), Some(count), Some(entries)) = (
+        image.u64_at(module + base),
+        image.pointer(module + base + 8),
+        image.u64_at(module + base + 16),
+        image.pointer(module + base + 24),
+    ) else {
+        return false;
+    };
+    if range_count >= (1 << 24) || count >= (1 << 24) {
+        return false;
+    }
+    let ranges_ok = if range_count == 0 {
+        ranges == 0 || (ranges >= 0x40 && image.bytes(ranges, 1).is_some())
+    } else {
+        ranges >= 0x40 && image.bytes(ranges, 12 * range_count).is_some()
+    };
+    let entries_ok = if count == 0 {
+        entries == 0 || (entries >= 0x40 && image.bytes(entries, 1).is_some())
+    } else {
+        entries >= 0x40 && image.bytes(entries, 8 * count).is_some()
+    };
+    ranges_ok && entries_ok
+}
+
 fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Registration> {
     let mut modules = HashMap::new();
     let mut module_addrs = Vec::new();
     let mut method_pointers = None;
-    let generic_candidates: Vec<(u64, u64)>;
+    let mut code_modules_slot = None;
+    let mut flat_generic_pointers = None;
 
     if metadata.has_code_gen_modules() {
         let image_names: HashSet<&str> = (0..metadata.image_count())
@@ -453,22 +499,15 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
                 continue;
             }
             let addrs: Vec<u64> = found_modules.iter().map(|(_, _, m)| *m).collect();
-            let generic: Vec<(u64, u64)> = [120u64, 112, 104, 96]
-                .iter()
-                .filter_map(|&back| {
-                    let base = slot.checked_sub(back)?;
-                    Some((image.pointer(base + 24)?, image.u64_at(base + 16)?))
-                })
-                .collect();
-            if code.replace((map, addrs, generic)).is_some() {
+            if code.replace((map, addrs, slot)).is_some() {
                 return Err("The library has more than one IL2CPP code registration".into());
             }
         }
-        let (map, addrs, cands) =
+        let (map, addrs, slot) =
             code.ok_or("Could not find the IL2CPP code registration for this metadata")?;
         modules = map;
         module_addrs = addrs;
-        generic_candidates = cands;
+        code_modules_slot = Some(slot);
     } else {
         // v24.0 / v24.1: flat methodPointers at +0/+8, genericMethodPointers at +32/+40.
         let max_method_idx = (0..metadata.method_count())
@@ -482,15 +521,31 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
             let Some(ptrs) = image.pointer(slot + 8) else {
                 continue;
             };
+            if !is_code_ptr_table(image, ptrs, expected_count) {
+                continue;
+            }
+            let (Some(rev_count), Some(rev_ptrs)) =
+                (image.u64_at(slot + 16), image.pointer(slot + 24))
+            else {
+                continue;
+            };
+            if !is_code_ptr_table(image, rev_ptrs, rev_count) {
+                continue;
+            }
             let (Some(gen_count), Some(gen_ptrs)) =
                 (image.u64_at(slot + 32), image.pointer(slot + 40))
             else {
                 continue;
             };
-            let sample_ok = (0..expected_count.min(8))
-                .all(|i| image.u64_at(ptrs + 8 * i).is_some())
-                && (expected_count == 0 || image.u64_at(ptrs + 8 * (expected_count - 1)).is_some());
-            if !sample_ok || gen_count >= (1 << 24) {
+            if !is_code_ptr_table(image, gen_ptrs, gen_count) {
+                continue;
+            }
+            let (Some(inv_count), Some(inv_ptrs)) =
+                (image.u64_at(slot + 48), image.pointer(slot + 56))
+            else {
+                continue;
+            };
+            if !is_code_ptr_table(image, inv_ptrs, inv_count) {
                 continue;
             }
             if code
@@ -503,7 +558,7 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
         let (m_ptrs, g_ptrs) =
             code.ok_or("Could not find the IL2CPP code registration for this metadata")?;
         method_pointers = Some(m_ptrs);
-        generic_candidates = vec![g_ptrs];
+        flat_generic_pointers = Some(g_ptrs);
     }
 
     // Il2CppMetadataRegistration holds the type count twice in a row: once for the
@@ -529,15 +584,37 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
         else {
             continue;
         };
-        let Some(field_offsets) = image.pointer(slot + 8) else {
+        let (Some(field_offsets), Some(type_sizes)) =
+            (image.pointer(slot + 8), image.pointer(slot + 24))
+        else {
             continue;
         };
-        // The first type must be a readable Il2CppType.
+        // The type table, field offset table, and type size table must be readable pointers.
+        let valid_type_ptr = |at: u64| {
+            image.pointer(at).is_some_and(|p| {
+                p >= 0x40
+                    && image
+                        .u32_at(p + 8)
+                        .is_some_and(|bits| ((bits >> 16) as u8) != 0)
+            })
+        };
         if types.1 == 0
-            || image
-                .pointer(types.0)
-                .and_then(|first| image.u32_at(first + 8))
-                .is_none()
+            || types.1 >= (1 << 24)
+            || types.0 < 0x40
+            || !types.0.is_multiple_of(8)
+            || !valid_type_ptr(types.0)
+            || !valid_type_ptr(types.0 + 8 * (types.1 - 1))
+            || field_offsets < 0x40
+            || !field_offsets.is_multiple_of(8)
+            || type_sizes < 0x40
+            || !type_sizes.is_multiple_of(8)
+            || (type_count > 0
+                && (!image
+                    .pointer(field_offsets)
+                    .is_some_and(|p| p == 0 || (p >= 0x40 && image.u32_at(p).is_some()))
+                    || !image
+                        .pointer(type_sizes)
+                        .is_some_and(|p| p == 0 || (p >= 0x40 && image.bytes(p, 16).is_some()))))
         {
             continue;
         }
@@ -556,54 +633,104 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
     }
     let (generic_instances, generic_table, types, method_specs, field_offsets) =
         registration.ok_or("Could not find the IL2CPP metadata registration for this metadata")?;
-    let stride_candidates: &[u64] = if metadata.version() >= 29 {
-        &[16]
-    } else if !metadata.has_code_gen_modules() {
-        &[12]
-    } else {
-        &[16, 12]
-    };
-    let mut chosen = None;
-    for &stride in stride_candidates {
-        let mut valid = true;
-        let mut needed = 0u64;
+    let validate_generic_table = |stride: u64, gen_count: u64| -> bool {
         for index in 0..generic_table.1 {
             let Some(spec) = image.u32_at(generic_table.0 + stride * index) else {
-                valid = false;
-                break;
+                return false;
             };
             let Some(pointer) = image.u32_at(generic_table.0 + stride * index + 4) else {
-                valid = false;
-                break;
+                return false;
             };
-            if u64::from(spec) >= method_specs.1 {
-                valid = false;
-                break;
+            if u64::from(spec) >= method_specs.1
+                || (pointer != NONE && u64::from(pointer) >= gen_count)
+            {
+                return false;
             }
-            needed = needed.max(u64::from(pointer) + 1);
         }
-        if !valid {
-            continue;
+        true
+    };
+    let (generic_table_stride, generic_pointers) = if let Some(pair) = flat_generic_pointers {
+        if !validate_generic_table(12, pair.1) {
+            return Err("Could not find the IL2CPP generic method pointers".into());
         }
-        if let Some(pair) = generic_candidates
-            .iter()
-            .copied()
-            .filter(|&(_, count)| count >= needed && count < 1 << 24)
-            .min_by_key(|&(_, count)| count)
-        {
-            chosen = Some((stride, pair));
-            break;
+        (12u64, pair)
+    } else {
+        let slot = code_modules_slot
+            .ok_or("Could not find the IL2CPP code registration for this metadata")?;
+        let layouts: &[(u64, bool)] = match metadata.version() {
+            ..=24 => &[(120, true), (112, false), (96, false)],
+            27 => &[(104, true), (96, false)],
+            29 => &[(120, true), (104, true)],
+            _ => &[(120, true)],
+        };
+        let mut best: Option<(u64, (u64, u64))> = None;
+        for &(back, thunks) in layouts {
+            let Some(base) = slot.checked_sub(back) else {
+                continue;
+            };
+            let (Some(rev_count), Some(rev_ptrs)) = (image.u64_at(base), image.pointer(base + 8))
+            else {
+                continue;
+            };
+            if !is_code_ptr_table(image, rev_ptrs, rev_count) {
+                continue;
+            }
+            let (Some(gen_count), Some(gen_ptrs)) =
+                (image.u64_at(base + 16), image.pointer(base + 24))
+            else {
+                continue;
+            };
+            if !is_code_ptr_table(image, gen_ptrs, gen_count) {
+                continue;
+            }
+            if thunks {
+                let Some(thunk_ptrs) = image.pointer(base + 32) else {
+                    continue;
+                };
+                if thunk_ptrs != 0
+                    && (thunk_ptrs < 0x40
+                        || !thunk_ptrs.is_multiple_of(8)
+                        || !image
+                            .pointer(thunk_ptrs)
+                            .is_some_and(|p| p == 0 || image.is_code(p)))
+                {
+                    continue;
+                }
+            }
+            let inv_off = if thunks { 40 } else { 32 };
+            let (Some(inv_count), Some(inv_ptrs)) = (
+                image.u64_at(base + inv_off),
+                image.pointer(base + inv_off + 8),
+            ) else {
+                continue;
+            };
+            if !is_code_ptr_table(image, inv_ptrs, inv_count) {
+                continue;
+            }
+            let stride = if thunks { 16 } else { 12 };
+            if !validate_generic_table(stride, gen_count) {
+                continue;
+            }
+            if !module_addrs
+                .iter()
+                .all(|&module| module_rgctx_plausible(image, module, thunks))
+            {
+                continue;
+            }
+            if best.is_none_or(|(_, (_, best_count))| gen_count > best_count) {
+                best = Some((stride, (gen_ptrs, gen_count)));
+            }
         }
-    }
-    let (generic_table_stride, generic_pointers) =
-        chosen.ok_or("Could not find the IL2CPP generic method pointers")?;
+        best.ok_or("Could not find the IL2CPP generic method pointers")?
+    };
 
     let is_v27_2_plus = if metadata.version() >= 29 {
         true
     } else if metadata.version() < 27 || generic_table_stride == 12 {
         false
     } else {
-        let mut detected = None;
+        let mut saw_rgctx = false;
+        let mut all_v27_2 = true;
         for &module in &module_addrs {
             let (Some(count), Some(entries)) =
                 (image.u64_at(module + 80), image.pointer(module + 88))
@@ -613,22 +740,40 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
             if count == 0 {
                 continue;
             }
-            detected = Some(
-                image
-                    .pointer(entries + 8)
-                    .and_then(|d| image.u32_at(d))
-                    .is_some(),
-            );
-            break;
+            saw_rgctx = true;
+            let looks_v27_2 = image.bytes(entries, 16 * count).is_some()
+                && (0..count.min(16)).all(|i| {
+                    let e = entries + 16 * i;
+                    image.u32_at(e).is_some_and(|k| k <= 16)
+                        && image.u32_at(e + 4) == Some(0)
+                        && image
+                            .pointer(e + 8)
+                            .is_some_and(|d| d >= 0x40 && image.u32_at(d).is_some())
+                });
+            if !looks_v27_2 {
+                all_v27_2 = false;
+                break;
+            }
         }
-        detected.unwrap_or_else(|| {
-            (0..types.1.min(2048)).any(|i| {
-                image
+        if saw_rgctx {
+            all_v27_2
+        } else {
+            let mut valuetypes = 0usize;
+            let mut bit31 = 0usize;
+            for i in 0..types.1.min(2048) {
+                if let Some(bits) = image
                     .pointer(types.0 + 8 * i)
                     .and_then(|p| image.u32_at(p + 8))
-                    .is_some_and(|bits| ((bits >> 16) as u8) == T_VALUETYPE && (bits >> 31) != 0)
-            })
-        })
+                    && ((bits >> 16) as u8) == T_VALUETYPE
+                {
+                    valuetypes += 1;
+                    if (bits >> 31) != 0 {
+                        bit31 += 1;
+                    }
+                }
+            }
+            valuetypes > 0 && bit31 * 2 > valuetypes
+        }
     };
 
     Ok(Registration {
@@ -1306,5 +1451,880 @@ mod tests {
         assert!(index.instance_fields(2).is_empty());
         assert_eq!(index.type_named("Game.Derived"), Some(1));
         assert_eq!(index.type_named("Game.Missing"), None);
+    }
+
+    const META_MAGIC: u32 = 0xfab1_1baf;
+    const TEXT_VA: u64 = 0x10000;
+    const TEXT_OFF: u64 = 0x1000;
+    const DATA_VA: u64 = 0x20000;
+    const DATA_OFF: u64 = 0x2000;
+
+    fn push16(buf: &mut Vec<u8>, v: u16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[derive(Clone, Copy)]
+    enum MetaKind {
+        V24_0,
+        V24_1,
+        V24_2,
+        V27,
+        V29,
+    }
+
+    #[derive(Clone, Copy)]
+    struct IndexProfile {
+        name: &'static str,
+        version: u32,
+        meta_kind: MetaKind,
+        has_asm_hash_value: bool,
+        code_reg_back: Option<u64>,
+        has_adjustor_thunks: bool,
+        is_v27_2_plus: bool,
+    }
+
+    const INDEX_PROFILES: [IndexProfile; 9] = [
+        IndexProfile {
+            name: "v24.0",
+            version: 24,
+            meta_kind: MetaKind::V24_0,
+            has_asm_hash_value: true,
+            code_reg_back: None,
+            has_adjustor_thunks: false,
+            is_v27_2_plus: false,
+        },
+        IndexProfile {
+            name: "v24.1",
+            version: 24,
+            meta_kind: MetaKind::V24_1,
+            has_asm_hash_value: true,
+            code_reg_back: None,
+            has_adjustor_thunks: false,
+            is_v27_2_plus: false,
+        },
+        IndexProfile {
+            name: "v24.2",
+            version: 24,
+            meta_kind: MetaKind::V24_2,
+            has_asm_hash_value: true,
+            code_reg_back: Some(96),
+            has_adjustor_thunks: false,
+            is_v27_2_plus: false,
+        },
+        IndexProfile {
+            name: "v24.5",
+            version: 24,
+            meta_kind: MetaKind::V24_2,
+            has_asm_hash_value: false,
+            code_reg_back: Some(120),
+            has_adjustor_thunks: true,
+            is_v27_2_plus: false,
+        },
+        IndexProfile {
+            name: "v27.0",
+            version: 27,
+            meta_kind: MetaKind::V27,
+            has_asm_hash_value: false,
+            code_reg_back: Some(96),
+            has_adjustor_thunks: false,
+            is_v27_2_plus: false,
+        },
+        IndexProfile {
+            name: "v27.1",
+            version: 27,
+            meta_kind: MetaKind::V27,
+            has_asm_hash_value: false,
+            code_reg_back: Some(104),
+            has_adjustor_thunks: true,
+            is_v27_2_plus: false,
+        },
+        IndexProfile {
+            name: "v27.2",
+            version: 27,
+            meta_kind: MetaKind::V27,
+            has_asm_hash_value: false,
+            code_reg_back: Some(104),
+            has_adjustor_thunks: true,
+            is_v27_2_plus: true,
+        },
+        IndexProfile {
+            name: "v29.0",
+            version: 29,
+            meta_kind: MetaKind::V29,
+            has_asm_hash_value: false,
+            code_reg_back: Some(104),
+            has_adjustor_thunks: true,
+            is_v27_2_plus: true,
+        },
+        IndexProfile {
+            name: "v29.1",
+            version: 29,
+            meta_kind: MetaKind::V29,
+            has_asm_hash_value: false,
+            code_reg_back: Some(120),
+            has_adjustor_thunks: true,
+            is_v27_2_plus: true,
+        },
+    ];
+
+    struct ElfBuilder {
+        text: Vec<u8>,
+        data: Vec<u8>,
+        relocs: Vec<(u64, u64)>,
+        map_va_zero: bool,
+    }
+
+    impl ElfBuilder {
+        fn new() -> Self {
+            let mut text = Vec::with_capacity(0x200);
+            for _ in 0..128 {
+                text.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+            }
+            Self {
+                text,
+                data: Vec::new(),
+                relocs: Vec::new(),
+                map_va_zero: false,
+            }
+        }
+
+        fn align(&mut self, align: usize) {
+            let rem = self.data.len() % align;
+            if rem != 0 {
+                self.data.resize(self.data.len() + (align - rem), 0);
+            }
+        }
+
+        fn alloc_bytes(&mut self, bytes: &[u8], align: usize) -> u64 {
+            self.align(align);
+            let va = DATA_VA + self.data.len() as u64;
+            self.data.extend_from_slice(bytes);
+            va
+        }
+
+        fn alloc_cstr(&mut self, s: &str) -> u64 {
+            let mut bytes = s.as_bytes().to_vec();
+            bytes.push(0);
+            self.alloc_bytes(&bytes, 1)
+        }
+
+        fn alloc_u32(&mut self, v: u32) -> u64 {
+            self.alloc_bytes(&v.to_le_bytes(), 4)
+        }
+
+        fn alloc_u32s(&mut self, vals: &[u32]) -> u64 {
+            self.align(4);
+            let va = DATA_VA + self.data.len() as u64;
+            for &v in vals {
+                self.data.extend_from_slice(&v.to_le_bytes());
+            }
+            va
+        }
+
+        fn alloc_u64s(&mut self, vals: &[u64]) -> u64 {
+            self.align(8);
+            let va = DATA_VA + self.data.len() as u64;
+            for &v in vals {
+                self.data.extend_from_slice(&v.to_le_bytes());
+            }
+            va
+        }
+
+        fn alloc_ptrs(&mut self, vals: &[u64], relocate: bool) -> u64 {
+            self.align(8);
+            let va = DATA_VA + self.data.len() as u64;
+            for (i, &v) in vals.iter().enumerate() {
+                if relocate && v != 0 {
+                    self.relocs.push((va + 8 * i as u64, v));
+                    self.data.extend_from_slice(&0u64.to_le_bytes());
+                } else {
+                    self.data.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            va
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            let mut dynamic_va_sz = None;
+            if !self.relocs.is_empty() {
+                self.align(8);
+                let rela_va = DATA_VA + self.data.len() as u64;
+                let rela_sz = (self.relocs.len() * 24) as u64;
+                for &(slot, addend) in &self.relocs {
+                    self.data.extend_from_slice(&slot.to_le_bytes());
+                    self.data.extend_from_slice(&1027u64.to_le_bytes()); // R_AARCH64_RELATIVE
+                    self.data.extend_from_slice(&addend.to_le_bytes());
+                }
+                self.align(8);
+                let dyn_va = DATA_VA + self.data.len() as u64;
+                for (tag, val) in [(7u64, rela_va), (8, rela_sz), (9, 24), (0, 0)] {
+                    self.data.extend_from_slice(&tag.to_le_bytes());
+                    self.data.extend_from_slice(&val.to_le_bytes());
+                }
+                dynamic_va_sz = Some((dyn_va, 64u64));
+            }
+
+            let total_size = DATA_OFF as usize + self.data.len().max(0x100);
+            let mut out = vec![0u8; total_size];
+
+            let mut phdrs: Vec<(u32, u32, u64, u64, u64)> = Vec::new();
+            if self.map_va_zero {
+                phdrs.push((1, 4, 0, 0, TEXT_OFF));
+            }
+            phdrs.push((1, 5, TEXT_OFF, TEXT_VA, self.text.len() as u64));
+            phdrs.push((1, 6, DATA_OFF, DATA_VA, self.data.len() as u64));
+            if let Some((dyn_va, dyn_sz)) = dynamic_va_sz {
+                phdrs.push((2, 6, DATA_OFF + (dyn_va - DATA_VA), dyn_va, dyn_sz));
+            }
+
+            out[0..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+            out[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+            out[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+            out[20..24].copy_from_slice(&1u32.to_le_bytes());
+            out[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes());
+            out[0x34..0x36].copy_from_slice(&64u16.to_le_bytes());
+            out[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+            out[0x38..0x3a].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+
+            for (i, &(p_type, p_flags, p_off, p_vaddr, p_sz)) in phdrs.iter().enumerate() {
+                let at = 0x40 + i * 56;
+                out[at..at + 4].copy_from_slice(&p_type.to_le_bytes());
+                out[at + 4..at + 8].copy_from_slice(&p_flags.to_le_bytes());
+                out[at + 8..at + 16].copy_from_slice(&p_off.to_le_bytes());
+                out[at + 16..at + 24].copy_from_slice(&p_vaddr.to_le_bytes());
+                out[at + 24..at + 32].copy_from_slice(&p_vaddr.to_le_bytes());
+                out[at + 32..at + 40].copy_from_slice(&p_sz.to_le_bytes());
+                out[at + 40..at + 48].copy_from_slice(&p_sz.to_le_bytes());
+                out[at + 48..at + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+            }
+
+            out[TEXT_OFF as usize..TEXT_OFF as usize + self.text.len()].copy_from_slice(&self.text);
+            out[DATA_OFF as usize..DATA_OFF as usize + self.data.len()].copy_from_slice(&self.data);
+            out
+        }
+    }
+
+    struct IndexFixtureOpts {
+        generic_rows: usize,
+        emit_module_rgctx: bool,
+        rev_pinvoke_count: usize,
+        invoker_count: usize,
+        map_va_zero: bool,
+        use_relocations: bool,
+    }
+
+    impl Default for IndexFixtureOpts {
+        fn default() -> Self {
+            Self {
+                generic_rows: 2,
+                emit_module_rgctx: true,
+                rev_pinvoke_count: 0,
+                invoker_count: 1,
+                map_va_zero: false,
+                use_relocations: false,
+            }
+        }
+    }
+
+    fn build_index_metadata(profile: IndexProfile) -> Vec<u8> {
+        let sections = match profile.meta_kind {
+            MetaKind::V24_0 | MetaKind::V24_1 => 33,
+            MetaKind::V24_2 => 32,
+            MetaKind::V27 | MetaKind::V29 => 31,
+        };
+        let header_size = 8 + sections * 8;
+        let is_v24_0 = matches!(profile.meta_kind, MetaKind::V24_0);
+        let has_rgctx = matches!(profile.meta_kind, MetaKind::V24_0 | MetaKind::V24_1);
+        let images_sec = if has_rgctx { 21 } else { 20 };
+        let assemblies_sec = if has_rgctx { 22 } else { 21 };
+
+        let strings = b"\0Game\0Player\0Box`1\0Jump\0Eval\0Get\0val\0other\0hp\0box\0item\0T\0U\0Assembly-CSharp.dll\0Assembly-CSharp\0en-US\0";
+        let off = |needle: &[u8]| -> u32 {
+            let mut pat = Vec::with_capacity(needle.len() + 2);
+            pat.push(0);
+            pat.extend_from_slice(needle);
+            pat.push(0);
+            strings
+                .windows(pat.len())
+                .position(|w| w == pat.as_slice())
+                .unwrap() as u32
+                + 1
+        };
+
+        let mut secs: Vec<Vec<u8>> = vec![Vec::new(); sections];
+        secs[2] = strings.to_vec();
+
+        // Parameter default (sec 6) + default value data (sec 8): param 1 (`other`) = 42
+        push32(&mut secs[6], 1); // parameter_index = 1
+        push32(&mut secs[6], 3); // type_index = 3 (I4)
+        push32(&mut secs[6], 0); // data_offset = 0
+        if profile.version < 29 {
+            secs[8].extend_from_slice(&42i32.to_le_bytes());
+        } else {
+            // compressed_i32(42): 42 << 1 = 84 = 0x54
+            secs[8].push(0x54);
+        }
+
+        // Methods (sec 5)
+        let emit_method = |m: &mut Vec<u8>,
+                           name: &[u8],
+                           declaring: u32,
+                           ret: u32,
+                           param_start: u32,
+                           param_count: u16,
+                           gen_container: u32,
+                           method_idx: u32,
+                           token: u32| {
+            push32(m, off(name));
+            push32(m, declaring);
+            push32(m, ret);
+            push32(m, param_start);
+            if is_v24_0 {
+                push32(m, 0);
+            }
+            push32(m, gen_container);
+            if has_rgctx {
+                push32(m, method_idx);
+                push32(m, 0);
+                push32(m, NONE);
+                push32(m, NONE);
+                push32(m, 0);
+            }
+            push32(m, token);
+            push16(m, 0x0006); // public
+            push16(m, 0);
+            push16(m, 0xffff);
+            push16(m, param_count);
+        };
+        emit_method(&mut secs[5], b"Jump", 0, 3, 0, 2, NONE, 0, 0x0600_0001);
+        emit_method(&mut secs[5], b"Eval", 0, 5, 2, 0, 1, NONE, 0x0600_0002);
+        emit_method(&mut secs[5], b"Get", 1, 6, 2, 0, NONE, NONE, 0x0600_0003);
+
+        // Parameters (sec 10)
+        for &(name, tok, ty) in &[
+            (&b"val"[..], 0x0800_0001u32, 2u32),
+            (&b"other"[..], 0x0800_0002u32, 3u32),
+        ] {
+            push32(&mut secs[10], off(name));
+            push32(&mut secs[10], tok);
+            if is_v24_0 {
+                push32(&mut secs[10], 0);
+            }
+            push32(&mut secs[10], ty);
+        }
+
+        // Fields (sec 11)
+        for &(name, ty, tok) in &[
+            (&b"hp"[..], 3u32, 0x0400_0001u32),
+            (&b"box"[..], 4u32, 0x0400_0002u32),
+            (&b"item"[..], 6u32, 0x0400_0003u32),
+        ] {
+            push32(&mut secs[11], off(name));
+            push32(&mut secs[11], ty);
+            if is_v24_0 {
+                push32(&mut secs[11], 0);
+            }
+            push32(&mut secs[11], tok);
+        }
+
+        // GenericParameters (sec 12)
+        for &(container, name) in &[(0u32, &b"T"[..]), (1u32, &b"U"[..])] {
+            push32(&mut secs[12], container);
+            push32(&mut secs[12], off(name));
+            push16(&mut secs[12], 0);
+            push16(&mut secs[12], 0);
+            push16(&mut secs[12], 0);
+            push16(&mut secs[12], 0);
+        }
+
+        // GenericContainers (sec 14)
+        for &(owner, count, is_method, pstart) in &[(1u32, 1u32, 0u32, 0u32), (1, 1, 1, 1)] {
+            push32(&mut secs[14], owner);
+            push32(&mut secs[14], count);
+            push32(&mut secs[14], is_method);
+            push32(&mut secs[14], pstart);
+        }
+
+        // TypeDefs (sec 19)
+        let emit_type = |t: &mut Vec<u8>,
+                         name: &[u8],
+                         byval: u32,
+                         gen_container: u32,
+                         field_start: u32,
+                         field_count: u16,
+                         method_start: u32,
+                         method_count: u16,
+                         bits: u32,
+                         token: u32| {
+            push32(t, off(name));
+            push32(t, off(b"Game"));
+            if is_v24_0 {
+                push32(t, 0);
+            }
+            push32(t, byval);
+            if profile.version == 24 {
+                push32(t, byval);
+            }
+            push32(t, NONE);
+            push32(t, NONE);
+            push32(t, byval);
+            if has_rgctx {
+                push32(t, NONE);
+                push32(t, 0);
+            }
+            push32(t, gen_container);
+            push32(t, 0x0010_0001);
+            push32(t, field_start);
+            push32(t, method_start);
+            for _ in 0..6 {
+                push32(t, 0);
+            }
+            push16(t, method_count);
+            push16(t, 0);
+            push16(t, field_count);
+            push16(t, 0);
+            push16(t, 0);
+            push16(t, 0);
+            push16(t, 0);
+            push16(t, 0);
+            push32(t, bits);
+            push32(t, token);
+        };
+        emit_type(
+            &mut secs[19],
+            b"Player",
+            0,
+            NONE,
+            0,
+            2,
+            0,
+            2,
+            0,
+            0x0200_0002,
+        );
+        emit_type(&mut secs[19], b"Box`1", 1, 0, 2, 1, 2, 1, 1, 0x0200_0003);
+
+        // ImageDef
+        {
+            let img = &mut secs[images_sec];
+            push32(img, off(b"Assembly-CSharp.dll"));
+            push32(img, 0);
+            push32(img, 0);
+            push32(img, 2);
+            push32(img, 0);
+            push32(img, 0);
+            push32(img, NONE);
+            push32(img, 1);
+            if !is_v24_0 {
+                push32(img, 0);
+                push32(img, 0);
+            }
+        }
+
+        // AssemblyDef
+        {
+            let asm = &mut secs[assemblies_sec];
+            push32(asm, 0);
+            push32(asm, if is_v24_0 { 0 } else { 0x2000_0001 });
+            push32(asm, 0);
+            push32(asm, 0);
+            push32(asm, off(b"Assembly-CSharp"));
+            push32(asm, off(b"en-US"));
+            if profile.has_asm_hash_value {
+                push32(asm, 0);
+            }
+            push32(asm, 0);
+            push32(asm, 0x8004);
+            push32(asm, 0);
+            push32(asm, 0);
+            for v in [1u32, 0, 0, 0] {
+                push32(asm, v);
+            }
+            asm.extend_from_slice(&[0u8; 8]);
+        }
+
+        let mut out = vec![0u8; header_size];
+        out[0..4].copy_from_slice(&META_MAGIC.to_le_bytes());
+        out[4..8].copy_from_slice(&profile.version.to_le_bytes());
+        for (i, sec) in secs.iter().enumerate() {
+            let offset = out.len() as u32;
+            let len = sec.len() as u32;
+            out[8 + i * 8..12 + i * 8].copy_from_slice(&offset.to_le_bytes());
+            out[12 + i * 8..16 + i * 8].copy_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(sec);
+        }
+        out
+    }
+
+    fn build_index_elf(profile: IndexProfile, opts: &IndexFixtureOpts) -> (Vec<u8>, u64, u64, u64) {
+        let mut elf = ElfBuilder::new();
+        elf.map_va_zero = opts.map_va_zero;
+        let rel = opts.use_relocations;
+
+        let method_jump_va = TEXT_VA + 0x10;
+        let generic_eval_va = TEXT_VA + 0x40;
+        let generic_get_va = TEXT_VA + 0x80;
+        let invoker_va = TEXT_VA + 0xc0;
+        let rev_pinvoke_va = TEXT_VA + 0xe0;
+        let adjustor_va = TEXT_VA + 0x100;
+
+        let alloc_ty = |elf: &mut ElfBuilder, data: u64, data_is_ptr: bool, bits: u32| -> u64 {
+            let va = elf.alloc_ptrs(&[data], rel && data_is_ptr);
+            elf.alloc_u32s(&[bits, 0]);
+            va
+        };
+
+        let make_bits = |attrs: u16, k: u8, byref: bool, other_bit: bool, vt_flag: bool| -> u32 {
+            let mut b = u32::from(attrs) | (u32::from(k) << 16);
+            if profile.is_v27_2_plus {
+                if byref {
+                    b |= 1 << 29;
+                }
+                if other_bit {
+                    b |= 1 << 30;
+                }
+                if vt_flag {
+                    b |= 1 << 31;
+                }
+            } else {
+                if byref {
+                    b |= 1 << 30;
+                }
+                if other_bit {
+                    b |= 1 << 29;
+                }
+            }
+            b
+        };
+
+        let ty0 = alloc_ty(
+            &mut elf,
+            0,
+            false,
+            make_bits(0, T_CLASS, false, false, false),
+        );
+        let ty1 = alloc_ty(
+            &mut elf,
+            1,
+            false,
+            make_bits(0, T_VALUETYPE, false, false, true),
+        );
+        // ty2: `ref int` (byref=true, attrs=0 -> "ref int")
+        let ty2 = alloc_ty(&mut elf, 0, false, make_bits(0, T_I4, true, false, false));
+        // ty3: `int` (byref=false, opposite bit set to prove exact bit 30 vs 29)
+        let ty3 = alloc_ty(&mut elf, 0, false, make_bits(0, T_I4, false, true, false));
+
+        // GenericInst #0: [Int32]
+        let inst0_argv = elf.alloc_ptrs(&[ty3], rel);
+        let inst0 = elf.alloc_u64s(&[1]);
+        elf.alloc_ptrs(&[inst0_argv], rel);
+
+        let gc0 = if profile.version < 27 {
+            let va = elf.alloc_u64s(&[1]);
+            elf.alloc_ptrs(&[inst0, 0, 0], rel);
+            va
+        } else {
+            elf.alloc_ptrs(&[ty1, inst0, 0, 0], rel)
+        };
+        let ty4 = alloc_ty(
+            &mut elf,
+            gc0,
+            true,
+            make_bits(0, T_GENERICINST, false, false, false),
+        );
+        let ty5 = alloc_ty(
+            &mut elf,
+            1,
+            false,
+            make_bits(0, T_MVAR, false, false, false),
+        );
+        let ty6 = alloc_ty(&mut elf, 0, false, make_bits(0, T_VAR, false, false, false));
+
+        let types_arr = elf.alloc_ptrs(&[ty0, ty1, ty2, ty3, ty4, ty5, ty6], rel);
+        let generic_classes_arr = elf.alloc_ptrs(&[gc0], rel);
+        let generic_insts_arr = elf.alloc_ptrs(&[inst0], rel);
+        let method_specs_arr = elf.alloc_u32s(&[1, NONE, 0, 2, 0, NONE]);
+
+        let mut gmt_words = Vec::new();
+        for row in 0..opts.generic_rows {
+            gmt_words.push(row as u32);
+            gmt_words.push(row as u32);
+            gmt_words.push(0);
+            if profile.has_adjustor_thunks {
+                gmt_words.push(if row == 0 { NONE } else { 0 });
+            }
+        }
+        let gmt_arr = elf.alloc_u32s(&gmt_words);
+
+        let fo_type0 = elf.alloc_u32s(&[0x10, 0x18]);
+        let fo_type1 = elf.alloc_u32s(&[0x10]);
+        let field_offsets_arr = elf.alloc_ptrs(&[fo_type0, fo_type1], rel);
+
+        let ts_type0 = elf.alloc_u32s(&[32, (-1i32) as u32, 4, 0]);
+        let ts_type1 = elf.alloc_u32s(&[24, 8, 0, 0]);
+        let type_sizes_arr = elf.alloc_ptrs(&[ts_type0, ts_type1], rel);
+
+        // Il2CppMetadataRegistration
+        {
+            elf.alloc_u64s(&[1]); // +0
+            elf.alloc_ptrs(&[generic_classes_arr], rel); // +8
+            elf.alloc_u64s(&[1]); // +16
+            elf.alloc_ptrs(&[generic_insts_arr], rel); // +24
+            elf.alloc_u64s(&[opts.generic_rows as u64]); // +32
+            elf.alloc_ptrs(&[gmt_arr], rel); // +40
+            elf.alloc_u64s(&[7]); // +48
+            elf.alloc_ptrs(&[types_arr], rel); // +56
+            elf.alloc_u64s(&[2]); // +64
+            elf.alloc_ptrs(&[method_specs_arr], rel); // +72
+            elf.alloc_u64s(&[2]); // +80
+            elf.alloc_ptrs(&[field_offsets_arr], rel); // +88
+            elf.alloc_u64s(&[2]); // +96
+            elf.alloc_ptrs(&[type_sizes_arr], rel); // +104
+            elf.alloc_u64s(&[0, 0]); // +112, +120
+        }
+
+        let gen_ptrs_vec = vec![generic_eval_va, generic_get_va];
+        let gen_ptrs_arr = elf.alloc_ptrs(&gen_ptrs_vec, rel);
+        let inv_ptrs_arr = if opts.invoker_count > 0 {
+            elf.alloc_ptrs(&vec![invoker_va; opts.invoker_count], rel)
+        } else {
+            0
+        };
+        let rev_ptrs_arr = if opts.rev_pinvoke_count > 0 {
+            elf.alloc_ptrs(&vec![rev_pinvoke_va; opts.rev_pinvoke_count], rel)
+        } else {
+            0
+        };
+        let adjustor_thunks_arr = elf.alloc_ptrs(&[adjustor_va], rel);
+
+        if let Some(back) = profile.code_reg_back {
+            let mod_name = elf.alloc_cstr("Assembly-CSharp.dll");
+            let mod_methods = elf.alloc_ptrs(&[method_jump_va, 0, 0], rel);
+            let mod_invokers = elf.alloc_u32s(&[0, 0, 0]);
+
+            let (rgctx_range_count, rgctx_ranges, rgctx_count, rgctxs) = if opts.emit_module_rgctx {
+                let ranges = elf.alloc_u32s(&[0x0600_0002, 0, 1]);
+                let entries = if profile.is_v27_2_plus {
+                    let d0 = elf.alloc_u32(4);
+                    elf.align(8);
+                    let va = elf.alloc_u32s(&[2, 0]);
+                    elf.alloc_ptrs(&[d0], rel);
+                    va
+                } else {
+                    elf.alloc_u32s(&[2, 4])
+                };
+                (1u64, ranges, 1u64, entries)
+            } else {
+                (0u64, 0u64, 0u64, 0u64)
+            };
+
+            let module = if profile.has_adjustor_thunks {
+                let va = elf.alloc_ptrs(&[mod_name], rel);
+                elf.alloc_u64s(&[3]);
+                elf.alloc_ptrs(&[mod_methods], rel);
+                elf.alloc_u64s(&[0]);
+                elf.alloc_ptrs(&[0, mod_invokers], rel);
+                elf.alloc_u64s(&[0]);
+                elf.alloc_ptrs(&[0], rel);
+                elf.alloc_u64s(&[rgctx_range_count]);
+                elf.alloc_ptrs(&[rgctx_ranges], rel);
+                elf.alloc_u64s(&[rgctx_count]);
+                elf.alloc_ptrs(&[rgctxs, 0], rel);
+                va
+            } else {
+                let va = elf.alloc_ptrs(&[mod_name], rel);
+                elf.alloc_u64s(&[3]);
+                elf.alloc_ptrs(&[mod_methods, mod_invokers], rel);
+                elf.alloc_u64s(&[0]);
+                elf.alloc_ptrs(&[0], rel);
+                elf.alloc_u64s(&[rgctx_range_count]);
+                elf.alloc_ptrs(&[rgctx_ranges], rel);
+                elf.alloc_u64s(&[rgctx_count]);
+                elf.alloc_ptrs(&[rgctxs, 0], rel);
+                va
+            };
+            let modules_arr = elf.alloc_ptrs(&[module], rel);
+
+            elf.alloc_u64s(&[0xdead_beef_cafe_babe; 4]);
+            let code_reg_start = elf.alloc_u64s(&[opts.rev_pinvoke_count as u64]);
+            elf.alloc_ptrs(&[rev_ptrs_arr], rel);
+            elf.alloc_u64s(&[gen_ptrs_vec.len() as u64]);
+            elf.alloc_ptrs(&[gen_ptrs_arr], rel);
+            if profile.has_adjustor_thunks {
+                elf.alloc_ptrs(&[adjustor_thunks_arr], rel);
+                elf.alloc_u64s(&[opts.invoker_count as u64]);
+                elf.alloc_ptrs(&[inv_ptrs_arr], rel);
+            } else {
+                elf.alloc_u64s(&[opts.invoker_count as u64]);
+                elf.alloc_ptrs(&[inv_ptrs_arr], rel);
+            }
+            let written = (DATA_VA + elf.data.len() as u64) - code_reg_start;
+            let pad_words = ((back - written) / 8) as usize;
+            elf.alloc_u64s(&vec![0u64; pad_words]);
+            elf.alloc_u64s(&[1]);
+            elf.alloc_ptrs(&[modules_arr], rel);
+        } else {
+            let flat_methods = elf.alloc_ptrs(&[method_jump_va], rel);
+            elf.alloc_u64s(&[1]);
+            elf.alloc_ptrs(&[flat_methods], rel);
+            elf.alloc_u64s(&[opts.rev_pinvoke_count as u64]);
+            elf.alloc_ptrs(&[rev_ptrs_arr], rel);
+            elf.alloc_u64s(&[gen_ptrs_vec.len() as u64]);
+            elf.alloc_ptrs(&[gen_ptrs_arr], rel);
+            elf.alloc_u64s(&[opts.invoker_count as u64]);
+            elf.alloc_ptrs(&[inv_ptrs_arr], rel);
+        }
+
+        (
+            elf.finish(),
+            method_jump_va,
+            generic_eval_va,
+            generic_get_va,
+        )
+    }
+
+    fn verify_index(profile: IndexProfile, opts: &IndexFixtureOpts) {
+        let meta = build_index_metadata(profile);
+        let (elf, method_jump_va, generic_eval_va, generic_get_va) = build_index_elf(profile, opts);
+        let index = Index::build(&elf, &meta)
+            .unwrap_or_else(|e| panic!("{}: Index::build failed: {e}", profile.name));
+
+        assert_eq!(index.metadata_version, profile.version, "{}", profile.name);
+        assert_eq!(index.assemblies.len(), 1, "{}", profile.name);
+        assert_eq!(
+            index.assemblies[0].name, "Assembly-CSharp",
+            "{}",
+            profile.name
+        );
+
+        // Types & fields (including pre-v27 vs v27+ Il2CppGenericClass)
+        let player_idx = index.type_named("Game.Player").expect("Game.Player");
+        let player = &index.types[player_idx as usize];
+        assert_eq!(player.kind, Kind::Class, "{}", profile.name);
+        assert_eq!(player.fields.len(), 2, "{}", profile.name);
+        assert_eq!(player.fields[0].name, "hp");
+        assert_eq!(player.fields[0].type_name, "int");
+        assert_eq!(player.fields[0].offset, Some(0x10));
+        assert_eq!(player.fields[0].shape, Shape::Integer(4));
+        assert_eq!(player.fields[1].name, "box");
+        assert_eq!(
+            player.fields[1].type_name, "Box<Int32>",
+            "{}: generic class field type",
+            profile.name
+        );
+        assert_eq!(player.fields[1].offset, Some(0x18));
+        assert_eq!(player.fields[1].shape, Shape::Other);
+
+        let box_idx = index.type_named("Game.Box`1").expect("Game.Box`1");
+        let box_ty = &index.types[box_idx as usize];
+        assert_eq!(box_ty.kind, Kind::Struct, "{}", profile.name);
+        assert!(box_ty.generic, "{}", profile.name);
+        assert_eq!(box_ty.fields[0].type_name, "T");
+
+        // Non-generic method: Jump(ref int val, int other = 42)
+        let jump = &index.methods[0];
+        assert_eq!(jump.name, "Jump", "{}", profile.name);
+        assert_eq!(jump.address, Some(method_jump_va), "{}", profile.name);
+        assert_eq!(
+            jump.signature, "public int Jump(ref int val, int other = 42)",
+            "{}: byref bit & default value",
+            profile.name
+        );
+        assert!(!jump.return_by_ref, "{}", profile.name);
+        assert_eq!(jump.parameters[0].shape, Shape::Pointer, "{}", profile.name);
+        assert_eq!(
+            jump.parameters[1].shape,
+            Shape::Integer(4),
+            "{}",
+            profile.name
+        );
+
+        // Generic method: Eval<U> -> [Int32]
+        let eval = &index.methods[1];
+        assert_eq!(eval.name, "Eval", "{}", profile.name);
+        assert_eq!(eval.address, None, "{}", profile.name);
+        assert_eq!(eval.instances.len(), 1, "{}", profile.name);
+        assert_eq!(
+            eval.instances[0].address, generic_eval_va,
+            "{}",
+            profile.name
+        );
+        assert_eq!(eval.instances[0].arguments, "Int32", "{}", profile.name);
+
+        // Method on generic type: Box<T>.Get -> [Int32]
+        let get = &index.methods[2];
+        assert_eq!(get.name, "Get", "{}", profile.name);
+        assert_eq!(get.address, None, "{}", profile.name);
+        if opts.generic_rows >= 2 {
+            assert_eq!(get.instances.len(), 1, "{}", profile.name);
+            assert_eq!(get.instances[0].address, generic_get_va, "{}", profile.name);
+            assert_eq!(get.instances[0].arguments, "Int32", "{}", profile.name);
+        }
+
+        // Segment & length mapping
+        assert_eq!(index.file_offset(method_jump_va), Some(TEXT_OFF + 0x10));
+        assert_eq!(
+            index.length(method_jump_va),
+            generic_eval_va - method_jump_va
+        );
+    }
+
+    #[test]
+    fn builds_index_from_synthetic_elf_across_v24_v27_v29() {
+        let opts = IndexFixtureOpts::default();
+        for profile in INDEX_PROFILES {
+            verify_index(profile, &opts);
+        }
+    }
+
+    #[test]
+    fn builds_index_with_disambiguation_edge_cases_and_relocations() {
+        // v24.2 and v27.0 with 1 generic row (12B stride)
+        for name in ["v24.2", "v27.0"] {
+            let profile = INDEX_PROFILES.into_iter().find(|p| p.name == name).unwrap();
+            verify_index(
+                profile,
+                &IndexFixtureOpts {
+                    generic_rows: 1,
+                    ..IndexFixtureOpts::default()
+                },
+            );
+        }
+        // v27.1 and v27.2 with VA-0 PT_LOAD and without module RGCTX
+        for name in ["v27.1", "v27.2"] {
+            let profile = INDEX_PROFILES.into_iter().find(|p| p.name == name).unwrap();
+            verify_index(
+                profile,
+                &IndexFixtureOpts {
+                    map_va_zero: true,
+                    ..IndexFixtureOpts::default()
+                },
+            );
+            verify_index(
+                profile,
+                &IndexFixtureOpts {
+                    emit_module_rgctx: false,
+                    ..IndexFixtureOpts::default()
+                },
+            );
+        }
+        // v29.0 and v29.1 with adjacent non-zero tables and DT_RELA relocations
+        for name in ["v29.0", "v29.1"] {
+            let profile = INDEX_PROFILES.into_iter().find(|p| p.name == name).unwrap();
+            verify_index(
+                profile,
+                &IndexFixtureOpts {
+                    generic_rows: 1,
+                    rev_pinvoke_count: 1,
+                    invoker_count: 1,
+                    use_relocations: true,
+                    ..IndexFixtureOpts::default()
+                },
+            );
+        }
     }
 }

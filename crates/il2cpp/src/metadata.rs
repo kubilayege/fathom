@@ -124,7 +124,7 @@ pub struct Metadata<'a> {
     data: &'a [u8],
     pub version: u32,
     pub layout: Layout,
-    has_assembly_hash_value: bool,
+    pub(crate) has_assembly_hash_value: bool,
     widths: Widths,
     /// The Il2CppType index of `System.Enum` (version 39 writes an enum's
     /// underlying type where its base type would be).
@@ -151,7 +151,6 @@ pub struct Metadata<'a> {
     rgctx_entries: Table<'a>,
     images: Table<'a>,
     assemblies: Table<'a>,
-    metadata_usage_lists: Table<'a>,
     metadata_usage_pairs: Table<'a>,
     field_refs: Table<'a>,
     referenced_assemblies: Table<'a>,
@@ -188,6 +187,7 @@ pub struct TypeDef<'a> {
     pub interfaces_count: u16,
     pub interface_offsets_count: u16,
     pub bits: u32,
+    pub packing: Option<u16>,
     pub token: u32,
 }
 
@@ -202,12 +202,7 @@ impl TypeDef<'_> {
 
     /// The packing size given in a `StructLayout`, when one was.
     pub fn packing(&self) -> Option<u16> {
-        // packing_size (bits 6..9) holds the log2 code; the specified one
-        // (bits 12..15) is kept when bit 10 says packing was not default.
-        (self.bits >> 10 & 1 == 0).then(|| {
-            let code = self.bits >> 12 & 0xf;
-            if code == 0 { 0 } else { 1 << (code - 1) }
-        })
+        self.packing
     }
 }
 
@@ -344,9 +339,29 @@ impl<'a> Metadata<'a> {
         //   v24.2 - v24.5: 32 sections (264 bytes, first section at 264)
         //   v27 / v29 / v31: 31 sections (256 bytes)
         //   v39: 31 sections * 12 bytes + 8 = 380 bytes
-        let first_offset = word(8)? as usize;
         let header_sections = if version == 24 {
-            if first_offset == 264 { 32 } else { 33 }
+            // Sections 0..=19 sit at identical header offsets across all v24
+            // sub-versions; cross-check the minimum non-zero section offset
+            // with methods/types row divisibility so aligned or reordered
+            // v24.2+ headers are still recognized.
+            let min_offset = (0..20usize)
+                .filter_map(|i| {
+                    let off = word(8 + i * 8).ok()? as usize;
+                    (off > 0).then_some(off)
+                })
+                .min();
+            let methods_len = word(12 + 5 * 8)? as usize;
+            let types_len = word(12 + 19 * 8)? as usize;
+            let v24_0_rows = methods_len.is_multiple_of(56) && types_len.is_multiple_of(104);
+            let v24_1_rows = methods_len.is_multiple_of(52) && types_len.is_multiple_of(100);
+            let v24_2_rows = methods_len.is_multiple_of(32) && types_len.is_multiple_of(92);
+            if min_offset == Some(264)
+                || (v24_2_rows && !v24_0_rows && !v24_1_rows && (methods_len > 0 || types_len > 0))
+            {
+                32
+            } else {
+                33
+            }
         } else {
             31
         };
@@ -388,18 +403,25 @@ impl<'a> Metadata<'a> {
                 let images_bytes = section(21)?;
                 let methods_bytes = section(5)?;
                 let params_bytes = section(10)?;
+                let fields_bytes = section(11)?;
+                let types_bytes = section(19)?;
                 let v24_0_fits = images_bytes.len().is_multiple_of(32)
                     && methods_bytes.len().is_multiple_of(56)
                     && params_bytes.len().is_multiple_of(16)
-                    && images_bytes.chunks_exact(32).all(|r| u32_at(r, 28) == 1);
+                    && fields_bytes.len().is_multiple_of(16)
+                    && types_bytes.len().is_multiple_of(104)
+                    && (images_bytes.is_empty()
+                        || images_bytes.chunks_exact(32).all(|r| u32_at(r, 28) == 1));
                 let v24_1_fits = images_bytes.len().is_multiple_of(40)
                     && methods_bytes.len().is_multiple_of(52)
-                    && params_bytes.len().is_multiple_of(12);
+                    && params_bytes.len().is_multiple_of(12)
+                    && fields_bytes.len().is_multiple_of(12)
+                    && types_bytes.len().is_multiple_of(100);
                 if v24_0_fits && !v24_1_fits {
                     Layout::V24_0
                 } else if v24_1_fits && !v24_0_fits {
                     Layout::V24_1
-                } else if v24_0_fits {
+                } else if v24_0_fits && !images_bytes.is_empty() {
                     Layout::V24_0
                 } else {
                     Layout::V24_1
@@ -453,17 +475,12 @@ impl<'a> Metadata<'a> {
         } else {
             empty_table(8)
         };
-        let (metadata_usage_lists, metadata_usage_pairs, field_refs_sec, ref_asms_sec) =
-            if version < 27 {
-                (
-                    table(22 + shift, 8)?,
-                    table(23 + shift, 8)?,
-                    24 + shift,
-                    25 + shift,
-                )
-            } else {
-                (empty_table(8), empty_table(8), 22, 23)
-            };
+        let (metadata_usage_pairs, field_refs_sec, ref_asms_sec) = if version < 27 {
+            let _ = table(22 + shift, 8)?; // metadataUsageLists
+            (table(23 + shift, 8)?, 24 + shift, 25 + shift)
+        } else {
+            (empty_table(8), 22, 23)
+        };
         let (attribute_data, attribute_ranges) = if version >= 29 {
             (section(24)?, table(25, 8)?)
         } else {
@@ -515,7 +532,6 @@ impl<'a> Metadata<'a> {
             rgctx_entries,
             images,
             assemblies,
-            metadata_usage_lists,
             metadata_usage_pairs,
             field_refs: table(field_refs_sec, 4 + w.ty)?,
             referenced_assemblies: table(ref_asms_sec, 4)?,
@@ -550,23 +566,14 @@ impl<'a> Metadata<'a> {
     }
 
     /// All `(destination_index, encoded_source_index)` pairs from pre-v27
-    /// `metadataUsageLists` / `metadataUsagePairs`.
+    /// `metadataUsagePairs`.
     pub fn metadata_usage_pairs(&self) -> Vec<(u32, u32)> {
-        let mut out = Vec::new();
-        for i in 0..self.metadata_usage_lists.len() as u32 {
-            let Some(list) = self.metadata_usage_lists.row(i) else {
-                continue;
-            };
-            let start = u32_at(list, 0);
-            let count = u32_at(list, 4);
-            for j in 0..count {
-                let Some(pair) = self.metadata_usage_pairs.row(start.wrapping_add(j)) else {
-                    break;
-                };
-                out.push((u32_at(pair, 0), u32_at(pair, 4)));
-            }
-        }
-        out
+        (0..self.metadata_usage_pairs.len() as u32)
+            .filter_map(|i| {
+                let pair = self.metadata_usage_pairs.row(i)?;
+                Some((u32_at(pair, 0), u32_at(pair, 4)))
+            })
+            .collect()
     }
 
     /// One `Il2CppRGCTXDefinition` from pre-v24.2 metadata (`v24.0`/`v24.1`),
@@ -664,7 +671,20 @@ impl<'a> Metadata<'a> {
             interfaces_count: c.u16(),
             interface_offsets_count: c.u16(),
             bits: c.u32(),
+            packing: None,
             token: c.u32(),
+        };
+        d.packing = if self.version >= 29 {
+            // packing_size (bits 6..9) holds the log2 code; the specified one
+            // (bits 12..15) is kept when bit 10 says packing was not default.
+            (d.bits >> 10 & 1 == 0).then(|| {
+                let code = (d.bits >> 12) & 0xf;
+                if code == 0 { 0 } else { 1 << (code - 1) }
+            })
+        } else {
+            // Pre-v29 stores packing_size directly in bits 6..9 (0 = default).
+            let code = (d.bits >> 6) & 0xf;
+            (code != 0).then(|| 1u16 << (code - 1))
         };
         // Version 39 keeps an enum's underlying type where the base type
         // goes; the base type is System.Enum.

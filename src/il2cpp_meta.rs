@@ -212,9 +212,25 @@ impl<'a> Metadata<'a> {
         let v39 = version >= 39;
         // Each section: offset and size; version 39 adds the row count.
         let entry = if v39 { 12 } else { 8 };
-        let first_offset = u32_at(data, 8).ok_or("Truncated metadata header")? as usize;
         let header_sections = if version == 24 {
-            if first_offset == 264 { 32 } else { 33 }
+            let min_offset = (0..20usize)
+                .filter_map(|i| {
+                    let off = u32_at(data, 8 + i * 8)? as usize;
+                    (off > 0).then_some(off)
+                })
+                .min();
+            let methods_len = u32_at(data, 12 + 5 * 8).ok_or("Truncated metadata header")? as usize;
+            let types_len = u32_at(data, 12 + 19 * 8).ok_or("Truncated metadata header")? as usize;
+            let v24_0_rows = methods_len.is_multiple_of(56) && types_len.is_multiple_of(104);
+            let v24_1_rows = methods_len.is_multiple_of(52) && types_len.is_multiple_of(100);
+            let v24_2_rows = methods_len.is_multiple_of(32) && types_len.is_multiple_of(92);
+            if min_offset == Some(264)
+                || (v24_2_rows && !v24_0_rows && !v24_1_rows && (methods_len > 0 || types_len > 0))
+            {
+                32
+            } else {
+                33
+            }
         } else {
             31
         };
@@ -260,20 +276,27 @@ impl<'a> Metadata<'a> {
                 let images_bytes = section(21)?;
                 let methods_bytes = section(5)?;
                 let params_bytes = section(10)?;
+                let fields_bytes = section(11)?;
+                let types_bytes = section(19)?;
                 let v24_0_fits = images_bytes.len().is_multiple_of(32)
                     && methods_bytes.len().is_multiple_of(56)
                     && params_bytes.len().is_multiple_of(16)
-                    && images_bytes
-                        .chunks_exact(32)
-                        .all(|r| u32_at(r, 28) == Some(1));
+                    && fields_bytes.len().is_multiple_of(16)
+                    && types_bytes.len().is_multiple_of(104)
+                    && (images_bytes.is_empty()
+                        || images_bytes
+                            .chunks_exact(32)
+                            .all(|r| u32_at(r, 28) == Some(1)));
                 let v24_1_fits = images_bytes.len().is_multiple_of(40)
                     && methods_bytes.len().is_multiple_of(52)
-                    && params_bytes.len().is_multiple_of(12);
+                    && params_bytes.len().is_multiple_of(12)
+                    && fields_bytes.len().is_multiple_of(12)
+                    && types_bytes.len().is_multiple_of(100);
                 if v24_0_fits && !v24_1_fits {
                     Layout::V24_0
                 } else if v24_1_fits && !v24_0_fits {
                     Layout::V24_1
-                } else if v24_0_fits {
+                } else if v24_0_fits && !images_bytes.is_empty() {
                     Layout::V24_0
                 } else {
                     Layout::V24_1

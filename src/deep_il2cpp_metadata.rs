@@ -163,9 +163,25 @@ impl<'a> Metadata<'a> {
         }
         let v39 = version >= 39;
         let entry = if v39 { 12 } else { 8 };
-        let first_offset = usize::try_from(number32(data, 8)?).ok()?;
         let header_sections = if version == 24 {
-            if first_offset == 264 { 32 } else { 33 }
+            let min_offset = (0..20usize)
+                .filter_map(|i| {
+                    let off = usize::try_from(number32(data, 8 + i * 8)?).ok()?;
+                    (off > 0).then_some(off)
+                })
+                .min();
+            let methods_len = usize::try_from(number32(data, 12 + 5 * 8)?).ok()?;
+            let types_len = usize::try_from(number32(data, 12 + 19 * 8)?).ok()?;
+            let v24_0_rows = methods_len.is_multiple_of(56) && types_len.is_multiple_of(104);
+            let v24_1_rows = methods_len.is_multiple_of(52) && types_len.is_multiple_of(100);
+            let v24_2_rows = methods_len.is_multiple_of(32) && types_len.is_multiple_of(92);
+            if min_offset == Some(264)
+                || (v24_2_rows && !v24_0_rows && !v24_1_rows && (methods_len > 0 || types_len > 0))
+            {
+                32
+            } else {
+                33
+            }
         } else {
             31
         };
@@ -218,7 +234,8 @@ impl<'a> Metadata<'a> {
                 } else if v24_0_fits {
                     let images = table_range(data, 21, entry, header_size).map(|r| &data[r]);
                     if images.is_some_and(|img| {
-                        img.len().is_multiple_of(32)
+                        !img.is_empty()
+                            && img.len().is_multiple_of(32)
                             && img.chunks_exact(32).all(|r| number32(r, 28) == Some(1))
                     }) {
                         Layout::V24_0
