@@ -244,6 +244,9 @@ pub fn enum_members(universe: &Universe, id: TypeDefId, value: i128) -> Option<V
         if row.flags & 0x50 != 0x50 {
             continue;
         }
+        if is_obsolete_error(universe, id.module, Token::new(TableId::Field, field)) {
+            continue;
+        }
         let Some(&constant) = module
             .relations
             .constant
@@ -290,6 +293,109 @@ pub fn enum_members(universe: &Universe, id: TypeDefId, value: i128) -> Option<V
 }
 
 /// Whether `parent` carries a custom attribute of type `namespace.name`.
+/// Whether `parent` carries `[System.ObsoleteAttribute(..., true)]`, whose
+/// use is a compile error (`CS0619`) rather than a warning.
+fn is_obsolete_error(universe: &Universe, module: ModuleId, parent: Token) -> bool {
+    let m = universe.module(module);
+    let metadata = m.metadata();
+    let tables = &metadata.tables;
+    m.relations
+        .custom_attributes
+        .get(&parent)
+        .into_iter()
+        .flatten()
+        .any(|&rid| {
+            let Ok(row) = CustomAttributeRow::read(tables, rid) else {
+                return false;
+            };
+            let (owner, sig_blob) = match row.constructor.table_id() {
+                Some(TableId::MemberRef) => {
+                    let Ok(mr) = MemberRefRow::read(tables, row.constructor.rid()) else {
+                        return false;
+                    };
+                    (
+                        mr.class,
+                        metadata.blobs.get(mr.signature.0).unwrap_or_default(),
+                    )
+                }
+                Some(TableId::MethodDef) => {
+                    let Ok(md) = MethodDefRow::read(tables, row.constructor.rid()) else {
+                        return false;
+                    };
+                    let Some(&o) = m.relations.method_owner.get(&row.constructor.rid()) else {
+                        return false;
+                    };
+                    (
+                        Token::new(TableId::TypeDef, o),
+                        metadata.blobs.get(md.signature.0).unwrap_or_default(),
+                    )
+                }
+                _ => return false,
+            };
+            let is_obsolete = universe
+                .full_name(module, owner)
+                .is_some_and(|(ns, names)| {
+                    ns == b"System" && names.last() == Some(&b"ObsoleteAttribute".as_slice())
+                });
+            if !is_obsolete {
+                return false;
+            }
+            let Ok(sig) = sig::method(sig_blob) else {
+                return false;
+            };
+            if sig.params.len() != 2
+                || !matches!(
+                    unmodified(&sig.params[0]),
+                    TypeSig::Primitive(Primitive::String)
+                )
+                || !matches!(
+                    unmodified(&sig.params[1]),
+                    TypeSig::Primitive(Primitive::Bool)
+                )
+            {
+                return false;
+            }
+            let blob = metadata.blobs.get(row.value.0).unwrap_or_default();
+            if blob.get(..2) != Some(&[0x01, 0x00]) {
+                return false;
+            }
+            let mut pos = 2usize;
+            let Some(&first) = blob.get(pos) else {
+                return false;
+            };
+            if first == 0xff {
+                pos += 1;
+            } else {
+                let (len, used) = if first & 0x80 == 0 {
+                    (usize::from(first), 1)
+                } else if first & 0xc0 == 0x80 {
+                    let Some(&b1) = blob.get(pos + 1) else {
+                        return false;
+                    };
+                    (((usize::from(first & 0x3f)) << 8) | usize::from(b1), 2)
+                } else if first & 0xe0 == 0xc0 {
+                    let Some(bs) = blob.get(pos + 1..pos + 4) else {
+                        return false;
+                    };
+                    (
+                        ((usize::from(first & 0x1f)) << 24)
+                            | (usize::from(bs[0]) << 16)
+                            | (usize::from(bs[1]) << 8)
+                            | usize::from(bs[2]),
+                        4,
+                    )
+                } else {
+                    return false;
+                };
+                pos = match pos.checked_add(used).and_then(|p| p.checked_add(len)) {
+                    Some(p) => p,
+                    None => return false,
+                };
+            }
+            blob.get(pos) == Some(&1)
+        })
+}
+
 pub fn has_attribute_in(
     universe: &Universe,
     module: ModuleId,
@@ -5990,5 +6096,76 @@ while (!(flag));";
             writer.fallback_initializer(inner_ctor.rid()).as_deref(),
             Some("base(default, default)")
         );
+    }
+
+    #[test]
+    fn enum_members_skips_obsolete_error_members() {
+        use fathom_cil::write::Builder;
+
+        let mut b = Builder::new();
+        let mod_name = b.string("Test.dll");
+        let guid = b.guid([3; 16]);
+        b.add(TableId::Module, &[0, mod_name, guid, 0, 0]);
+        let asm_name = b.string("Test");
+        let empty = b.string("");
+        b.add(
+            TableId::Assembly,
+            &[0x8004, 1, 0, 0, 0, 0, 0, asm_name, empty],
+        );
+        let corlib = b.string("mscorlib");
+        let asm_ref = b.add(TableId::AssemblyRef, &[4, 0, 0, 0, 0, 0, corlib, empty, 0]);
+        let sys_ns = b.string("System");
+        let enum_name = b.string("Enum");
+        let enum_ref = b.add(TableId::TypeRef, &[asm_ref.0, enum_name, sys_ns]);
+        let obs_name = b.string("ObsoleteAttribute");
+        let obs_ref = b.add(TableId::TypeRef, &[asm_ref.0, obs_name, sys_ns]);
+        let ctor_name = b.string(".ctor");
+        let obs_sig = b.blob(&[0x20, 0x02, 0x01, 0x0e, 0x02]); // instance void(string, bool)
+        let obs_ctor = b.add(TableId::MemberRef, &[obs_ref.0, ctor_name, obs_sig]);
+        let module_name = b.string("<Module>");
+        b.add(TableId::TypeDef, &[0, module_name, empty, 0, 1, 1]);
+
+        let ns = b.string("Demo");
+        let my_enum_name = b.string("Plat");
+        let my_enum = b.add(
+            TableId::TypeDef,
+            &[0x0010_0101, my_enum_name, ns, enum_ref.0, 1, 1],
+        );
+        let i4_field = b.blob(&[0x06, 0x08]);
+        let val_name = b.string("value__");
+        b.add(TableId::Field, &[0x0606, val_name, i4_field]);
+        let old_name = b.string("Old");
+        let old_f = b.add(TableId::Field, &[0x8056, old_name, i4_field]);
+        let warn_name = b.string("Warn");
+        let warn_f = b.add(TableId::Field, &[0x8056, warn_name, i4_field]);
+        let ok_name = b.string("Ok");
+        let ok_f = b.add(TableId::Field, &[0x8056, ok_name, i4_field]);
+
+        let c1 = b.blob(&1i32.to_le_bytes());
+        let c2 = b.blob(&2i32.to_le_bytes());
+        let c3 = b.blob(&3i32.to_le_bytes());
+        b.add(TableId::Constant, &[0x08, old_f.0, c1]);
+        b.add(TableId::Constant, &[0x08, warn_f.0, c2]);
+        b.add(TableId::Constant, &[0x08, ok_f.0, c3]);
+
+        // [Obsolete("no", true)] on Old; [Obsolete("warn", false)] on Warn.
+        let err_blob = b.blob(&[0x01, 0x00, 0x02, b'n', b'o', 0x01, 0x00, 0x00]);
+        let warn_blob = b.blob(&[0x01, 0x00, 0x04, b'w', b'a', b'r', b'n', 0x00, 0x00, 0x00]);
+        b.add(TableId::CustomAttribute, &[old_f.0, obs_ctor.0, err_blob]);
+        b.add(TableId::CustomAttribute, &[warn_f.0, obs_ctor.0, warn_blob]);
+
+        let bytes = b.finish(Token(0));
+        let files = vec![fathom_cil::LoadedFile {
+            path: std::path::PathBuf::from("Test.dll"),
+            bytes,
+        }];
+        let universe = Universe::new(&files);
+        let id = TypeDefId {
+            module: ModuleId(0),
+            rid: my_enum.rid(),
+        };
+        assert_eq!(enum_members(&universe, id, 1), None);
+        assert_eq!(enum_members(&universe, id, 2), Some(vec!["Warn".into()]));
+        assert_eq!(enum_members(&universe, id, 3), Some(vec!["Ok".into()]));
     }
 }
