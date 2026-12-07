@@ -1699,11 +1699,124 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         if returns {
             match op.get_out() {
-                Some(v) if self.is_needed(v) => self.store(v)?,
+                Some(v) if self.is_needed(v) => self.store_call_result(v, &callee.ret)?,
                 _ => self.asm.pop(),
             }
         }
         Ok(())
+    }
+
+    /// Converts a struct value of type `have` on the stack into a single-field
+    /// wrapper struct `want` (same size, one field of type `have` at offset 0)
+    /// via an accessible 1-argument constructor or field assignment; fails
+    /// closed otherwise.
+    fn wrap_single_field_struct(&mut self, have: &Ty, want: &Ty) -> R<()> {
+        if self.size_of(have) != self.size_of(want) {
+            fail!("a call returning a struct stored into a variable of another struct type");
+        }
+        let Some((owner, fields)) = self.struct_fields(want) else {
+            fail!("a call returning a struct stored into a variable of another struct type");
+        };
+        if fields.len() != 1 || fields[0].1 != 0 || fields[0].2 != *have {
+            fail!("a call returning a struct stored into a variable of another struct type");
+        }
+        let field_idx = fields[0].0;
+        let class_args: Vec<Ty> = match want {
+            Ty::GenericInst { args, .. } => args.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(d) = self.rt.metadata.type_def(owner) {
+            for mi in d.method_start..d.method_start + u32::from(d.method_count) {
+                let Some(m) = self.rt.metadata.method(mi) else {
+                    continue;
+                };
+                if mi == self.method
+                    || m.name != ".ctor"
+                    || m.flags & 0x10 != 0
+                    || m.parameter_count != 1
+                    || !self.accessible(owner, u32::from(m.flags & 7))
+                {
+                    continue;
+                }
+                let Some(param) = self.rt.metadata.parameter(m.parameter_start) else {
+                    continue;
+                };
+                if param.type_index == NONE {
+                    continue;
+                }
+                let raw = self.rt.registration.type_use(param.type_index);
+                if raw.by_ref && raw.attrs & 0x02 != 0 && raw.attrs & 0x01 == 0 {
+                    continue;
+                }
+                if subst(&raw.ty, &class_args, &[]) != *have {
+                    continue;
+                }
+                if raw.by_ref {
+                    let tmp = self.temp(have);
+                    self.asm.stloc(tmp);
+                    self.asm.ldloca(tmp);
+                }
+                let spec = (!class_args.is_empty()).then(|| crate::registration::MethodSpec {
+                    method: mi,
+                    class_args: class_args.clone(),
+                    method_args: Vec::new(),
+                });
+                let tok = self.method_token(mi, spec.as_ref());
+                self.asm.newobj(tok, 1);
+                return Ok(());
+            }
+        }
+        if self.field_visible(owner, field_idx) {
+            let f_idx = self
+                .rt
+                .metadata
+                .type_def(owner)
+                .map_or(0, |d| d.field_start)
+                + field_idx;
+            let read_only = self
+                .rt
+                .metadata
+                .field(f_idx)
+                .is_some_and(|f| self.rt.registration.type_use(f.type_index).attrs & 0x20 != 0);
+            let same_image = self.e.layout.fields[f_idx as usize].0 == self.e.image;
+            if !read_only || same_image {
+                let val_tmp = self.temp(have);
+                self.asm.stloc(val_tmp);
+                let out_tmp = self.temp(want);
+                let out_tok = self.e.type_def_or_ref(want);
+                self.asm.ldloca(out_tmp);
+                self.asm.initobj(out_tok);
+                self.asm.ldloca(out_tmp);
+                self.asm.ldloc(val_tmp);
+                let field_tok = self.field_token(owner, field_idx, want)?;
+                self.asm.stfld(field_tok);
+                self.asm.ldloc(out_tmp);
+                return Ok(());
+            }
+        }
+        fail!("a call returning a struct stored into a variable of another struct type");
+    }
+
+    fn store_call_result(&mut self, v: VarnodeId, ret: &Ty) -> R<()> {
+        if self.inline_targets.last() != Some(&v)
+            && self.is_struct(ret)
+            && let Ok(holder) = self.holder_of(v)
+        {
+            let declared = match holder {
+                Holder::Local(l) => self.local_types.get(&l).cloned(),
+                Holder::Arg(a) => {
+                    let p = &self.sig.params[usize::from(a)].ty;
+                    (!p.by_ref).then(|| p.ty.clone())
+                }
+            };
+            if let Some(d) = declared
+                && self.is_struct(&d)
+                && d != *ret
+            {
+                self.wrap_single_field_struct(ret, &d)?;
+            }
+        }
+        self.store(v)
     }
 
     /// The varnode a new object is kept in: the allocation's output.
@@ -1938,7 +2051,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             if returns {
                 match op.get_out() {
-                    Some(v) if self.is_needed(v) => self.store(v)?,
+                    Some(v) if self.is_needed(v) => self.store_call_result(v, &ret)?,
                     _ => self.asm.pop(),
                 }
             }
@@ -2070,7 +2183,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         if returns {
             match op.get_out() {
-                Some(v) if self.is_needed(v) => self.store(v)?,
+                Some(v) if self.is_needed(v) => self.store_call_result(v, &ret_ty)?,
                 _ => self.asm.pop(),
             }
         }
