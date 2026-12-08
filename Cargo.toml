@@ -1,6 +1,6 @@
 [package]
 name = "binary-inspector"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Fathom: a command-line decompiler for Unity IL2CPP games, and a binary section inspector."
 default-run = "fathom"

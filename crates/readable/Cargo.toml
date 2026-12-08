@@ -1,6 +1,6 @@
 [package]
 name = "fathom-readable"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Turns raw ARM64 pseudocode and verified method facts into Readable listings."
 
