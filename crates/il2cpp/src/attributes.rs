@@ -4,8 +4,8 @@
 //!   field/property values directly in `attributeData` / `attributeDataRange`.
 //! - Pre-v29 (`v24.0–v27.2`): `global-metadata.dat` stores each target's
 //!   attribute types in `attributesInfo` + `attributeTypes`, while
-//!   `libil2cpp.so` holds ARM64 `CustomAttributesCacheGenerator` callbacks
-//!   that invoke each attribute's `.ctor` and store fields/properties.
+//!   `libil2cpp.so` holds ARM64 or ARM32/Thumb-2 `CustomAttributesCacheGenerator`
+//!   callbacks that invoke each attribute's `.ctor` and store fields/properties.
 //!
 //! Both paths write standard ECMA-335 `CustomAttribute` blobs (II.23.3).
 
@@ -497,33 +497,86 @@ struct AttrTypeInfo {
 
 struct PreV29Context {
     get_type_from_handle_va: Option<u64>,
+    string_new_vas: HashSet<u64>,
     attr_cache: HashMap<u32, AttrTypeInfo>,
+}
+
+/// Follows a single unconditional branch (`b` on ARM64/ARM32, `b.w` on Thumb-2)
+/// so wrapper stubs like `il2cpp_string_new_wrapper` resolve to their underlying
+/// implementation VA.
+fn unwrap_single_branch(img: &crate::image::Image, va: u64) -> u64 {
+    let addr = va & !1;
+    if img.is_32bit() {
+        if addr & 2 != 0 || is_thumb_entry(img, addr) {
+            if let Some(b) = img.bytes(addr, 4) {
+                let hw1 = u16::from_le_bytes([b[0], b[1]]);
+                let hw2 = u16::from_le_bytes([b[2], b[3]]);
+                if let Some((false, target)) = decode_thumb32_branch(hw1, hw2, addr)
+                    && img.is_code(target)
+                {
+                    return target;
+                }
+            }
+            return addr;
+        }
+        if let Some(w) = img.u32_at(addr)
+            && w & 0xff00_0000 == 0xea00_0000
+        {
+            let imm24 = (((w & 0x00ff_ffff) as i32) << 8) >> 8;
+            let target = addr.wrapping_add_signed(8 + i64::from(imm24) * 4);
+            if img.is_code(target) {
+                return target;
+            }
+        }
+        return addr;
+    }
+    if let Some(w) = img.u32_at(addr)
+        && w & 0xfc00_0000 == 0x1400_0000
+    {
+        let imm26 = (((w & 0x03ff_ffff) as i32) << 6) >> 6;
+        let target = addr.wrapping_add((i64::from(imm26) * 4) as u64);
+        if img.is_code(target) {
+            return target;
+        }
+    }
+    addr
 }
 
 impl PreV29Context {
     fn new(e: &Emitter) -> Self {
+        let img = e.registration.image;
         let get_type_from_handle_va = e
             .layout
             .by_name
             .get(&("System".to_string(), "Type".to_string()))
             .and_then(|&type_def| {
                 let (img_idx, _) = e.layout.types[type_def as usize];
-                let img = e.metadata.image(img_idx)?;
+                let meta_img = e.metadata.image(img_idx)?;
                 let td = e.metadata.type_def(type_def)?;
                 for m in 0..u32::from(td.method_count) {
                     let method = e.metadata.method(td.method_start + m)?;
                     if method.name == "GetTypeFromHandle"
                         && method.flags & 0x10 != 0
                         && method.parameter_count == 1
-                        && let Some(va) = e.registration.method_pointer(img.name, method.token)
+                        && let Some(va) = e.registration.method_pointer(meta_img.name, method.token)
                     {
                         return Some(va);
                     }
                 }
                 None
             });
+        let mut string_new_vas = HashSet::default();
+        for (name, va) in img.dynamic_symbols() {
+            if matches!(name, "il2cpp_string_new" | "il2cpp_string_new_wrapper") && va != 0 {
+                let norm = va & !1;
+                string_new_vas.insert(norm);
+                let inner = unwrap_single_branch(img, va);
+                string_new_vas.insert(inner);
+            }
+        }
         Self {
             get_type_from_handle_va,
+            string_new_vas,
             attr_cache: HashMap::default(),
         }
     }
@@ -666,9 +719,7 @@ impl PreV29Context {
 fn write_pre_v29(e: &mut Emitter, image: &MetaImage, owners: &[Owner]) -> Result<()> {
     let mut ctx = PreV29Context::new(e);
     let mut seen_parents = HashSet::default();
-    // Generator decoding assumes AArch64 instructions; on 32-bit ARM fall back
-    // cleanly to parameterless constructors from `attributesInfo`/`attributeTypes`.
-    let decode_generators = !e.registration.image.is_32bit();
+    let is_32bit = e.registration.image.is_32bit();
     for owner in owners {
         if !seen_parents.insert(owner.parent) {
             continue;
@@ -689,13 +740,16 @@ fn write_pre_v29(e: &mut Emitter, image: &MetaImage, owners: &[Owner]) -> Result
                 _ => None,
             })
             .collect();
-        let decoded = decode_generators
-            .then(|| {
-                e.registration
-                    .custom_attribute_generator(image.name, gen_index)
-                    .map(|gen_va| decode_generator(e, &ctx, gen_va, &attr_defs))
-            })
-            .flatten();
+        let decoded = e
+            .registration
+            .custom_attribute_generator(image.name, gen_index)
+            .map(|gen_va| {
+                if is_32bit {
+                    decode_generator_arm32(e, &ctx, gen_va, &attr_defs)
+                } else {
+                    decode_generator(e, &ctx, gen_va, &attr_defs)
+                }
+            });
 
         for (i, attr_def) in attr_defs.iter().enumerate() {
             let Some(def) = *attr_def else {
@@ -807,6 +861,7 @@ enum RegVal {
     Addr(u64),
     Usage(u8, u32),
     TypeObj(u32),
+    StrLit(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -815,12 +870,22 @@ enum Target {
     Alloc(usize),
 }
 
+enum CallArgs {
+    Arm64 {
+        int_args: Box<[RegVal; 7]>,
+        fp_args: Box<[RegVal; 8]>,
+    },
+    Arm32 {
+        reg_args: Box<[RegVal; 3]>,
+        stack_args: Box<[RegVal; 10]>,
+    },
+}
+
 enum GenEvent {
     MemberCall {
         target: Target,
         callee: u64,
-        int_args: Box<[RegVal; 7]>,
-        fp_args: Box<[RegVal; 8]>,
+        args: CallArgs,
     },
     FieldStore {
         target: Target,
@@ -834,21 +899,30 @@ fn usage_at_slot(e: &Emitter, global: u64) -> Option<(u8, u32)> {
     if e.metadata.version < 27 {
         e.registration.usage_at(global)
     } else {
-        let raw = e.registration.image.u64_at(global)?;
+        if e.registration.image.is_code(global) {
+            return None;
+        }
+        let raw = e.registration.image.word_at(global)?;
         if raw & 1 == 0 || raw >> 32 != 0 {
             return None;
         }
-        Some((((raw >> 29) & 7) as u8, ((raw & 0x1fff_fffe) >> 1) as u32))
+        let kind = ((raw >> 29) & 7) as u8;
+        if !(1..=6).contains(&kind) {
+            return None;
+        }
+        Some((kind, ((raw & 0x1fff_fffe) >> 1) as u32))
     }
 }
 
 fn declared_storage_size(e: &Emitter, declared: &Ty) -> Option<u32> {
+    let ptr = e.registration.image.pointer_size() as u32;
     match declared {
         Ty::Primitive(k) => match *k {
             kind::BOOLEAN | kind::I1 | kind::U1 => Some(1),
             kind::CHAR | kind::I2 | kind::U2 => Some(2),
             kind::I4 | kind::U4 | kind::R4 => Some(4),
-            kind::I8 | kind::U8 | kind::R8 | kind::STRING | kind::OBJECT => Some(8),
+            kind::I8 | kind::U8 | kind::R8 => Some(8),
+            kind::STRING | kind::OBJECT => Some(ptr),
             _ => None,
         },
         Ty::Def {
@@ -866,9 +940,9 @@ fn declared_storage_size(e: &Emitter, declared: &Ty) -> Option<u32> {
             value_type: false,
         } => {
             let d = e.metadata.type_def(*def)?;
-            (d.namespace == "System" && d.name == "Type").then_some(8)
+            (d.namespace == "System" && d.name == "Type").then_some(ptr)
         }
-        Ty::SzArray(_) => Some(8),
+        Ty::SzArray(_) => Some(ptr),
         _ => None,
     }
 }
@@ -923,6 +997,10 @@ fn reg_to_typed(e: &Emitter, declared: &Ty, val: &RegVal) -> Option<Typed> {
                         value: Value::String(Some(s.to_string())),
                     })
                 }
+                RegVal::StrLit(s) => Some(Typed {
+                    ty: ValueType::Kind(kind::STRING),
+                    value: Value::String(Some(s.clone())),
+                }),
                 _ => None,
             },
             kind::OBJECT => match val {
@@ -937,6 +1015,10 @@ fn reg_to_typed(e: &Emitter, declared: &Ty, val: &RegVal) -> Option<Typed> {
                         value: Value::String(Some(s.to_string())),
                     })
                 }
+                RegVal::StrLit(s) => Some(Typed {
+                    ty: ValueType::Kind(kind::STRING),
+                    value: Value::String(Some(s.clone())),
+                }),
                 RegVal::TypeObj(ty_idx) => Some(Typed {
                     ty: ValueType::Type,
                     value: Value::Type(Some(e.registration.ty(*ty_idx))),
@@ -1148,8 +1230,10 @@ fn decode_generator(
                 events.push(GenEvent::MemberCall {
                     target,
                     callee,
-                    int_args: Box::new(std::array::from_fn(|i| x[i + 1].clone())),
-                    fp_args: Box::new(std::array::from_fn(|i| v[i].clone())),
+                    args: CallArgs::Arm64 {
+                        int_args: Box::new(std::array::from_fn(|i| x[i + 1].clone())),
+                        fp_args: Box::new(std::array::from_fn(|i| v[i].clone())),
+                    },
                 });
             }
         };
@@ -1273,6 +1357,14 @@ fn decode_generator(
                     if let RegVal::Usage(1 | 2, ty_idx) = x0 {
                         x[0] = RegVal::TypeObj(ty_idx);
                     }
+                } else if (ctx.string_new_vas.contains(&callee)
+                    || ctx
+                        .string_new_vas
+                        .contains(&unwrap_single_branch(img, callee)))
+                    && let RegVal::Addr(va) = x0
+                    && let Some(s) = img.c_string(va)
+                {
+                    x[0] = RegVal::StrLit(s.to_string());
                 } else if let RegVal::Usage(2, ty_idx) = x0 {
                     // `Il2CppType*` (usage kind 2) passed to `il2cpp_codegen_type_get_object`
                     // or a wrapper around `Type::GetTypeFromHandle`.
@@ -1742,8 +1834,90 @@ fn decode_generator(
         pc = next_pc;
     }
 
-    // Resolve recorded events against each attribute's metadata.
-    for event in events {
+    resolve_events(e, ctx, attr_defs, events, &alloc_to_attr, &mut out);
+    out
+}
+
+fn is_arm32_wide_param(e: &Emitter, declared: &Ty) -> bool {
+    match declared {
+        Ty::Primitive(kind::I8 | kind::U8 | kind::R8) => true,
+        Ty::Def {
+            def,
+            value_type: true,
+        } => e
+            .metadata
+            .type_def(*def)
+            .filter(|d| d.is_enum())
+            .is_some_and(|d| {
+                matches!(
+                    e.registration.ty(d.element_type),
+                    Ty::Primitive(kind::I8 | kind::U8)
+                )
+            }),
+        _ => false,
+    }
+}
+
+fn combine_u32_pair(lo: &RegVal, hi: &RegVal) -> Option<RegVal> {
+    match (lo, hi) {
+        (RegVal::Imm(l), RegVal::Imm(h)) => {
+            Some(RegVal::Imm((l & 0xffff_ffff) | ((h & 0xffff_ffff) << 32)))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_events(
+    e: &Emitter,
+    ctx: &PreV29Context,
+    attr_defs: &[Option<u32>],
+    events: Vec<GenEvent>,
+    alloc_to_attr: &HashMap<usize, usize>,
+    out: &mut [DecodedAttr],
+) {
+    // Coalesce split 32-bit stores to adjacent halves of an 8-byte field
+    // (e.g. `str rLo, [obj, #off]; str rHi, [obj, #off+4]` on ARM32).
+    let mut pending_lo: HashMap<(usize, i32), u64> = HashMap::default();
+    let mut coalesced: Vec<GenEvent> = Vec::with_capacity(events.len());
+    for ev in events {
+        if let GenEvent::FieldStore {
+            target,
+            offset,
+            size: 4,
+            val: RegVal::Imm(bits),
+        } = &ev
+        {
+            let attr_idx = match *target {
+                Target::AttrObj(idx) => Some(idx),
+                Target::Alloc(id) => alloc_to_attr.get(&id).copied(),
+            };
+            if let Some(idx) = attr_idx
+                && let Some(Some(attr_def)) = attr_defs.get(idx).copied()
+                && let Some(info) = ctx.attr_cache.get(&attr_def)
+            {
+                if info
+                    .fields_by_offset
+                    .get(offset)
+                    .is_some_and(|(_, ty)| declared_storage_size(e, ty) == Some(8))
+                {
+                    pending_lo.insert((idx, *offset), *bits & 0xffff_ffff);
+                    continue;
+                }
+                if let Some(lo) = pending_lo.remove(&(idx, offset - 4)) {
+                    coalesced.push(GenEvent::FieldStore {
+                        target: *target,
+                        offset: offset - 4,
+                        size: 8,
+                        val: RegVal::Imm(lo | ((*bits & 0xffff_ffff) << 32)),
+                    });
+                    continue;
+                }
+            }
+        }
+        coalesced.push(ev);
+    }
+
+    for event in coalesced {
         let attr_idx = match &event {
             GenEvent::MemberCall { target, .. } | GenEvent::FieldStore { target, .. } => {
                 match *target {
@@ -1763,18 +1937,22 @@ fn decode_generator(
         };
         let slot = &mut out[idx];
         match event {
-            GenEvent::MemberCall {
-                callee,
-                int_args,
-                fp_args,
-                ..
-            } => {
+            GenEvent::MemberCall { callee, args, .. } => {
                 if let Some(ctor_opt) = info.ctors_by_va.get(&callee) {
                     let Some(ctor) = *ctor_opt else {
                         slot.ctor_failed = true;
                         continue;
                     };
-                    if let Some(args) = extract_ctor_args(e, ctor, &int_args, &fp_args) {
+                    let extracted = match &args {
+                        CallArgs::Arm64 { int_args, fp_args } => {
+                            extract_ctor_args(e, ctor, int_args, fp_args)
+                        }
+                        CallArgs::Arm32 {
+                            reg_args,
+                            stack_args,
+                        } => extract_ctor_args_arm32(e, ctor, reg_args, stack_args),
+                    };
+                    if let Some(args) = extracted {
                         slot.ctor = Some((ctor, args));
                         slot.ctor_failed = false;
                     } else {
@@ -1783,12 +1961,28 @@ fn decode_generator(
                 } else if let Some(Some((prop_name, prop_ty))) =
                     info.prop_setters_by_va.get(&callee)
                 {
-                    let raw = if matches!(prop_ty, Ty::Primitive(kind::R4 | kind::R8)) {
-                        &fp_args[0]
-                    } else {
-                        &int_args[0]
+                    let raw_owned;
+                    let raw: Option<&RegVal> = match &args {
+                        CallArgs::Arm64 { int_args, fp_args } => {
+                            if matches!(prop_ty, Ty::Primitive(kind::R4 | kind::R8)) {
+                                Some(&fp_args[0])
+                            } else {
+                                Some(&int_args[0])
+                            }
+                        }
+                        CallArgs::Arm32 { reg_args, .. } => {
+                            if is_arm32_wide_param(e, prop_ty) {
+                                // `this` in r0, 8-byte arg aligns to r2:r3 (`reg_args[1..3]`).
+                                raw_owned = combine_u32_pair(&reg_args[1], &reg_args[2]);
+                                raw_owned.as_ref()
+                            } else {
+                                Some(&reg_args[0])
+                            }
+                        }
                     };
-                    if let Some(typed) = reg_to_typed(e, prop_ty, raw) {
+                    if let Some(raw) = raw
+                        && let Some(typed) = reg_to_typed(e, prop_ty, raw)
+                    {
                         if let Some(existing) =
                             slot.named_props.iter_mut().find(|(n, _, _)| n == prop_name)
                         {
@@ -1824,8 +2018,6 @@ fn decode_generator(
             }
         }
     }
-
-    out
 }
 
 fn extract_ctor_args(
@@ -1853,6 +2045,1698 @@ fn extract_ctor_args(
         out.push(reg_to_typed(e, &declared, raw)?);
     }
     Some(out)
+}
+
+fn extract_ctor_args_arm32(
+    e: &Emitter,
+    ctor: u32,
+    reg_args: &[RegVal; 3],
+    stack_args: &[RegVal; 10],
+) -> Option<Vec<Typed>> {
+    let method = e.metadata.method(ctor)?;
+    // `r0` is `this`; fixed parameters start at `r1` (`ncrn = 1`).
+    let mut ncrn = 1usize;
+    let mut nsaa = 0usize;
+    let mut out = Vec::with_capacity(usize::from(method.parameter_count));
+    for p in 0..u32::from(method.parameter_count) {
+        let param = e.metadata.parameter(method.parameter_start + p)?;
+        let declared = e.registration.ty(param.type_index);
+        let raw = if is_arm32_wide_param(e, &declared) {
+            if ncrn <= 2 {
+                if ncrn & 1 != 0 {
+                    ncrn += 1;
+                }
+                let val = combine_u32_pair(&reg_args[ncrn - 1], &reg_args[ncrn])?;
+                ncrn += 2;
+                val
+            } else {
+                ncrn = 4;
+                nsaa = (nsaa + 7) & !7;
+                let w = nsaa / 4;
+                let val = combine_u32_pair(stack_args.get(w)?, stack_args.get(w + 1)?)?;
+                nsaa += 8;
+                val
+            }
+        } else if ncrn < 4 {
+            let val = reg_args[ncrn - 1].clone();
+            ncrn += 1;
+            val
+        } else {
+            let w = nsaa / 4;
+            let val = stack_args.get(w)?.clone();
+            nsaa += 4;
+            val
+        };
+        out.push(reg_to_typed(e, &declared, &raw)?);
+    }
+    Some(out)
+}
+
+fn decode_arm32_imm12(w: u32) -> u32 {
+    let imm8 = w & 0xff;
+    let rot = ((w >> 8) & 0xf) * 2;
+    imm8.rotate_right(rot)
+}
+
+fn decode_thumb32_branch(hw1: u16, hw2: u16, at: u64) -> Option<(bool, u64)> {
+    if hw1 & 0xf800 != 0xf000 {
+        return None;
+    }
+    let is_bl = (hw2 & 0xd000) == 0xd000;
+    let is_blx = (hw2 & 0xd001) == 0xc000;
+    let is_b = (hw2 & 0xd000) == 0x9000;
+    if !is_bl && !is_blx && !is_b {
+        return None;
+    }
+    let s = u32::from((hw1 >> 10) & 1);
+    let imm10 = u32::from(hw1 & 0x3ff);
+    let j1 = u32::from((hw2 >> 13) & 1);
+    let j2 = u32::from((hw2 >> 11) & 1);
+    let i1 = (!(j1 ^ s)) & 1;
+    let i2 = (!(j2 ^ s)) & 1;
+    let imm = if is_blx {
+        let imm10l = u32::from((hw2 >> 1) & 0x3ff);
+        (s << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm10l << 2)
+    } else {
+        let imm11 = u32::from(hw2 & 0x7ff);
+        (s << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1)
+    };
+    let signed = ((imm as i32) << 7) >> 7;
+    let base = if is_blx { (at + 4) & !3 } else { at + 4 };
+    Some((is_bl || is_blx, base.wrapping_add_signed(i64::from(signed))))
+}
+
+fn decode_thumb_mod_imm(i: u32, imm3: u32, imm8: u32) -> u32 {
+    let imm12 = (i << 11) | (imm3 << 8) | imm8;
+    if imm12 & 0xc00 == 0 {
+        match (imm12 >> 8) & 3 {
+            0 => imm8,
+            1 => (imm8 << 16) | imm8,
+            2 => (imm8 << 24) | (imm8 << 8),
+            3 => (imm8 << 24) | (imm8 << 16) | (imm8 << 8) | imm8,
+            _ => unreachable!(),
+        }
+    } else {
+        let rot = (imm12 >> 7) & 0x1f;
+        (0x80 | (imm8 & 0x7f)).rotate_right(rot)
+    }
+}
+
+fn is_thumb_entry(img: &crate::image::Image, gen_va: u64) -> bool {
+    if gen_va & 2 != 0 {
+        return true;
+    }
+    let Some(w0) = img.u32_at(gen_va) else {
+        return false;
+    };
+    let hw0 = (w0 & 0xffff) as u16;
+    let hw1 = (w0 >> 16) as u16;
+    if w0 == 0xe12f_ff1e
+        || w0 & 0xffff_0000 == 0xe92d_0000
+        || w0 & 0xff00_0000 == 0xea00_0000
+        || w0 & 0xffff_0fff == 0xe590_0004
+        || w0 & 0xffff_0fff == 0xe1a0_0000
+        || w0 & 0xffff_f000 == 0xe24d_d000
+        || w0 & 0xffff_0fff == 0xe52d_0004
+        || w0 & 0xff7f_0000 == 0xe51f_0000
+    {
+        return false;
+    }
+    if hw0 == 0x4770
+        || (hw0 & 0xfe00 == 0xb400)
+        || (hw0 == 0xe92d && (hw1 & 0xa000) == 0)
+        || (hw0 & 0xffc7 == 0x6840)
+        || (hw0 == 0xf8d0 && (hw1 & 0x0fff) == 4)
+        || (hw0 & 0xf800 == 0xf000 && hw1 & 0xd000 == 0x9000)
+    {
+        return true;
+    }
+    (w0 >> 28) != 0xe
+}
+
+fn decode_generator_arm32(
+    e: &Emitter,
+    ctx: &PreV29Context,
+    gen_va: u64,
+    attr_defs: &[Option<u32>],
+) -> Vec<DecodedAttr> {
+    let mut out: Vec<DecodedAttr> = (0..attr_defs.len())
+        .map(|_| DecodedAttr::default())
+        .collect();
+    let img = e.registration.image;
+    let Some(code_end) = img.code_end(gen_va) else {
+        return out;
+    };
+
+    let mut known_member_vas = HashSet::default();
+    for def in attr_defs.iter().flatten() {
+        if let Some(info) = ctx.attr_cache.get(def) {
+            known_member_vas.extend(info.ctors_by_va.keys().copied());
+            known_member_vas.extend(info.prop_setters_by_va.keys().copied());
+        }
+    }
+
+    let mut alloc_to_attr: HashMap<usize, usize> = HashMap::default();
+    let mut events: Vec<GenEvent> = Vec::new();
+    if is_thumb_entry(img, gen_va) {
+        decode_generator_thumb(
+            e,
+            ctx,
+            gen_va,
+            code_end,
+            &known_member_vas,
+            &mut alloc_to_attr,
+            &mut events,
+        );
+    } else {
+        decode_generator_arm(
+            e,
+            ctx,
+            gen_va,
+            code_end,
+            &known_member_vas,
+            &mut alloc_to_attr,
+            &mut events,
+        );
+    }
+
+    resolve_events(e, ctx, attr_defs, events, &alloc_to_attr, &mut out);
+    out
+}
+
+fn apply_arm32_add_delta(base: RegVal, delta: i64) -> RegVal {
+    match base {
+        RegVal::StackPtr(s) => RegVal::StackPtr(s + delta),
+        RegVal::Addr(a) => RegVal::Addr(a.wrapping_add_signed(delta)),
+        RegVal::AttrArrayPtr(o) => RegVal::AttrArrayPtr(o + delta),
+        RegVal::AttrObj(idx, o) => i32::try_from(i64::from(o) + delta)
+            .map_or(RegVal::Unknown, |no| RegVal::AttrObj(idx, no)),
+        RegVal::Alloc(id, o) => {
+            i32::try_from(i64::from(o) + delta).map_or(RegVal::Unknown, |no| RegVal::Alloc(id, no))
+        }
+        RegVal::Imm(v) => RegVal::Imm(v.wrapping_add_signed(delta) & 0xffff_ffff),
+        other if delta == 0 => other,
+        _ => RegVal::Unknown,
+    }
+}
+
+fn arm32_resolve_load(
+    e: &Emitter,
+    stack: &HashMap<i64, RegVal>,
+    base: &RegVal,
+    off: i64,
+    size: u32,
+) -> RegVal {
+    let img = e.registration.image;
+    match *base {
+        RegVal::StackPtr(sp_off) => stack
+            .get(&(sp_off + off))
+            .cloned()
+            .unwrap_or(RegVal::Unknown),
+        RegVal::CachePtr if size == 4 && off == 4 => RegVal::AttrArrayPtr(0),
+        RegVal::AttrArrayPtr(arr_off) => {
+            let total = arr_off + off;
+            if size == 4 && total >= 0 && total % 4 == 0 {
+                RegVal::AttrObj((total / 4) as usize, 0)
+            } else {
+                RegVal::Unknown
+            }
+        }
+        RegVal::Addr(va) => {
+            let slot = va.wrapping_add_signed(off);
+            if size == 4
+                && let Some((k, idx)) = usage_at_slot(e, slot)
+            {
+                return RegVal::Usage(k, idx);
+            }
+            if img.is_readonly(slot, u64::from(size)) {
+                match size {
+                    4 => img
+                        .u32_at(slot)
+                        .map_or(RegVal::Unknown, |w| RegVal::Imm(u64::from(w))),
+                    8 => img.u64_at(slot).map_or(RegVal::Unknown, RegVal::Imm),
+                    _ => RegVal::Unknown,
+                }
+            } else {
+                RegVal::Unknown
+            }
+        }
+        _ => RegVal::Unknown,
+    }
+}
+
+fn arm32_record_store(
+    events: &mut Vec<GenEvent>,
+    alloc_to_attr: &mut HashMap<usize, usize>,
+    stack: &mut HashMap<i64, RegVal>,
+    base: &RegVal,
+    off: i64,
+    size: u32,
+    val: RegVal,
+) {
+    match *base {
+        RegVal::StackPtr(sp_off) => {
+            stack.insert(sp_off + off, val);
+        }
+        RegVal::AttrArrayPtr(arr_off) => {
+            let total = arr_off + off;
+            if size == 4
+                && total >= 0
+                && total % 4 == 0
+                && let RegVal::Alloc(id, 0) = val
+            {
+                alloc_to_attr.insert(id, (total / 4) as usize);
+            }
+        }
+        RegVal::AttrObj(idx, obj_off) => {
+            if let Ok(field_off) = i32::try_from(i64::from(obj_off) + off) {
+                events.push(GenEvent::FieldStore {
+                    target: Target::AttrObj(idx),
+                    offset: field_off,
+                    size,
+                    val,
+                });
+            }
+        }
+        RegVal::Alloc(id, obj_off) => {
+            if let Ok(field_off) = i32::try_from(i64::from(obj_off) + off) {
+                events.push(GenEvent::FieldStore {
+                    target: Target::Alloc(id),
+                    offset: field_off,
+                    size,
+                    val,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arm32_handle_call(
+    e: &Emitter,
+    ctx: &PreV29Context,
+    known_member_vas: &HashSet<u64>,
+    callee: u64,
+    r: &mut [RegVal; 16],
+    s: &mut [RegVal; 32],
+    d: &mut [RegVal; 32],
+    sp_offset: i64,
+    stack: &HashMap<i64, RegVal>,
+    next_alloc: &mut usize,
+    events: &mut Vec<GenEvent>,
+    is_tail: bool,
+) -> bool {
+    let img = e.registration.image;
+    let matched_member = if known_member_vas.contains(&callee) {
+        Some(callee)
+    } else {
+        let unwrapped = unwrap_single_branch(img, callee);
+        known_member_vas.contains(&unwrapped).then_some(unwrapped)
+    };
+    if let Some(member_va) = matched_member {
+        let target = match r[0] {
+            RegVal::AttrObj(idx, 0) => Some(Target::AttrObj(idx)),
+            RegVal::Alloc(id, 0) => Some(Target::Alloc(id)),
+            _ => None,
+        };
+        if let Some(target) = target {
+            let reg_args = Box::new([r[1].clone(), r[2].clone(), r[3].clone()]);
+            let stack_args = Box::new(std::array::from_fn(|i| {
+                stack
+                    .get(&(sp_offset + (i as i64) * 4))
+                    .cloned()
+                    .unwrap_or(RegVal::Unknown)
+            }));
+            events.push(GenEvent::MemberCall {
+                target,
+                callee: member_va,
+                args: CallArgs::Arm32 {
+                    reg_args,
+                    stack_args,
+                },
+            });
+        }
+        if !is_tail {
+            arm32_clobber_caller_saved(r, s, d);
+        }
+        return true;
+    }
+    if is_tail {
+        return false;
+    }
+    let r0 = r[0].clone();
+    arm32_clobber_caller_saved(r, s, d);
+    let unwrapped = unwrap_single_branch(img, callee);
+    if Some(callee) == ctx.get_type_from_handle_va || Some(unwrapped) == ctx.get_type_from_handle_va
+    {
+        if let RegVal::Usage(1 | 2, ty_idx) = r0 {
+            r[0] = RegVal::TypeObj(ty_idx);
+        }
+    } else if (ctx.string_new_vas.contains(&callee) || ctx.string_new_vas.contains(&unwrapped))
+        && let RegVal::Addr(va) = r0
+        && let Some(text) = img.c_string(va)
+    {
+        r[0] = RegVal::StrLit(text.to_string());
+    } else if let RegVal::Usage(2, ty_idx) = r0 {
+        r[0] = RegVal::TypeObj(ty_idx);
+    } else if let RegVal::Addr(slot) = r0
+        && let Some((k, idx)) = usage_at_slot(e, slot)
+    {
+        r[0] = RegVal::Usage(k, idx);
+    } else if let RegVal::Usage(1, _) = r0 {
+        let id = *next_alloc;
+        *next_alloc += 1;
+        r[0] = RegVal::Alloc(id, 0);
+    }
+    false
+}
+
+fn arm32_clobber_caller_saved(r: &mut [RegVal; 16], s: &mut [RegVal; 32], d: &mut [RegVal; 32]) {
+    for reg in [0usize, 1, 2, 3, 12] {
+        r[reg] = RegVal::Unknown;
+    }
+    for reg in s.iter_mut().take(16) {
+        *reg = RegVal::Unknown;
+    }
+    for reg in d.iter_mut().take(8) {
+        *reg = RegVal::Unknown;
+    }
+    for reg in d.iter_mut().skip(16) {
+        *reg = RegVal::Unknown;
+    }
+}
+
+fn arm32_apply_vfp(
+    e: &Emitter,
+    w: u32,
+    pc: u64,
+    pc_bias: i64,
+    r: &mut [RegVal; 16],
+    s: &mut [RegVal; 32],
+    d: &mut [RegVal; 32],
+    sp_offset: i64,
+    stack: &mut HashMap<i64, RegVal>,
+    events: &mut Vec<GenEvent>,
+    alloc_to_attr: &mut HashMap<usize, usize>,
+) -> bool {
+    let img = e.registration.image;
+    let base_of = |rn: usize, r: &[RegVal; 16], sp_offset: i64| -> RegVal {
+        if rn == 13 {
+            RegVal::StackPtr(sp_offset)
+        } else {
+            r[rn].clone()
+        }
+    };
+    // `vldr` / `vstr` (`.32` / `.64`)
+    if let Some((is_load, is_double)) = match w & 0xff30_0f00 {
+        0xed10_0a00 => Some((true, false)),
+        0xed10_0b00 => Some((true, true)),
+        0xed00_0a00 => Some((false, false)),
+        0xed00_0b00 => Some((false, true)),
+        _ => None,
+    } {
+        let rn = ((w >> 16) & 0xf) as usize;
+        let db = ((w >> 22) & 1) as usize;
+        let vd = ((w >> 12) & 0xf) as usize;
+        let imm = i64::from(w & 0xff) * 4;
+        let off = if (w >> 23) & 1 != 0 { imm } else { -imm };
+        if is_load {
+            let val = if rn == 15 {
+                let pool_base = if pc_bias == 4 { (pc + 4) & !3 } else { pc + 8 };
+                let pool = pool_base.wrapping_add_signed(off);
+                if is_double {
+                    img.u64_at(pool).map_or(RegVal::Unknown, RegVal::Imm)
+                } else {
+                    img.u32_at(pool)
+                        .map_or(RegVal::Unknown, |u| RegVal::Imm(u64::from(u)))
+                }
+            } else {
+                let base = base_of(rn, r, sp_offset);
+                arm32_resolve_load(e, stack, &base, off, if is_double { 8 } else { 4 })
+            };
+            if is_double {
+                d[(db << 4) | vd] = val;
+            } else {
+                s[(vd << 1) | db] = val;
+            }
+        } else {
+            let base = base_of(rn, r, sp_offset);
+            let val = if is_double {
+                d[(db << 4) | vd].clone()
+            } else {
+                s[(vd << 1) | db].clone()
+            };
+            arm32_record_store(
+                events,
+                alloc_to_attr,
+                stack,
+                &base,
+                off,
+                if is_double { 8 } else { 4 },
+                val,
+            );
+        }
+        return true;
+    }
+    // `vmov.f32 sD, #imm`
+    if w & 0xffb0_0ff0 == 0xeeb0_0a00 {
+        let sd = ((((w >> 12) & 0xf) << 1) | ((w >> 22) & 1)) as usize;
+        let imm8 = ((((w >> 16) & 0xf) << 4) | (w & 0xf)) as u8;
+        s[sd] = RegVal::Imm(expand_fp_imm32(imm8));
+        return true;
+    }
+    // `vmov.f64 dD, #imm`
+    if w & 0xffb0_0ff0 == 0xeeb0_0b00 {
+        let dd = ((((w >> 22) & 1) << 4) | ((w >> 12) & 0xf)) as usize;
+        let imm8 = ((((w >> 16) & 0xf) << 4) | (w & 0xf)) as u8;
+        d[dd] = RegVal::Imm(expand_fp_imm64(imm8));
+        return true;
+    }
+    // `vmov.f32 sD, sM` / `vmov.f64 dD, dM`
+    if w & 0xffbf_0fd0 == 0xeeb0_0a40 {
+        let sd = ((((w >> 12) & 0xf) << 1) | ((w >> 22) & 1)) as usize;
+        let sm = (((w & 0xf) << 1) | ((w >> 5) & 1)) as usize;
+        s[sd] = s[sm].clone();
+        return true;
+    }
+    if w & 0xffbf_0fd0 == 0xeeb0_0b40 {
+        let dd = ((((w >> 22) & 1) << 4) | ((w >> 12) & 0xf)) as usize;
+        let dm = ((((w >> 5) & 1) << 4) | (w & 0xf)) as usize;
+        d[dd] = d[dm].clone();
+        return true;
+    }
+    // `vmov rT, sN` / `vmov sN, rT`
+    if let Some(to_gpr) = match w & 0xfff0_0f7f {
+        0xee10_0a10 => Some(true),
+        0xee00_0a10 => Some(false),
+        _ => None,
+    } {
+        let sn = ((((w >> 16) & 0xf) << 1) | ((w >> 7) & 1)) as usize;
+        let rt = ((w >> 12) & 0xf) as usize;
+        if to_gpr {
+            if rt < 15 {
+                r[rt] = s[sn].clone();
+            }
+        } else {
+            s[sn] = r[rt].clone();
+        }
+        return true;
+    }
+    // `vmov rT, rT2, dM` / `vmov dM, rT, rT2`
+    if let Some(to_gprs) = match w & 0xfff0_0fd0 {
+        0xec50_0b10 => Some(true),
+        0xec40_0b10 => Some(false),
+        _ => None,
+    } {
+        let dm = ((((w >> 5) & 1) << 4) | (w & 0xf)) as usize;
+        let rt = ((w >> 12) & 0xf) as usize;
+        let rt2 = ((w >> 16) & 0xf) as usize;
+        if to_gprs {
+            if let RegVal::Imm(bits) = d[dm] {
+                if rt < 15 {
+                    r[rt] = RegVal::Imm(bits & 0xffff_ffff);
+                }
+                if rt2 < 15 {
+                    r[rt2] = RegVal::Imm(bits >> 32);
+                }
+            } else {
+                if rt < 15 {
+                    r[rt] = RegVal::Unknown;
+                }
+                if rt2 < 15 {
+                    r[rt2] = RegVal::Unknown;
+                }
+            }
+        } else {
+            d[dm] = combine_u32_pair(&r[rt], &r[rt2]).unwrap_or(RegVal::Unknown);
+        }
+        return true;
+    }
+    false
+}
+
+fn decode_generator_arm(
+    e: &Emitter,
+    ctx: &PreV29Context,
+    gen_va: u64,
+    code_end: u64,
+    known_member_vas: &HashSet<u64>,
+    alloc_to_attr: &mut HashMap<usize, usize>,
+    events: &mut Vec<GenEvent>,
+) {
+    let img = e.registration.image;
+    let mut r: [RegVal; 16] = std::array::from_fn(|_| RegVal::Unknown);
+    let mut s: [RegVal; 32] = std::array::from_fn(|_| RegVal::Unknown);
+    let mut d: [RegVal; 32] = std::array::from_fn(|_| RegVal::Unknown);
+    r[0] = RegVal::CachePtr;
+    let mut sp_offset: i64 = 0;
+    let mut stack: HashMap<i64, RegVal> = HashMap::default();
+    let mut next_alloc: usize = 0;
+
+    let arm_branch_target = |w: u32, at: u64| -> u64 {
+        let imm24 = (((w & 0x00ff_ffff) as i32) << 8) >> 8;
+        at.wrapping_add_signed(8 + i64::from(imm24) * 4)
+    };
+    let arm_call_target = |w: u32, at: u64| -> Option<u64> {
+        if w & 0xff00_0000 == 0xeb00_0000 {
+            Some(arm_branch_target(w, at))
+        } else if w & 0xfe00_0000 == 0xfa00_0000 {
+            let imm24 = (((w & 0x00ff_ffff) as i32) << 8) >> 8;
+            let h = i64::from((w >> 24) & 1) * 2;
+            Some(at.wrapping_add_signed(8 + i64::from(imm24) * 4 + h))
+        } else {
+            None
+        }
+    };
+    let has_member_call_in = |start: u64, end: u64| -> bool {
+        let mut p = start;
+        while p < end && p + 4 <= code_end {
+            if let Some(w) = img.u32_at(p)
+                && let Some(t) = arm_call_target(w, p)
+                && (known_member_vas.contains(&t)
+                    || known_member_vas.contains(&unwrap_single_branch(img, t)))
+            {
+                return true;
+            }
+            p += 4;
+        }
+        false
+    };
+
+    let mut pc = gen_va;
+    for _ in 0..320 {
+        if pc < gen_va || pc + 4 > code_end {
+            break;
+        }
+        let Some(w) = img.u32_at(pc) else {
+            break;
+        };
+        let next_pc = pc + 4;
+
+        // Returns: `bx lr`, `pop {..., pc}`, `ldr pc, [sp], #imm`
+        if w == 0xe12f_ff1e || w & 0xffff_8000 == 0xe8bd_8000 || w & 0xffff_f000 == 0xe49d_f000 {
+            break;
+        }
+        // Indirect call `blx rM`
+        if w & 0xffff_fff0 == 0xe12f_ff30 {
+            arm32_clobber_caller_saved(&mut r, &mut s, &mut d);
+            pc = next_pc;
+            continue;
+        }
+        // Direct call `bl` / `blx <imm>`
+        if let Some(callee) = arm_call_target(w, pc) {
+            arm32_handle_call(
+                e,
+                ctx,
+                known_member_vas,
+                callee,
+                &mut r,
+                &mut s,
+                &mut d,
+                sp_offset,
+                &stack,
+                &mut next_alloc,
+                events,
+                false,
+            );
+            pc = next_pc;
+            continue;
+        }
+        // Unconditional `b target`
+        if w & 0xff00_0000 == 0xea00_0000 {
+            let target = arm_branch_target(w, pc);
+            if arm32_handle_call(
+                e,
+                ctx,
+                known_member_vas,
+                target,
+                &mut r,
+                &mut s,
+                &mut d,
+                sp_offset,
+                &stack,
+                &mut next_alloc,
+                events,
+                true,
+            ) {
+                break;
+            }
+            if target > pc && target - pc <= 256 {
+                pc = target;
+                continue;
+            }
+            break;
+        }
+        // Conditional `b.<cond> target`
+        let cond = w >> 28;
+        if cond < 14 && w & 0x0f00_0000 == 0x0a00_0000 {
+            let target = arm_branch_target(w, pc);
+            if target <= pc {
+                break;
+            }
+            if cond == 1 && target - pc <= 192 && !has_member_call_in(next_pc, target) {
+                pc = target;
+            } else if cond == 0 || cond == 1 {
+                pc = next_pc;
+            } else {
+                break;
+            }
+            continue;
+        }
+        // Barriers / NOPs / flag-only compares
+        if w & 0xffff_fff0 == 0xf57f_f050
+            || w == 0xe320_f000
+            || w & 0xfff0_f000 == 0xe350_0000
+            || w & 0xfff0_f000 == 0xe310_0000
+            || w & 0xfff0_fff0 == 0xe150_0000
+            || w & 0xfff0_fff0 == 0xe110_0000
+        {
+            pc = next_pc;
+            continue;
+        }
+        // Skip conditional non-branch instructions conservatively (invalidate dest if known).
+        if cond != 14 {
+            let rd = ((w >> 12) & 0xf) as usize;
+            if rd < 13 {
+                r[rd] = RegVal::Unknown;
+            }
+            pc = next_pc;
+            continue;
+        }
+
+        // `push {reglist}`
+        if w & 0xffff_0000 == 0xe92d_0000 {
+            let list = w & 0xffff;
+            let count = i64::from(list.count_ones());
+            sp_offset -= count * 4;
+            let mut slot = sp_offset;
+            for reg in 0..16usize {
+                if (list >> reg) & 1 != 0 {
+                    stack.insert(slot, r[reg].clone());
+                    slot += 4;
+                }
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `pop {reglist}` (without PC)
+        if w & 0xffff_8000 == 0xe8bd_0000 {
+            let list = w & 0xffff;
+            let mut slot = sp_offset;
+            for reg in 0..15usize {
+                if (list >> reg) & 1 != 0 {
+                    r[reg] = stack.get(&slot).cloned().unwrap_or(RegVal::Unknown);
+                    slot += 4;
+                }
+            }
+            sp_offset = slot;
+            pc = next_pc;
+            continue;
+        }
+        // `vpush` / `vpop`
+        if w & 0xffbf_0e00 == 0xed2d_0a00 {
+            let words = i64::from(w & 0xff);
+            sp_offset -= words * 4;
+            pc = next_pc;
+            continue;
+        }
+        if w & 0xffbf_0e00 == 0xecbd_0a00 {
+            let words = i64::from(w & 0xff);
+            sp_offset += words * 4;
+            pc = next_pc;
+            continue;
+        }
+
+        // `ldr rD, [pc, #±imm12]`
+        if w & 0xff7f_0000 == 0xe51f_0000 {
+            let rd = ((w >> 12) & 0xf) as usize;
+            let imm = i64::from(w & 0xfff);
+            let off = if (w >> 23) & 1 != 0 { imm } else { -imm };
+            let pool = pc.wrapping_add_signed(8 + off);
+            if rd < 15 {
+                r[rd] = if let Some((k, idx)) = usage_at_slot(e, pool) {
+                    RegVal::Usage(k, idx)
+                } else {
+                    img.u32_at(pool)
+                        .map_or(RegVal::Unknown, |u| RegVal::Imm(u64::from(u)))
+                };
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `ldr rD, [pc, rM]` (PIC direct usage or GOT-indirect global)
+        if w & 0xffff_0ff0 == 0xe79f_0000 {
+            let rd = ((w >> 12) & 0xf) as usize;
+            let rm = (w & 0xf) as usize;
+            if rd < 15 {
+                r[rd] = if let RegVal::Imm(disp) = r[rm] {
+                    let slot = pc.wrapping_add_signed(8 + i64::from(disp as u32 as i32));
+                    if let Some((k, idx)) = usage_at_slot(e, slot) {
+                        RegVal::Usage(k, idx)
+                    } else if let Some(ptr) = img.pointer(slot) {
+                        RegVal::Addr(ptr)
+                    } else {
+                        RegVal::Unknown
+                    }
+                } else {
+                    RegVal::Unknown
+                };
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `add rD, pc, rM` or `add rD, rM, pc`
+        if w & 0xffff_0ff0 == 0xe08f_0000 || w & 0xfff0_0fff == 0xe080_000f {
+            let rd = ((w >> 12) & 0xf) as usize;
+            let rm = if w & 0xffff_0ff0 == 0xe08f_0000 {
+                (w & 0xf) as usize
+            } else {
+                ((w >> 16) & 0xf) as usize
+            };
+            if rd < 15 {
+                r[rd] = if let RegVal::Imm(disp) = r[rm] {
+                    RegVal::Addr(pc.wrapping_add_signed(8 + i64::from(disp as u32 as i32)))
+                } else {
+                    RegVal::Unknown
+                };
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `add/sub rD, pc, #imm12`
+        if w & 0xffff_0000 == 0xe28f_0000 || w & 0xffff_0000 == 0xe24f_0000 {
+            let rd = ((w >> 12) & 0xf) as usize;
+            let imm = i64::from(decode_arm32_imm12(w));
+            let signed = if (w >> 23) & 1 != 0 { imm } else { -imm };
+            if rd < 15 {
+                r[rd] = RegVal::Addr(pc.wrapping_add_signed(8 + signed));
+            }
+            pc = next_pc;
+            continue;
+        }
+
+        // `mov rD, rM`
+        if w & 0xffff_0ff0 == 0xe1a0_0000 {
+            let rd = ((w >> 12) & 0xf) as usize;
+            let rm = (w & 0xf) as usize;
+            if rd < 15 {
+                let val = if rm == 13 {
+                    RegVal::StackPtr(sp_offset)
+                } else {
+                    r[rm].clone()
+                };
+                if rd == 13 {
+                    if let RegVal::StackPtr(s_off) = val {
+                        sp_offset = s_off;
+                    }
+                } else {
+                    r[rd] = val;
+                }
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `mov rD, #imm12` / `mvn rD, #imm12`
+        if w & 0xffff_0000 == 0xe3a0_0000 || w & 0xffff_0000 == 0xe3e0_0000 {
+            let rd = ((w >> 12) & 0xf) as usize;
+            let imm = decode_arm32_imm12(w);
+            let val = if w & 0x0040_0000 != 0 { !imm } else { imm };
+            if rd < 15 {
+                r[rd] = RegVal::Imm(u64::from(val));
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `movw rD, #imm16` / `movt rD, #imm16`
+        if w & 0xfff0_0000 == 0xe300_0000 {
+            let rd = ((w >> 12) & 0xf) as usize;
+            let imm16 = ((w >> 4) & 0xf000) | (w & 0xfff);
+            if rd < 15 {
+                r[rd] = RegVal::Imm(u64::from(imm16));
+            }
+            pc = next_pc;
+            continue;
+        }
+        if w & 0xfff0_0000 == 0xe340_0000 {
+            let rd = ((w >> 12) & 0xf) as usize;
+            let imm16 = u64::from(((w >> 4) & 0xf000) | (w & 0xfff));
+            if rd < 15 {
+                r[rd] = match r[rd] {
+                    RegVal::Imm(lo) => RegVal::Imm((imm16 << 16) | (lo & 0xffff)),
+                    _ => RegVal::Unknown,
+                };
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `orr rD, rN, #imm12`
+        if w & 0xffe0_0000 == 0xe380_0000 {
+            let rd = ((w >> 12) & 0xf) as usize;
+            let rn = ((w >> 16) & 0xf) as usize;
+            let imm = u64::from(decode_arm32_imm12(w));
+            if rd < 15 {
+                r[rd] = match r[rn] {
+                    RegVal::Imm(cur) => RegVal::Imm((cur | imm) & 0xffff_ffff),
+                    _ => RegVal::Unknown,
+                };
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `add`/`sub rD, rN, #imm12`
+        if w & 0xffe0_0000 == 0xe280_0000 || w & 0xffe0_0000 == 0xe240_0000 {
+            let rd = ((w >> 12) & 0xf) as usize;
+            let rn = ((w >> 16) & 0xf) as usize;
+            let is_sub = w & 0x0040_0000 != 0;
+            let imm = i64::from(decode_arm32_imm12(w));
+            let delta = if is_sub { -imm } else { imm };
+            if rd == 13 && rn == 13 {
+                sp_offset += delta;
+            } else if rd < 15 {
+                let base = if rn == 13 {
+                    RegVal::StackPtr(sp_offset)
+                } else {
+                    r[rn].clone()
+                };
+                let res = apply_arm32_add_delta(base, delta);
+                if rd == 13 {
+                    if let RegVal::StackPtr(s_off) = res {
+                        sp_offset = s_off;
+                    }
+                } else {
+                    r[rd] = res;
+                }
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `add rD, rN, rM`
+        if w & 0xffe0_0ff0 == 0xe080_0000 {
+            let rd = ((w >> 12) & 0xf) as usize;
+            let rn = ((w >> 16) & 0xf) as usize;
+            let rm = (w & 0xf) as usize;
+            if rd < 15 {
+                r[rd] = match (&r[rn], &r[rm]) {
+                    (RegVal::Imm(a), RegVal::Imm(b)) => {
+                        RegVal::Imm(a.wrapping_add(*b) & 0xffff_ffff)
+                    }
+                    (RegVal::Addr(a), RegVal::Imm(b)) | (RegVal::Imm(b), RegVal::Addr(a)) => {
+                        RegVal::Addr(a.wrapping_add_signed(i64::from(*b as u32 as i32)))
+                    }
+                    _ => RegVal::Unknown,
+                };
+            }
+            pc = next_pc;
+            continue;
+        }
+
+        // VFP instructions (`vldr`, `vstr`, `vmov`)
+        if arm32_apply_vfp(
+            e,
+            w,
+            pc,
+            8,
+            &mut r,
+            &mut s,
+            &mut d,
+            sp_offset,
+            &mut stack,
+            events,
+            alloc_to_attr,
+        ) {
+            pc = next_pc;
+            continue;
+        }
+
+        // `ldr`/`str`/`ldrb`/`strb` immediate (offset, pre-index, post-index)
+        if w & 0x0e00_0000 == 0x0400_0000 {
+            let p_bit = (w >> 24) & 1 != 0;
+            let u_bit = (w >> 23) & 1 != 0;
+            let b_bit = (w >> 22) & 1 != 0;
+            let w_bit = (w >> 21) & 1 != 0;
+            let l_bit = (w >> 20) & 1 != 0;
+            let rn = ((w >> 16) & 0xf) as usize;
+            let rt = ((w >> 12) & 0xf) as usize;
+            let imm = i64::from(w & 0xfff);
+            let delta = if u_bit { imm } else { -imm };
+            let size = if b_bit { 1u32 } else { 4u32 };
+            if p_bit && w_bit && rn == 13 {
+                sp_offset += delta;
+            }
+            let base = if rn == 13 {
+                RegVal::StackPtr(sp_offset)
+            } else {
+                r[rn].clone()
+            };
+            let eff_off = if p_bit && !w_bit { delta } else { 0 };
+            if l_bit {
+                if rt < 15 {
+                    r[rt] = arm32_resolve_load(e, &stack, &base, eff_off, size);
+                }
+            } else {
+                arm32_record_store(
+                    events,
+                    alloc_to_attr,
+                    &mut stack,
+                    &base,
+                    eff_off,
+                    size,
+                    r[rt].clone(),
+                );
+            }
+            if !p_bit && !w_bit && rn == 13 {
+                sp_offset += delta;
+            } else if ((!p_bit && !w_bit) || (p_bit && w_bit)) && rn < 15 && rn != 13 {
+                r[rn] = apply_arm32_add_delta(base, delta);
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `ldrh`/`strh`/`ldrsb`/`ldrsh`/`ldrd`/`strd` (immediate, P=1, W=0)
+        if let Some((is_load, size, is_pair)) = match w & 0xff70_00f0 {
+            0xe150_00b0 => Some((true, 2u32, false)),
+            0xe140_00b0 => Some((false, 2, false)),
+            0xe150_00d0 => Some((true, 1, false)),
+            0xe150_00f0 => Some((true, 2, false)),
+            0xe140_00d0 => Some((true, 4, true)),
+            0xe140_00f0 => Some((false, 4, true)),
+            _ => None,
+        } {
+            let rn = ((w >> 16) & 0xf) as usize;
+            let rt = ((w >> 12) & 0xf) as usize;
+            let imm = i64::from(((w >> 4) & 0xf0) | (w & 0xf));
+            let off = if (w >> 23) & 1 != 0 { imm } else { -imm };
+            let base = if rn == 13 {
+                RegVal::StackPtr(sp_offset)
+            } else {
+                r[rn].clone()
+            };
+            if is_load {
+                if rt < 15 {
+                    r[rt] = arm32_resolve_load(e, &stack, &base, off, size);
+                }
+                if is_pair && rt + 1 < 15 {
+                    r[rt + 1] = arm32_resolve_load(e, &stack, &base, off + 4, 4);
+                }
+            } else if is_pair && rt + 1 < 15 {
+                if let Some(combined) = combine_u32_pair(&r[rt], &r[rt + 1]) {
+                    arm32_record_store(events, alloc_to_attr, &mut stack, &base, off, 8, combined);
+                } else {
+                    arm32_record_store(
+                        events,
+                        alloc_to_attr,
+                        &mut stack,
+                        &base,
+                        off,
+                        4,
+                        r[rt].clone(),
+                    );
+                    arm32_record_store(
+                        events,
+                        alloc_to_attr,
+                        &mut stack,
+                        &base,
+                        off + 4,
+                        4,
+                        r[rt + 1].clone(),
+                    );
+                }
+            } else {
+                arm32_record_store(
+                    events,
+                    alloc_to_attr,
+                    &mut stack,
+                    &base,
+                    off,
+                    size,
+                    r[rt].clone(),
+                );
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `stmia rN[!], {reglist}`
+        if w & 0xffd0_0000 == 0xe880_0000 {
+            let rn = ((w >> 16) & 0xf) as usize;
+            let wb = (w >> 21) & 1 != 0;
+            let base = if rn == 13 {
+                RegVal::StackPtr(sp_offset)
+            } else {
+                r[rn].clone()
+            };
+            let list = w & 0xffff;
+            let mut off = 0i64;
+            for reg in 0..15usize {
+                if (list >> reg) & 1 != 0 {
+                    arm32_record_store(
+                        events,
+                        alloc_to_attr,
+                        &mut stack,
+                        &base,
+                        off,
+                        4,
+                        r[reg].clone(),
+                    );
+                    off += 4;
+                }
+            }
+            if wb && rn < 15 && rn != 13 {
+                r[rn] = apply_arm32_add_delta(base, off);
+            }
+            pc = next_pc;
+            continue;
+        }
+
+        // Unrecognized instruction: conservatively invalidate destination register.
+        let rd = ((w >> 12) & 0xf) as usize;
+        if rd < 13 {
+            r[rd] = RegVal::Unknown;
+        }
+        pc = next_pc;
+    }
+}
+
+fn decode_generator_thumb(
+    e: &Emitter,
+    ctx: &PreV29Context,
+    gen_va: u64,
+    code_end: u64,
+    known_member_vas: &HashSet<u64>,
+    alloc_to_attr: &mut HashMap<usize, usize>,
+    events: &mut Vec<GenEvent>,
+) {
+    let img = e.registration.image;
+    let u16_at = |at: u64| -> Option<u16> {
+        let b = img.bytes(at, 2)?;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    };
+    let mut r: [RegVal; 16] = std::array::from_fn(|_| RegVal::Unknown);
+    let mut s: [RegVal; 32] = std::array::from_fn(|_| RegVal::Unknown);
+    let mut d: [RegVal; 32] = std::array::from_fn(|_| RegVal::Unknown);
+    r[0] = RegVal::CachePtr;
+    let mut sp_offset: i64 = 0;
+    let mut stack: HashMap<i64, RegVal> = HashMap::default();
+    let mut next_alloc: usize = 0;
+
+    let has_member_call_in = |start: u64, end: u64| -> bool {
+        let mut p = start;
+        while p + 2 <= end && p + 2 <= code_end {
+            let Some(h1) = u16_at(p) else {
+                break;
+            };
+            if matches!(h1 & 0xf800, 0xe800 | 0xf000 | 0xf800) && p + 4 <= code_end {
+                if let Some(h2) = u16_at(p + 2)
+                    && let Some((true, t)) = decode_thumb32_branch(h1, h2, p)
+                    && (known_member_vas.contains(&t)
+                        || known_member_vas.contains(&unwrap_single_branch(img, t)))
+                {
+                    return true;
+                }
+                p += 4;
+            } else {
+                p += 2;
+            }
+        }
+        false
+    };
+
+    let mut pc = gen_va;
+    for _ in 0..320 {
+        if pc < gen_va || pc + 2 > code_end {
+            break;
+        }
+        let Some(hw1) = u16_at(pc) else {
+            break;
+        };
+
+        // 32-bit Thumb-2 instructions
+        if matches!(hw1 & 0xf800, 0xe800 | 0xf000 | 0xf800) {
+            if pc + 4 > code_end {
+                break;
+            }
+            let Some(hw2) = u16_at(pc + 2) else {
+                break;
+            };
+            let next_pc = pc + 4;
+
+            // `pop.w {..., pc}` / `ldr.w pc, [sp], #imm`
+            if (hw1 == 0xe8bd && hw2 & 0x8000 != 0) || (hw1 == 0xf85d && hw2 & 0xfb00 == 0xfb00) {
+                break;
+            }
+            // `bl` / `blx` / `b.w`
+            if let Some((is_call, target)) = decode_thumb32_branch(hw1, hw2, pc) {
+                if is_call {
+                    arm32_handle_call(
+                        e,
+                        ctx,
+                        known_member_vas,
+                        target,
+                        &mut r,
+                        &mut s,
+                        &mut d,
+                        sp_offset,
+                        &stack,
+                        &mut next_alloc,
+                        events,
+                        false,
+                    );
+                    pc = next_pc;
+                    continue;
+                }
+                if arm32_handle_call(
+                    e,
+                    ctx,
+                    known_member_vas,
+                    target,
+                    &mut r,
+                    &mut s,
+                    &mut d,
+                    sp_offset,
+                    &stack,
+                    &mut next_alloc,
+                    events,
+                    true,
+                ) {
+                    break;
+                }
+                if target > pc && target - pc <= 256 {
+                    pc = target;
+                    continue;
+                }
+                break;
+            }
+            // `b<cond>.w target`
+            if hw1 & 0xf800 == 0xf000 && hw2 & 0xd000 == 0x8000 {
+                let cond = (hw1 >> 6) & 0xf;
+                if cond < 14 {
+                    let s_bit = u32::from((hw1 >> 10) & 1);
+                    let j1 = u32::from((hw2 >> 13) & 1);
+                    let j2 = u32::from((hw2 >> 11) & 1);
+                    let imm6 = u32::from(hw1 & 0x3f);
+                    let imm11 = u32::from(hw2 & 0x7ff);
+                    let imm = (s_bit << 20) | (j2 << 19) | (j1 << 18) | (imm6 << 12) | (imm11 << 1);
+                    let signed = ((imm as i32) << 11) >> 11;
+                    let target = (pc + 4).wrapping_add_signed(i64::from(signed));
+                    if target <= pc {
+                        break;
+                    }
+                    if cond == 1 && target - pc <= 192 && !has_member_call_in(next_pc, target) {
+                        pc = target;
+                    } else if cond == 0 || cond == 1 {
+                        pc = next_pc;
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            // `push.w {reglist}`
+            if hw1 == 0xe92d {
+                let list = u32::from(hw2);
+                sp_offset -= i64::from(list.count_ones()) * 4;
+                let mut slot = sp_offset;
+                for reg in 0..16usize {
+                    if (list >> reg) & 1 != 0 {
+                        stack.insert(slot, r[reg].clone());
+                        slot += 4;
+                    }
+                }
+                pc = next_pc;
+                continue;
+            }
+            // `pop.w {reglist}` (without PC)
+            if hw1 == 0xe8bd {
+                let list = u32::from(hw2);
+                let mut slot = sp_offset;
+                for reg in 0..15usize {
+                    if (list >> reg) & 1 != 0 {
+                        r[reg] = stack.get(&slot).cloned().unwrap_or(RegVal::Unknown);
+                        slot += 4;
+                    }
+                }
+                sp_offset = slot;
+                pc = next_pc;
+                continue;
+            }
+            // `movw rD, #imm16` / `movt rD, #imm16`
+            if (hw1 & 0xfbf0 == 0xf240 || hw1 & 0xfbf0 == 0xf2c0) && hw2 & 0x8000 == 0 {
+                let is_movt = hw1 & 0x0080 != 0;
+                let rd = ((hw2 >> 8) & 0xf) as usize;
+                let imm4 = u32::from(hw1 & 0xf);
+                let i = u32::from((hw1 >> 10) & 1);
+                let imm3 = u32::from((hw2 >> 12) & 7);
+                let imm8 = u32::from(hw2 & 0xff);
+                let imm16 = u64::from((imm4 << 12) | (i << 11) | (imm3 << 8) | imm8);
+                if rd < 15 {
+                    if is_movt {
+                        r[rd] = match r[rd] {
+                            RegVal::Imm(lo) => RegVal::Imm((imm16 << 16) | (lo & 0xffff)),
+                            _ => RegVal::Unknown,
+                        };
+                    } else {
+                        r[rd] = RegVal::Imm(imm16);
+                    }
+                }
+                pc = next_pc;
+                continue;
+            }
+            // `mov.w rD, #mod_imm` / `mvn.w rD, #mod_imm`
+            if (hw1 & 0xfbef == 0xf04f || hw1 & 0xfbef == 0xf06f) && hw2 & 0x8000 == 0 {
+                let is_mvn = hw1 & 0x0020 != 0;
+                let rd = ((hw2 >> 8) & 0xf) as usize;
+                let imm = decode_thumb_mod_imm(
+                    u32::from((hw1 >> 10) & 1),
+                    u32::from((hw2 >> 12) & 7),
+                    u32::from(hw2 & 0xff),
+                );
+                if rd < 15 {
+                    r[rd] = RegVal::Imm(u64::from(if is_mvn { !imm } else { imm }));
+                }
+                pc = next_pc;
+                continue;
+            }
+            // `add.w` / `sub.w` modified immediate (`rD, rN, #mod_imm`)
+            if (hw1 & 0xfbe0 == 0xf100 || hw1 & 0xfbe0 == 0xf1a0) && hw2 & 0x8000 == 0 {
+                let is_sub = hw1 & 0x00a0 == 0x00a0;
+                let rn = (hw1 & 0xf) as usize;
+                let rd = ((hw2 >> 8) & 0xf) as usize;
+                let imm = i64::from(decode_thumb_mod_imm(
+                    u32::from((hw1 >> 10) & 1),
+                    u32::from((hw2 >> 12) & 7),
+                    u32::from(hw2 & 0xff),
+                ));
+                let delta = if is_sub { -imm } else { imm };
+                if rd == 13 && rn == 13 {
+                    sp_offset += delta;
+                } else if rd < 15 {
+                    let base = if rn == 13 {
+                        RegVal::StackPtr(sp_offset)
+                    } else {
+                        r[rn].clone()
+                    };
+                    r[rd] = apply_arm32_add_delta(base, delta);
+                }
+                pc = next_pc;
+                continue;
+            }
+            // `ldr.w rT, [pc, #±imm12]`
+            if hw1 == 0xf8df || hw1 == 0xf85f {
+                let rt = ((hw2 >> 12) & 0xf) as usize;
+                let imm = i64::from(hw2 & 0xfff);
+                let signed = if hw1 == 0xf8df { imm } else { -imm };
+                let pool = ((pc + 4) & !3).wrapping_add_signed(signed);
+                if rt < 15 {
+                    r[rt] = if let Some((k, idx)) = usage_at_slot(e, pool) {
+                        RegVal::Usage(k, idx)
+                    } else {
+                        img.u32_at(pool)
+                            .map_or(RegVal::Unknown, |u| RegVal::Imm(u64::from(u)))
+                    };
+                }
+                pc = next_pc;
+                continue;
+            }
+            // `ldr.w`/`ldrb.w`/`ldrh.w`/`str.w`/`strb.w`/`strh.w` `[rN, #imm12]`
+            if let Some((is_load, size)) = match hw1 & 0xfff0 {
+                0xf8d0 => Some((true, 4u32)),
+                0xf890 => Some((true, 1)),
+                0xf8b0 => Some((true, 2)),
+                0xf8c0 => Some((false, 4)),
+                0xf880 => Some((false, 1)),
+                0xf8a0 => Some((false, 2)),
+                _ => None,
+            } {
+                let rn = (hw1 & 0xf) as usize;
+                let rt = ((hw2 >> 12) & 0xf) as usize;
+                let off = i64::from(hw2 & 0xfff);
+                let base = if rn == 13 {
+                    RegVal::StackPtr(sp_offset)
+                } else {
+                    r[rn].clone()
+                };
+                if is_load {
+                    if rt < 15 {
+                        r[rt] = arm32_resolve_load(e, &stack, &base, off, size);
+                    }
+                } else {
+                    arm32_record_store(
+                        events,
+                        alloc_to_attr,
+                        &mut stack,
+                        &base,
+                        off,
+                        size,
+                        r[rt].clone(),
+                    );
+                }
+                pc = next_pc;
+                continue;
+            }
+            // `ldrd` / `strd` (`[rN, #±imm8*4]`)
+            if hw1 & 0xfe50 == 0xe850 || hw1 & 0xfe50 == 0xe840 {
+                let is_load = hw1 & 0x0010 != 0;
+                let u_bit = hw1 & 0x0080 != 0;
+                let rn = (hw1 & 0xf) as usize;
+                let rt = ((hw2 >> 12) & 0xf) as usize;
+                let rt2 = ((hw2 >> 8) & 0xf) as usize;
+                let imm = i64::from(hw2 & 0xff) * 4;
+                let off = if u_bit { imm } else { -imm };
+                let base = if rn == 13 {
+                    RegVal::StackPtr(sp_offset)
+                } else {
+                    r[rn].clone()
+                };
+                if is_load {
+                    if rt < 15 {
+                        r[rt] = arm32_resolve_load(e, &stack, &base, off, 4);
+                    }
+                    if rt2 < 15 {
+                        r[rt2] = arm32_resolve_load(e, &stack, &base, off + 4, 4);
+                    }
+                } else if let Some(combined) = combine_u32_pair(&r[rt], &r[rt2]) {
+                    arm32_record_store(events, alloc_to_attr, &mut stack, &base, off, 8, combined);
+                } else {
+                    arm32_record_store(
+                        events,
+                        alloc_to_attr,
+                        &mut stack,
+                        &base,
+                        off,
+                        4,
+                        r[rt].clone(),
+                    );
+                    arm32_record_store(
+                        events,
+                        alloc_to_attr,
+                        &mut stack,
+                        &base,
+                        off + 4,
+                        4,
+                        r[rt2].clone(),
+                    );
+                }
+                pc = next_pc;
+                continue;
+            }
+            // `ldr.w rT, [rN, rM, lsl #imm2]` (includes `[pc, rM]`? handled via `r[rn]`)
+            if hw1 & 0xfff0 == 0xf850 && hw2 & 0x0fc0 == 0x0000 {
+                let rn = (hw1 & 0xf) as usize;
+                let rt = ((hw2 >> 12) & 0xf) as usize;
+                let rm = (hw2 & 0xf) as usize;
+                let shift = (hw2 >> 4) & 3;
+                if rt < 15 {
+                    r[rt] = match (&r[rn], &r[rm]) {
+                        (RegVal::Addr(base), RegVal::Imm(idx)) => {
+                            let slot = base.wrapping_add_signed(i64::from((*idx as u32) << shift));
+                            if let Some((k, u)) = usage_at_slot(e, slot) {
+                                RegVal::Usage(k, u)
+                            } else if let Some(ptr) = img.pointer(slot) {
+                                RegVal::Addr(ptr)
+                            } else {
+                                RegVal::Unknown
+                            }
+                        }
+                        _ => RegVal::Unknown,
+                    };
+                }
+                pc = next_pc;
+                continue;
+            }
+            // VFP 32-bit Thumb-2 encodings share bit layout with ARM32 (`0xec..`/`0xed..`/`0xee..`).
+            if matches!(hw1 & 0xff00, 0xec00 | 0xed00 | 0xee00) {
+                let vfp_word = (u32::from(hw1) << 16) | u32::from(hw2);
+                if arm32_apply_vfp(
+                    e,
+                    vfp_word,
+                    pc,
+                    4,
+                    &mut r,
+                    &mut s,
+                    &mut d,
+                    sp_offset,
+                    &mut stack,
+                    events,
+                    alloc_to_attr,
+                ) {
+                    pc = next_pc;
+                    continue;
+                }
+            }
+            // `dmb` / `dsb` / `isb` / `cmp.w` / `tst.w`
+            if hw1 == 0xf3bf || hw1 & 0xfff0 == 0xf1b0 || hw1 & 0xfff0 == 0xf010 {
+                pc = next_pc;
+                continue;
+            }
+            pc = next_pc;
+            continue;
+        }
+
+        // 16-bit Thumb instructions
+        let next_pc = pc + 2;
+        // `bx lr` / `pop {..., pc}`
+        if hw1 == 0x4770 || hw1 & 0xff00 == 0xbd00 {
+            break;
+        }
+        // `blx rM`
+        if hw1 & 0xff87 == 0x4780 {
+            arm32_clobber_caller_saved(&mut r, &mut s, &mut d);
+            pc = next_pc;
+            continue;
+        }
+        // `b.n target`
+        if hw1 & 0xf800 == 0xe000 {
+            let imm = i64::from(((hw1 & 0x7ff) as i16) << 5 >> 4);
+            let target = (pc + 4).wrapping_add_signed(imm);
+            if target > pc && target - pc <= 256 {
+                pc = target;
+                continue;
+            }
+            break;
+        }
+        // `cbz` / `cbnz`
+        if hw1 & 0xf500 == 0xb100 {
+            let is_nz = hw1 & 0x0800 != 0;
+            let imm = i64::from((((hw1 >> 9) & 1) << 6) | (((hw1 >> 3) & 0x1f) << 1));
+            let target = (pc + 4).wrapping_add_signed(imm);
+            if is_nz && !has_member_call_in(next_pc, target) {
+                pc = target;
+            } else {
+                pc = next_pc;
+            }
+            continue;
+        }
+        // `b<cond>.n`
+        if hw1 & 0xf000 == 0xd000 {
+            let cond = (hw1 >> 8) & 0xf;
+            if cond < 14 {
+                let imm = i64::from((hw1 as i8) as i16 * 2);
+                let target = (pc + 4).wrapping_add_signed(imm);
+                if target <= pc {
+                    break;
+                }
+                if cond == 1 && !has_member_call_in(next_pc, target) {
+                    pc = target;
+                } else if cond == 0 || cond == 1 {
+                    pc = next_pc;
+                } else {
+                    break;
+                }
+                continue;
+            }
+        }
+        // `push {reglist, lr?}`
+        if hw1 & 0xfe00 == 0xb400 {
+            let list = u32::from(hw1 & 0xff) | (u32::from((hw1 >> 8) & 1) << 14);
+            sp_offset -= i64::from(list.count_ones()) * 4;
+            let mut slot = sp_offset;
+            for reg in 0..15usize {
+                if (list >> reg) & 1 != 0 {
+                    stack.insert(slot, r[reg].clone());
+                    slot += 4;
+                }
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `pop {reglist}` (no PC)
+        if hw1 & 0xff00 == 0xbc00 {
+            let list = u32::from(hw1 & 0xff);
+            let mut slot = sp_offset;
+            for reg in 0..8usize {
+                if (list >> reg) & 1 != 0 {
+                    r[reg] = stack.get(&slot).cloned().unwrap_or(RegVal::Unknown);
+                    slot += 4;
+                }
+            }
+            sp_offset = slot;
+            pc = next_pc;
+            continue;
+        }
+        // `add sp, #imm7*4` / `sub sp, #imm7*4`
+        if hw1 & 0xff00 == 0xb000 {
+            let imm = i64::from(hw1 & 0x7f) * 4;
+            if hw1 & 0x0080 != 0 {
+                sp_offset -= imm;
+            } else {
+                sp_offset += imm;
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `movs rD, #imm8`
+        if hw1 & 0xf800 == 0x2000 {
+            let rd = ((hw1 >> 8) & 7) as usize;
+            r[rd] = RegVal::Imm(u64::from(hw1 & 0xff));
+            pc = next_pc;
+            continue;
+        }
+        // `mov rD, rM`
+        if hw1 & 0xff00 == 0x4600 {
+            let rd = ((((hw1 >> 7) & 1) << 3) | (hw1 & 7)) as usize;
+            let rm = ((hw1 >> 3) & 0xf) as usize;
+            if rd < 15 {
+                let val = if rm == 13 {
+                    RegVal::StackPtr(sp_offset)
+                } else {
+                    r[rm].clone()
+                };
+                if rd == 13 {
+                    if let RegVal::StackPtr(s_off) = val {
+                        sp_offset = s_off;
+                    }
+                } else {
+                    r[rd] = val;
+                }
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `add rD, pc` (`0x4478` + `DN` + `Rd`)
+        if hw1 & 0xff78 == 0x4478 {
+            let rd = ((((hw1 >> 7) & 1) << 3) | (hw1 & 7)) as usize;
+            if rd < 15 {
+                r[rd] = if let RegVal::Imm(disp) = r[rd] {
+                    RegVal::Addr(pc.wrapping_add_signed(4 + i64::from(disp as u32 as i32)))
+                } else {
+                    RegVal::Unknown
+                };
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `ldr rD, [pc, #imm8*4]`
+        if hw1 & 0xf800 == 0x4800 {
+            let rd = ((hw1 >> 8) & 7) as usize;
+            let pool = ((pc + 4) & !3) + u64::from(hw1 & 0xff) * 4;
+            r[rd] = if let Some((k, idx)) = usage_at_slot(e, pool) {
+                RegVal::Usage(k, idx)
+            } else {
+                img.u32_at(pool)
+                    .map_or(RegVal::Unknown, |u| RegVal::Imm(u64::from(u)))
+            };
+            pc = next_pc;
+            continue;
+        }
+        // `adr rD, #imm8*4`
+        if hw1 & 0xf800 == 0xa000 {
+            let rd = ((hw1 >> 8) & 7) as usize;
+            r[rd] = RegVal::Addr(((pc + 4) & !3) + u64::from(hw1 & 0xff) * 4);
+            pc = next_pc;
+            continue;
+        }
+        // `add rD, sp, #imm8*4`
+        if hw1 & 0xf800 == 0xa800 {
+            let rd = ((hw1 >> 8) & 7) as usize;
+            r[rd] = RegVal::StackPtr(sp_offset + i64::from(hw1 & 0xff) * 4);
+            pc = next_pc;
+            continue;
+        }
+        // `ldr`/`str` `[sp, #imm8*4]`
+        if hw1 & 0xf800 == 0x9800 || hw1 & 0xf800 == 0x9000 {
+            let is_load = hw1 & 0x0800 != 0;
+            let rt = ((hw1 >> 8) & 7) as usize;
+            let off = i64::from(hw1 & 0xff) * 4;
+            let base = RegVal::StackPtr(sp_offset);
+            if is_load {
+                r[rt] = arm32_resolve_load(e, &stack, &base, off, 4);
+            } else {
+                arm32_record_store(
+                    events,
+                    alloc_to_attr,
+                    &mut stack,
+                    &base,
+                    off,
+                    4,
+                    r[rt].clone(),
+                );
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `ldr`/`str`/`ldrb`/`strb`/`ldrh`/`strh` `[rN, #imm5*scale]`
+        if let Some((is_load, size)) = match hw1 & 0xf800 {
+            0x6800 => Some((true, 4u32)),
+            0x6000 => Some((false, 4)),
+            0x7800 => Some((true, 1)),
+            0x7000 => Some((false, 1)),
+            0x8800 => Some((true, 2)),
+            0x8000 => Some((false, 2)),
+            _ => None,
+        } {
+            let rt = (hw1 & 7) as usize;
+            let rn = ((hw1 >> 3) & 7) as usize;
+            let off = i64::from((hw1 >> 6) & 0x1f) * i64::from(size);
+            let base = r[rn].clone();
+            if is_load {
+                r[rt] = arm32_resolve_load(e, &stack, &base, off, size);
+            } else {
+                arm32_record_store(
+                    events,
+                    alloc_to_attr,
+                    &mut stack,
+                    &base,
+                    off,
+                    size,
+                    r[rt].clone(),
+                );
+            }
+            pc = next_pc;
+            continue;
+        }
+        // `adds`/`subs rD, rN, #imm3`
+        if hw1 & 0xfc00 == 0x1c00 {
+            let is_sub = hw1 & 0x0200 != 0;
+            let imm = i64::from((hw1 >> 6) & 7);
+            let rn = ((hw1 >> 3) & 7) as usize;
+            let rd = (hw1 & 7) as usize;
+            r[rd] = apply_arm32_add_delta(r[rn].clone(), if is_sub { -imm } else { imm });
+            pc = next_pc;
+            continue;
+        }
+        // `adds`/`subs rD, #imm8`
+        if hw1 & 0xf000 == 0x3000 {
+            let is_sub = hw1 & 0x0800 != 0;
+            let rd = ((hw1 >> 8) & 7) as usize;
+            let imm = i64::from(hw1 & 0xff);
+            r[rd] = apply_arm32_add_delta(r[rd].clone(), if is_sub { -imm } else { imm });
+            pc = next_pc;
+            continue;
+        }
+        // `cmp` / `tst` / `nop`
+        if hw1 & 0xf800 == 0x2800
+            || hw1 & 0xffc0 == 0x4280
+            || hw1 & 0xff00 == 0x4500
+            || hw1 & 0xffc0 == 0x4200
+            || hw1 == 0xbf00
+        {
+            pc = next_pc;
+            continue;
+        }
+        // Unrecognized 16-bit instruction: invalidate low dest reg.
+        r[(hw1 & 7) as usize] = RegVal::Unknown;
+        pc = next_pc;
+    }
 }
 
 #[cfg(test)]
@@ -3115,6 +4999,1263 @@ mod tests {
                 1,
                 invoker_ptrs_arr,
                 gen_vas.len() as u64,
+                ca_gens_arr,
+            ]);
+        }
+
+        (elf.finish(), meta)
+    }
+
+    // Minimal 32-bit ARM / Thumb-2 ELF builder for pre-v29 ARM32/Thumb-2 attribute tests.
+    struct MiniElf32 {
+        text: Vec<u8>,
+        data: Vec<u8>,
+    }
+
+    impl MiniElf32 {
+        fn new() -> Self {
+            Self {
+                text: Vec::new(),
+                data: Vec::new(),
+            }
+        }
+
+        fn align_text(&mut self, align: usize) {
+            let rem = self.text.len() % align;
+            if rem != 0 {
+                self.text.resize(self.text.len() + (align - rem), 0);
+            }
+        }
+
+        fn emit_arm(&mut self, insns: &[u32]) -> u64 {
+            self.align_text(4);
+            let va = TEXT_VA + self.text.len() as u64;
+            for &w in insns {
+                self.text.extend_from_slice(&w.to_le_bytes());
+            }
+            va
+        }
+
+        fn emit_thumb_halfwords(&mut self, hws: &[u16], force_halfword_offset: bool) -> u64 {
+            self.align_text(2);
+            if force_halfword_offset && (self.text.len() & 2) == 0 {
+                self.text.extend_from_slice(&0xbf00u16.to_le_bytes()); // nop
+            }
+            let va = TEXT_VA + self.text.len() as u64;
+            for &h in hws {
+                self.text.extend_from_slice(&h.to_le_bytes());
+            }
+            va
+        }
+
+        fn next_text_va(&self) -> u64 {
+            TEXT_VA + self.text.len() as u64
+        }
+
+        fn align_data(&mut self, align: usize) {
+            let rem = self.data.len() % align;
+            if rem != 0 {
+                self.data.resize(self.data.len() + (align - rem), 0);
+            }
+        }
+
+        fn alloc_cstr(&mut self, s: &str) -> u64 {
+            let va = DATA_VA + self.data.len() as u64;
+            self.data.extend_from_slice(s.as_bytes());
+            self.data.push(0);
+            va
+        }
+
+        fn alloc_u32s(&mut self, vals: &[u32]) -> u64 {
+            self.align_data(4);
+            let va = DATA_VA + self.data.len() as u64;
+            for &v in vals {
+                self.data.extend_from_slice(&v.to_le_bytes());
+            }
+            va
+        }
+
+        fn finish(self) -> Vec<u8> {
+            let text_len = self.text.len().max(0x100) as u64;
+            let data_len = self.data.len().max(0x100) as u64;
+            let total = DATA_OFF as usize + data_len as usize;
+            let mut out = vec![0u8; total];
+
+            // ELF32 header (52 bytes)
+            out[0..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 1, 1, 1]);
+            out[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+            out[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+            out[20..24].copy_from_slice(&1u32.to_le_bytes());
+            out[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+            out[40..42].copy_from_slice(&52u16.to_le_bytes()); // e_ehsize
+            out[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+            out[44..46].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+
+            for (i, &(flags, off, va, sz)) in [
+                (5u32, TEXT_OFF as u32, TEXT_VA as u32, text_len as u32),
+                (6u32, DATA_OFF as u32, DATA_VA as u32, data_len as u32),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let at = 52 + i * 32;
+                out[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+                out[at + 4..at + 8].copy_from_slice(&off.to_le_bytes());
+                out[at + 8..at + 12].copy_from_slice(&va.to_le_bytes());
+                out[at + 12..at + 16].copy_from_slice(&va.to_le_bytes());
+                out[at + 16..at + 20].copy_from_slice(&sz.to_le_bytes());
+                out[at + 20..at + 24].copy_from_slice(&sz.to_le_bytes());
+                out[at + 24..at + 28].copy_from_slice(&flags.to_le_bytes());
+                out[at + 28..at + 32].copy_from_slice(&0x1000u32.to_le_bytes());
+            }
+            out[TEXT_OFF as usize..TEXT_OFF as usize + self.text.len()].copy_from_slice(&self.text);
+            out[DATA_OFF as usize..DATA_OFF as usize + self.data.len()].copy_from_slice(&self.data);
+            out
+        }
+    }
+
+    // Minimal ARM32 & Thumb-2 encoders for pre-v29 attribute tests.
+    fn arm_bx_lr() -> u32 {
+        0xe12f_ff1e
+    }
+    fn arm_push(mask: u16) -> u32 {
+        0xe92d_0000 | u32::from(mask)
+    }
+    fn arm_pop(mask: u16) -> u32 {
+        0xe8bd_0000 | u32::from(mask)
+    }
+    fn arm_sub_sp(imm8: u8) -> u32 {
+        0xe24d_d000 | u32::from(imm8)
+    }
+    fn arm_add_sp(imm8: u8) -> u32 {
+        0xe28d_d000 | u32::from(imm8)
+    }
+    fn arm_mov_reg(rd: u32, rm: u32) -> u32 {
+        0xe1a0_0000 | (rd << 12) | rm
+    }
+    fn arm_mov_imm(rd: u32, imm8: u8) -> u32 {
+        0xe3a0_0000 | (rd << 12) | u32::from(imm8)
+    }
+    fn arm_mvn_imm(rd: u32, imm8: u8) -> u32 {
+        0xe3e0_0000 | (rd << 12) | u32::from(imm8)
+    }
+    fn arm_movw(rd: u32, imm16: u16) -> u32 {
+        let imm4 = u32::from(imm16 >> 12);
+        let imm12 = u32::from(imm16 & 0xfff);
+        0xe300_0000 | (imm4 << 16) | (rd << 12) | imm12
+    }
+    fn arm_movt(rd: u32, imm16: u16) -> u32 {
+        let imm4 = u32::from(imm16 >> 12);
+        let imm12 = u32::from(imm16 & 0xfff);
+        0xe340_0000 | (imm4 << 16) | (rd << 12) | imm12
+    }
+    fn arm_ldr(rt: u32, rn: u32, off: u32) -> u32 {
+        0xe590_0000 | (rn << 16) | (rt << 12) | (off & 0xfff)
+    }
+    fn arm_str(rt: u32, rn: u32, off: u32) -> u32 {
+        0xe580_0000 | (rn << 16) | (rt << 12) | (off & 0xfff)
+    }
+    fn arm_add_pc(rd: u32, rm: u32) -> u32 {
+        0xe08f_0000 | (rd << 12) | rm
+    }
+    fn arm_bl(pc: u64, target: u64) -> u32 {
+        let imm24 = (((target as i64 - (pc as i64 + 8)) / 4) as u32) & 0x00ff_ffff;
+        0xeb00_0000 | imm24
+    }
+    fn arm_b(pc: u64, target: u64) -> u32 {
+        let imm24 = (((target as i64 - (pc as i64 + 8)) / 4) as u32) & 0x00ff_ffff;
+        0xea00_0000 | imm24
+    }
+    fn thumb_bl(pc: u64, target: u64) -> [u16; 2] {
+        let diff = (target as i64 - (pc as i64 + 4)) as i32;
+        let s = ((diff >> 24) & 1) as u32;
+        let i1 = ((diff >> 23) & 1) as u32;
+        let i2 = ((diff >> 22) & 1) as u32;
+        let j1 = (!(i1 ^ s)) & 1;
+        let j2 = (!(i2 ^ s)) & 1;
+        let imm10 = ((diff >> 12) & 0x3ff) as u32;
+        let imm11 = ((diff >> 1) & 0x7ff) as u32;
+        let hw1 = (0xf000 | (s << 10) | imm10) as u16;
+        let hw2 = (0xd000 | (j1 << 13) | (j2 << 11) | imm11) as u16;
+        [hw1, hw2]
+    }
+    fn thumb_movw(rd: u32, imm16: u16) -> [u16; 2] {
+        let imm4 = (imm16 >> 12) & 0xf;
+        let i = (imm16 >> 11) & 1;
+        let imm3 = (imm16 >> 8) & 7;
+        let imm8 = imm16 & 0xff;
+        [
+            0xf240 | (i << 10) | imm4,
+            (imm3 << 12) | ((rd as u16) << 8) | imm8,
+        ]
+    }
+    fn thumb_movt(rd: u32, imm16: u16) -> [u16; 2] {
+        let imm4 = (imm16 >> 12) & 0xf;
+        let i = (imm16 >> 11) & 1;
+        let imm3 = (imm16 >> 8) & 7;
+        let imm8 = imm16 & 0xff;
+        [
+            0xf2c0 | (i << 10) | imm4,
+            (imm3 << 12) | ((rd as u16) << 8) | imm8,
+        ]
+    }
+
+    #[test]
+    fn recovers_pre_v29_arm32_and_thumb2_custom_attributes() {
+        for &(label, version, layout, use_thumb) in &[
+            ("arm32-v24.0", 24u32, MetaLayout::V24_0, false),
+            ("arm32-v27.0", 27, MetaLayout::V27, false),
+            ("thumb2-v27.0", 27, MetaLayout::V27, true),
+        ] {
+            let (elf, meta) = build_arm32_attr_fixture(version, layout, use_thumb);
+            let written = crate::write_assemblies(&elf, &meta)
+                .unwrap_or_else(|e| panic!("{label}: write_assemblies failed: {e}"));
+            assert_eq!(written.len(), 1, "{label}");
+
+            let files = vec![fathom_cil::LoadedFile {
+                path: std::path::PathBuf::from(&written[0].name),
+                bytes: written[0].bytes.clone(),
+            }];
+            let universe = fathom_cil::Universe::new(&files);
+            let mid = fathom_cil::universe::ModuleId(0);
+            let (src, _stats) = fathom_csharp::decompile_module(&universe, mid);
+
+            // 1. RichAttribute with 6 fixed args (r1..r3 + 3 stack args) + named field + named prop
+            assert!(
+                src.contains(
+                    "[Rich(42, -7, true, (1.5f), \"hello\", typeof(Player), Extra = 99, Label = \"lbl\")]"
+                ),
+                "{label}: missing/wrong RichAttribute in:\n{src}"
+            );
+            // 2. WideAttribute(long, double) verifying AAPCS32 8-byte alignment (r2:r3 + [sp+0]:[sp+4])
+            assert!(
+                src.contains("[Wide((1234605616436508552L), (2.5d))]"),
+                "{label}: missing/wrong WideAttribute in:\n{src}"
+            );
+            // 3. Multiple TagAttribute instances (object_new + tail-branch)
+            assert!(
+                src.contains("[Tag(10)]") && src.contains("[Tag(20)]"),
+                "{label}: missing TagAttribute(10)/(20) in:\n{src}"
+            );
+            // 4. DualAttribute falls back to [Dual]; StrictOnly & ICF Ambiguous skipped cleanly
+            assert!(
+                src.contains("[Dual]"),
+                "{label}: missing Dual parameterless fallback in:\n{src}"
+            );
+            assert!(
+                !src.contains("[StrictOnly") && !src.contains("[Ambiguous"),
+                "{label}: unprovable/ambiguous attributes must be skipped in:\n{src}"
+            );
+        }
+    }
+
+    fn build_arm32_attr_fixture(
+        version: u32,
+        layout: MetaLayout,
+        use_thumb: bool,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let has_rgctx = matches!(layout, MetaLayout::V24_0 | MetaLayout::V24_1);
+        let shift = usize::from(has_rgctx);
+        let sections = match layout {
+            MetaLayout::V24_0 | MetaLayout::V24_1 => 33,
+            MetaLayout::V24_2 => 32,
+            _ => 31,
+        };
+        let header_size = 8 + sections * 8;
+        let images_sec = 20 + shift;
+        let assemblies_sec = 21 + shift;
+        let (attr_info_sec, attr_types_sec) = if version < 27 {
+            (26 + shift, 27 + shift)
+        } else {
+            (24, 25)
+        };
+
+        let strings = concat!(
+            "\0<Module>\0System\0Object\0Attribute\0Type\0GetTypeFromHandle\0handle\0",
+            "Game\0RichAttribute\0WideAttribute\0TagAttribute\0DualAttribute\0",
+            "StrictOnlyAttribute\0AmbiguousAttribute\0Player\0",
+            ".ctor\0a\0b\0flag\0f\0s\0t\0Extra\0Label\0get_Label\0set_Label\0value\0",
+            "x\0d\0v\0hp\0Jump\0speed\0Assembly-CSharp.dll\0Assembly-CSharp\0"
+        )
+        .as_bytes();
+        let off = |needle: &[u8]| -> u32 {
+            if needle.is_empty() {
+                return 0;
+            }
+            let mut pat = Vec::with_capacity(needle.len() + 2);
+            pat.push(0);
+            pat.extend_from_slice(needle);
+            pat.push(0);
+            strings
+                .windows(pat.len())
+                .position(|w| w == pat.as_slice())
+                .unwrap_or_else(|| panic!("missing string {:?}", std::str::from_utf8(needle)))
+                as u32
+                + 1
+        };
+
+        let mut secs: Vec<Vec<u8>> = vec![Vec::new(); sections];
+        secs[2] = strings.to_vec();
+
+        {
+            let mut lit_data = Vec::new();
+            for s in ["hello", "lbl"] {
+                let start = lit_data.len() as u32;
+                lit_data.extend_from_slice(s.as_bytes());
+                push32(&mut secs[0], s.len() as u32);
+                push32(&mut secs[0], start);
+            }
+            secs[1] = lit_data;
+        }
+
+        let mut elf = MiniElf32::new();
+        let stub_ret = elf.emit_arm(&[arm_bx_lr()]);
+        let get_type_from_handle = elf.emit_arm(&[arm_bx_lr()]);
+        let init_helper = elf.emit_arm(&[arm_bx_lr()]);
+        let object_new = elf.emit_arm(&[arm_bx_lr()]);
+        let rich_ctor = elf.emit_arm(&[arm_bx_lr()]);
+        let rich_get_label = elf.emit_arm(&[arm_bx_lr()]);
+        let rich_set_label = elf.emit_arm(&[arm_bx_lr()]);
+        let wide_ctor = elf.emit_arm(&[arm_bx_lr()]);
+        let tag_ctor = elf.emit_arm(&[arm_bx_lr()]);
+        let dual_ctor0 = elf.emit_arm(&[arm_bx_lr()]);
+        let dual_ctor1 = elf.emit_arm(&[arm_bx_lr()]);
+        let strict_ctor = elf.emit_arm(&[arm_bx_lr()]);
+        let ambig_ctor_shared = elf.emit_arm(&[arm_bx_lr()]);
+        let jump_va = elf.emit_arm(&[arm_bx_lr()]);
+
+        let enc_v27 = |k: u32, idx: u32| -> u32 { (k << 29) | (idx << 1) | 1 };
+        let slot_str_hello = elf.alloc_u32s(&[if version >= 27 { enc_v27(5, 0) } else { 0 }]);
+        let slot_str_lbl = elf.alloc_u32s(&[if version >= 27 { enc_v27(5, 1) } else { 0 }]);
+        let slot_ty_player = elf.alloc_u32s(&[if version >= 27 { enc_v27(2, 18) } else { 0 }]);
+        let slot_cls_tag = elf.alloc_u32s(&[if version >= 27 { enc_v27(1, 14) } else { 0 }]);
+
+        // Helper: emit ARM32 PIC address load into `rd` via `movw`/`movt` + `add rd, pc, rd`
+        let emit_pic_addr_arm = |code: &mut Vec<u32>, base_va: u64, rd: u32, target: u64| {
+            let add_pc = base_va + (code.len() as u64 + 2) * 4;
+            let disp = (target as i64 - (add_pc as i64 + 8)) as u32;
+            code.push(arm_movw(rd, (disp & 0xffff) as u16));
+            code.push(arm_movt(rd, (disp >> 16) as u16));
+            code.push(arm_add_pc(rd, rd));
+        };
+
+        // gen0 (Player type): [Rich(42, -7, true, 1.5f, "hello", typeof(Player), Extra = 99, Label = "lbl")]
+        //                 and [Wide(0x1122334455667788L, 2.5)]
+        let gen0_player = if use_thumb {
+            // Emit Thumb-2 generator at halfword-aligned (`va & 2 != 0`) address!
+            // Align first so we know exact start VA.
+            elf.align_text(2);
+            if (elf.text.len() & 2) == 0 {
+                elf.text.extend_from_slice(&0xbf00u16.to_le_bytes());
+            }
+            let base = elf.next_text_va();
+            let mut hws: Vec<u16> = Vec::new();
+            let emit_pic_thumb = |hws: &mut Vec<u16>, rd: u32, target: u64| {
+                // `movw rd, #lo; movt rd, #hi; add rd, pc` (`0x4478 | ((rd&8)<<4) | (rd&7)`)
+                let add_pc = base + (hws.len() as u64 + 4) * 2;
+                let disp = (target as i64 - (add_pc as i64 + 4)) as u32;
+                hws.extend_from_slice(&thumb_movw(rd, (disp & 0xffff) as u16));
+                hws.extend_from_slice(&thumb_movt(rd, (disp >> 16) as u16));
+                hws.push(0x4478 | (((rd & 8) as u16) << 4) | ((rd & 7) as u16));
+            };
+            // push {r4, r5, r6, lr}; sub sp, #16
+            hws.push(0xb570);
+            hws.push(0xb084);
+            // ldr r4, [r0, #4] (attributes)
+            hws.push(0x6844);
+            // ldr r5, [r4, #0] (attributes[0] = Rich)
+            hws.push(0x6825);
+            // Resolve typeof(Player): r0 = *slot_ty_player; bl GetTypeFromHandle; mov r6, r0
+            emit_pic_thumb(&mut hws, 0, slot_ty_player);
+            hws.push(0x6800); // ldr r0, [r0, #0]
+            let pc = base + (hws.len() as u64) * 2;
+            hws.extend_from_slice(&thumb_bl(pc, get_type_from_handle));
+            hws.push(0x4606); // mov r6, r0
+            // Stack args for Rich..ctor: [sp+0]=1.5f (0x3fc00000), [sp+4]="hello", [sp+8]=typeof(Player)
+            hws.extend_from_slice(&thumb_movw(1, 0x0000));
+            hws.extend_from_slice(&thumb_movt(1, 0x3fc0));
+            hws.push(0x9100); // str r1, [sp, #0]
+            emit_pic_thumb(&mut hws, 1, slot_str_hello);
+            hws.push(0x6809); // ldr r1, [r1, #0]
+            hws.push(0x9101); // str r1, [sp, #4]
+            hws.push(0x9602); // str r6, [sp, #8]
+            // Core args: r0=r5, r1=42, r2=-7 (0xfffffff9), r3=1
+            hws.push(0x4628); // mov r0, r5
+            hws.push(0x212a); // movs r1, #42
+            hws.extend_from_slice(&thumb_movw(2, 0xfff9));
+            hws.extend_from_slice(&thumb_movt(2, 0xffff));
+            hws.push(0x2301); // movs r3, #1
+            let pc = base + (hws.len() as u64) * 2;
+            hws.extend_from_slice(&thumb_bl(pc, rich_ctor));
+            // Named field: Extra = 99 @ 0x10 -> movs r1, #99; str r1, [r5, #0x10]
+            hws.push(0x2163);
+            hws.push(0x6129);
+            // Named property: set_Label("lbl")
+            emit_pic_thumb(&mut hws, 1, slot_str_lbl);
+            hws.push(0x6809); // ldr r1, [r1, #0]
+            hws.push(0x4628); // mov r0, r5
+            let pc = base + (hws.len() as u64) * 2;
+            hws.extend_from_slice(&thumb_bl(pc, rich_set_label));
+            // attributes[1] = Wide(0x1122334455667788L, 2.5):
+            // 2.5 = 0x40040000_00000000 -> [sp+0]=0, [sp+4]=0x40040000; r2=0x55667788, r3=0x11223344
+            hws.push(0x6860); // ldr r0, [r4, #4]
+            hws.push(0x2100); // movs r1, #0
+            hws.push(0x9100); // str r1, [sp, #0]
+            hws.extend_from_slice(&thumb_movw(1, 0x0000));
+            hws.extend_from_slice(&thumb_movt(1, 0x4004));
+            hws.push(0x9101); // str r1, [sp, #4]
+            hws.extend_from_slice(&thumb_movw(2, 0x7788));
+            hws.extend_from_slice(&thumb_movt(2, 0x5566));
+            hws.extend_from_slice(&thumb_movw(3, 0x3344));
+            hws.extend_from_slice(&thumb_movt(3, 0x1122));
+            let pc = base + (hws.len() as u64) * 2;
+            hws.extend_from_slice(&thumb_bl(pc, wide_ctor));
+            // add sp, #16; pop {r4, r5, r6, pc}
+            hws.push(0xb004);
+            hws.push(0xbd70);
+            let va = elf.emit_thumb_halfwords(&hws, false);
+            assert_eq!(va, base);
+            va | 1
+        } else {
+            elf.align_text(4);
+            let base = elf.next_text_va();
+            let mut code: Vec<u32> = Vec::new();
+            code.push(arm_push(0x4070)); // push {r4, r5, r6, lr}
+            code.push(arm_sub_sp(16));
+            code.push(arm_ldr(4, 0, 4)); // r4 = cache->attributes
+            code.push(arm_ldr(5, 4, 0)); // r5 = attributes[0] (Rich)
+            emit_pic_addr_arm(&mut code, base, 0, slot_ty_player);
+            code.push(arm_ldr(0, 0, 0));
+            let pc = base + (code.len() as u64) * 4;
+            code.push(arm_bl(pc, get_type_from_handle));
+            code.push(arm_mov_reg(6, 0));
+            // Stack args: [sp+0]=1.5f (0x3fc00000), [sp+4]="hello", [sp+8]=typeof(Player)
+            code.push(arm_movw(1, 0x0000));
+            code.push(arm_movt(1, 0x3fc0));
+            code.push(arm_str(1, 13, 0));
+            emit_pic_addr_arm(&mut code, base, 1, slot_str_hello);
+            code.push(arm_ldr(1, 1, 0));
+            code.push(arm_str(1, 13, 4));
+            code.push(arm_str(6, 13, 8));
+            // Reg args: r0=r5, r1=42, r2=~6 (-7), r3=1
+            code.push(arm_mov_reg(0, 5));
+            code.push(arm_mov_imm(1, 42));
+            code.push(arm_mvn_imm(2, 6));
+            code.push(arm_mov_imm(3, 1));
+            let pc = base + (code.len() as u64) * 4;
+            code.push(arm_bl(pc, rich_ctor));
+            // Named field Extra = 99 @ 0x10
+            code.push(arm_mov_imm(1, 99));
+            code.push(arm_str(1, 5, 0x10));
+            // Named property Label = "lbl"
+            emit_pic_addr_arm(&mut code, base, 1, slot_str_lbl);
+            code.push(arm_ldr(1, 1, 0));
+            code.push(arm_mov_reg(0, 5));
+            let pc = base + (code.len() as u64) * 4;
+            code.push(arm_bl(pc, rich_set_label));
+            // attributes[1] = Wide(0x1122334455667788L, 2.5)
+            code.push(arm_ldr(0, 4, 4));
+            code.push(arm_mov_imm(1, 0));
+            code.push(arm_str(1, 13, 0));
+            code.push(arm_movw(1, 0x0000));
+            code.push(arm_movt(1, 0x4004));
+            code.push(arm_str(1, 13, 4));
+            code.push(arm_movw(2, 0x7788));
+            code.push(arm_movt(2, 0x5566));
+            code.push(arm_movw(3, 0x3344));
+            code.push(arm_movt(3, 0x1122));
+            let pc = base + (code.len() as u64) * 4;
+            code.push(arm_bl(pc, wide_ctor));
+            code.push(arm_add_sp(16));
+            code.push(arm_pop(0x8070)); // pop {r4, r5, r6, pc}
+            elf.emit_arm(&code)
+        };
+
+        // gen1 (field `hp`): [Tag(10)] via object_new+store, [Tag(20)] via tail branch
+        let gen1_hp = {
+            elf.align_text(4);
+            let base = elf.next_text_va();
+            let mut code: Vec<u32> = Vec::new();
+            code.push(arm_push(0x4030)); // push {r4, r5, lr}
+            code.push(arm_ldr(4, 0, 4)); // r4 = attributes
+            emit_pic_addr_arm(&mut code, base, 0, slot_cls_tag);
+            let pc = base + (code.len() as u64) * 4;
+            code.push(arm_bl(pc, init_helper));
+            let pc = base + (code.len() as u64) * 4;
+            code.push(arm_bl(pc, object_new));
+            code.push(arm_mov_reg(5, 0));
+            code.push(arm_mov_imm(1, 10));
+            let pc = base + (code.len() as u64) * 4;
+            code.push(arm_bl(pc, tag_ctor));
+            code.push(arm_str(5, 4, 0));
+            code.push(arm_ldr(0, 4, 4));
+            code.push(arm_mov_imm(1, 20));
+            code.push(arm_pop(0x4030)); // pop {r4, r5, lr}
+            let pc = base + (code.len() as u64) * 4;
+            code.push(arm_b(pc, tag_ctor));
+            elf.emit_arm(&code)
+        };
+
+        // gen2 (method `Jump`): StrictOnly(unknown), Ambiguous(7) -> both skipped
+        let gen2_jump = {
+            elf.align_text(4);
+            let base = elf.next_text_va();
+            let mut code: Vec<u32> = Vec::new();
+            code.push(arm_push(0x4010));
+            code.push(arm_ldr(4, 0, 4));
+            code.push(arm_ldr(0, 4, 0));
+            code.push(arm_mov_reg(1, 7)); // unknown
+            let pc = base + (code.len() as u64) * 4;
+            code.push(arm_bl(pc, strict_ctor));
+            code.push(arm_ldr(0, 4, 4));
+            code.push(arm_mov_imm(1, 7));
+            let pc = base + (code.len() as u64) * 4;
+            code.push(arm_bl(pc, ambig_ctor_shared));
+            code.push(arm_pop(0x8010));
+            elf.emit_arm(&code)
+        };
+
+        // gen3 (param `speed`): Dual(unknown) -> falls back to [Dual]
+        let gen3_speed = {
+            elf.align_text(4);
+            let base = elf.next_text_va();
+            let mut code: Vec<u32> = Vec::new();
+            code.push(arm_ldr(0, 0, 4));
+            code.push(arm_ldr(0, 0, 0));
+            code.push(arm_mov_reg(1, 7)); // unknown
+            let pc = base + (code.len() as u64) * 4;
+            code.push(arm_b(pc, dual_ctor1));
+            elf.emit_arm(&code)
+        };
+
+        // Il2CppType table indices:
+        // 0: VOID, 1: I4, 2: U4, 3: BOOLEAN, 4: R4, 5: STRING, 6: I8, 7: R8,
+        // 8: CLASS(1) Object, 9: CLASS(2) Attribute, 10: CLASS(3) Type,
+        // 11: CLASS(4) RichAttribute, 12: CLASS(5) WideAttribute, 13: CLASS(6) TagAttribute,
+        // 14: CLASS(7) DualAttribute, 15: CLASS(8) StrictOnlyAttribute, 16: CLASS(9) AmbiguousAttribute,
+        // 17: CLASS(10) Player, 18: CLASS(10) Player (for usage), 19: I4 Public, 20: CLASS(0) <Module>
+        // Wait: keep tag at index 14 (type def 6) and player at 18 (type def 10) to match slot_cls_tag/slot_ty_player!
+        let mut method_vas: Vec<u32> = Vec::new();
+        let add_param = |secs: &mut [Vec<u8>], name: &[u8], tok: u32, ty: u32| {
+            let sec = &mut secs[10];
+            push32(sec, off(name));
+            push32(sec, tok);
+            if layout == MetaLayout::V24_0 {
+                push32(sec, NONE);
+            }
+            push32(sec, ty);
+        };
+        let mut param_count = 0u32;
+        let add_method = |secs: &mut [Vec<u8>],
+                          method_vas: &mut Vec<u32>,
+                          name: &[u8],
+                          declaring: u32,
+                          ret: u32,
+                          p_start: u32,
+                          p_cnt: u16,
+                          flags: u16,
+                          tok: u32,
+                          ca_idx: u32,
+                          va: u64|
+         -> u32 {
+            let m_idx = method_vas.len() as u32;
+            let sec = &mut secs[5];
+            push32(sec, off(name));
+            push32(sec, declaring);
+            push32(sec, ret);
+            push32(sec, p_start);
+            if layout == MetaLayout::V24_0 {
+                push32(sec, ca_idx);
+            }
+            push32(sec, NONE);
+            if has_rgctx {
+                push32(sec, m_idx);
+                push32(sec, 0);
+                push32(sec, NONE);
+                push32(sec, NONE);
+                push32(sec, 0);
+            }
+            push32(sec, tok);
+            push16(sec, flags);
+            push16(sec, 0);
+            push16(sec, 0xffff);
+            push16(sec, p_cnt);
+            method_vas.push(va as u32);
+            m_idx
+        };
+
+        // 0: Type.GetTypeFromHandle(object handle)
+        add_param(&mut secs, b"handle", 0x0800_0001, 8);
+        add_method(
+            &mut secs,
+            &mut method_vas,
+            b"GetTypeFromHandle",
+            3,
+            10,
+            param_count,
+            1,
+            0x0016,
+            0x0600_0001,
+            NONE,
+            get_type_from_handle,
+        );
+        param_count += 1;
+
+        // 1..3: RichAttribute (.ctor(int,int,bool,float,string,Type), get_Label, set_Label)
+        let rich_m_start = method_vas.len() as u32;
+        let rich_p = param_count;
+        for (i, (nm, ty)) in [
+            (&b"a"[..], 1u32),
+            (b"b", 1),
+            (b"flag", 3),
+            (b"f", 4),
+            (b"s", 5),
+            (b"t", 10),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            add_param(&mut secs, nm, 0x0800_0002 + i as u32, ty);
+            param_count += 1;
+        }
+        add_method(
+            &mut secs,
+            &mut method_vas,
+            b".ctor",
+            4,
+            0,
+            rich_p,
+            6,
+            0x1886,
+            0x0600_0002,
+            NONE,
+            rich_ctor,
+        );
+        add_method(
+            &mut secs,
+            &mut method_vas,
+            b"get_Label",
+            4,
+            5,
+            param_count,
+            0,
+            0x0886,
+            0x0600_0003,
+            NONE,
+            rich_get_label,
+        );
+        add_param(&mut secs, b"value", 0x0800_0008, 5);
+        add_method(
+            &mut secs,
+            &mut method_vas,
+            b"set_Label",
+            4,
+            0,
+            param_count,
+            1,
+            0x0886,
+            0x0600_0004,
+            NONE,
+            rich_set_label,
+        );
+        param_count += 1;
+
+        // 4: WideAttribute..ctor(long x, double d)
+        let wide_m_start = method_vas.len() as u32;
+        add_param(&mut secs, b"x", 0x0800_0009, 6);
+        add_param(&mut secs, b"d", 0x0800_000a, 7);
+        add_method(
+            &mut secs,
+            &mut method_vas,
+            b".ctor",
+            5,
+            0,
+            param_count,
+            2,
+            0x1886,
+            0x0600_0005,
+            NONE,
+            wide_ctor,
+        );
+        param_count += 2;
+
+        // 5: TagAttribute..ctor(int v)
+        let tag_m_start = method_vas.len() as u32;
+        add_param(&mut secs, b"v", 0x0800_000b, 1);
+        add_method(
+            &mut secs,
+            &mut method_vas,
+            b".ctor",
+            6,
+            0,
+            param_count,
+            1,
+            0x1886,
+            0x0600_0006,
+            NONE,
+            tag_ctor,
+        );
+        param_count += 1;
+
+        // 6..7: DualAttribute (.ctor(), .ctor(int))
+        let dual_m_start = method_vas.len() as u32;
+        add_method(
+            &mut secs,
+            &mut method_vas,
+            b".ctor",
+            7,
+            0,
+            param_count,
+            0,
+            0x1886,
+            0x0600_0007,
+            NONE,
+            dual_ctor0,
+        );
+        add_param(&mut secs, b"v", 0x0800_000c, 1);
+        add_method(
+            &mut secs,
+            &mut method_vas,
+            b".ctor",
+            7,
+            0,
+            param_count,
+            1,
+            0x1886,
+            0x0600_0008,
+            NONE,
+            dual_ctor1,
+        );
+        param_count += 1;
+
+        // 8: StrictOnlyAttribute..ctor(int)
+        let strict_m_start = method_vas.len() as u32;
+        add_param(&mut secs, b"v", 0x0800_000d, 1);
+        add_method(
+            &mut secs,
+            &mut method_vas,
+            b".ctor",
+            8,
+            0,
+            param_count,
+            1,
+            0x1886,
+            0x0600_0009,
+            NONE,
+            strict_ctor,
+        );
+        param_count += 1;
+
+        // 9..10: AmbiguousAttribute (.ctor(int), .ctor(uint) folded to same VA)
+        let ambig_m_start = method_vas.len() as u32;
+        add_param(&mut secs, b"v", 0x0800_000e, 1);
+        add_method(
+            &mut secs,
+            &mut method_vas,
+            b".ctor",
+            9,
+            0,
+            param_count,
+            1,
+            0x1886,
+            0x0600_000a,
+            NONE,
+            ambig_ctor_shared,
+        );
+        param_count += 1;
+        add_param(&mut secs, b"v", 0x0800_000f, 2);
+        add_method(
+            &mut secs,
+            &mut method_vas,
+            b".ctor",
+            9,
+            0,
+            param_count,
+            1,
+            0x1886,
+            0x0600_000b,
+            NONE,
+            ambig_ctor_shared,
+        );
+        param_count += 1;
+
+        // 11: Player.Jump([Dual] int speed)
+        let player_m_start = method_vas.len() as u32;
+        {
+            let sec = &mut secs[10];
+            push32(sec, off(b"speed"));
+            push32(sec, 0x0800_0010);
+            if layout == MetaLayout::V24_0 {
+                push32(sec, 3); // gen3_speed
+            }
+            push32(sec, 1);
+            param_count += 1;
+        }
+        add_method(
+            &mut secs,
+            &mut method_vas,
+            b"Jump",
+            10,
+            0,
+            param_count - 1,
+            1,
+            0x0006,
+            0x0600_000c,
+            2, // gen2_jump
+            jump_va,
+        );
+
+        // Fields (sec 11): 0 = RichAttribute.Extra (Public I4 @ 0x10), 1 = Player.hp (Public I4 @ 0x0c)
+        for &(nm, ty, tok, ca_idx) in &[
+            (&b"Extra"[..], 19u32, 0x0400_0001u32, NONE),
+            (b"hp", 19, 0x0400_0002, 1),
+        ] {
+            let sec = &mut secs[11];
+            push32(sec, off(nm));
+            push32(sec, ty);
+            if layout == MetaLayout::V24_0 {
+                push32(sec, ca_idx);
+            }
+            push32(sec, tok);
+        }
+
+        // Property 0 (sec 4): RichAttribute.Label (get=1, set=2)
+        {
+            let sec = &mut secs[4];
+            push32(sec, off(b"Label"));
+            push32(sec, 1);
+            push32(sec, 2);
+            push32(sec, 0);
+            if layout == MetaLayout::V24_0 {
+                push32(sec, NONE);
+            }
+            push32(sec, 0x1700_0001);
+        }
+
+        // TypeDefs (sec 19, 11 types: 0..11)
+        #[allow(clippy::type_complexity)]
+        let types: &[(
+            &[u8],
+            &[u8],
+            u32,
+            u32,
+            u32,
+            u32,
+            u16,
+            u32,
+            u16,
+            u32,
+            u16,
+            u32,
+        )] = &[
+            (
+                b"<Module>",
+                b"",
+                20,
+                NONE,
+                0x0000_0000,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                NONE,
+            ),
+            (
+                b"Object",
+                b"System",
+                8,
+                NONE,
+                0x0010_0001,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                NONE,
+            ),
+            (
+                b"Attribute",
+                b"System",
+                9,
+                8,
+                0x0010_0401,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                NONE,
+            ),
+            (
+                b"Type",
+                b"System",
+                10,
+                8,
+                0x0010_0401,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                NONE,
+            ),
+            (
+                b"RichAttribute",
+                b"Game",
+                11,
+                9,
+                0x0010_0001,
+                0,
+                1,
+                rich_m_start,
+                3,
+                0,
+                1,
+                NONE,
+            ),
+            (
+                b"WideAttribute",
+                b"Game",
+                12,
+                9,
+                0x0010_0001,
+                1,
+                0,
+                wide_m_start,
+                1,
+                1,
+                0,
+                NONE,
+            ),
+            (
+                b"TagAttribute",
+                b"Game",
+                14,
+                9,
+                0x0010_0001,
+                1,
+                0,
+                tag_m_start,
+                1,
+                1,
+                0,
+                NONE,
+            ),
+            (
+                b"DualAttribute",
+                b"Game",
+                15,
+                9,
+                0x0010_0001,
+                1,
+                0,
+                dual_m_start,
+                2,
+                1,
+                0,
+                NONE,
+            ),
+            (
+                b"StrictOnlyAttribute",
+                b"Game",
+                16,
+                9,
+                0x0010_0001,
+                1,
+                0,
+                strict_m_start,
+                1,
+                1,
+                0,
+                NONE,
+            ),
+            (
+                b"AmbiguousAttribute",
+                b"Game",
+                17,
+                9,
+                0x0010_0001,
+                1,
+                0,
+                ambig_m_start,
+                2,
+                1,
+                0,
+                NONE,
+            ),
+            (
+                b"Player",
+                b"Game",
+                18,
+                8,
+                0x0010_0001,
+                1,
+                1,
+                player_m_start,
+                1,
+                1,
+                0,
+                0,
+            ),
+        ];
+        for (
+            idx,
+            &(nm, ns, byval, parent, flags, f_start, f_cnt, m_start, m_cnt, p_start, p_cnt, ca_idx),
+        ) in types.iter().enumerate()
+        {
+            let sec = &mut secs[19];
+            push32(sec, off(nm));
+            push32(sec, off(ns));
+            if layout == MetaLayout::V24_0 {
+                push32(sec, ca_idx);
+            }
+            push32(sec, byval);
+            if version == 24 {
+                push32(sec, byval);
+            }
+            push32(sec, NONE);
+            push32(sec, parent);
+            push32(sec, byval);
+            if has_rgctx {
+                push32(sec, NONE);
+                push32(sec, 0);
+            }
+            push32(sec, NONE);
+            push32(sec, flags);
+            push32(sec, f_start);
+            push32(sec, m_start);
+            push32(sec, 0);
+            push32(sec, p_start);
+            for _ in 0..4 {
+                push32(sec, 0);
+            }
+            push16(sec, m_cnt);
+            push16(sec, p_cnt);
+            push16(sec, f_cnt);
+            for _ in 0..5 {
+                push16(sec, 0);
+            }
+            push32(sec, 0);
+            push32(sec, 0x0200_0001 + idx as u32);
+        }
+
+        // ImageDef
+        {
+            let img = &mut secs[images_sec];
+            push32(img, off(b"Assembly-CSharp.dll"));
+            push32(img, 0);
+            push32(img, 0);
+            push32(img, types.len() as u32);
+            push32(img, 0);
+            push32(img, 0);
+            push32(img, NONE);
+            push32(img, 1);
+            if layout != MetaLayout::V24_0 {
+                push32(img, 0);
+                push32(img, 4);
+            }
+        }
+
+        // AssemblyDef
+        {
+            let asm = &mut secs[assemblies_sec];
+            push32(asm, 0);
+            push32(
+                asm,
+                if layout == MetaLayout::V24_0 {
+                    NONE
+                } else {
+                    0x2000_0001
+                },
+            );
+            push32(asm, 0);
+            push32(asm, 0);
+            push32(asm, off(b"Assembly-CSharp"));
+            push32(asm, 0);
+            if version == 24 {
+                push32(asm, 0);
+            }
+            push32(asm, 0);
+            push32(asm, 0x8004);
+            push32(asm, 0);
+            push32(asm, 0);
+            for v in [1u32, 0, 0, 0] {
+                push32(asm, v);
+            }
+            asm.extend_from_slice(&[0u8; 8]);
+        }
+
+        // Pre-v27 metadataUsageLists & metadataUsagePairs
+        if version < 27 {
+            let lists_sec = 22 + shift;
+            let pairs_sec = 23 + shift;
+            push32(&mut secs[lists_sec], 0);
+            push32(&mut secs[lists_sec], 4);
+            for &(dest, encoded) in &[
+                (0u32, (5u32 << 29) | 0), // "hello"
+                (1, (5 << 29) | 1),       // "lbl"
+                (2, (2 << 29) | 18),      // Il2CppType(Player)
+                (3, (1 << 29) | 14),      // TypeInfo(TagAttribute)
+            ] {
+                push32(&mut secs[pairs_sec], dest);
+                push32(&mut secs[pairs_sec], encoded);
+            }
+        }
+
+        // attributeTypes:
+        // 0..2: Rich(11), Wide(12)       -> Player
+        // 2..4: Tag(14), Tag(14)         -> hp
+        // 4..6: Strict(16), Ambig(17)    -> Jump
+        // 6..7: Dual(15)                 -> speed
+        for &ty_idx in &[11u32, 12, 14, 14, 16, 17, 15] {
+            push32(&mut secs[attr_types_sec], ty_idx);
+        }
+
+        // attributesInfo (4 ranges, sorted by token on v24.1+):
+        let ranges_and_gens: &[(u32, u32, u32, u64)] = &[
+            (0x0200_000b, 0, 2, gen0_player),
+            (0x0400_0002, 2, 2, gen1_hp),
+            (0x0600_000c, 4, 2, gen2_jump),
+            (0x0800_0010, 6, 1, gen3_speed),
+        ];
+        let mut gen_vas = Vec::new();
+        for &(tok, start, count, gva) in ranges_and_gens {
+            if layout != MetaLayout::V24_0 {
+                push32(&mut secs[attr_info_sec], tok);
+            }
+            push32(&mut secs[attr_info_sec], start);
+            push32(&mut secs[attr_info_sec], count);
+            gen_vas.push(gva as u32);
+        }
+
+        let mut meta = vec![0u8; header_size];
+        meta[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+        meta[4..8].copy_from_slice(&version.to_le_bytes());
+        for (i, sec) in secs.iter().enumerate() {
+            let offset = meta.len() as u32;
+            let len = sec.len() as u32;
+            meta[8 + i * 8..12 + i * 8].copy_from_slice(&offset.to_le_bytes());
+            meta[12 + i * 8..16 + i * 8].copy_from_slice(&len.to_le_bytes());
+            meta.extend_from_slice(sec);
+        }
+
+        // 32-bit Il2CppType table (8 bytes each: u32 data + u32 bits)
+        let alloc_ty32 = |elf: &mut MiniElf32, data: u32, k: u8, attrs: u16| -> u32 {
+            let bits = u32::from(attrs) | (u32::from(k) << 16);
+            elf.alloc_u32s(&[data, bits]) as u32
+        };
+        let type_ptrs = vec![
+            alloc_ty32(&mut elf, 0, kind::VOID, 0),
+            alloc_ty32(&mut elf, 0, kind::I4, 0),
+            alloc_ty32(&mut elf, 0, kind::U4, 0),
+            alloc_ty32(&mut elf, 0, kind::BOOLEAN, 0),
+            alloc_ty32(&mut elf, 0, kind::R4, 0),
+            alloc_ty32(&mut elf, 0, kind::STRING, 0),
+            alloc_ty32(&mut elf, 0, kind::I8, 0),
+            alloc_ty32(&mut elf, 0, kind::R8, 0),
+            alloc_ty32(&mut elf, 1, kind::CLASS, 0), // 8: Object
+            alloc_ty32(&mut elf, 2, kind::CLASS, 0), // 9: Attribute
+            alloc_ty32(&mut elf, 3, kind::CLASS, 0), // 10: Type
+            alloc_ty32(&mut elf, 4, kind::CLASS, 0), // 11: Rich
+            alloc_ty32(&mut elf, 5, kind::CLASS, 0), // 12: Wide
+            alloc_ty32(&mut elf, 0, kind::OBJECT, 0), // 13: spare
+            alloc_ty32(&mut elf, 6, kind::CLASS, 0), // 14: Tag
+            alloc_ty32(&mut elf, 7, kind::CLASS, 0), // 15: Dual
+            alloc_ty32(&mut elf, 8, kind::CLASS, 0), // 16: StrictOnly
+            alloc_ty32(&mut elf, 9, kind::CLASS, 0), // 17: Ambiguous
+            alloc_ty32(&mut elf, 10, kind::CLASS, 0), // 18: Player
+            alloc_ty32(&mut elf, 0, kind::I4, 0x0006), // 19: I4 Public
+            alloc_ty32(&mut elf, 0, kind::CLASS, 0), // 20: <Module>
+        ];
+        let types_arr = elf.alloc_u32s(&type_ptrs) as u32;
+
+        let fo_rich = elf.alloc_u32s(&[0x10]) as u32;
+        let fo_player = elf.alloc_u32s(&[0x0c]) as u32;
+        let mut fo_ptrs = vec![0u32; types.len()];
+        fo_ptrs[4] = fo_rich;
+        fo_ptrs[10] = fo_player;
+        let field_offsets_arr = elf.alloc_u32s(&fo_ptrs) as u32;
+
+        let ts_default = elf.alloc_u32s(&[24, (-1i32) as u32, 0, 0]) as u32;
+        let type_sizes_arr = elf.alloc_u32s(&vec![ts_default; types.len()]) as u32;
+
+        let method_specs_arr = elf.alloc_u32s(&[0, NONE, NONE]) as u32;
+        let gmt_arr = elf.alloc_u32s(&[0, 0, 0]) as u32;
+        let gen_method_ptrs_arr = elf.alloc_u32s(&[stub_ret as u32]) as u32;
+        let invoker_ptrs_arr = elf.alloc_u32s(&[stub_ret as u32]) as u32;
+
+        let metadata_usages_arr = elf.alloc_u32s(&[
+            slot_str_hello as u32,
+            slot_str_lbl as u32,
+            slot_ty_player as u32,
+            slot_cls_tag as u32,
+        ]) as u32;
+
+        // 32-bit Il2CppMetadataRegistration
+        elf.alloc_u32s(&[
+            0,
+            0,
+            0,
+            0,
+            1,
+            gmt_arr,
+            type_ptrs.len() as u32,
+            types_arr,
+            1,
+            method_specs_arr,
+            types.len() as u32,
+            field_offsets_arr,
+            types.len() as u32,
+            type_sizes_arr,
+            4,
+            metadata_usages_arr,
+        ]);
+
+        let ca_gens_arr = elf.alloc_u32s(&gen_vas) as u32;
+
+        // 32-bit Il2CppCodeRegistration
+        if version >= 27 {
+            let mod_name = elf.alloc_cstr("Assembly-CSharp.dll") as u32;
+            let mod_methods = elf.alloc_u32s(&method_vas) as u32;
+            let mod_invokers = elf.alloc_u32s(&vec![0u32; method_vas.len()]) as u32;
+            let module = elf.alloc_u32s(&[
+                mod_name,
+                method_vas.len() as u32,
+                mod_methods,
+                mod_invokers,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,           // debuggerMetadata
+                ca_gens_arr, // customAttributeCacheGenerator (+44 on 32-bit)
+            ]) as u32;
+            let modules_arr = elf.alloc_u32s(&[module]) as u32;
+            elf.alloc_u32s(&[0xdead_beef; 4]);
+            let start = elf.alloc_u32s(&[0, 0, 1, gen_method_ptrs_arr, 1, invoker_ptrs_arr]);
+            let written = (DATA_VA + elf.data.len() as u64) - start;
+            let pad_words = ((48 - written) / 4) as usize;
+            elf.alloc_u32s(&vec![0u32; pad_words]);
+            elf.alloc_u32s(&[1, modules_arr]);
+        } else {
+            let flat_methods = elf.alloc_u32s(&method_vas) as u32;
+            elf.alloc_u32s(&[
+                method_vas.len() as u32,
+                flat_methods,
+                0,
+                0,
+                1,
+                gen_method_ptrs_arr,
+                1,
+                invoker_ptrs_arr,
+                gen_vas.len() as u32,
                 ca_gens_arr,
             ]);
         }

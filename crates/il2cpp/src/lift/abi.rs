@@ -183,7 +183,7 @@ fn arm32_slot_bytes(s: &Slot) -> u32 {
 pub fn arm32_pass(s: &Slot) -> Pass {
     match s {
         Slot::Void => Pass::None,
-        Slot::Int(8) | Slot::Float(8) => Pass::Ints(2),
+        Slot::Int(n) | Slot::Float(n) if *n > 4 => Pass::Ints(u32::from(*n).div_ceil(4)),
         Slot::Int(_) | Slot::Float(_) | Slot::Pointer => Pass::Int,
         Slot::Struct(_, fields, size) => {
             if fields.is_empty() && *size == 0 {
@@ -207,7 +207,7 @@ pub fn arm32_pass(s: &Slot) -> Pass {
 pub fn arm32_return_pass(s: &Slot) -> Pass {
     match s {
         Slot::Void => Pass::None,
-        Slot::Int(8) | Slot::Float(8) => Pass::Ints(2),
+        Slot::Int(n) | Slot::Float(n) if *n > 4 => Pass::Ints(u32::from(*n).div_ceil(4)),
         Slot::Int(_) | Slot::Float(_) | Slot::Pointer => Pass::Int,
         Slot::Struct(_, fields, size) => {
             if fields.is_empty() && *size == 0 {
@@ -480,5 +480,60 @@ mod tests {
         assert_eq!(stacks[4], Some((0, 4, 0)));
         assert_eq!(stacks[5], Some((8, 8, 0)));
         assert_eq!(nsaa, 16);
+
+        // Double-word aligned arg when ncrn == 3 spills completely to stack[0..8],
+        // and subsequent 4-byte arg does NOT backfill r3 (AAPCS32 Rule C.6).
+        let (regs, stacks, nsaa) = arm32_layout(&[
+            Slot::Pointer,
+            Slot::Int(4),
+            Slot::Int(4),
+            Slot::Float(8),
+            Slot::Int(4),
+        ]);
+        assert_eq!(
+            regs,
+            vec![
+                Some((false, 0)),
+                Some((false, 1)),
+                Some((false, 2)),
+                None,
+                None,
+            ]
+        );
+        assert_eq!(
+            stacks,
+            vec![None, None, None, Some((0, 8, 0)), Some((8, 4, 0))]
+        );
+        assert_eq!(nsaa, 12);
+
+        // 8-byte aligned 16-byte struct after `this` skips r1, splits across r2:r3 and stack[0..8].
+        let dpair = st(vec![(0, Slot::Float(8)), (8, Slot::Float(8))], 16);
+        let (regs, stacks, nsaa) = arm32_layout(&[Slot::Pointer, dpair, Slot::Int(4)]);
+        assert_eq!(regs, vec![Some((false, 0)), Some((false, 2)), None]);
+        assert_eq!(stacks, vec![None, Some((0, 8, 8)), Some((8, 4, 0))]);
+        assert_eq!(nsaa, 12);
+
+        // 5-byte composite at r3 spills 1 byte onto stack[0], advancing nsaa by 4.
+        let five = st(vec![(0, Slot::Int(4)), (4, Slot::Int(1))], 5);
+        let (regs, stacks, nsaa) = arm32_layout(&[
+            Slot::Pointer,
+            Slot::Int(4),
+            Slot::Int(4),
+            five,
+            Slot::Int(4),
+        ]);
+        assert_eq!(regs[3], Some((false, 3)));
+        assert_eq!(stacks[3], Some((0, 1, 4)));
+        assert_eq!(stacks[4], Some((4, 4, 0)));
+        assert_eq!(nsaa, 8);
+
+        // 1-byte empty C# struct travels in 1 register and returns in r0;
+        // 0-byte unknown struct is Pass::None.
+        let empty_cs = st(vec![], 1);
+        let unknown = st(vec![], 0);
+        assert_eq!(arm32_pass(&empty_cs), Pass::Int);
+        assert_eq!(arm32_return_pass(&empty_cs), Pass::Int);
+        assert_eq!(arm32_pass(&unknown), Pass::None);
+        assert_eq!(arm32_return_pass(&unknown), Pass::None);
     }
 }
