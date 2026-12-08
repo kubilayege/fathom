@@ -1109,9 +1109,45 @@ fn rgctx_for_type_def(rt: &Runtime, type_def: u32) -> Option<Vec<(i32, u32)>> {
     Some(rt.registration.rgctx(img.name, td.token))
 }
 
-/// Resolves an RGCTX entry `(kind, data)` from `Load(rgctx_ptr + idx*8)`, supporting
-/// chained `MethodInfo -> Il2CppClass -> rgctx -> MethodSpec -> Il2CppClass -> rgctx`
-/// lookups used by nested generic structs like `UniTask<T>+Awaiter`.
+/// Extracts the metadata `Usage` behind a `ram` / constant / `Load(ram)` varnode.
+fn usage_from_vn(f: &Funcdata, rt: &Runtime, v: VarnodeId) -> Option<Usage> {
+    let usage_at = |addr: u64| -> Option<Usage> {
+        rt.usage(addr)
+            .or_else(|| rt.image.pointer(addr).and_then(|t| rt.usage(t)))
+    };
+    let rv = peel_class_init(f, rt, v);
+    if f.vn(rv).get_space().is_some_and(|s| s.get_name() == "ram")
+        && let Some(u) = usage_at(f.vn(rv).get_offset())
+    {
+        return Some(u);
+    }
+    if f.vn(rv).is_constant()
+        && let Some(u) = usage_at(f.vn(rv).get_offset())
+    {
+        return Some(u);
+    }
+    let dop = f.op(f.vn(rv).get_def()?);
+    if dop.code() != OpCode::Load {
+        return None;
+    }
+    let addr_vn = root(f, dop.get_in(1));
+    let ua = if f
+        .vn(addr_vn)
+        .get_space()
+        .is_some_and(|s| s.get_name() == "ram")
+        || f.vn(addr_vn).is_constant()
+    {
+        f.vn(addr_vn).get_offset()
+    } else {
+        return None;
+    };
+    usage_at(ua)
+}
+
+/// Resolves an RGCTX entry `(kind, data)` from `Load(rgctx_ptr + idx*ptr_size)`, supporting
+/// `MethodInfo -> Il2CppClass -> rgctx`, direct `Il2CppClass -> rgctx`, `Usage::MethodSpec` /
+/// `Usage::Method` / `Usage::Class` roots, and chained RGCTX lookups used by nested generic
+/// structs like `UniTask<T>+Awaiter`.
 fn resolve_rgctx_entry(
     f: &Funcdata,
     rt: &Runtime,
@@ -1142,7 +1178,17 @@ fn resolve_rgctx_entry(
     if klass_off != static_fields_off + ptr_size {
         return None;
     }
-    let klass_def = f.op(f.vn(peel_class_init(f, rt, klass_vn)).get_def()?);
+    let klass_root = peel_class_init(f, rt, klass_vn);
+    // Direct `Usage::Class(t) -> rgctx_data[idx]`.
+    if let Some(Usage::Class(t)) = usage_from_vn(f, rt, klass_root) {
+        let owner = match rt.registration.ty(t) {
+            Ty::Def { def, .. } | Ty::GenericInst { def, .. } => def,
+            _ => return None,
+        };
+        let owner_rgctx = rgctx_for_type_def(rt, owner)?;
+        return owner_rgctx.get(idx).copied();
+    }
+    let klass_def = f.op(f.vn(klass_root).get_def()?);
     if klass_def.code() != OpCode::Load {
         return None;
     }
@@ -1165,6 +1211,21 @@ fn resolve_rgctx_entry(
     if f.vn(mi_root).is_input() {
         return class_rgctx.get(idx).copied();
     }
+    // Global `Usage::MethodSpec` / `Usage::Method` root (inlined generic struct method).
+    match usage_from_vn(f, rt, mi_root) {
+        Some(Usage::MethodSpec(spec_idx)) => {
+            let sp = rt.registration.method_spec(spec_idx)?;
+            let owner = rt.metadata.method(sp.method)?.declaring_type;
+            let owner_rgctx = rgctx_for_type_def(rt, owner)?;
+            return owner_rgctx.get(idx).copied();
+        }
+        Some(Usage::Method(m_idx)) => {
+            let owner = rt.metadata.method(m_idx)?.declaring_type;
+            let owner_rgctx = rgctx_for_type_def(rt, owner)?;
+            return owner_rgctx.get(idx).copied();
+        }
+        _ => {}
+    }
     // Chained RGCTX: `mi_root` itself is a `MethodSpec` loaded from an enclosing RGCTX.
     let (3, spec_idx) =
         resolve_rgctx_entry(f, rt, mi_root, class_rgctx, static_fields_off, depth + 1)?
@@ -1178,55 +1239,23 @@ fn resolve_rgctx_entry(
 }
 
 /// Resolves an interface `Il2CppClass*` varnode passed to `InterfaceInvokeSlowPath`
-/// into its metadata `TypeDef` index, handling both direct `Usage::Class` globals
-/// and generic class RGCTX entries.
-fn resolve_iface_def(
+/// into its metadata `TypeDef` index, handling direct `Usage::Class` globals,
+/// generic class RGCTX entries, and inlined `Usage::MethodSpec -> klass -> rgctx` lookups.
+pub(crate) fn resolve_iface_def(
     f: &Funcdata,
     rt: &Runtime,
     iface_vn: VarnodeId,
     class_rgctx: &[(i32, u32)],
     static_fields_off: i64,
 ) -> Option<u32> {
-    let usage_at = |addr: u64| -> Option<Usage> {
-        rt.usage(addr)
-            .or_else(|| rt.image.pointer(addr).and_then(|t| rt.usage(t)))
-    };
-    let rv = peel_class_init(f, rt, iface_vn);
-    if f.vn(rv).get_space().is_some_and(|s| s.get_name() == "ram")
-        && let Some(Usage::Class(t)) = usage_at(f.vn(rv).get_offset())
-    {
+    if let Some(Usage::Class(t)) = usage_from_vn(f, rt, iface_vn) {
         return match rt.registration.ty(t) {
             Ty::Def { def, .. } | Ty::GenericInst { def, .. } => Some(def),
             _ => None,
         };
     }
-    let dop = f.op(f.vn(rv).get_def()?);
-    if dop.code() != OpCode::Load {
-        return None;
-    }
-    // Path A: non-generic `Load(ram[usage_addr])` (with optional GOT pointer indirection).
-    let addr_vn = root(f, dop.get_in(1));
-    let usage_addr = if f
-        .vn(addr_vn)
-        .get_space()
-        .is_some_and(|s| s.get_name() == "ram")
-    {
-        Some(f.vn(addr_vn).get_offset())
-    } else if f.vn(addr_vn).is_constant() {
-        Some(f.vn(addr_vn).get_offset())
-    } else {
-        None
-    };
-    if let Some(ua) = usage_addr
-        && let Some(Usage::Class(t)) = usage_at(ua)
-    {
-        return match rt.registration.ty(t) {
-            Ty::Def { def, .. } | Ty::GenericInst { def, .. } => Some(def),
-            _ => None,
-        };
-    }
-    // Path B: generic `class_rgctx` entry `(2, type_index)` -> `Usage::Class(t)`.
-    if let Some((2, t)) = resolve_rgctx_entry(f, rt, rv, class_rgctx, static_fields_off, 0) {
+    // Path B: generic class RGCTX entry `(2, type_index)` -> `Usage::Class(t)`.
+    if let Some((2, t)) = resolve_rgctx_entry(f, rt, iface_vn, class_rgctx, static_fields_off, 0) {
         return match rt.registration.ty(t) {
             Ty::Def { def, .. } | Ty::GenericInst { def, .. } => Some(def),
             _ => None,
@@ -1698,7 +1727,7 @@ pub fn extract(
     if let Some(t) = extract_throw_guard(f, arch, rt, owner_def, method) {
         return Some(t);
     }
-    if let Some(t) = extract_guarded_iface(
+    extract_guarded_iface(
         f,
         arch,
         rt,
@@ -1707,8 +1736,5 @@ pub fn extract(
         method,
         class_rgctx,
         static_fields_off,
-    ) {
-        return Some(t);
-    }
-    None
+    )
 }
