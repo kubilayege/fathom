@@ -1078,8 +1078,38 @@ fn handler_note(flow: &EngineFlow) -> Option<String> {
     Some(note)
 }
 
-pub(crate) fn file_name(full_name: &str, taken: &mut HashSet<String>, extension: &str) -> String {
-    let mut name: String = full_name
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let first = stem.split('.').next().unwrap_or(stem);
+    let upper = first.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn sanitize_path_component(raw: &str, max_bytes: usize) -> String {
+    let mut name: String = raw
         .chars()
         .map(|character| match character {
             '<' | '>' | '|' | ':' | '"' | '/' | '\\' | '?' | '*' => '_',
@@ -1087,9 +1117,27 @@ pub(crate) fn file_name(full_name: &str, taken: &mut HashSet<String>, extension:
             character => character,
         })
         .collect();
-    while name.len() > MAX_FILE_NAME_BYTES {
+    while name.len() > max_bytes {
         name.pop();
     }
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    let mut safe = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "_".to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    if is_windows_reserved_name(&safe) {
+        safe.insert(0, '_');
+    }
+    safe
+}
+
+pub(crate) fn dir_name(name: &str) -> String {
+    sanitize_path_component(name, MAX_FILE_NAME_BYTES)
+}
+
+pub(crate) fn file_name(full_name: &str, taken: &mut HashSet<String>, extension: &str) -> String {
+    let name = sanitize_path_component(full_name, MAX_FILE_NAME_BYTES);
     // File systems that fold case must not merge two types into one file.
     let mut candidate = name.clone();
     let mut copy = 2;
@@ -1212,7 +1260,7 @@ fn write_output(
             continue;
         }
         let assembly = &index.assemblies[info.assembly].name;
-        let folder = directory.join("code").join(assembly);
+        let folder = directory.join("code").join(dir_name(assembly));
         let names = taken.entry(info.assembly).or_insert_with(|| {
             let _ = std::fs::create_dir_all(&folder);
             HashSet::new()
@@ -1511,5 +1559,11 @@ mod tests {
             file_name("Bootstrap.<Run>d__4", &mut taken, "c"),
             "Bootstrap._Run_d__4.c"
         );
+        assert_eq!(file_name("CON", &mut taken, "cs"), "_CON.cs");
+        assert_eq!(file_name("nul.Inner", &mut taken, "cs"), "_nul.Inner.cs");
+        assert_eq!(file_name("COM1", &mut taken, "c"), "_COM1.c");
+        assert_eq!(file_name("Trailing. ", &mut taken, "cs"), "Trailing.cs");
+        assert_eq!(dir_name("Assembly:Bad/Name."), "Assembly_Bad_Name");
+        assert_eq!(dir_name("AUX"), "_AUX");
     }
 }

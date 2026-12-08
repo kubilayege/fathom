@@ -460,7 +460,94 @@ mod memory {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+mod memory {
+    use std::ffi::c_void;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    pub fn footprint(pid: u32) -> Option<u64> {
+        // SAFETY: OpenProcess returns null on failure and we always close a non-null handle.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut counters = ProcessMemoryCounters {
+            cb: size_of::<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        // SAFETY: counters is valid for ProcessMemoryCounters and handle is open.
+        let ok = unsafe { K32GetProcessMemoryInfo(handle, &mut counters, counters.cb) };
+        unsafe { CloseHandle(handle) };
+        (ok != 0).then_some(counters.working_set_size.max(counters.pagefile_usage) as u64)
+    }
+
+    pub fn host_bytes() -> Option<u64> {
+        let mut status = MemoryStatusEx {
+            dw_length: size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        // SAFETY: dw_length is set to size_of::<MemoryStatusEx>() as required by Win32.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        (ok != 0 && status.ull_total_phys > 0).then_some(status.ull_total_phys)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod memory {
     pub fn footprint(_: u32) -> Option<u64> {
         None
@@ -531,7 +618,57 @@ mod cancellation {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+mod cancellation {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    type HandlerRoutine = unsafe extern "system" fn(u32) -> i32;
+
+    static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<HandlerRoutine>, add: i32) -> i32;
+    }
+
+    unsafe extern "system" fn mark(ctrl_type: u32) -> i32 {
+        match ctrl_type {
+            0 | 1 | 2 | 6 => {
+                CANCELLED.store(true, Ordering::Relaxed);
+                1
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn requested() -> bool {
+        CANCELLED.load(Ordering::Relaxed)
+    }
+
+    pub struct Handlers;
+
+    impl Handlers {
+        pub fn install() -> std::io::Result<Self> {
+            CANCELLED.store(false, Ordering::Relaxed);
+            // SAFETY: mark matches the Win32 HandlerRoutine ABI and only stores an atomic bool.
+            if unsafe { SetConsoleCtrlHandler(Some(mark), 1) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self)
+        }
+    }
+
+    impl Drop for Handlers {
+        fn drop(&mut self) {
+            // SAFETY: unregisters the exact handler registered in install().
+            unsafe {
+                SetConsoleCtrlHandler(Some(mark), 0);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 mod cancellation {
     pub fn requested() -> bool {
         false

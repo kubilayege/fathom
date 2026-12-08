@@ -248,7 +248,7 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
                     };
                     format!(
                         "cs/{}/{}",
-                        module.name,
+                        fathom_decompile::dir_name(&module.name),
                         fathom_decompile::file_name(&full, &mut taken, "cs")
                     )
                 })
@@ -299,7 +299,11 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
             if module.files.is_empty() {
                 continue;
             }
-            std::fs::create_dir_all(directory.join("cs").join(&module.name))?;
+            std::fs::create_dir_all(
+                directory
+                    .join("cs")
+                    .join(fathom_decompile::dir_name(&module.name)),
+            )?;
             for (file, path) in module.files.iter().zip(&paths[number]) {
                 std::fs::write(directory.join(path), &file.text)?;
                 files_written += 1;

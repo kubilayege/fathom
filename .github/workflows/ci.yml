@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (x86_64-pc-windows-msvc)
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: fathom.exe
+            artifact_name: fathom-windows-x86_64
+          - name: macOS (aarch64-apple-darwin)
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bin_name: fathom
+            artifact_name: fathom-macos-aarch64
+          - name: Linux (x86_64-unknown-linux-gnu)
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin_name: fathom
+            artifact_name: fathom-linux-x86_64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release fathom binary
+        run: cargo build --release --bin fathom --target ${{ matrix.target }}
+
+      - name: Smoke test binary
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          ls -lh "$BIN"
+          "$BIN" --help
+
+      - name: Upload release binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: target/${{ matrix.target }}/release/${{ matrix.bin_name }}
+          if-no-files-found: error
+          retention-days: 14
