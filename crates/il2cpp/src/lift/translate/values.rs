@@ -110,6 +110,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 && self.space(v) == "stack"
                 && (n.get_offset() as i64) >= 0);
         match op.code() {
+            OpCode::Piece
+                if self.space(v) == "stack"
+                    && !self.stack_range_has_types(n.get_offset(), n.get_size()) =>
+            {
+                return Ok(Sem::Packed);
+            }
             _ if !in_register => {}
             OpCode::Piece => return Ok(Sem::Packed),
             // A vector of one value in every lane.
@@ -164,6 +170,62 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         index: Some((Index::Counter(h.unwrap()), ind.step)),
                     }));
                 }
+                // Cold-throw tail merging: multiple branches each allocate
+                // `object_new(T)` and merge into one block that runs `T..ctor`
+                // and throws. When every non-self-loop input is an
+                // unconstructed `Sem::Uninit(T)` of the same class (never
+                // passed to a call before this merge), the merge itself is
+                // `Sem::Uninit(T)`.
+                if let Some(merge_op) = self.f.vn(v).get_def()
+                    && op.num_input() > 0
+                {
+                    let mut uninit_ty: Option<Ty> = None;
+                    let mut all_uninit = true;
+                    for i in 0..op.num_input() {
+                        let x = input(i);
+                        let mut cur = x;
+                        let mut self_loop = false;
+                        for _ in 0..16 {
+                            if cur == v {
+                                self_loop = true;
+                                break;
+                            }
+                            match self.def(cur) {
+                                Some(d)
+                                    if matches!(
+                                        d.code(),
+                                        OpCode::Copy | OpCode::Cast | OpCode::Indirect
+                                    ) =>
+                                {
+                                    cur = d.get_in(0);
+                                }
+                                _ => break,
+                            }
+                        }
+                        if self_loop {
+                            continue;
+                        }
+                        match self.sem(x)? {
+                            Sem::Uninit(ty) if self.uninit_input_unconstructed(x, merge_op) => {
+                                match &uninit_ty {
+                                    None => uninit_ty = Some(ty),
+                                    Some(prev) if *prev == ty => {}
+                                    Some(_) => {
+                                        all_uninit = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {
+                                all_uninit = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_uninit && let Some(ty) = uninit_ty {
+                        return Ok(Sem::Uninit(ty));
+                    }
+                }
                 // Every path must bring the same kind of thing; a loop may
                 // only carry it along unchanged.
                 let mut kind: Option<Sem> = None;
@@ -211,7 +273,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 || self.whole_stack_struct(x).is_some()
                                 || ((self.space(x) != "stack"
                                     || self.struct_slot_for_vn(x).is_none())
-                                    && self.is_scalar_packed(x)?))
+                                    && self.is_scalar_packed(x)?)
+                                || (self.space(x) == "stack"
+                                    && self.struct_slot_for_vn(x).is_some()
+                                    && self.struct_slot_for_vn(v).is_none()
+                                    && self.is_visible_scalar_packed(x)?))
                                 && self.space(x) != "ram"
                                 && self.def(x).is_some()
                                 && self.key(x) == h =>
@@ -263,7 +329,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Some(k @ (Sem::MethodInfo | Sem::Ignore | Sem::Global(_) | Sem::Mixed(_))) => k,
                     Some(k) => {
                         for x in plain {
-                            if !self.copies_of(x, h) {
+                            if !self.copies_of(x, h)
+                                && !(k == Sem::Packed && self.sem(x)? == Sem::Packed)
+                            {
                                 return Ok(Sem::Mixed(format!("a merge of a value with {k:?}")));
                             }
                         }
@@ -340,6 +408,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         }
                     }
                     Sem::Addr(a) if self.wider_than_field(&a, n.get_size())? => Sem::Wide(a),
+                    Sem::Addr(a)
+                        if self.place_at(a.clone())?.is_none()
+                            && self.is_padding(&a, i64::from(n.get_size()))? =>
+                    {
+                        Sem::Ignore
+                    }
                     Sem::Addr(a) => match (&a.base, a.index) {
                         (Base::Object(o), None) if a.offset == 0 => Sem::Klass(*o),
                         (Base::Klass(o), None) if a.offset >= self.layout.vtable => {
@@ -677,16 +751,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
     }
 
+    /// Whether any known scalar `stack_types` entry overlaps `[start, start + size)`.
+    pub(super) fn stack_range_has_types(&self, start: u64, size: i32) -> bool {
+        let total = u64::from(size.max(0) as u32);
+        self.stack_types.iter().any(|(&k, t)| {
+            let sz = self.size_of(t).max(1) as u64;
+            k.wrapping_sub(start) < total || start.wrapping_sub(k) < sz
+        })
+    }
+
     /// Whether a load of `size` bytes at `a` reads more than the field
-    /// there.
+    /// there, or spans padding plus one or more complete fields.
     pub(super) fn wider_than_field(&mut self, a: &Addr, size: i32) -> R<bool> {
+        let size = i64::from(size);
         Ok(match self.place_at(a.clone())? {
             Some(
                 Place::Field { ty, .. }
                 | Place::Static { ty, .. }
                 | Place::Pointee { ty, .. }
-                | Place::Inner { ty, .. },
-            ) => self.size_of(&ty) < i64::from(size),
+                | Place::Inner { ty, .. }
+                | Place::Element { element: ty, .. },
+            ) => self.size_of(&ty) < size,
+            None if size > 1 => self.has_field_inside(a, size)?,
             _ => false,
         })
     }
@@ -696,6 +782,70 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             .layouts
             .size_align(ty)
             .map_or(8, |(size, _)| i64::from(size))
+    }
+
+    /// Whether `v` is a scalar `Sem::Packed` value whose underlying field
+    /// place (if any) only accesses visible fields (never private fields of
+    /// another assembly like `UniTask.Awaiter.task`).
+    pub(super) fn is_visible_scalar_packed(&mut self, v: VarnodeId) -> R<bool> {
+        let sz = i64::from(self.f.vn(v).get_size());
+        let part = if let Some(p) = self.part(v, 0, sz)? {
+            p
+        } else if let Some((p, _, _)) = self.zero_extended_part(v)? {
+            p
+        } else if let Some((p, _, _)) = self.shifted_zero_extended_part(v)? {
+            p
+        } else if let Some((p, _)) = self.sign_extended_part(v)? {
+            p
+        } else {
+            return Ok(false);
+        };
+        let mut cur = &part;
+        while let super::parts::Part::Masked { inner, .. } = cur {
+            cur = inner;
+        }
+        if let super::parts::Part::Place(pl) | super::parts::Part::Wide { place: pl, .. } = cur {
+            return Ok(self.place_fields_visible(pl));
+        }
+        Ok(true)
+    }
+
+    /// Whether `v` (an input to `merge_op`) and its underlying `object_new`
+    /// origin are only ever forwarded through pure copies/casts/indirects into
+    /// `merge_op` (never passed to a call or stored before the merge, so no
+    /// constructor has run on it yet).
+    fn uninit_input_unconstructed(&self, v: VarnodeId, merge_op: OpId) -> bool {
+        let mut origin = v;
+        for _ in 0..16 {
+            match self.def(origin) {
+                Some(d) if matches!(d.code(), OpCode::Copy | OpCode::Cast | OpCode::Indirect) => {
+                    origin = d.get_in(0);
+                }
+                _ => break,
+            }
+        }
+        let mut work = vec![origin];
+        let mut seen = HashSet::default();
+        while let Some(cur) = work.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            for &u in self.f.vn(cur).descend() {
+                if u == merge_op {
+                    continue;
+                }
+                let uop = self.op(u);
+                match uop.code() {
+                    OpCode::Copy | OpCode::Cast | OpCode::Indirect => {
+                        if let Some(out) = uop.get_out() {
+                            work.push(out);
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        true
     }
 
     /// Whether `x` is only a copy of high variable `h` (a loop carrying a
@@ -1727,6 +1877,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             Ty::Primitive(kind::U8)
                         } else if src_size == 1 && pty == Some(Ty::Primitive(kind::BOOLEAN)) {
                             Ty::Primitive(kind::BOOLEAN)
+                        } else {
+                            int_ty(n.get_size())
+                        }));
+                    }
+                    if self.shifted_zero_extended_part(v)?.is_some() {
+                        return Ok(Some(if size == 8 {
+                            Ty::Primitive(kind::U8)
                         } else {
                             int_ty(n.get_size())
                         }));

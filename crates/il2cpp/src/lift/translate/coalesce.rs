@@ -163,84 +163,347 @@ impl Translator<'_, '_, '_, '_> {
         })
     }
 
+    fn struct_leaf_ranges(&self, ty: &Ty) -> Option<(i64, Vec<(i64, i64)>)> {
+        if !self.is_struct(ty) || self.is_empty_struct(ty) {
+            return None;
+        }
+        let probe = Place::Local {
+            local: u16::MAX,
+            ty: ty.clone(),
+        };
+        let leaves = self.leaves(probe, ty)?;
+        let ranges = leaves
+            .iter()
+            .map(|(off, _, fty)| (*off, self.size_of(fty)))
+            .collect();
+        Some((self.size_of(ty), ranges))
+    }
+
+    /// Returns `(rel_offset, total_size, field_ranges)` for an address within
+    /// a known struct or object layout, where every field occupies
+    /// `[fstart, fstart + fsize)` inside `0..total_size`.
+    fn layout_bounds_and_fields(&mut self, a: &Addr) -> R<Option<(i64, i64, Vec<(i64, i64)>)>> {
+        match &a.base {
+            Base::Object(obj) => {
+                let Some(raw_ty) = self.ty(*obj)? else {
+                    return Ok(None);
+                };
+                let ty = self.generic_param_constraint(&raw_ty).unwrap_or(raw_ty);
+                if let Ty::SzArray(elem) = &ty {
+                    let elem_size = self.element_size(elem);
+                    if elem_size <= 0 || a.offset < self.layout.array_elements {
+                        return Ok(None);
+                    }
+                    if let Some((_, scale)) = a.index
+                        && scale != elem_size
+                    {
+                        return Ok(None);
+                    }
+                    let Some((total, ranges)) = self.struct_leaf_ranges(elem) else {
+                        return Ok(None);
+                    };
+                    let rest = (a.offset - self.layout.array_elements) % elem_size;
+                    return Ok(Some((rest, total, ranges)));
+                }
+                if a.index.is_some() || a.offset < self.layout.object_header {
+                    return Ok(None);
+                }
+                // Inside a struct-typed field of the object: all internal and
+                // tail padding of that struct belongs to the struct.
+                if let Some((_, _, _, fty, start)) = self.containing_field(&ty, a.offset)
+                    && let Some((total, ranges)) = self.struct_leaf_ranges(&fty)
+                {
+                    return Ok(Some((a.offset - start, total, ranges)));
+                }
+                let Some(def) = self.rt.layouts.def_of(&ty) else {
+                    return Ok(None);
+                };
+                let Some(d) = self.rt.metadata.type_def(def) else {
+                    return Ok(None);
+                };
+                // Interfaces and value-types-as-object do not have a fixed
+                // class field layout.
+                if d.flags & 0x20 != 0 || d.is_value_type() {
+                    return Ok(None);
+                }
+                let Some(own_layout) = self.rt.layouts.of(&ty) else {
+                    return Ok(None);
+                };
+                let mut ranges = Vec::new();
+                let mut max_end = self.layout.object_header;
+                let mut cur = Some(ty.clone());
+                for _ in 0..32 {
+                    let Some(cty) = cur else { break };
+                    let Some(layout) = self.rt.layouts.of(&cty) else {
+                        return Ok(None);
+                    };
+                    for &(_, off, ref fty) in &layout.fields {
+                        let base_off = i64::from(off);
+                        if self.is_struct(fty) {
+                            let probe = Place::Local {
+                                local: u16::MAX,
+                                ty: fty.clone(),
+                            };
+                            let Some(leaves) = self.leaves(probe, fty) else {
+                                return Ok(None);
+                            };
+                            for (loff, _, lty) in leaves {
+                                let sz = self.size_of(&lty);
+                                ranges.push((base_off + loff, sz));
+                                max_end = max_end.max(base_off + loff + sz);
+                            }
+                            max_end = max_end.max(base_off + self.size_of(fty));
+                        } else {
+                            let sz = self.size_of(fty);
+                            ranges.push((base_off, sz));
+                            max_end = max_end.max(base_off + sz);
+                        }
+                    }
+                    cur = self.rt.layouts.parent(&cty);
+                }
+                // A sealed class owns its tail padding; for a non-sealed class
+                // only interior padding before the last field is guaranteed
+                // not to hold a derived class's fields under C++ layout.
+                let sealed = d.flags & 0x100 != 0;
+                let total = if sealed {
+                    i64::from(own_layout.size)
+                } else {
+                    max_end.min(i64::from(own_layout.size))
+                };
+                Ok(Some((a.offset, total, ranges)))
+            }
+            Base::Stack(slot) => {
+                if a.index.is_some() {
+                    return Ok(None);
+                }
+                let at = slot.wrapping_add(a.offset as u64);
+                if (at as i64) >= 0 {
+                    if let Some((arg, rel)) = self.stack_param_at(at) {
+                        let p = &self.sig.params[usize::from(arg)];
+                        if !p.ty.by_ref
+                            && self.rt.arch.pass(&p.slot) != abi::Pass::Indirect
+                            && let Some((total, ranges)) = self.struct_leaf_ranges(&p.ty.ty)
+                        {
+                            return Ok(Some((rel as i64, total, ranges)));
+                        }
+                    }
+                    return Ok(None);
+                }
+                let Some((start, ty)) = self.struct_slot_at(at) else {
+                    return Ok(None);
+                };
+                let Some((total, ranges)) = self.struct_leaf_ranges(&ty) else {
+                    return Ok(None);
+                };
+                let rel = at.wrapping_sub(start) as i64;
+                Ok(Some((rel, total, ranges)))
+            }
+            Base::ArgPointee(arg) => {
+                if a.index.is_some() || a.offset < 0 {
+                    return Ok(None);
+                }
+                let ty = self.sig.params[usize::from(*arg)].ty.ty.clone();
+                let Some((total, ranges)) = self.struct_leaf_ranges(&ty) else {
+                    return Ok(None);
+                };
+                Ok(Some((a.offset, total, ranges)))
+            }
+            Base::Result => {
+                if a.index.is_some() || a.offset < 0 {
+                    return Ok(None);
+                }
+                let ty = self.sig.ret.ty.clone();
+                let Some((total, ranges)) = self.struct_leaf_ranges(&ty) else {
+                    return Ok(None);
+                };
+                Ok(Some((a.offset, total, ranges)))
+            }
+            Base::Statics(ty) => {
+                if a.index.is_some() || a.offset < 0 {
+                    return Ok(None);
+                }
+                let Some((_, _, _, fty, start)) = self.containing_static(ty, a.offset) else {
+                    return Ok(None);
+                };
+                let Some((total, ranges)) = self.struct_leaf_ranges(&fty) else {
+                    return Ok(None);
+                };
+                Ok(Some((a.offset - start, total, ranges)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Whether `[a, a + size)` lies purely within padding bytes of an object
     /// or struct (inside its layout, overlapping no field).
     pub(super) fn is_padding(&mut self, a: &Addr, size: i64) -> R<bool> {
-        if a.index.is_some() || a.offset < 0 || size <= 0 {
+        if size <= 0 {
             return Ok(false);
         }
-        let (total_size, field_ranges): (i64, Vec<(i64, i64)>) = match &a.base {
-            Base::Object(obj) => {
-                let Some(ty) = self.ty(*obj)? else {
-                    return Ok(false);
-                };
-                let Some(layout) = self.rt.layouts.of(&ty) else {
-                    return Ok(false);
-                };
-                let mut ranges = Vec::new();
-                for &(_, off, ref fty) in &layout.fields {
-                    let base_off = i64::from(off);
-                    if self.is_struct(fty) {
-                        let probe = Place::Local {
-                            local: u16::MAX,
-                            ty: fty.clone(),
-                        };
-                        let Some(leaves) = self.leaves(probe, fty) else {
-                            return Ok(false);
-                        };
-                        for (loff, _, lty) in leaves {
-                            ranges.push((base_off + loff, self.size_of(&lty)));
-                        }
-                    } else {
-                        ranges.push((base_off, self.size_of(fty)));
-                    }
-                }
-                (i64::from(layout.size), ranges)
-            }
-            Base::Stack(slot) => {
-                let Some((start, ty)) = self.struct_slot_at(*slot) else {
-                    return Ok(false);
-                };
-                let rel_base = slot.wrapping_sub(start) as i64;
-                let probe = Place::Local {
-                    local: u16::MAX,
-                    ty: ty.clone(),
-                };
-                let Some(leaves) = self.leaves(probe, &ty) else {
-                    return Ok(false);
-                };
-                let ranges = leaves
-                    .iter()
-                    .map(|(off, _, fty)| (*off - rel_base, self.size_of(fty)))
-                    .collect();
-                (self.size_of(&ty) - rel_base, ranges)
-            }
-            Base::ArgPointee(arg) => {
-                let ty = self.sig.params[usize::from(*arg)].ty.ty.clone();
-                if !self.is_struct(&ty) {
-                    return Ok(false);
-                }
-                let probe = Place::Local {
-                    local: u16::MAX,
-                    ty: ty.clone(),
-                };
-                let Some(leaves) = self.leaves(probe, &ty) else {
-                    return Ok(false);
-                };
-                let ranges = leaves
-                    .iter()
-                    .map(|(off, _, fty)| (*off, self.size_of(fty)))
-                    .collect();
-                (self.size_of(&ty), ranges)
-            }
-            _ => return Ok(false),
+        let Some((rel, total_size, field_ranges)) = self.layout_bounds_and_fields(a)? else {
+            return Ok(false);
         };
-        if a.offset + size > total_size {
+        if rel < 0 || rel + size > total_size {
             return Ok(false);
         }
         Ok(!field_ranges
             .iter()
-            .any(|&(fstart, fsize)| a.offset < fstart + fsize && fstart < a.offset + size))
+            .any(|&(fstart, fsize)| rel < fstart + fsize && fstart < rel + size))
+    }
+
+    /// Whether `[a, a + size)` lies inside a known object/struct layout,
+    /// contains at least one complete field, and does not partially straddle
+    /// any field (e.g. a wide load/store starting in padding before a field).
+    pub(super) fn has_field_inside(&mut self, a: &Addr, size: i64) -> R<bool> {
+        if size <= 1 {
+            return Ok(false);
+        }
+        let Some((rel, total_size, field_ranges)) = self.layout_bounds_and_fields(a)? else {
+            return Ok(false);
+        };
+        if rel < 0 || rel + size > total_size {
+            return Ok(false);
+        }
+        let mut any = false;
+        for &(fstart, fsize) in &field_ranges {
+            if rel < fstart + fsize && fstart < rel + size {
+                if fstart < rel || fstart + fsize > rel + size {
+                    return Ok(false);
+                }
+                any = true;
+            }
+        }
+        Ok(any)
+    }
+
+    /// Whether `v` carries only zero or padding bytes (safe to discard when
+    /// stored into layout padding during a struct copy).
+    pub(super) fn is_padding_value(&mut self, v: VarnodeId) -> R<bool> {
+        let size = i64::from(self.f.vn(v).get_size());
+        self.is_padding_slice(v, 0, size, 0)
+    }
+
+    fn is_padding_slice(&mut self, v: VarnodeId, offset: i64, size: i64, depth: usize) -> R<bool> {
+        if size <= 0 || offset < 0 || depth > 8 {
+            return Ok(false);
+        }
+        let width = i64::from(self.f.vn(v).get_size());
+        if offset + size > width {
+            return Ok(false);
+        }
+        if self.is_zero(v) {
+            return Ok(true);
+        }
+        if let Some(StackParam::Part { arg, rel }) = self.stack_param_of(v)? {
+            let a = Addr {
+                base: Base::ArgPointee(arg),
+                offset: rel as i64 + offset,
+                index: None,
+            };
+            if self.is_padding(&a, size)? {
+                return Ok(true);
+            }
+        }
+        if self.space(v) == "stack"
+            && let Some((start, _)) = self.struct_slot_for_vn(v)
+        {
+            let rel = self.f.vn(v).get_offset().wrapping_sub(start) as i64 + offset;
+            let a = Addr {
+                base: Base::Stack(start),
+                offset: rel,
+                index: None,
+            };
+            if self.is_padding(&a, size)? {
+                return Ok(true);
+            }
+        }
+        match self.sem(v)? {
+            Sem::Ignore => return Ok(true),
+            Sem::Wide(a) => {
+                let at = Addr {
+                    offset: a.offset + offset,
+                    ..a
+                };
+                return self.is_padding(&at, size);
+            }
+            Sem::Value => {
+                if let Some(st) = self.struct_value(v)?
+                    && let Some((total, ranges)) = self.struct_leaf_ranges(&st)
+                    && offset + size <= total
+                    && !ranges
+                        .iter()
+                        .any(|&(fs, fsz)| offset < fs + fsz && fs < offset + size)
+                {
+                    return Ok(true);
+                }
+            }
+            _ => {}
+        }
+        let Some(op) = self.def(v) else {
+            return Ok(false);
+        };
+        match op.code() {
+            OpCode::Copy | OpCode::Cast => {
+                self.is_padding_slice(op.get_in(0), offset, size, depth + 1)
+            }
+            OpCode::Indirect if !self.f.vn(op.get_in(0)).is_constant() => {
+                self.is_padding_slice(op.get_in(0), offset, size, depth + 1)
+            }
+            OpCode::Subpiece => match self.constant(op.get_in(1)) {
+                Some(c) => self.is_padding_slice(op.get_in(0), offset + c as i64, size, depth + 1),
+                None => Ok(false),
+            },
+            OpCode::IntRight | OpCode::IntSright => match self.constant(op.get_in(1)) {
+                Some(bits) if bits % 8 == 0 => {
+                    let k = bits as i64 / 8;
+                    let src = op.get_in(0);
+                    let in_w = i64::from(self.f.vn(src).get_size());
+                    if offset + k >= in_w {
+                        Ok(op.code() == OpCode::IntRight)
+                    } else if offset + k + size <= in_w {
+                        self.is_padding_slice(src, offset + k, size, depth + 1)
+                    } else if op.code() == OpCode::IntRight {
+                        self.is_padding_slice(src, offset + k, in_w - (offset + k), depth + 1)
+                    } else {
+                        Ok(false)
+                    }
+                }
+                _ => Ok(false),
+            },
+            OpCode::IntZext => {
+                let src = op.get_in(0);
+                let in_w = i64::from(self.f.vn(src).get_size());
+                if offset >= in_w {
+                    Ok(true)
+                } else if offset + size <= in_w {
+                    self.is_padding_slice(src, offset, size, depth + 1)
+                } else {
+                    self.is_padding_slice(src, offset, in_w - offset, depth + 1)
+                }
+            }
+            OpCode::Piece => {
+                let hi = op.get_in(0);
+                let lo = op.get_in(1);
+                let lo_w = i64::from(self.f.vn(lo).get_size());
+                if offset + size <= lo_w {
+                    self.is_padding_slice(lo, offset, size, depth + 1)
+                } else if offset >= lo_w {
+                    self.is_padding_slice(hi, offset - lo_w, size, depth + 1)
+                } else {
+                    Ok(self.is_padding_slice(lo, offset, lo_w - offset, depth + 1)?
+                        && self.is_padding_slice(hi, 0, offset + size - lo_w, depth + 1)?)
+                }
+            }
+            OpCode::Multiequal if op.num_input() > 0 => {
+                for i in 0..op.num_input() {
+                    if !self.is_padding_slice(op.get_in(i), offset, size, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Whether `v` is zero: a constant, or bytes put together from zeros.
@@ -1045,7 +1308,7 @@ impl Translator<'_, '_, '_, '_> {
                     };
                     src_places.push((p, Some(loc)));
                 }
-                Part::Const(..) | Part::Masked { .. } => return Ok(None),
+                Part::Const(..) | Part::Masked { .. } | Part::Slice { .. } => return Ok(None),
             }
         }
         let Some((first_p, _)) = src_places.first() else {
@@ -1292,7 +1555,7 @@ impl Translator<'_, '_, '_, '_> {
                 }
                 if code == OpCode::Multiequal
                     || (code == OpCode::Indirect && !self.folded_stack_store(op))
-                    || self.is_stack_self_view(op)
+                    || self.is_effective_stack_self_view(o, &mut HashSet::default())?
                 {
                     continue;
                 }
@@ -1735,7 +1998,7 @@ impl Translator<'_, '_, '_, '_> {
         }
         fn push_part(part: &Part, work: &mut Vec<VarnodeId>) {
             match part {
-                Part::Value(v) => work.push(*v),
+                Part::Value(v) | Part::Slice { value: v, .. } => work.push(*v),
                 Part::Place(p) => push_place(p, work),
                 Part::Wide { load, place, .. } => {
                     work.push(*load);

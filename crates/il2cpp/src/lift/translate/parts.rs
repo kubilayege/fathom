@@ -47,6 +47,13 @@ pub(super) enum Part {
         mask: u64,
         size: i64,
     },
+    /// A byte sub-range (`(value >> (8 * offset)) & mask`) extracted from a
+    /// `Sem::Value` integer varnode (e.g. a `csel`-packed small struct).
+    Slice {
+        value: VarnodeId,
+        offset: i64,
+        size: i64,
+    },
 }
 
 /// Where a struct value comes from.
@@ -200,6 +207,9 @@ impl Translator<'_, '_, '_, '_> {
         if offset < 0 || size <= 0 || offset + size > width {
             return Ok(None);
         }
+        if offset == 0 && size == width && self.snaps.contains_key(&v) {
+            return Ok(Some(Part::Value(v)));
+        }
         if n.is_constant() {
             let value = n.get_offset();
             let bits = if offset >= 8 {
@@ -234,7 +244,9 @@ impl Translator<'_, '_, '_, '_> {
         {
             // The slot's bytes are read where the current op is: they must
             // still be the ones `v` was when a copy of them is what is used.
-            if !self.slot_still_holds(v, start, &ty)? {
+            let read_lo = n.get_offset().wrapping_add(offset as u64) as i64;
+            let read_hi = read_lo.wrapping_add(size);
+            if !self.slot_range_still_holds(v, read_lo, read_hi, &mut HashSet::default())? {
                 return Ok(None);
             }
             let rel = (n.get_offset().wrapping_sub(start)) as i64 + offset;
@@ -322,15 +334,44 @@ impl Translator<'_, '_, '_, '_> {
                 }
             }
             Sem::Packed => {}
+            Sem::Ignore => return Ok(None),
             // A string literal, an address: whole, as it loads.
             _ => {
                 return Ok((offset == 0 && size == width).then_some(Part::Value(v)));
             }
         }
         let Some(op) = self.def(v) else {
-            return Ok(None);
+            return self.scalar_slice_part(v, offset, size);
         };
-        self.part_of_op(op, offset, size)
+        if let Some(p) = self.part_of_op(op, offset, size)? {
+            return Ok(Some(p));
+        }
+        self.scalar_slice_part(v, offset, size)
+    }
+
+    /// Fallback byte-slice extraction from a plain integer `Sem::Value` (such
+    /// as a small struct of bools/enums packed via `csel`/`csinc` into `w0`).
+    fn scalar_slice_part(&mut self, v: VarnodeId, offset: i64, size: i64) -> R<Option<Part>> {
+        let width = i64::from(self.f.vn(v).get_size());
+        if !matches!(width, 2 | 4 | 8)
+            || !matches!(size, 1 | 2 | 4)
+            || offset < 0
+            || offset + size > width
+            || (offset == 0 && size == width)
+            || self.sem(v)? != Sem::Value
+            || self.struct_value(v)?.is_some()
+        {
+            return Ok(None);
+        }
+        let vty = self.ty(v)?;
+        if !self.is_zero_extendable_scalar(&vty) {
+            return Ok(None);
+        }
+        Ok(Some(Part::Slice {
+            value: v,
+            offset,
+            size,
+        }))
     }
 
     pub(super) fn block_ops(&self) -> std::rc::Rc<BlockOps> {
@@ -368,13 +409,19 @@ impl Translator<'_, '_, '_, '_> {
             .clone()
     }
 
-    /// Whether stack varnode `v` of the struct kept at `start` is still what
-    /// the slot holds at the current op. The current op reading `v` itself
-    /// reads the slot's latest bytes (SSA); a copy of `v` used later (a
-    /// register the code loaded the struct into, then stored) is the slot
-    /// only when nothing on the way may have written it since `v`: a write
-    /// of its bytes, or a call given its address.
-    pub(super) fn slot_still_holds(&mut self, v: VarnodeId, start: u64, ty: &Ty) -> R<bool> {
+    /// Whether bytes `lo..hi` of stack varnode `v` are still what the slot
+    /// holds at the current op. The current op reading `v` itself reads the
+    /// slot's latest bytes (SSA); a copy of `v` used later (a register the
+    /// code loaded the struct into, then stored) is the slot only when
+    /// nothing on the way may have written those bytes since `v`: a write of
+    /// them, or a call given their address.
+    pub(super) fn slot_range_still_holds(
+        &mut self,
+        v: VarnodeId,
+        lo: i64,
+        hi: i64,
+        seen: &mut HashSet<OpId>,
+    ) -> R<bool> {
         let Some(cur) = self.current else {
             return Ok(true);
         };
@@ -382,11 +429,6 @@ impl Translator<'_, '_, '_, '_> {
         if (0..cur_op.num_input()).any(|i| cur_op.get_in(i) == v) {
             return Ok(true);
         }
-        // The bytes `v` is: an op of the code writes just the bytes it
-        // writes (a coalesced write, its whole struct, is judged as such).
-        let _ = (start, ty);
-        let lo = self.f.vn(v).get_offset() as i64;
-        let hi = lo.wrapping_add(i64::from(self.f.vn(v).get_size()));
         let index = self.block_ops();
         let Some(&(cb, cpos)) = index.at.get(&cur) else {
             return Ok(false);
@@ -458,7 +500,7 @@ impl Translator<'_, '_, '_, '_> {
                 open.push(o);
                 continue;
             }
-            if self.may_write_stack(o, lo, hi)? {
+            if self.may_write_stack(o, lo, hi, seen)? {
                 holds = false;
                 break;
             }
@@ -466,7 +508,7 @@ impl Translator<'_, '_, '_, '_> {
         self.current = saved;
         if holds {
             for o in open {
-                if self.may_write_stack(o, lo, hi)? {
+                if self.may_write_stack(o, lo, hi, seen)? {
                     self.open_run_reads.push((o, cur));
                 }
             }
@@ -475,16 +517,77 @@ impl Translator<'_, '_, '_, '_> {
         Ok(holds)
     }
 
+    /// Whether `o` is either a direct Ghidra stack self-view
+    /// ([`Self::is_stack_self_view`]) or a `Subpiece`/`Copy`/`Cast` slicing a
+    /// `unique` copy of the exact same unchanged stack bytes (how Ghidra
+    /// re-slices SIMD register copies of a stack struct back onto its slot).
+    pub(super) fn is_effective_stack_self_view(
+        &mut self,
+        o: OpId,
+        seen: &mut HashSet<OpId>,
+    ) -> R<bool> {
+        let op = self.op(o);
+        if self.is_stack_self_view(op) {
+            return Ok(true);
+        }
+        let Some(out) = op.get_out() else {
+            return Ok(false);
+        };
+        if self.space(out) != "stack" {
+            return Ok(false);
+        }
+        let (src, shift) = match op.code() {
+            OpCode::Subpiece => match self.constant(op.get_in(1)) {
+                Some(c) => (op.get_in(0), c),
+                None => return Ok(false),
+            },
+            OpCode::Copy | OpCode::Cast => (op.get_in(0), 0),
+            _ => return Ok(false),
+        };
+        if self.space(src) == "stack" {
+            return Ok(false);
+        }
+        let mut base = src;
+        for _ in 0..4 {
+            match self.def(base) {
+                Some(d) if matches!(d.code(), OpCode::Copy | OpCode::Cast) => {
+                    base = d.get_in(0);
+                }
+                _ => break,
+            }
+        }
+        if self.space(base) != "stack" {
+            return Ok(false);
+        }
+        let out_off = self.f.vn(out).get_offset();
+        let out_sz = i64::from(self.f.vn(out).get_size());
+        if out_off != self.f.vn(base).get_offset().wrapping_add(shift)
+            || shift as i64 + out_sz > i64::from(self.f.vn(base).get_size())
+        {
+            return Ok(false);
+        }
+        if !seen.insert(o) {
+            return Ok(false);
+        }
+        let saved = self.current;
+        self.current = Some(o);
+        let lo = out_off as i64;
+        let res = self.slot_range_still_holds(base, lo, lo.wrapping_add(out_sz), seen);
+        self.current = saved;
+        seen.remove(&o);
+        res
+    }
+
     /// Whether op `o` may write stack bytes `lo..hi`: its output is some of
     /// them (a merge is not a write, nor a call's pass-through unless the
     /// call may be what writes), it stores to them, or it is a call given
     /// their address.
-    fn may_write_stack(&mut self, o: OpId, lo: i64, hi: i64) -> R<bool> {
+    fn may_write_stack(&mut self, o: OpId, lo: i64, hi: i64, seen: &mut HashSet<OpId>) -> R<bool> {
         let op = self.op(o);
         let code = op.code();
         let overlaps = |s: i64, e: i64| s < hi && lo < e;
         // Ghidra's views of the same bytes change none of them.
-        if self.is_stack_self_view(op) {
+        if self.is_effective_stack_self_view(o, seen)? {
             return Ok(false);
         }
         // Where the IL writes: not at all for a dropped op, at a coalesced
@@ -740,6 +843,58 @@ impl Translator<'_, '_, '_, '_> {
                 }
                 None => None,
             },
+            OpCode::Multiequal if op.num_input() > 0 => {
+                if !self.in_progress.insert(out) {
+                    return Ok(None);
+                }
+                let mut agreed: Option<Part> = None;
+                let mut ok = true;
+                for i in 0..op.num_input() {
+                    let inp = op.get_in(i);
+                    let p = match self.part(inp, offset, size) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.in_progress.remove(&out);
+                            return Err(e);
+                        }
+                    };
+                    match (&agreed, p) {
+                        (_, Some(p @ Part::Const(..))) => match &agreed {
+                            None => agreed = Some(p),
+                            Some(prev) if *prev == p => {}
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        },
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                self.in_progress.remove(&out);
+                if let Some(p) = ok.then_some(agreed).flatten() {
+                    Some(p)
+                } else if let Some(h) = self.key(out)
+                    && let Some(&local) = self.local_of.get(&h)
+                    && let Some(ty) = self.local_types.get(&local).cloned()
+                    && self.is_struct(&ty)
+                    && self.size_of(&ty) == i64::from(self.f.vn(out).get_size())
+                {
+                    self.leaf(
+                        Place::Local {
+                            local,
+                            ty: ty.clone(),
+                        },
+                        &ty,
+                        offset,
+                        size,
+                    )
+                } else {
+                    None
+                }
+            }
             _ => None,
         })
     }
@@ -780,7 +935,7 @@ impl Translator<'_, '_, '_, '_> {
 
     fn part_uses_in_progress(&self, p: &Part) -> bool {
         match p {
-            Part::Value(u) => self.in_progress.contains(u),
+            Part::Value(u) | Part::Slice { value: u, .. } => self.in_progress.contains(u),
             Part::Masked { inner, .. } => self.part_uses_in_progress(inner),
             _ => false,
         }
@@ -822,6 +977,43 @@ impl Translator<'_, '_, '_, '_> {
             let pty = self.part_ty(&p)?;
             if self.is_zero_extendable_scalar(&pty) {
                 return Ok(Some((p, 1, true)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A smaller scalar integer/bool/enum field at a non-zero byte offset
+    /// `off > 0` inside `v` whose surrounding bytes (`0..off` and
+    /// `off + s..width`) are all zero (e.g. `tst x1, #0xff00000000` testing a
+    /// bool field at offset 4, or `and x9, x23, #0xff00` testing
+    /// `Nullable<bool>.value` at offset 1). Returns `(part, offset, size)`.
+    pub(super) fn shifted_zero_extended_part(
+        &mut self,
+        v: VarnodeId,
+    ) -> R<Option<(Part, i64, i64)>> {
+        let width = i64::from(self.f.vn(v).get_size());
+        if !matches!(width, 2 | 4 | 8) {
+            return Ok(None);
+        }
+        for s in [4i64, 2, 1] {
+            if s >= width {
+                continue;
+            }
+            for off in 1..=(width - s) {
+                if !self.all_zero_bytes(v, 0, off)?
+                    || !self.all_zero_bytes(v, off + s, width - off - s)?
+                {
+                    continue;
+                }
+                if let Some(p) = self.part(v, off, s)? {
+                    if self.part_uses_in_progress(&p) {
+                        continue;
+                    }
+                    let pty = self.part_ty(&p)?;
+                    if self.is_zero_extendable_scalar(&pty) {
+                        return Ok(Some((p, off, s)));
+                    }
+                }
             }
         }
         Ok(None)
@@ -920,7 +1112,9 @@ impl Translator<'_, '_, '_, '_> {
             }
             return Ok(true);
         }
-        Ok(self.zero_extended_part(v)?.is_some() || self.sign_extended_part(v)?.is_some())
+        Ok(self.zero_extended_part(v)?.is_some()
+            || self.shifted_zero_extended_part(v)?.is_some()
+            || self.sign_extended_part(v)?.is_some())
     }
 
     /// Emits a zero-extended packed scalar field returned by `zero_extended_part`.
@@ -998,7 +1192,7 @@ impl Translator<'_, '_, '_, '_> {
                     continue;
                 }
                 if self.space(x) == "stack" {
-                    if self.struct_slot_for_vn(x).is_some() {
+                    if self.struct_slot_for_vn(x).is_some() && !self.is_visible_scalar_packed(x)? {
                         fail!("a merge of a value with Packed");
                     }
                     continue;
@@ -1054,9 +1248,13 @@ impl Translator<'_, '_, '_, '_> {
     /// The type of a part, when it has one.
     pub(super) fn part_ty(&mut self, part: &Part) -> R<Option<Ty>> {
         Ok(match part {
-            Part::Value(v) => self.ty(*v)?,
+            Part::Value(v) => match self.snaps.get(v) {
+                Some(&l) => self.local_types.get(&l).cloned(),
+                None => self.ty(*v)?,
+            },
             Part::Place(p) | Part::Wide { place: p, .. } => self.place_ty(p),
             Part::Masked { inner, .. } => self.part_ty(inner)?,
+            Part::Slice { size, .. } => Some(int_ty(*size as i32)),
             Part::Const(..) => None,
         })
     }
@@ -1067,10 +1265,19 @@ impl Translator<'_, '_, '_, '_> {
         // A value of no known type lives in an integer variable.
         let actual = match part {
             Part::Const(..) => None,
-            Part::Value(v) => Some(match self.ty(*v)? {
-                Some(t) => t,
-                None => int_ty(self.f.vn(*v).get_size()),
-            }),
+            Part::Value(v) => Some(
+                match self
+                    .snaps
+                    .get(v)
+                    .and_then(|l| self.local_types.get(l).cloned())
+                {
+                    Some(t) => t,
+                    None => match self.ty(*v)? {
+                        Some(t) => t,
+                        None => int_ty(self.f.vn(*v).get_size()),
+                    },
+                },
+            ),
             Part::Masked { size, .. } => Some(match self.part_ty(part)? {
                 Some(t) => t,
                 None => int_ty(*size as i32),
@@ -1089,7 +1296,14 @@ impl Translator<'_, '_, '_, '_> {
         }
         match part {
             Part::Value(v) => match self.snaps.get(v) {
-                Some(&l) => self.asm.ldloc(l),
+                Some(&l) => {
+                    self.asm.ldloc(l);
+                    if let Some(t) = self.local_types.get(&l).cloned()
+                        && is_ref(&t)
+                    {
+                        self.downcast_from(&t, want)?;
+                    }
+                }
                 None => self.load(*v, want)?,
             },
             Part::Wide {
@@ -1131,6 +1345,48 @@ impl Translator<'_, '_, '_, '_> {
                         self.asm.ldc_i4(*mask as i32);
                     }
                     self.asm.binary(0x5f); // and
+                }
+            }
+            Part::Slice {
+                value,
+                offset,
+                size,
+            } => {
+                if let Some(w) = want
+                    && !self.is_zero_extendable_scalar(&Some(w.clone()))
+                {
+                    fail!("a sliced integer stored as non-integer");
+                }
+                match self.snaps.get(value) {
+                    Some(&l) => self.asm.ldloc(l),
+                    None => self.load(*value, None)?,
+                }
+                let vw = i64::from(self.f.vn(*value).get_size());
+                if *offset > 0 {
+                    self.asm.ldc_i4((*offset * 8) as i32);
+                    self.asm.binary(0x64); // shr.un
+                }
+                if vw == 8 {
+                    self.asm.unary(0x69); // conv.i4
+                }
+                if want == Some(&Ty::Primitive(kind::BOOLEAN)) {
+                    if *size == 1 {
+                        self.asm.ldc_i4(0xff);
+                        self.asm.binary(0x5f); // and
+                    } else if *size == 2 {
+                        self.asm.ldc_i4(0xffff);
+                        self.asm.binary(0x5f); // and
+                    }
+                    self.asm.ldc_i4(0);
+                    self.asm.compare(3); // cgt.un -> bool (val != 0)
+                } else {
+                    match (*size, want) {
+                        (1, Some(Ty::Primitive(kind::I1))) => self.asm.unary(0x67), // conv.i1
+                        (1, _) => self.asm.unary(0xd2),                             // conv.u1
+                        (2, Some(Ty::Primitive(kind::I2))) => self.asm.unary(0x68), // conv.i2
+                        (2, _) => self.asm.unary(0xd1),                             // conv.u2
+                        _ => {}
+                    }
                 }
             }
             Part::Const(bits, size) => {
@@ -1245,7 +1501,8 @@ impl Translator<'_, '_, '_, '_> {
                 ty: st.clone(),
             }));
         }
-        if self.sem(v)? == Sem::Value {
+        let sem_v = self.sem(v)?;
+        if sem_v == Sem::Value {
             if self.struct_value(v)?.as_ref() == Some(ty) {
                 return Ok(StructOf::Whole);
             }
@@ -1280,6 +1537,22 @@ impl Translator<'_, '_, '_, '_> {
                     }
                     _ => {}
                 }
+            }
+        } else if sem_v == Sem::Packed {
+            let rv = self.root(v);
+            if self.f.vn(rv).get_size() == self.f.vn(v).get_size()
+                && self.def(rv).is_some_and(|d| {
+                    d.code() == OpCode::Multiequal
+                        || (d.code() == OpCode::Indirect && !self.folded_stack_store(d))
+                })
+                && self.struct_variable(rv)?.as_ref() == Some(ty)
+                && let Holder::Local(local) = self.holder_of(rv)?
+                && self.local_types.get(&local) == Some(ty)
+            {
+                return Ok(StructOf::At(Place::Local {
+                    local,
+                    ty: ty.clone(),
+                }));
             }
         }
         let probe = Place::Local {
@@ -2088,7 +2361,7 @@ impl Translator<'_, '_, '_, '_> {
             None => {
                 let members = self.members.get(&h).cloned().unwrap_or_default();
                 let mut found = None;
-                for m in members {
+                for &m in &members {
                     if m != v
                         && self.sem(m)? == Sem::Value
                         && let Some(t) = self.struct_value(m)?
@@ -2099,6 +2372,62 @@ impl Translator<'_, '_, '_, '_> {
                     if let Some(t) = self.whole_stack_struct(m) {
                         found = Some(t);
                         break;
+                    }
+                }
+                if found.is_none()
+                    && self.space(v) != "stack"
+                    && self.space(v) != "ram"
+                    && members
+                        .iter()
+                        .any(|&m| self.def(m).is_some_and(|d| d.code() == OpCode::Multiequal))
+                {
+                    let sz = i64::from(self.f.vn(v).get_size());
+                    let all_ok = members.iter().all(|&m| {
+                        self.space(m) != "stack"
+                            && self.space(m) != "ram"
+                            && i64::from(self.f.vn(m).get_size()) == sz
+                    });
+                    if all_ok {
+                        let mut all_packed = true;
+                        for &m in &members {
+                            if self.sem(m)? != Sem::Packed {
+                                all_packed = false;
+                                break;
+                            }
+                        }
+                        if all_packed {
+                            // Walk Copy/Cast/Multiequal uses directly to Return/Store/Call
+                            // without re-entering `ty()`/`part()`.
+                            let mut work: Vec<VarnodeId> = members.clone();
+                            let mut seen: HashSet<VarnodeId> = HashSet::default();
+                            'search: while let Some(cur) = work.pop() {
+                                if !seen.insert(cur) || seen.len() > 32 {
+                                    continue;
+                                }
+                                for &u in self.f.vn(cur).descend() {
+                                    let uop = self.op(u);
+                                    match uop.code() {
+                                        OpCode::Return
+                                            if uop.num_input() > 1 && uop.get_in(1) == cur =>
+                                        {
+                                            let rt = self.sig.ret.ty.clone();
+                                            if self.is_struct(&rt) && self.size_of(&rt) == sz {
+                                                found = Some(rt);
+                                                break 'search;
+                                            }
+                                        }
+                                        OpCode::Copy | OpCode::Cast | OpCode::Multiequal => {
+                                            if let Some(out) = uop.get_out()
+                                                && i64::from(self.f.vn(out).get_size()) == sz
+                                            {
+                                                work.push(out);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 found

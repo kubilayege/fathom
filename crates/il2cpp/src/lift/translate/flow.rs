@@ -513,10 +513,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     && is_ref(&param.ty)
                 {
                     let p_ty = param.ty.clone();
+                    let p_size = self.size_of(&p_ty);
                     for &m in self.members.get(&h).cloned().unwrap_or_default().iter() {
                         if let Some(mt) = self.ty(m)?
-                            && is_ref(&mt)
-                            && !self.assignable_ref(&mt, &p_ty)
+                            && ((is_ref(&mt) && !self.assignable_ref(&mt, &p_ty))
+                                || self
+                                    .single_ref_field(&mt, p_size)
+                                    .is_some_and(|f| self.assignable_ref(&p_ty, &f)))
                         {
                             needs_widened_local = true;
                             break;
@@ -1555,7 +1558,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if self.key(v).is_some_and(|h| self.needed.contains(&h))
                 && let Holder::Local(l) = self.holder_of(v)?
             {
-                self.asm.ldarg(a);
+                if let Some(lt) = self.local_types.get(&l).cloned()
+                    && self.is_struct(&lt)
+                    && !self.is_struct(&self.sig.params[usize::from(a)].ty.ty)
+                {
+                    self.build_struct(v, &lt)?;
+                } else {
+                    self.asm.ldarg(a);
+                }
                 self.asm.stloc(l);
             }
         }
@@ -1718,7 +1728,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             continue;
                         }
                         if !self.written_uninits.contains(&x) {
-                            let holder = self.uninit_holder(x)?;
+                            let holder = self.uninit_origin(x)?;
                             if !(self.constructed.contains(&holder)
                                 && self.key(x) == self.key(holder))
                             {

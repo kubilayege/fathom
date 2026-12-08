@@ -142,7 +142,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if self.space(v) == "stack" {
                 let off = self.f.vn(v).get_offset();
                 if self.struct_slot_for_vn(v).is_some() {
-                    if self.is_stack_self_view(op) {
+                    if self.is_effective_stack_self_view(o, &mut HashSet::default())? {
                         return Ok(false);
                     }
                     if let Some(zeroing) = self.current.and_then(|c| self.zeroings.get(&c)).cloned()
@@ -159,6 +159,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         OpCode::Indirect | OpCode::Multiequal => {}
                         _ => self.store_slot_fields(v, op)?,
                     }
+                    return Ok(false);
+                }
+                if self.is_stack_self_view(op)
+                    && !self.stack_range_has_types(off, self.f.vn(v).get_size())
+                {
                     return Ok(false);
                 }
                 if self.is_contested_stack_offset(off) && !self.contested_spills.contains(&v) {
@@ -236,7 +241,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 Sem::PlaceAddr(_) => return Ok(false),
                 Sem::Uninit(_) => {
-                    let holder = self.uninit_holder(v)?;
+                    let holder = self.uninit_origin(v)?;
                     if self.constructed.contains(&holder) {
                         if matches!(code, OpCode::Copy | OpCode::Cast)
                             && self.key(v) != self.key(holder)
@@ -280,6 +285,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 // kept as it is now.
                 Sem::Packed => {
                     if self.space(v) == "stack"
+                        && code == OpCode::Piece
+                        && !self.stack_range_has_types(
+                            self.f.vn(v).get_offset(),
+                            self.f.vn(v).get_size(),
+                        )
+                    {
+                        self.snapshot_inputs(op)?;
+                        return Ok(false);
+                    }
+                    if self.space(v) == "stack"
                         && code != OpCode::Multiequal
                         && (code != OpCode::Indirect || self.folded_stack_store(op))
                     {
@@ -310,6 +325,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         // A struct variable (a parameter, say) given new
                         // bytes.
                         if let Some(t) = self.struct_variable(v)? {
+                            if code == OpCode::Multiequal
+                                || (code == OpCode::Indirect
+                                    && !self.folded_stack_store(op)
+                                    && self.key(op.get_in(0)) == self.key(v))
+                            {
+                                return Ok(false);
+                            }
                             let target = self.holder_of(v)?;
                             let self_copy = match self.struct_of(v, &t)? {
                                 StructOf::At(Place::Local { local, .. }) => {
@@ -321,13 +343,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 _ => false,
                             };
                             if !self_copy {
-                                self.build_struct(v, &t)?;
-                                self.store(v)?;
+                                match target {
+                                    Holder::Local(l) if self.is_zero(v) => {
+                                        self.asm.ldloca(l);
+                                        let token = self.e.type_def_or_ref(&t);
+                                        self.asm.initobj(token);
+                                    }
+                                    Holder::Local(l) => {
+                                        self.build_struct(v, &t)?;
+                                        self.asm.stloc(l);
+                                    }
+                                    Holder::Arg(a) => {
+                                        self.build_struct(v, &t)?;
+                                        self.asm.starg(a);
+                                    }
+                                }
                             }
                         } else if let Some(&merge_out) = self.packed_merge_stores.get(&v) {
                             let want = self.ty(merge_out)?;
                             self.load(v, want.as_ref())?;
                             self.store_direct(v)?;
+                        } else {
+                            self.maybe_snapshot_packed_slot_read(v, op)?;
                         }
                     }
                     return Ok(false);
@@ -418,7 +455,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 } else {
                     match self.ty(v)? {
                         Some(t) => Some(t),
-                        None => self.use_type(v, 0)?.or(holder_ty),
+                        None => self.use_type(v, 0)?.or_else(|| holder_ty.clone()),
                     }
                 };
                 if !self.f.vn(src).is_constant()
@@ -429,6 +466,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 {
                     return Ok(false);
                 }
+                let built_holder_struct = holder_ty
+                    .as_ref()
+                    .is_some_and(|ht| self.is_struct(ht) && want.as_ref() == Some(ht));
                 match want {
                     // A struct variable given the bytes of a struct (zero
                     // constants go through `load`, which emits `initobj`;
@@ -450,11 +490,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         if self_copy {
                             return Ok(false);
                         }
-                        self.build_struct(src, &t)?
+                        self.build_struct(src, &t)?;
                     }
                     _ => self.load(src, want.as_ref())?,
                 }
-                self.store(v)?;
+                if built_holder_struct {
+                    if self.inline_targets.last() != Some(&v) {
+                        match self.holder_of(v)? {
+                            Holder::Arg(a) => self.asm.starg(a),
+                            Holder::Local(l) => self.asm.stloc(l),
+                        }
+                    }
+                } else {
+                    self.store(v)?;
+                }
             }
             OpCode::Load => {
                 let v = out.unwrap();
@@ -623,8 +672,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 self.store_default(&ep, &ety)?;
                                 return Ok(false);
                             }
-                            if self.is_zero(value) && self.is_padding(&a, store_size)? {
+                            if self.is_padding(&a, store_size)? && self.is_padding_value(value)? {
                                 return Ok(false);
+                            }
+                            if store_size > 1 && self.has_field_inside(&a, store_size)? {
+                                return self.store_fields(&a, value).map(|_| false);
                             }
                         }
                         fail!("a store to an address not understood")
@@ -694,7 +746,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     return Ok(true);
                 }
                 let (false_out, true_out) = (outs[0], outs[1]);
-                let flip = self.emit_branch_condition(op, op.get_in(1), op.is_boolean_flip())?;
+                let flip = if let Some(f) =
+                    self.emit_shifted_packed_branch(op.get_in(1), op.is_boolean_flip())?
+                {
+                    f
+                } else {
+                    self.emit_branch_condition(op, op.get_in(1), op.is_boolean_flip())?
+                };
                 let mut trampolines = Vec::new();
                 let t = self.branch_label(block, true_out, &mut trampolines);
                 if flip {
@@ -760,9 +818,303 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 return Ok(true);
             }
+            OpCode::IntEqual | OpCode::IntNotequal if self.emit_shifted_packed_zero_cmp(op)? => {}
+            OpCode::IntSless | OpCode::IntSlessequal if self.emit_packed_sign_bit_cmp(op)? => {}
             _ => self.arithmetic(op)?,
         }
         Ok(false)
+    }
+
+    /// Snapshots a non-stack `Sem::Packed` scalar read from a stack struct slot
+    /// (e.g. `unique = Copy stack[slot_field]`) into a temp local when the
+    /// underlying struct slot is overwritten before a later use of `v`.
+    fn maybe_snapshot_packed_slot_read(&mut self, v: VarnodeId, op: &PcodeOp) -> R<()> {
+        if !matches!(op.code(), OpCode::Copy | OpCode::Cast | OpCode::Subpiece)
+            || self.snaps.contains_key(&v)
+        {
+            return Ok(());
+        }
+        let sz = i64::from(self.f.vn(v).get_size());
+        let Some(part) = self.part(v, 0, sz)? else {
+            return Ok(());
+        };
+        let Some(pl) = (match &part {
+            super::parts::Part::Place(pl) | super::parts::Part::Wide { place: pl, .. } => Some(pl),
+            _ => None,
+        }) else {
+            return Ok(());
+        };
+        if !self.place_fields_visible(pl) {
+            return Ok(());
+        }
+        let Some(pty) = self.part_ty(&part)? else {
+            return Ok(());
+        };
+        if self.is_struct(&pty) {
+            return Ok(());
+        }
+        // Collect live uses of `v` (walking through Copy/Cast and deferred ops).
+        let mut uses: Vec<OpId> = Vec::new();
+        let mut work = vec![v];
+        let mut seen = HashSet::default();
+        while let Some(cur) = work.pop() {
+            if !seen.insert(cur) || seen.len() > 64 {
+                continue;
+            }
+            for &u in self.f.vn(cur).descend() {
+                if self.dropped.contains(&u) {
+                    continue;
+                }
+                let uop = self.op(u);
+                if matches!(uop.code(), OpCode::Copy | OpCode::Cast) {
+                    if let Some(out) = uop.get_out() {
+                        work.push(out);
+                    }
+                    continue;
+                }
+                uses.push(u);
+                if let Some(out) = uop.get_out()
+                    && self.deferred_vn.get(&out) == Some(&u)
+                {
+                    work.push(out);
+                }
+            }
+        }
+        if uses.is_empty()
+            || !uses
+                .iter()
+                .any(|&u| !matches!(self.op(u).code(), OpCode::Piece | OpCode::Multiequal))
+        {
+            return Ok(());
+        }
+        let saved = self.current;
+        let mut clobbered = false;
+        for u in uses {
+            self.current = Some(u);
+            match self.part(v, 0, sz) {
+                Ok(None) => {
+                    clobbered = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Err(e) => {
+                    self.current = saved;
+                    return Err(e);
+                }
+            }
+        }
+        self.current = saved;
+        if clobbered {
+            self.emit_part(&part, Some(&pty))?;
+            let l = self.temp(&pty);
+            self.asm.stloc(l);
+            self.snaps.insert(v, l);
+        }
+        Ok(())
+    }
+
+    /// Whether every field referenced along `p` is directly visible (not a
+    /// private field of another assembly), so eagerly reading `p` will
+    /// never fail on an inaccessible field.
+    pub(super) fn place_fields_visible(&self, p: &Place) -> bool {
+        match p {
+            Place::Inner {
+                outer,
+                owner,
+                field,
+                ..
+            } => self.field_visible(*owner, *field) && self.place_fields_visible(outer),
+            Place::Field { owner, field, .. } | Place::Static { owner, field, .. } => {
+                self.field_visible(*owner, *field)
+            }
+            _ => true,
+        }
+    }
+
+    /// When `v` is a `Sem::Packed` multi-field struct whose top byte range
+    /// `[width - w, width)` holds a signed/32-bit integer or enum field,
+    /// returns that field part so `v < 0` (`tbnz reg, #63`) lowers to `field < 0`.
+    fn packed_sign_bit_part(&mut self, v: VarnodeId) -> R<Option<(super::parts::Part, Ty)>> {
+        if self.sem(v)? != Sem::Packed {
+            return Ok(None);
+        }
+        let width = i64::from(self.f.vn(v).get_size());
+        if self.part(v, 0, width)?.is_some() {
+            return Ok(None);
+        }
+        for w in [4i64, 2, 1] {
+            if w >= width {
+                continue;
+            }
+            if let Some(part) = self.part(v, width - w, w)?
+                && let Some(pty) = self.part_ty(&part)?
+            {
+                let ok = matches!(
+                    (w, &pty),
+                    (4, Ty::Primitive(kind::I4))
+                        | (2, Ty::Primitive(kind::I2))
+                        | (1, Ty::Primitive(kind::I1))
+                );
+                if ok {
+                    return Ok(Some((part, pty)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Lowers `IntSless(packed, 0)` / `IntSlessequal(0, packed)` testing the
+    /// sign bit of a packed struct's top integer field (e.g. `tbnz x20, #63`).
+    fn emit_packed_sign_bit_cmp(&mut self, op: &PcodeOp) -> R<bool> {
+        let (a, b) = (op.get_in(0), op.get_in(1));
+        let (packed, negate) = match op.code() {
+            OpCode::IntSless if self.constant(b) == Some(0) => (a, false),
+            OpCode::IntSlessequal if self.constant(a) == Some(0) => (b, true),
+            _ => return Ok(false),
+        };
+        let Some((part, pty)) = self.packed_sign_bit_part(packed)? else {
+            return Ok(false);
+        };
+        self.emit_part(&part, Some(&pty))?;
+        self.asm.ldc_i4(0);
+        self.asm.compare(4); // clt
+        if negate {
+            self.asm.ldc_i4(0);
+            self.asm.compare(1); // ceq (invert)
+        }
+        self.store(op.get_out().unwrap())?;
+        Ok(true)
+    }
+
+    /// Lowers `IntEqual(x, 0)` / `IntNotequal(x, 0)` where `x` is a
+    /// `Sem::Packed` masked/shifted single scalar field (e.g. `tst x1,
+    /// #0xff00000000` testing a struct's `bool` field at offset 4) directly to
+    /// an unshifted comparison on that field.
+    fn emit_shifted_packed_zero_cmp(&mut self, op: &PcodeOp) -> R<bool> {
+        if self.type_test(op)?.is_some() {
+            return Ok(false);
+        }
+        let (a, b) = (op.get_in(0), op.get_in(1));
+        let packed = if self.constant(b) == Some(0) {
+            a
+        } else if self.constant(a) == Some(0) {
+            b
+        } else {
+            return Ok(false);
+        };
+        if self.sem(packed)? != Sem::Packed {
+            return Ok(false);
+        }
+        let Some((part, _, src_size)) = self.shifted_zero_extended_part(packed)? else {
+            return Ok(false);
+        };
+        let pty = self.part_ty(&part)?;
+        if src_size == 1 && pty == Some(Ty::Primitive(kind::BOOLEAN)) {
+            self.emit_part(&part, Some(&Ty::Primitive(kind::BOOLEAN)))?;
+            if op.code() == OpCode::IntEqual {
+                self.asm.ldc_i4(0);
+                self.asm.compare(1);
+            }
+        } else {
+            self.emit_part(&part, None)?;
+            if src_size == 8 {
+                self.asm.ldc_i8(0);
+            } else {
+                self.asm.ldc_i4(0);
+            }
+            if op.code() == OpCode::IntEqual {
+                self.asm.compare(1); // ceq
+            } else {
+                self.asm.compare(3); // cgt.un (nonzero)
+            }
+        }
+        self.store(op.get_out().unwrap())?;
+        Ok(true)
+    }
+
+    /// Fast-path for a `Cbranch` whose deferred condition is `IntEqual`/`IntNotequal`
+    /// of a shifted packed scalar field against zero (e.g. `tst x19, #0xff00000000; b.eq`).
+    fn emit_shifted_packed_branch(&mut self, v: VarnodeId, flip: bool) -> R<Option<bool>> {
+        let mut cur = v;
+        let mut flip = flip;
+        let mut negates: Vec<OpId> = Vec::new();
+        for _ in 0..4 {
+            cur = self.resolve_alias(cur);
+            let Some(&def) = self.deferred_vn.get(&cur) else {
+                return Ok(None);
+            };
+            if self.deferred_emitted.contains(&def) {
+                return Ok(None);
+            }
+            let op = self.op(def);
+            match op.code() {
+                OpCode::BoolNegate => {
+                    negates.push(def);
+                    flip = !flip;
+                    cur = op.get_in(0);
+                    continue;
+                }
+                OpCode::IntEqual | OpCode::IntNotequal if self.type_test(op)?.is_none() => {
+                    let (a, b) = (op.get_in(0), op.get_in(1));
+                    let packed = if self.constant(b) == Some(0) {
+                        a
+                    } else if self.constant(a) == Some(0) {
+                        b
+                    } else {
+                        return Ok(None);
+                    };
+                    if self.sem(packed)? != Sem::Packed {
+                        return Ok(None);
+                    }
+                    let Some((part, _, src_size)) = self.shifted_zero_extended_part(packed)? else {
+                        return Ok(None);
+                    };
+                    for n in negates {
+                        self.deferred_emitted.insert(n);
+                    }
+                    self.deferred_emitted.insert(def);
+                    let prev = self.current;
+                    self.current = Some(def);
+                    let pty = self.part_ty(&part)?;
+                    if src_size == 1 && pty == Some(Ty::Primitive(kind::BOOLEAN)) {
+                        self.emit_part(&part, Some(&Ty::Primitive(kind::BOOLEAN)))?;
+                    } else {
+                        self.emit_part(&part, None)?;
+                    }
+                    self.current = prev;
+                    let is_eq = op.code() == OpCode::IntEqual;
+                    return Ok(Some(if is_eq { !flip } else { flip }));
+                }
+                OpCode::IntSless | OpCode::IntSlessequal => {
+                    let (a, b) = (op.get_in(0), op.get_in(1));
+                    let (packed, invert) = match op.code() {
+                        OpCode::IntSless if self.constant(b) == Some(0) => (a, false),
+                        OpCode::IntSlessequal if self.constant(a) == Some(0) => (b, true),
+                        _ => return Ok(None),
+                    };
+                    let prev = self.current;
+                    self.current = Some(def);
+                    let found = self.packed_sign_bit_part(packed);
+                    self.current = prev;
+                    let Some((part, pty)) = found? else {
+                        return Ok(None);
+                    };
+                    for n in negates {
+                        self.deferred_emitted.insert(n);
+                    }
+                    self.deferred_emitted.insert(def);
+                    let prev = self.current;
+                    self.current = Some(def);
+                    self.emit_part(&part, Some(&pty))?;
+                    self.current = prev;
+                    self.asm.ldc_i4(0);
+                    self.asm.compare(4); // clt: 1 iff field < 0
+                    return Ok(Some(if invert { !flip } else { flip }));
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn element_index(&mut self, index: Option<Index>, constant: i64) -> R<()> {

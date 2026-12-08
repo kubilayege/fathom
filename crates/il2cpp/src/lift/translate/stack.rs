@@ -81,22 +81,36 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 None => int_ty(self.f.vn(v).get_size()),
             },
         };
-        // A single-field struct (like `TimeSpan`) and its field may share one
-        // high variable across branches: prefer the struct type so loads of
-        // the struct's field promote to whole-struct loads.
+        // A single-field struct (like `TimeSpan` or a 1-ref-field MessagePipe
+        // wrapper) and its field may share one high variable across branches:
+        // prefer the struct type so loads of the struct's field promote to
+        // whole-struct loads (for reference types, only when the struct's sole
+        // field is a compatible reference).
         if !self.is_struct(&ty)
             && let Some(ms) = self.members.get(&h).cloned()
         {
             let size = i64::from(self.f.vn(v).get_size());
+            let ty_is_ref = is_ref(&ty);
             for m in ms {
                 if m != v
                     && let Some(st) = self.ty(m)?
                     && self.is_struct(&st)
                     && self.size_of(&st) == size
+                    && (!ty_is_ref
+                        || self
+                            .single_ref_field(&st, size)
+                            .is_some_and(|f| self.assignable_ref(&ty, &f)))
                 {
                     ty = st;
                     break;
                 }
+            }
+            if !self.is_struct(&ty)
+                && !ty_is_ref
+                && let Some(st) = self.struct_variable(v)?
+                && self.size_of(&st) == size
+            {
+                ty = st;
             }
         }
         // When a high variable holds references of different classes or
@@ -310,6 +324,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if let Some((part, src_size, mask_bit0)) = self.zero_extended_part(v)? {
                     return self.emit_zero_extended_part(&part, src_size, mask_bit0, size, want);
                 }
+                if let Some((part, src_off, src_size)) = self.shifted_zero_extended_part(v)? {
+                    self.emit_zero_extended_part(&part, src_size, false, size, None)?;
+                    self.asm.ldc_i4((src_off * 8) as i32);
+                    self.asm.binary(0x62); // shl
+                    return Ok(());
+                }
                 if let Some((part, _)) = self.sign_extended_part(v)? {
                     self.emit_part(&part, None)?;
                     if size == 8 {
@@ -326,7 +346,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             {
                 let size = i64::from(n.get_size());
                 let part = self.part(v, 0, size)?.ok_or("a struct used as a number")?;
-                return self.emit_part(&part, want);
+                let pty = self.part_ty(&part)?;
+                self.emit_part(&part, want)?;
+                if let Some(t) = pty
+                    && is_ref(&t)
+                {
+                    self.downcast_from(&t, want)?;
+                }
+                return Ok(());
             }
             // A struct's only field read where the struct is wanted (a
             // struct of one field kept as that field): the struct.
@@ -334,16 +361,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if let Some(w) = want
                     && self.is_struct(w)
                     && self.size_of(w) == i64::from(n.get_size())
-                    && self
-                        .ty(v)?
-                        .is_some_and(|t| !self.is_struct(&t) && !is_ref(&t))
+                    && self.ty(v)?.is_some_and(|t| {
+                        !self.is_struct(&t)
+                            && (!is_ref(&t)
+                                || self
+                                    .single_ref_field(w, i64::from(n.get_size()))
+                                    .is_some_and(|f| self.assignable_ref(&t, &f)))
+                    })
                     && self.struct_variable(v)?.as_ref() != Some(w) =>
             {
                 return self.build_struct(v, w);
             }
-            // A variable or parameter that keeps a struct read as a number: if
-            // it is a single-field struct of the same size (e.g. `TimeSpan`),
-            // read its field (or getter); otherwise C# has no such conversion.
+            // A variable or parameter that keeps a struct read as a number or
+            // reference: if it is a single-field struct of the same size (e.g.
+            // `TimeSpan` or a 1-ref-field MessagePipe wrapper), read its field
+            // (or getter); otherwise C# has no such conversion.
             Sem::Value
                 if want.is_none_or(|w| !self.is_struct(w) && !has_generic(w))
                     && let Some((outer, st)) = self.struct_holder_of(v)? =>
@@ -351,7 +383,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if self.size_of(&st) == i64::from(n.get_size())
                     && let Some(p) = self.leaf(outer, &st, 0, i64::from(n.get_size()))
                 {
-                    return self.emit_part(&p, want);
+                    let pty = self.part_ty(&p)?;
+                    self.emit_part(&p, want)?;
+                    if let Some(t) = pty
+                        && is_ref(&t)
+                    {
+                        self.downcast_from(&t, want)?;
+                    }
+                    return Ok(());
                 }
                 fail!("a struct variable read as a number")
             }
@@ -359,7 +398,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             // A new object, once its constructor ran: in the variable the
             // constructor call stored it in.
             Sem::Uninit(_) => {
-                let holder = self.uninit_holder(v)?;
+                let holder = self.uninit_origin(v)?;
                 if !self.constructed.contains(&holder) {
                     fail!("an object used before its constructor ran");
                 }
@@ -748,7 +787,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 fail!("one variable for a reference and a number");
             }
             if (is_ref(&d) && self.is_struct(&t)) || (self.is_struct(&d) && is_ref(&t)) {
-                fail!("one variable for a reference and a struct");
+                let compatible = if self.is_struct(&d) && is_ref(&t) {
+                    self.single_ref_field(&d, self.size_of(&d))
+                        .is_some_and(|f| self.assignable_ref(&t, &f))
+                } else {
+                    self.single_ref_field(&t, self.size_of(&t))
+                        .is_some_and(|f| self.assignable_ref(&f, &d))
+                };
+                if !compatible {
+                    fail!("one variable for a reference and a struct");
+                }
             }
             if (number(&d) && self.is_struct(&t)) || (self.is_struct(&d) && number(&t)) {
                 fail!("one variable for a struct and a number");
@@ -794,9 +842,153 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(())
     }
 
+    /// When `st` is a single-field struct of size `size` whose sole scalar leaf
+    /// at offset 0 has a reference type `F`, returns `Some(F)`.
+    pub(super) fn single_ref_field(&self, st: &Ty, size: i64) -> Option<Ty> {
+        if !self.is_struct(st) || self.size_of(st) != size {
+            return None;
+        }
+        let probe = Place::Local {
+            local: u16::MAX,
+            ty: st.clone(),
+        };
+        let leaves = self.leaves(probe, st)?;
+        if leaves.len() == 1
+            && leaves[0].0 == 0
+            && self.size_of(&leaves[0].2) == size
+            && is_ref(&leaves[0].2)
+        {
+            Some(leaves[0].2.clone())
+        } else {
+            None
+        }
+    }
+
+    /// The varnode a new object is kept in: the allocation call's output, or a
+    /// `Multiequal` merging unconstructed allocations of the same class.
+    pub(super) fn uninit_origin(&mut self, v: VarnodeId) -> R<VarnodeId> {
+        let mut current = v;
+        for _ in 0..8 {
+            let Some(op) = self.def(current) else { break };
+            match op.code() {
+                OpCode::Multiequal => return Ok(current),
+                OpCode::Call => return Ok(current),
+                OpCode::Copy | OpCode::Cast | OpCode::Indirect => current = op.get_in(0),
+                _ => break,
+            }
+        }
+        self.uninit_holder(v)
+    }
+
+    /// Converts a reference of type `have` on the IL stack into a single-ref-
+    /// field wrapper struct `want` via an accessible 1-arg constructor or
+    /// field store.
+    fn wrap_ref_into_struct(&mut self, have: &Ty, want: &Ty) -> R<()> {
+        let Some((owner, fields)) = self.struct_fields(want) else {
+            fail!("one variable for a reference and a struct");
+        };
+        if fields.len() != 1 || fields[0].1 != 0 || !self.assignable_ref(have, &fields[0].2) {
+            fail!("one variable for a reference and a struct");
+        }
+        let (field_idx, _, field_ty) = fields[0].clone();
+        let class_args: Vec<Ty> = match want {
+            Ty::GenericInst { args, .. } => args.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(d) = self.rt.metadata.type_def(owner) {
+            for mi in d.method_start..d.method_start + u32::from(d.method_count) {
+                let Some(m) = self.rt.metadata.method(mi) else {
+                    continue;
+                };
+                if mi == self.method
+                    || m.name != ".ctor"
+                    || m.flags & 0x10 != 0
+                    || m.parameter_count != 1
+                    || !self.accessible(owner, u32::from(m.flags & 7))
+                {
+                    continue;
+                }
+                let Some(param) = self.rt.metadata.parameter(m.parameter_start) else {
+                    continue;
+                };
+                if param.type_index == NONE {
+                    continue;
+                }
+                let raw = self.rt.registration.type_use(param.type_index);
+                if raw.by_ref {
+                    continue;
+                }
+                let pty = subst(&raw.ty, &class_args, &[]);
+                if pty != field_ty {
+                    continue;
+                }
+                let spec = (!class_args.is_empty()).then(|| crate::registration::MethodSpec {
+                    method: mi,
+                    class_args: class_args.clone(),
+                    method_args: Vec::new(),
+                });
+                let tok = self.method_token(mi, spec.as_ref());
+                self.asm.newobj(tok, 1);
+                return Ok(());
+            }
+        }
+        if self.field_visible(owner, field_idx) {
+            let f_idx = self
+                .rt
+                .metadata
+                .type_def(owner)
+                .map_or(0, |d| d.field_start)
+                + field_idx;
+            let read_only = self
+                .rt
+                .metadata
+                .field(f_idx)
+                .is_some_and(|f| self.rt.registration.type_use(f.type_index).attrs & 0x20 != 0);
+            let same_image = self.e.layout.fields[f_idx as usize].0 == self.e.image;
+            if !read_only || same_image {
+                let val_tmp = self.temp(have);
+                self.asm.stloc(val_tmp);
+                let out_tmp = self.temp(want);
+                let out_tok = self.e.type_def_or_ref(want);
+                self.asm.ldloca(out_tmp);
+                self.asm.initobj(out_tok);
+                self.asm.ldloca(out_tmp);
+                self.asm.ldloc(val_tmp);
+                let field_tok = self.field_token(owner, field_idx, want)?;
+                self.asm.stfld(field_tok);
+                self.asm.ldloc(out_tmp);
+                return Ok(());
+            }
+        }
+        fail!("one variable for a reference and a struct")
+    }
+
+    /// Unwraps a single-ref-field struct `have` on the IL stack into its sole
+    /// reference field, cast to `want` if needed.
+    fn unwrap_single_ref_struct(&mut self, have: &Ty, want: &Ty) -> R<()> {
+        let tmp = self.temp(have);
+        self.asm.stloc(tmp);
+        let outer = Place::Local {
+            local: tmp,
+            ty: have.clone(),
+        };
+        let Some(p) = self.leaf(outer, have, 0, self.size_of(have)) else {
+            fail!("one variable for a reference and a struct");
+        };
+        let pty = self.part_ty(&p)?;
+        self.emit_part(&p, Some(want))?;
+        if let Some(t) = pty
+            && is_ref(&t)
+        {
+            self.downcast_from(&t, Some(want))?;
+        }
+        Ok(())
+    }
+
     /// A float kept in the variable of an integer, or the other way (a
-    /// register merged from both): the value just pushed is reinterpreted
-    /// as the variable's type ([`super::values::bit_cast`]). Whether it was.
+    /// register merged from both), or a single-ref-field struct aliasing its
+    /// reference field: converts the value just pushed to match the variable's
+    /// type. Whether it was converted.
     fn store_bits(&mut self, v: VarnodeId, holder: Holder) -> R<bool> {
         let declared = match holder {
             Holder::Arg(a) => {
@@ -805,11 +997,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             Holder::Local(l) => self.local_types.get(&l).cloned(),
         };
-        if let (Some(d), Some(t)) = (declared, self.ty(v)?)
-            && let Some(bits) = super::values::bit_cast(&t, &d)
-        {
-            self.bit_cast(bits)?;
-            return Ok(true);
+        if let (Some(d), Some(t)) = (declared, self.ty(v)?) {
+            if let Some(bits) = super::values::bit_cast(&t, &d) {
+                self.bit_cast(bits)?;
+                return Ok(true);
+            }
+            if self.is_struct(&d) && is_ref(&t) {
+                self.wrap_ref_into_struct(&t, &d)?;
+                return Ok(true);
+            }
+            if is_ref(&d) && self.is_struct(&t) {
+                self.unwrap_single_ref_struct(&t, &d)?;
+                return Ok(true);
+            }
         }
         Ok(false)
     }
@@ -839,7 +1039,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Stores a freshly constructed object (`newobj` on top of the stack)
     /// into its allocation variable and any copy chain leading to `receiver`.
     pub(super) fn finish_newobj(&mut self, receiver: VarnodeId) -> R<()> {
-        let object = self.uninit_holder(receiver)?;
+        let object = self.uninit_origin(receiver)?;
         self.store(object)?;
         self.constructed.insert(object);
         self.written_uninits.insert(object);
@@ -1229,7 +1429,39 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     continue;
                 }
                 let Some(out) = op.get_out() else { continue };
-                if self.space(out) != "stack" || self.coalesced_dead.contains(&out) {
+                if self.coalesced_dead.contains(&out) {
+                    continue;
+                }
+                if self.space(out) != "stack" {
+                    if !self.is_needed(out)
+                        || self.sem(out)? != Sem::Value
+                        || self.struct_variable(out)?.is_some()
+                    {
+                        continue;
+                    }
+                    let n_in = op.num_input().min(fb.size_in());
+                    for k in 0..n_in {
+                        let src = self.block_index(fb.get_in(k));
+                        if !emitted.contains(&src)
+                            || !successors.get(&src).is_some_and(|s| s.contains(&dst))
+                        {
+                            continue;
+                        }
+                        let val = op.get_in(k);
+                        if !self.f.vn(val).is_constant()
+                            && self.space(val) == "stack"
+                            && self.struct_slot_for_vn(val).is_some()
+                            && self.sem(val)? == Sem::Packed
+                            && !self.is_zero(val)
+                            && self.whole_stack_struct(val).is_none()
+                            && self.is_visible_scalar_packed(val)?
+                        {
+                            self.edge_stack_stores
+                                .entry((src, dst))
+                                .or_default()
+                                .push((out, val));
+                        }
+                    }
                     continue;
                 }
                 if self.eh.as_ref().is_some_and(|eh| {
@@ -1658,6 +1890,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 continue;
             }
+            // Non-stack scalar merge receiving a field from a stack struct slot.
+            if self.space(out) != "stack" {
+                let want = self.ty(out)?;
+                match self.holder_of(out)? {
+                    Holder::Local(local) => {
+                        let load_want = self.local_types.get(&local).cloned().or(want);
+                        self.load(val, load_want.as_ref())?;
+                        self.asm.stloc(local);
+                    }
+                    Holder::Arg(a) => {
+                        let load_want = Some(self.sig.params[usize::from(a)].ty.ty.clone());
+                        self.load(val, load_want.as_ref())?;
+                        self.asm.starg(a);
+                    }
+                }
+                continue;
+            }
             // Scalar stack slot.
             let slot = self.f.vn(out).get_offset();
             match self.sem(val)? {
@@ -1674,7 +1923,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     self.asm.stloc(local);
                 }
                 Sem::Uninit(_) => {
-                    let holder = self.uninit_holder(val)?;
+                    let holder = self.uninit_origin(val)?;
                     if self.constructed.contains(&holder) && !self.written_uninits.contains(&val) {
                         let want = self.stack_types.get(&slot).cloned().or(self.ty(holder)?);
                         let local = self.stack_local(slot, want.as_ref())?;
