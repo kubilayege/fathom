@@ -436,7 +436,18 @@ fn screen(
     if chosen.is_empty() {
         return Ok(Vec::new());
     }
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // Cap concurrent Ghidra sessions for very large libraries so peak RSS
+    // stays bounded on 16 GiB machines while keeping full throughput on normal builds.
+    let mem_cap = if library.len() >= 64 * 1024 * 1024 {
+        4
+    } else if library.len() >= 32 * 1024 * 1024 {
+        6
+    } else {
+        8
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(mem_cap);
     // What a thread's decompiler learnt from the bodies it analysed before
     // (a prototype of shared code, say) can decide whether a body lifts: so
     // each thread gets a fixed share, and the bodies found not to lift are

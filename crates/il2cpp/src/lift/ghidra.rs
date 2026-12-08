@@ -6,15 +6,18 @@ use crate::image::EhSite;
 use fathom_cil::det::HashMap;
 use ghidra_decompiler::address::Address;
 use ghidra_decompiler::architecture::Architecture;
-use ghidra_decompiler::database::{Database, SymbolId};
+use ghidra_decompiler::arena::ArenaId;
+use ghidra_decompiler::block::{BlockKind, FlowBlock};
+use ghidra_decompiler::database::{Database, SymbolId, SymbolKind};
 use ghidra_decompiler::flow::{ERROR_BADDATA, ERROR_UNIMPLEMENTED, FlowInfo};
 use ghidra_decompiler::fspec::{FuncProto, PrototypePieces};
 use ghidra_decompiler::funcdata::Funcdata;
 use ghidra_decompiler::marshal::{Decoder, XmlDecode};
-use ghidra_decompiler::op::{OpId, PcodeOp};
+use ghidra_decompiler::op::{OpId, PcodeOp, PcodeOpBank};
 use ghidra_decompiler::opcodes::OpCode;
 use ghidra_decompiler::program::Program;
 use ghidra_decompiler::types::{TypeId, TypeMetatype};
+use ghidra_decompiler::varnode::VarnodeBank;
 use std::collections::BTreeSet;
 
 /// Sentinel unmapped RAM address loaded as the opaque condition of synthetic
@@ -452,6 +455,7 @@ impl Session {
                 if function.has_no_code() {
                     return Ok(Err("no code".to_string()));
                 }
+                let first_new = architecture.symboltab_mut()?.symbols.next_id();
                 if function.is_proc_started() {
                     architecture.clear_analysis(function);
                 }
@@ -522,7 +526,7 @@ impl Session {
                         });
                     }
                     if analysis.is_ok() && !has_eh_sentinel(function) {
-                        architecture.clear_analysis(function);
+                        reclaim_function(function, architecture, first_new)?;
                         return Ok(Err("exception handling analysis restarted".to_string()));
                     }
                 }
@@ -532,7 +536,7 @@ impl Session {
                         read(function, architecture, &calls)
                     })
                     .map_err(err);
-                architecture.clear_analysis(function);
+                reclaim_function(function, architecture, first_new)?;
                 Ok(out)
             })
         }));
@@ -543,6 +547,57 @@ impl Session {
             Err(_) => Err("the decompiler panicked".into()),
         }
     }
+}
+
+fn reclaim_function(
+    function: &mut Funcdata,
+    architecture: &mut Architecture,
+    first_new: SymbolId,
+) -> ghidra_decompiler::error::Result<()> {
+    let translator = architecture.translator()?;
+    architecture.clear_analysis(function);
+
+    // Drop unlocked base globals inferred during this method so the global
+    // symbol table does not grow unboundedly across 100k+ method builds.
+    if let Some(global) = architecture.symboltab_mut()?.get_global_scope() {
+        let symbols = architecture.symboltab_mut()?;
+        for index in first_new.index()..symbols.symbols.capacity_ids() {
+            let id = SymbolId::from_index(index);
+            let inferred = symbols.symbols.try_get(id).is_some_and(|symbol| {
+                symbol.scope == global
+                    && matches!(symbol.kind, SymbolKind::Base)
+                    && !symbol.is_type_locked()
+                    && !symbol.is_name_locked()
+            });
+            if inferred {
+                symbols.scope_remove_symbol(global, id);
+            }
+        }
+    }
+
+    // Upstream arenas leave tombstones on clear; reset the transient banks so
+    // cached function symbols do not retain peak per-method allocations.
+    function.vbank = VarnodeBank::new(&architecture.manager, translator.as_ref());
+    function.obank = PcodeOpBank::new();
+    function.highs = Default::default();
+    function.groups = Default::default();
+    function.callspecs = Default::default();
+    function.qlst = Vec::new();
+    function.heritage = Default::default();
+    function.covermerge = Default::default();
+    if function.jumpvec.is_empty() {
+        function.jumptables = Default::default();
+    }
+    if function.blocks.capacity_ids() > 2 {
+        function.blocks = Default::default();
+        function.bblocks = function
+            .blocks
+            .alloc(FlowBlock::new_graph_kind(BlockKind::Graph));
+        function.sblocks = function
+            .blocks
+            .alloc(FlowBlock::new_graph_kind(BlockKind::Graph));
+    }
+    Ok(())
 }
 
 fn has_eh_sentinel(f: &Funcdata) -> bool {

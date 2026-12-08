@@ -1799,38 +1799,50 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // non-bool integer/enum value.
         if t.is_none()
             && let Some(h) = self.key(v)
-            && let Some(members) = self.members.get(&h).cloned()
+            && self.ty_high_progress.insert(h)
         {
-            let mut non_bool_const = self.is_non_bool_const(v);
-            let mut non_bool_ty: Option<Ty> = None;
-            let mut candidate: Option<Ty> = None;
-            for m in members {
-                if self.is_non_bool_const(m) {
-                    non_bool_const = true;
-                }
-                if m != v && !self.ty_progress.contains(&m) {
-                    self.ty_progress.insert(v);
-                    let other = self.compute_ty(m);
-                    self.ty_progress.remove(&v);
-                    if let Ok(Some(found)) = other {
-                        if self.is_non_bool_int_or_enum(&found)
-                            && non_bool_ty.as_ref().is_none_or(|prev| !self.is_enum(prev))
-                        {
-                            non_bool_ty = Some(found.clone());
-                        }
-                        if candidate.is_none() {
-                            candidate = Some(found);
+            if let Some(members) = self.members.get(&h).cloned() {
+                let mut non_bool_const = self.is_non_bool_const(v);
+                let mut non_bool_ty: Option<Ty> = None;
+                let mut candidate: Option<Ty> = None;
+                for m in members {
+                    if self.is_non_bool_const(m) {
+                        non_bool_const = true;
+                    }
+                    if m != v {
+                        let found = if let Some(cached) = self.ty_memo.get(&m) {
+                            cached.clone()
+                        } else if !self.ty_progress.contains(&m) {
+                            self.ty_progress.insert(v);
+                            self.ty_progress.insert(m);
+                            let other = self.compute_ty(m);
+                            self.ty_progress.remove(&m);
+                            self.ty_progress.remove(&v);
+                            other.ok().flatten()
+                        } else {
+                            None
+                        };
+                        if let Some(found) = found {
+                            if self.is_non_bool_int_or_enum(&found)
+                                && non_bool_ty.as_ref().is_none_or(|prev| !self.is_enum(prev))
+                            {
+                                non_bool_ty = Some(found.clone());
+                            }
+                            if candidate.is_none() {
+                                candidate = Some(found);
+                            }
                         }
                     }
                 }
+                t = if candidate == Some(Ty::Primitive(kind::BOOLEAN))
+                    && (non_bool_const || non_bool_ty.is_some())
+                {
+                    non_bool_ty.or_else(|| Some(int_ty(self.f.vn(v).get_size())))
+                } else {
+                    candidate
+                };
             }
-            t = if candidate == Some(Ty::Primitive(kind::BOOLEAN))
-                && (non_bool_const || non_bool_ty.is_some())
-            {
-                non_bool_ty.or_else(|| Some(int_ty(self.f.vn(v).get_size())))
-            } else {
-                candidate
-            };
+            self.ty_high_progress.remove(&h);
         }
         self.ty_memo.insert(v, t.clone());
         Ok(t)

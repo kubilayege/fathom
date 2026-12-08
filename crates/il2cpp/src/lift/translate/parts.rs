@@ -202,6 +202,41 @@ impl Translator<'_, '_, '_, '_> {
 
     /// What bytes `offset..offset + size` of `v` are.
     pub(super) fn part(&mut self, v: VarnodeId, offset: i64, size: i64) -> R<Option<Part>> {
+        let mut memo = HashMap::default();
+        let mut hit_cycle = false;
+        self.part_rec(v, offset, size, &mut memo, &mut hit_cycle)
+    }
+
+    fn part_rec(
+        &mut self,
+        v: VarnodeId,
+        offset: i64,
+        size: i64,
+        memo: &mut HashMap<(VarnodeId, i64, i64), Option<Part>>,
+        hit_cycle: &mut bool,
+    ) -> R<Option<Part>> {
+        let key = (v, offset, size);
+        if let Some(cached) = memo.get(&key) {
+            return Ok(cached.clone());
+        }
+        let mut sub_cycle = false;
+        let result = self.part_inner(v, offset, size, memo, &mut sub_cycle)?;
+        if !sub_cycle {
+            memo.insert(key, result.clone());
+        } else {
+            *hit_cycle = true;
+        }
+        Ok(result)
+    }
+
+    fn part_inner(
+        &mut self,
+        v: VarnodeId,
+        offset: i64,
+        size: i64,
+        memo: &mut HashMap<(VarnodeId, i64, i64), Option<Part>>,
+        hit_cycle: &mut bool,
+    ) -> R<Option<Part>> {
         let n = self.f.vn(v);
         let width = i64::from(n.get_size());
         if offset < 0 || size <= 0 || offset + size > width {
@@ -300,7 +335,7 @@ impl Translator<'_, '_, '_, '_> {
                     && op.code() == OpCode::Copy
                     && self.f.vn(op.get_in(0)).is_constant()
                 {
-                    return self.part(op.get_in(0), offset, size);
+                    return self.part_rec(op.get_in(0), offset, size, memo, hit_cycle);
                 }
                 {
                     let mut inner = v;
@@ -316,7 +351,7 @@ impl Translator<'_, '_, '_, '_> {
                         && self.space(inner) == "stack"
                         && self.f.vn(inner).get_size() == n.get_size()
                         && self.struct_slot_for_vn(inner).is_some()
-                        && let Some(p) = self.part(inner, offset, size)?
+                        && let Some(p) = self.part_rec(inner, offset, size, memo, hit_cycle)?
                     {
                         return Ok(Some(p));
                     }
@@ -343,7 +378,7 @@ impl Translator<'_, '_, '_, '_> {
         let Some(op) = self.def(v) else {
             return self.scalar_slice_part(v, offset, size);
         };
-        if let Some(p) = self.part_of_op(op, offset, size)? {
+        if let Some(p) = self.part_of_op_rec(op, offset, size, memo, hit_cycle)? {
             return Ok(Some(p));
         }
         self.scalar_slice_part(v, offset, size)
@@ -707,6 +742,19 @@ impl Translator<'_, '_, '_, '_> {
 
     /// What bytes `offset..offset + size` of what `op` computes are.
     pub(super) fn part_of_op(&mut self, op: &PcodeOp, offset: i64, size: i64) -> R<Option<Part>> {
+        let mut memo = HashMap::default();
+        let mut hit_cycle = false;
+        self.part_of_op_rec(op, offset, size, &mut memo, &mut hit_cycle)
+    }
+
+    fn part_of_op_rec(
+        &mut self,
+        op: &PcodeOp,
+        offset: i64,
+        size: i64,
+        memo: &mut HashMap<(VarnodeId, i64, i64), Option<Part>>,
+        hit_cycle: &mut bool,
+    ) -> R<Option<Part>> {
         let Some(out) = op.get_out() else {
             return Ok(None);
         };
@@ -720,10 +768,12 @@ impl Translator<'_, '_, '_, '_> {
         };
         let in_width = i64::from(self.f.vn(a).get_size());
         Ok(match op.code() {
-            OpCode::Copy | OpCode::Cast => self.part(a, offset, size)?,
-            OpCode::Indirect if !self.f.vn(a).is_constant() => self.part(a, offset, size)?,
+            OpCode::Copy | OpCode::Cast => self.part_rec(a, offset, size, memo, hit_cycle)?,
+            OpCode::Indirect if !self.f.vn(a).is_constant() => {
+                self.part_rec(a, offset, size, memo, hit_cycle)?
+            }
             OpCode::Subpiece => match self.constant(op.get_in(1)) {
-                Some(c) => self.part(a, offset + c as i64, size)?,
+                Some(c) => self.part_rec(a, offset + c as i64, size, memo, hit_cycle)?,
                 None => None,
             },
             // (high, low)
@@ -731,16 +781,16 @@ impl Translator<'_, '_, '_, '_> {
                 let low = op.get_in(1);
                 let low_width = i64::from(self.f.vn(low).get_size());
                 if offset + size <= low_width {
-                    self.part(low, offset, size)?
+                    self.part_rec(low, offset, size, memo, hit_cycle)?
                 } else if offset >= low_width {
-                    self.part(a, offset - low_width, size)?
+                    self.part_rec(a, offset - low_width, size, memo, hit_cycle)?
                 } else {
                     None
                 }
             }
             OpCode::IntZext => {
                 if offset + size <= in_width {
-                    self.part(a, offset, size)?
+                    self.part_rec(a, offset, size, memo, hit_cycle)?
                 } else if offset >= in_width {
                     Some(Part::Const(0, size))
                 } else {
@@ -748,28 +798,36 @@ impl Translator<'_, '_, '_, '_> {
                 }
             }
             OpCode::IntRight => match shift(self) {
-                Some(k) if offset + k + size <= in_width => self.part(a, offset + k, size)?,
+                Some(k) if offset + k + size <= in_width => {
+                    self.part_rec(a, offset + k, size, memo, hit_cycle)?
+                }
                 Some(k) if offset + k >= in_width => Some(Part::Const(0, size)),
                 _ => None,
             },
             // The bytes an arithmetic shift moves down; the ones it fills
             // with the sign are no field ([`Self::sign_extended_part`]).
             OpCode::IntSright => match shift(self) {
-                Some(k) if offset + k + size <= in_width => self.part(a, offset + k, size)?,
+                Some(k) if offset + k + size <= in_width => {
+                    self.part_rec(a, offset + k, size, memo, hit_cycle)?
+                }
                 _ => None,
             },
             OpCode::IntLeft => match shift(self) {
-                Some(k) if offset >= k => self.part(a, offset - k, size)?,
+                Some(k) if offset >= k => self.part_rec(a, offset - k, size, memo, hit_cycle)?,
                 Some(k) if offset + size <= k => Some(Part::Const(0, size)),
                 _ => None,
             },
             // Pieces put together where the other side is zero.
             OpCode::IntOr | OpCode::IntXor | OpCode::IntAdd => {
-                let x = self.part(a, offset, size)?;
-                let y = self.part(op.get_in(1), offset, size)?;
+                let Some(x) = self.part_rec(a, offset, size, memo, hit_cycle)? else {
+                    return Ok(None);
+                };
+                let Some(y) = self.part_rec(op.get_in(1), offset, size, memo, hit_cycle)? else {
+                    return Ok(None);
+                };
                 match (x, y) {
-                    (Some(Part::Const(0, _)), y) => y,
-                    (x, Some(Part::Const(0, _))) => x,
+                    (Part::Const(0, _), y) => Some(y),
+                    (x, Part::Const(0, _)) => Some(x),
                     _ => None,
                 }
             }
@@ -780,7 +838,7 @@ impl Translator<'_, '_, '_, '_> {
             {
                 match self.constant(op.get_in(2)) {
                     Some(lane) if lane as i64 == size && offset % size == 0 => {
-                        self.part(op.get_in(1), 0, size)?
+                        self.part_rec(op.get_in(1), 0, size, memo, hit_cycle)?
                     }
                     _ => None,
                 }
@@ -795,10 +853,10 @@ impl Translator<'_, '_, '_, '_> {
                     };
                     let eff = bytes & want;
                     if eff == want {
-                        self.part(a, offset, size)?
+                        self.part_rec(a, offset, size, memo, hit_cycle)?
                     } else if eff == 0 {
                         Some(Part::Const(0, size))
-                    } else if let Some(inner) = self.part(a, offset, size)? {
+                    } else if let Some(inner) = self.part_rec(a, offset, size, memo, hit_cycle)? {
                         match inner {
                             Part::Const(c, s) => Some(Part::Const(c & eff, s)),
                             Part::Masked {
@@ -845,13 +903,14 @@ impl Translator<'_, '_, '_, '_> {
             },
             OpCode::Multiequal if op.num_input() > 0 => {
                 if !self.in_progress.insert(out) {
+                    *hit_cycle = true;
                     return Ok(None);
                 }
                 let mut agreed: Option<Part> = None;
                 let mut ok = true;
                 for i in 0..op.num_input() {
                     let inp = op.get_in(i);
-                    let p = match self.part(inp, offset, size) {
+                    let p = match self.part_rec(inp, offset, size, memo, hit_cycle) {
                         Ok(p) => p,
                         Err(e) => {
                             self.in_progress.remove(&out);

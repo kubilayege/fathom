@@ -740,7 +740,7 @@ fn top_level_equality(plain: &str) -> Option<(usize, &'static str, &'static str)
             }
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth -= 1,
-            _ if depth == 0 => {
+            b if depth == 0 && b.is_ascii() => {
                 let tail = &plain[i..];
                 if tail.starts_with(" == ") {
                     if found.is_some() {

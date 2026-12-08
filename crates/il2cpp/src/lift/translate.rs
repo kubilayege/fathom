@@ -621,6 +621,7 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     ty_memo: HashMap<VarnodeId, Option<Ty>>,
     in_progress: HashSet<VarnodeId>,
     ty_progress: HashSet<VarnodeId>,
+    ty_high_progress: HashSet<u32>,
     /// Struct types currently being constructed by [`Self::fill`], preventing
     /// copy-constructor or mutual-constructor recursion.
     fill_stack: Vec<Ty>,
@@ -891,6 +892,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             ty_memo: HashMap::default(),
             in_progress: HashSet::default(),
             ty_progress: HashSet::default(),
+            ty_high_progress: HashSet::default(),
             members: HashMap::default(),
             needed: HashSet::default(),
             snaps: HashMap::default(),
