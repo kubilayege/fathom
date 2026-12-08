@@ -74,6 +74,10 @@ struct Expr {
     byref: bool,
     /// The text mentions a local, temporary or stack variable.
     uses_locals: bool,
+    /// Top-level `==`/`!=` whose negation is guaranteed equivalent to flipping
+    /// the operator (built-in non-float/reference/bool/enum/int equality or a
+    /// known complementary BCL/Unity equality pair).
+    flippable_eq: bool,
 }
 
 impl Expr {
@@ -83,6 +87,7 @@ impl Expr {
             ty,
             byref: false,
             uses_locals: false,
+            flippable_eq: false,
         }
     }
 
@@ -145,24 +150,27 @@ fn integer_literal(text: &str) -> Option<i128> {
     digits.parse::<i128>().ok()
 }
 
-/// The negation of a bool expression: the operand of a `!`, a comparison
-/// of an operand cast to object (reference equality, whose `==` and `!=`
-/// negate each other) flipped, or `!` and the expression.
-fn not(text: &str) -> String {
+/// The negation of a bool expression: the operand of a `!`, a safe
+/// complementary equality (`==` <-> `!=` on non-float built-in comparisons or
+/// known complementary BCL/Unity operators) flipped, or `!` and the expression.
+/// Returns `(text, flippable_eq)`.
+fn not(expr: &Expr) -> (String, bool) {
+    let text = &expr.text;
     if let Some(inner) = structure::unwrap_negation(text) {
-        return paren(inner);
+        return (paren(inner), false);
     }
-    if structure::strip_parens(text).starts_with("(object)(") {
+    if expr.flippable_eq || structure::strip_parens(text).starts_with("(object)(") {
         let flipped = structure::negate(text);
         if !flipped.starts_with('!') {
-            return paren(&flipped);
+            return (paren(&flipped), true);
         }
     }
-    if is_postfix(text) || structure::wrapped(text) {
+    let out = if is_postfix(text) || structure::wrapped(text) {
         format!("!{text}")
     } else {
         format!("!({text})")
-    }
+    };
+    (out, false)
 }
 
 /// Whether an expression is a name, member access, call or index chain,
@@ -902,6 +910,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         };
         let declared = crate::statements::recover(&mut stmts, &statements_cx);
         // Locals the passes narrowed keep their declaration, retyped.
+        let mut retyped_locals = HashSet::default();
         for (name, ty) in statements_cx.retyped.into_inner() {
             for line in &mut self.lines {
                 if let Some(old) = local_types.get(&name)
@@ -910,6 +919,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     *line = line.replacen(old.as_str(), &ty, 1);
                 }
             }
+            retyped_locals.insert(name.clone());
             local_types.insert(name, ty);
         }
         for name in declared {
@@ -917,10 +927,11 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             self.lines.retain(|line| !line.ends_with(&declaration));
         }
         self.declare_in_place(&mut stmts);
+        let fold_info = self.fold_info(&retyped_locals);
         let mut printed = Vec::new();
         structure::print(&stmts, 0, &mut printed);
         let is_type = |text: &str| self.is_type_text(text);
-        crate::tidy::fold_temporaries(&mut stmts, &printed.join("\n"), &is_type);
+        crate::tidy::fold_temporaries_with(&mut stmts, &printed.join("\n"), &fold_info, &is_type);
         // Struct locals filled field by field for one use: constructions.
         // A local whose declaration is all the rest of the body says of it.
         let mut printed = Vec::new();
@@ -937,11 +948,23 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             .map(|(name, ty)| (name.clone(), ty.clone()))
             .collect();
         let is_type = |text: &str| self.is_type_text(text);
+        let before_structs = stmts.clone();
         for name in
             crate::structs::constructions(&mut stmts, &printed.join("\n"), &struct_locals, &is_type)
         {
             let declaration = format!(" {name} = default;");
             self.lines.retain(|line| !line.ends_with(&declaration));
+        }
+        if stmts != before_structs {
+            let mut printed = Vec::new();
+            structure::print(&stmts, 0, &mut printed);
+            let is_type = |text: &str| self.is_type_text(text);
+            crate::tidy::fold_temporaries_with(
+                &mut stmts,
+                &printed.join("\n"),
+                &fold_info,
+                &is_type,
+            );
         }
         let mut printed = Vec::new();
         structure::print(&stmts, 0, &mut printed);
@@ -987,6 +1010,95 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         });
         self.lines.extend(out);
         Ok(())
+    }
+
+    /// SSA provenance facts for [`crate::tidy::fold_temporaries_with`]:
+    /// locals with an exact reference type (safe to fold into receiver and
+    /// write-through positions) and non-volatile `this.<field>` single-load
+    /// locals (safe to hoist forward across non-interfering statements).
+    fn fold_info(&self, retyped_locals: &HashSet<String>) -> crate::tidy::FoldInfo {
+        let mut info = crate::tidy::FoldInfo::default();
+        let n_locals = self.function.locals.len();
+        if n_locals == 0 {
+            return info;
+        }
+        let explicit_layout = TypeDefRow::read(
+            &self
+                .universe
+                .module(self.cx.declaring.module)
+                .metadata()
+                .tables,
+            self.cx.declaring.rid,
+        )
+        .is_ok_and(|row| (row.flags & 0x18) == 0x10);
+        let mut def_inst: HashMap<ValueId, &Inst> = HashMap::default();
+        for block in &self.function.blocks {
+            for inst in &block.insts {
+                if let Some(res) = inst.result {
+                    def_inst.insert(res, inst);
+                }
+            }
+        }
+        let mut addr_taken = vec![false; n_locals];
+        let mut store_count = vec![0u32; n_locals];
+        let mut all_exact_ref: Vec<bool> = self
+            .function
+            .locals
+            .iter()
+            .map(|l| l.sig.as_ref().is_some_and(|s| self.is_reference_type(s)))
+            .collect();
+        let mut this_field_load = vec![false; n_locals];
+        for block in &self.function.blocks {
+            for inst in &block.insts {
+                match inst.op {
+                    Op::LdLocA(n) if (n as usize) < n_locals => {
+                        addr_taken[n as usize] = true;
+                    }
+                    Op::StLoc(n) if (n as usize) < n_locals => {
+                        let idx = n as usize;
+                        store_count[idx] += 1;
+                        if all_exact_ref[idx] {
+                            let local_sig = self.function.locals[idx].sig.as_ref();
+                            let val_sig = self.function.value(inst.args[0]).ty.sig.as_ref();
+                            if !matches!(
+                                (local_sig, val_sig),
+                                (Some(ls), Some(vs)) if unmodified(ls) == unmodified(vs)
+                            ) {
+                                all_exact_ref[idx] = false;
+                            }
+                        }
+                        if !explicit_layout && !self.cx.is_value_type && store_count[idx] == 1 {
+                            if let Some(def) = def_inst.get(&inst.args[0])
+                                && let Op::LdFld(field_tok) = def.op
+                                && !def.args.is_empty()
+                                && self.is_this_value(def.args[0])
+                                && self.field(field_tok).is_ok_and(|(_, fty, _)| {
+                                    !matches!(fty, TypeSig::Modified { .. })
+                                })
+                            {
+                                this_field_load[idx] = true;
+                            }
+                        } else {
+                            this_field_load[idx] = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for idx in 0..n_locals {
+            if addr_taken[idx] {
+                continue;
+            }
+            let name = format!("l{idx}");
+            if all_exact_ref[idx] && store_count[idx] > 0 && !retyped_locals.contains(&name) {
+                info.exact_ref_locals.insert(name.clone());
+            }
+            if this_field_load[idx] && store_count[idx] == 1 {
+                info.this_field_locals.insert(name);
+            }
+        }
+        info
     }
 
     /// Whether `text` is a type as the namer spells one
@@ -2475,6 +2587,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 ty: expr.ty,
                 byref: expr.byref,
                 uses_locals: true,
+                flippable_eq: false,
             },
         );
         Ok(())
@@ -2576,6 +2689,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     ty: Some(TypeSig::SzArray(Box::new(init.element))),
                     byref: false,
                     uses_locals: true,
+                    flippable_eq: false,
                 },
             );
         }
@@ -3259,6 +3373,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     ty: Some(field_ty.clone()),
                     byref: false,
                     uses_locals: args[0].uses_locals,
+                    flippable_eq: false,
                 };
                 Some(if matches!(inst.op, Op::LdFldA(_)) {
                     Expr {
@@ -3781,6 +3896,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             ty: Some(ty.clone()),
             byref: false,
             uses_locals: address.uses_locals,
+            flippable_eq: false,
         })
     }
 
@@ -4593,6 +4709,78 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         Some(texts)
     }
 
+    /// Whether `op_Equality` / `op_Inequality` on `owner` is a known exact
+    /// boolean complement pair (BCL primitives/value types or `UnityEngine.Object`)
+    /// whose opposite operator exists and resolves identically for `args`, and we
+    /// are not inside an equality operator ourselves.
+    fn has_complementary_equality(
+        &self,
+        name: &str,
+        owner: Option<&TypeSig>,
+        args: &[Expr],
+        unwrapped_operands: bool,
+    ) -> bool {
+        let opposite = match name {
+            "op_Equality" => "op_Inequality",
+            "op_Inequality" => "op_Equality",
+            _ => return false,
+        };
+        if args.len() != 2 {
+            return false;
+        }
+        // Never flip inside an equality/inequality operator body itself.
+        let enclosing_module = self.universe.module(self.cx.method.module);
+        if let Ok(row) = MethodDefRow::read(&enclosing_module.metadata().tables, self.cx.method.rid)
+            && let Ok(enclosing_name) = enclosing_module.metadata().strings.get(row.name.0)
+            && matches!(enclosing_name.as_str(), "op_Equality" | "op_Inequality")
+        {
+            return false;
+        }
+        let Some(owner_sig) = owner.map(unmodified) else {
+            return false;
+        };
+        if matches!(owner_sig, TypeSig::Primitive(Primitive::String)) {
+            return true;
+        }
+        let TypeSig::Type(_, token) = owner_sig else {
+            return false;
+        };
+        let Ok(owner_id) = self
+            .universe
+            .resolve_type_token(self.cx.universe_module, *token)
+        else {
+            return false;
+        };
+        let Some((ns, names)) = self
+            .universe
+            .full_name(owner_id.module, Token::new(TableId::TypeDef, owner_id.rid))
+        else {
+            return false;
+        };
+        let known = match (ns, names.as_slice()) {
+            (b"UnityEngine", [b"Object"]) => true,
+            (
+                b"System",
+                [
+                    b"String" | b"Type" | b"Delegate" | b"Decimal" | b"Guid" | b"DateTime"
+                    | b"TimeSpan",
+                ],
+            ) => true,
+            _ => false,
+        };
+        if !known {
+            return false;
+        }
+        if self.methods_named(owner_id, opposite) != 1 {
+            return false;
+        }
+        if unwrapped_operands {
+            self.operator_operands(opposite, owner, args).is_some()
+        } else {
+            true
+        }
+    }
+
     fn as_object(&self, expr: &Expr) -> Result<String, Unsupported> {
         match expr.ty.as_ref().map(unmodified) {
             Some(sig) if self.is_reference_type(sig) => Ok(paren(&expr.text)),
@@ -5029,7 +5217,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         right_value: ValueId,
         left: &Expr,
         right: &Expr,
-    ) -> Result<String, Unsupported> {
+    ) -> Result<(String, bool), Unsupported> {
         let left_kind = self.kind_of_value(left_value);
         let right_kind = self.kind_of_value(right_value);
         let references = |k: StackKind| {
@@ -5046,23 +5234,26 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     self.retype_ref(right, left)?
                 );
                 let (l, r) = (&left.text, self.retype_ref(right, left)?);
-                return Ok(match condition {
-                    Condition::Eq => same,
-                    Condition::NeUn => format!("!{same}"),
-                    Condition::Lt | Condition::LtUn => format!(
-                        "global::System.Runtime.CompilerServices.Unsafe.IsAddressLessThan(ref {l}, ref {r})"
-                    ),
-                    Condition::Gt | Condition::GtUn => format!(
-                        "global::System.Runtime.CompilerServices.Unsafe.IsAddressGreaterThan(ref {l}, ref {r})"
-                    ),
-                    Condition::Ge | Condition::GeUn => format!(
-                        "!global::System.Runtime.CompilerServices.Unsafe.IsAddressLessThan(ref {l}, ref {r})"
-                    ),
-                    Condition::Le | Condition::LeUn => format!(
-                        "!global::System.Runtime.CompilerServices.Unsafe.IsAddressGreaterThan(ref {l}, ref {r})"
-                    ),
-                    Condition::True | Condition::False => unreachable!(),
-                });
+                return Ok((
+                    match condition {
+                        Condition::Eq => same,
+                        Condition::NeUn => format!("!{same}"),
+                        Condition::Lt | Condition::LtUn => format!(
+                            "global::System.Runtime.CompilerServices.Unsafe.IsAddressLessThan(ref {l}, ref {r})"
+                        ),
+                        Condition::Gt | Condition::GtUn => format!(
+                            "global::System.Runtime.CompilerServices.Unsafe.IsAddressGreaterThan(ref {l}, ref {r})"
+                        ),
+                        Condition::Ge | Condition::GeUn => format!(
+                            "!global::System.Runtime.CompilerServices.Unsafe.IsAddressLessThan(ref {l}, ref {r})"
+                        ),
+                        Condition::Le | Condition::LeUn => format!(
+                            "!global::System.Runtime.CompilerServices.Unsafe.IsAddressGreaterThan(ref {l}, ref {r})"
+                        ),
+                        Condition::True | Condition::False => unreachable!(),
+                    },
+                    false,
+                ));
             }
             let operator = match condition {
                 Condition::Eq => "==",
@@ -5081,21 +5272,23 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                         "global::System.Runtime.CompilerServices.Unsafe.IsNullRef(ref {})",
                         reference.text
                     );
-                    return Ok(if operator == "==" {
-                        test
-                    } else {
-                        format!("!{test}")
-                    });
+                    return Ok((
+                        if operator == "==" {
+                            test
+                        } else {
+                            format!("!{test}")
+                        },
+                        false,
+                    ));
                 }
                 unsupported!("comparison of a managed pointer with a value");
             }
-            return Ok(self.reference_comparison(left, operator, right));
+            return Ok((self.reference_comparison(left, operator, right), true));
         }
         // A bool compared with 0, 1 or another bool, as compilers test
         // and negate bools: the bool itself, its negation, `==`.
         let is_bool =
             |e: &Expr| !e.byref && e.ty.as_ref().map(unmodified) == Some(&prim(Primitive::Bool));
-        let negated = |e: &Expr| not(&e.text);
         for (b, other) in [(left, right), (right, left)] {
             if !is_bool(b) {
                 continue;
@@ -5104,17 +5297,25 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             let one = matches!(other.text.as_str(), "1" | "true");
             let other_first = std::ptr::eq(b, right);
             match condition {
-                Condition::Eq if zero => return Ok(negated(b)),
-                Condition::Eq if one => return Ok(paren(&b.text)),
-                Condition::NeUn if zero => return Ok(paren(&b.text)),
-                Condition::NeUn if one => return Ok(negated(b)),
+                Condition::Eq if zero => return Ok(not(b)),
+                Condition::Eq if one => return Ok((paren(&b.text), b.flippable_eq)),
+                Condition::NeUn if zero => return Ok((paren(&b.text), b.flippable_eq)),
+                Condition::NeUn if one => return Ok(not(b)),
                 // `x > 0` unsigned, the compiler's `x != 0`.
-                Condition::GtUn if zero && !other_first => return Ok(paren(&b.text)),
+                Condition::GtUn if zero && !other_first => {
+                    return Ok((paren(&b.text), b.flippable_eq));
+                }
                 Condition::Eq if is_bool(other) => {
-                    return Ok(format!("({} == {})", paren(&left.text), paren(&right.text)));
+                    return Ok((
+                        format!("({} == {})", paren(&left.text), paren(&right.text)),
+                        true,
+                    ));
                 }
                 Condition::NeUn if is_bool(other) => {
-                    return Ok(format!("({} != {})", paren(&left.text), paren(&right.text)));
+                    return Ok((
+                        format!("({} != {})", paren(&left.text), paren(&right.text)),
+                        true,
+                    ));
                 }
                 _ => {}
             }
@@ -5150,11 +5351,12 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 } else {
                     format!("({})", e.text)
                 };
-                return Ok(if std::ptr::eq(e, left) {
+                let cmp = if std::ptr::eq(e, left) {
                     format!("({text} {operator} {member})")
                 } else {
                     format!("({member} {operator} {text})")
-                });
+                };
+                return Ok((cmp, true));
             }
         }
         let kind = if left_kind == StackKind::F || right_kind == StackKind::F {
@@ -5194,24 +5396,28 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         } else {
             (paren(&l), paren(&r))
         };
-        Ok(match condition {
-            Condition::Eq => format!("({l} == {r})"),
-            Condition::NeUn => format!("({l} != {r})"),
-            // For floating point, the .un forms are also true when unordered.
-            Condition::Ge => format!("({l} >= {r})"),
-            Condition::Gt => format!("({l} > {r})"),
-            Condition::Le => format!("({l} <= {r})"),
-            Condition::Lt => format!("({l} < {r})"),
-            Condition::GeUn if float => format!("!({l} < {r})"),
-            Condition::GtUn if float => format!("!({l} <= {r})"),
-            Condition::LeUn if float => format!("!({l} > {r})"),
-            Condition::LtUn if float => format!("!({l} >= {r})"),
-            Condition::GeUn => format!("({l} >= {r})"),
-            Condition::GtUn => format!("({l} > {r})"),
-            Condition::LeUn => format!("({l} <= {r})"),
-            Condition::LtUn => format!("({l} < {r})"),
-            Condition::True | Condition::False => unreachable!(),
-        })
+        let flippable = !float && matches!(condition, Condition::Eq | Condition::NeUn);
+        Ok((
+            match condition {
+                Condition::Eq => format!("({l} == {r})"),
+                Condition::NeUn => format!("({l} != {r})"),
+                // For floating point, the .un forms are also true when unordered.
+                Condition::Ge => format!("({l} >= {r})"),
+                Condition::Gt => format!("({l} > {r})"),
+                Condition::Le => format!("({l} <= {r})"),
+                Condition::Lt => format!("({l} < {r})"),
+                Condition::GeUn if float => format!("!({l} < {r})"),
+                Condition::GtUn if float => format!("!({l} <= {r})"),
+                Condition::LeUn if float => format!("!({l} > {r})"),
+                Condition::LtUn if float => format!("!({l} >= {r})"),
+                Condition::GeUn => format!("({l} >= {r})"),
+                Condition::GtUn => format!("({l} > {r})"),
+                Condition::LeUn => format!("({l} <= {r})"),
+                Condition::LtUn => format!("({l} < {r})"),
+                Condition::True | Condition::False => unreachable!(),
+            },
+            flippable,
+        ))
     }
 
     fn compare(&mut self, op: CompareOp, inst: &Inst, args: &[Expr]) -> Result<Expr, Unsupported> {
@@ -5222,8 +5428,11 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             CompareOp::Lt => Condition::Lt,
             CompareOp::LtUn => Condition::LtUn,
         };
-        let text = self.compare_text(condition, inst.args[0], inst.args[1], &args[0], &args[1])?;
-        Ok(Expr::new(text, Some(prim(Primitive::Bool))))
+        let (text, flippable_eq) =
+            self.compare_text(condition, inst.args[0], inst.args[1], &args[0], &args[1])?;
+        let mut expr = Expr::new(text, Some(prim(Primitive::Bool)));
+        expr.flippable_eq = flippable_eq;
+        Ok(expr)
     }
 
     fn conversion(
@@ -6026,9 +6235,9 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             ));
         }
         if let Some(symbol) = callee.operator {
-            let texts = self
-                .operator_operands(&name, owner_sig.as_ref(), rest)
-                .unwrap_or(texts);
+            let unwrapped = self.operator_operands(&name, owner_sig.as_ref(), rest);
+            let unwrapped_operands = unwrapped.is_some();
+            let texts = unwrapped.unwrap_or(texts);
             let text = match (symbol, texts.as_slice()) {
                 ("implicit" | "explicit", [operand]) => {
                     format!("(({})({operand}))", self.ty(&ret)?)
@@ -6041,6 +6250,12 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             };
             let mut expr = Expr::new(text, Some(ret));
             expr.uses_locals = uses_locals;
+            expr.flippable_eq = self.has_complementary_equality(
+                &name,
+                owner_sig.as_ref(),
+                rest,
+                unwrapped_operands,
+            );
             return match result {
                 Some(result) => self.produce(result, expr, &inst.op),
                 None => self.statement(format!("_ = {};", expr.text)),
@@ -7142,7 +7357,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                                         if when_true {
                                             paren(&value.text)
                                         } else {
-                                            structure::strip_parens(&not(&value.text)).to_string()
+                                            structure::strip_parens(&not(value).0).to_string()
                                         }
                                     }
                                     Some(TypeSig::Ptr(_)) => {
@@ -7158,6 +7373,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                     }
                     other => {
                         self.compare_text(*other, operands[0], operands[1], &exprs[0], &exprs[1])?
+                            .0
                     }
                 };
                 Term::Branch {

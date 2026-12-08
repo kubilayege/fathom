@@ -12,10 +12,23 @@
 
 use crate::ctor::occurrences;
 use crate::structure::{self, Stmt};
+use fathom_cil::det::HashSet;
+
+/// Type and provenance facts from the SSA IR that enable provably
+/// semantics-preserving single-use local folding.
+#[derive(Default)]
+pub struct FoldInfo {
+    /// Locals (`l0`, ...) whose declared type is a reference type and whose
+    /// every `StLoc` stores a value of that exact static type (with no `LdLocA`).
+    pub exact_ref_locals: HashSet<String>,
+    /// Locals (`l0`, ...) initialized once by a non-volatile `LdFld` directly
+    /// on `this` (with no `LdLocA`, in a non-explicit-layout type).
+    pub this_field_locals: HashSet<String>,
+}
 
 /// Whether `name` is one the body writer made up for a temporary or a
 /// stack slot (`v12`, `s3a_0`).
-fn is_temporary(name: &str) -> bool {
+pub(crate) fn is_temporary(name: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     if let Some(rest) = name.strip_prefix('v') {
         return digits(rest);
@@ -113,8 +126,23 @@ fn array_initializers(stmts: &mut Vec<Stmt>, whole: &str, is_type: &dyn Fn(&str)
     }
 }
 
-/// One string literal (`"a\"b"`), not an expression between two.
+/// One string literal (`"a\"b"` or `@"a""b"`), not an expression between two.
 fn string_literal(text: &str) -> bool {
+    if let Some(inner) = text.strip_prefix("@\"").and_then(|t| t.strip_suffix('"')) {
+        let bytes = inner.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
     let Some(inner) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) else {
         return false;
     };
@@ -124,6 +152,26 @@ fn string_literal(text: &str) -> bool {
         match bytes[i] {
             b'\\' => i += 2,
             b'"' => return false,
+            _ => i += 1,
+        }
+    }
+    i == bytes.len()
+}
+
+/// One character literal (`'a'`, `'\n'`, `'\''`).
+fn char_literal(text: &str) -> bool {
+    let Some(inner) = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) else {
+        return false;
+    };
+    let bytes = inner.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'\'' => return false,
             _ => i += 1,
         }
     }
@@ -241,6 +289,87 @@ fn without_markers(text: &str) -> String {
 /// Anything else read before it (`this.a.F = `, `this.a.M(`, `M(this.P,
 /// N(`) reads a field or runs a getter ahead of the value, which then has
 /// to be [`inert`].
+/// Splits `text` on `sep` outside string and character literals.
+fn split_outside_quotes(text: &str, sep: u8) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                let verbatim = q == b'"' && i > 0 && bytes[i - 1] == b'@';
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == q {
+                        if verbatim && bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    if bytes[i] == b'\\' && !verbatim {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b if b == sep => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// Position of the first `" = "` outside quotes and before any `(`.
+fn first_top_level_assign(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                let verbatim = q == b'"' && i > 0 && bytes[i - 1] == b'@';
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == q {
+                        if verbatim && bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    if bytes[i] == b'\\' && !verbatim {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => return None,
+            b' ' if text[i..].starts_with(" = ") => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether `text` is a numeric literal (possibly negative or parenthesized like `(-1)`).
+fn numeric_literal(text: &str) -> bool {
+    let text = structure::strip_parens(text);
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    digits.starts_with(|c: char| c.is_ascii_digit())
+        && digits
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+}
+
 pub(crate) fn runs_nothing_before(
     before: &str,
     value: &str,
@@ -253,11 +382,15 @@ pub(crate) fn runs_nothing_before(
     let mut members = false;
     let mut read = |text: &str| -> bool {
         let text = text.trim();
-        if matches!(text, "this" | "base" | "null") || is_keyword_type(text) || is_type(text) {
+        if matches!(text, "this" | "base" | "null" | "true" | "false")
+            || is_keyword_type(text)
+            || is_type(text)
+            || string_literal(text)
+            || char_literal(text)
+            || string_literal(structure::strip_parens(text))
+            || numeric_literal(text)
+        {
             return true;
-        }
-        if text.starts_with(|c: char| c.is_ascii_digit()) {
-            return text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.');
         }
         if is_ident(text) {
             locals.push(text.to_string());
@@ -273,7 +406,9 @@ pub(crate) fn runs_nothing_before(
         rest = r;
     } else if let Some(r) = rest.strip_prefix("yield return ") {
         rest = r;
-    } else if let Some(at) = rest.find(" = ") {
+    } else if let Some(r) = rest.strip_prefix("throw ") {
+        rest = r;
+    } else if let Some(at) = first_top_level_assign(rest) {
         let left = &rest[..at];
         if let Some((array, index)) = left.strip_suffix(']').and_then(|l| l.split_once('[')) {
             // `a[i] = `.
@@ -299,17 +434,25 @@ pub(crate) fn runs_nothing_before(
     let rest = rest.strip_prefix("await ").unwrap_or(rest);
     // `M(`, `x.M(`, `new T(`, `M(a, 1, N<A, B>(`: before each opening
     // bracket, the arguments evaluated before it, then what it calls.
-    let mut segments: Vec<&str> = rest.split('(').collect();
-    // What follows the last bracket is the value's own text: nothing.
-    if !segments.pop().is_some_and(|tail| tail.trim().is_empty()) {
+    let mut segments: Vec<&str> = split_outside_quotes(rest, b'(');
+    // What follows the last `(` is either empty (first argument) or earlier
+    // arguments separated by commas ending with `,` (e.g. `M("a", x, `).
+    let Some(tail) = segments.pop() else {
         return false;
-    }
-    for segment in segments {
-        if !segment.chars().all(|c| {
-            c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '@' | '<' | '>' | ',' | ' ')
-        }) {
+    };
+    let tail = tail.trim();
+    if !tail.is_empty() {
+        if segments.is_empty() {
             return false;
         }
+        let Some(prev_args) = tail.strip_suffix(',') else {
+            return false;
+        };
+        if !top_level_pieces(prev_args).iter().all(|arg| read(arg)) {
+            return false;
+        }
+    }
+    for segment in segments {
         let pieces = top_level_pieces(segment);
         let Some((callee, arguments)) = pieces.split_last() else {
             return false;
@@ -325,6 +468,14 @@ pub(crate) fn runs_nothing_before(
             continue;
         }
         if !is_type_name(callee) {
+            // Allow `("literal").Method(` where receiver is a parenthesized
+            // string literal (e.g. `(" \t").IndexOf(`).
+            if let Some(dot) = last_top_level_dot(callee)
+                && is_ident(&callee[dot + 1..])
+                && string_literal(structure::strip_parens(&callee[..dot]))
+            {
+                continue;
+            }
             return false;
         }
         if let Some(dot) = last_top_level_dot(callee)
@@ -337,6 +488,38 @@ pub(crate) fn runs_nothing_before(
         return false;
     }
     locals.is_empty() || !passes_by_reference(value) && !locals.iter().any(|l| assigns(value, l))
+}
+
+/// Like [`runs_nothing_before`], for the prefix of an `if (...)` condition
+/// before a variable: also allows leading `!`, `(`, and type casts `(T)` that
+/// apply after the variable is evaluated.
+fn runs_nothing_before_cond(before: &str, value: &str, is_type: &dyn Fn(&str) -> bool) -> bool {
+    let mut rest = before.trim_start();
+    loop {
+        if let Some(r) = rest.strip_prefix('!') {
+            rest = r.trim_start();
+            continue;
+        }
+        if let Some(after_open) = rest.strip_prefix('(') {
+            // Check for a type cast `(T)` (e.g. `(bool)`, `(global::UnityEngine.Object)`).
+            if let Some(close) = after_open.find(')') {
+                let candidate = after_open[..close].trim();
+                if (is_keyword_type(candidate) || is_type_name(candidate))
+                    && !after_open[close + 1..].trim_start().is_empty()
+                {
+                    rest = after_open[close + 1..].trim_start();
+                    continue;
+                }
+            }
+            rest = after_open.trim_start();
+            continue;
+        }
+        break;
+    }
+    if rest.is_empty() {
+        return true;
+    }
+    runs_nothing_before(rest, value, is_type)
 }
 
 /// Whether `text` assigns the local `name` (`name = `, `name += `,
@@ -421,23 +604,46 @@ fn last_top_level_dot(text: &str) -> Option<usize> {
     dot
 }
 
-/// `text` split at the commas outside type argument lists.
+/// `text` split at the commas outside type argument lists and literals.
 fn top_level_pieces(text: &str) -> Vec<&str> {
     let mut pieces = Vec::new();
+    let bytes = text.as_bytes();
     let mut depth = 0i32;
     let mut start = 0;
-    let mut previous = ' ';
-    for (i, c) in text.char_indices() {
-        match c {
-            '<' if previous.is_alphanumeric() || previous == '_' => depth += 1,
-            '>' if depth > 0 => depth -= 1,
-            ',' if depth == 0 => {
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                let verbatim = q == b'"' && i > 0 && bytes[i - 1] == b'@';
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == q {
+                        if verbatim && bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    if bytes[i] == b'\\' && !verbatim {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'<' if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') => {
+                depth += 1;
+            }
+            b'>' if depth > 0 => depth -= 1,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' if depth > 0 => depth -= 1,
+            b',' if depth == 0 => {
                 pieces.push(&text[start..i]);
                 start = i + 1;
             }
             _ => {}
         }
-        previous = c;
+        i += 1;
     }
     pieces.push(&text[start..]);
     pieces
@@ -577,29 +783,48 @@ pub(crate) fn inert(text: &str) -> bool {
 /// Puts temporaries back into their one use, in `stmts` and the blocks in
 /// them. `whole` is the method's printed text, to count mentions.
 pub fn fold_temporaries(stmts: &mut Vec<Stmt>, whole: &str, is_type: &dyn Fn(&str) -> bool) {
-    initializers(stmts, whole, is_type);
-    copies(stmts, whole, is_type);
-    array_initializers(stmts, whole, is_type);
+    fold_temporaries_with(stmts, whole, &FoldInfo::default(), is_type);
+}
+
+/// Like [`fold_temporaries`], with SSA type and field-load provenance facts
+/// from [`FoldInfo`].
+pub fn fold_temporaries_with(
+    stmts: &mut Vec<Stmt>,
+    whole: &str,
+    info: &FoldInfo,
+    is_type: &dyn Fn(&str) -> bool,
+) {
+    for _ in 0..4 {
+        let before = stmts.clone();
+        initializers(stmts, whole, is_type);
+        array_initializers(stmts, whole, is_type);
+        fold_byte_not(stmts, whole, is_type);
+        copies(stmts, whole, info, is_type);
+        forward_hoisted(stmts, whole, info, is_type);
+        if *stmts == before {
+            break;
+        }
+    }
     for stmt in stmts.iter_mut() {
         match stmt {
             Stmt::If {
                 then, otherwise, ..
             } => {
-                fold_temporaries(then, whole, is_type);
-                fold_temporaries(otherwise, whole, is_type);
+                fold_temporaries_with(then, whole, info, is_type);
+                fold_temporaries_with(otherwise, whole, info, is_type);
             }
             Stmt::Loop { body, .. } | Stmt::DoWhile { body, .. } => {
-                fold_temporaries(body, whole, is_type)
+                fold_temporaries_with(body, whole, info, is_type)
             }
             Stmt::Switch { cases, .. } => {
                 for (_, body) in cases {
-                    fold_temporaries(body, whole, is_type);
+                    fold_temporaries_with(body, whole, info, is_type);
                 }
             }
             Stmt::Try { body, handlers, .. } => {
-                fold_temporaries(body, whole, is_type);
+                fold_temporaries_with(body, whole, info, is_type);
                 for (_, body) in handlers {
-                    fold_temporaries(body, whole, is_type);
+                    fold_temporaries_with(body, whole, info, is_type);
                 }
             }
             _ => {}
@@ -842,11 +1067,25 @@ pub fn implicit_local_casts(stmts: &mut [Stmt]) {
     }
 }
 
-/// `x = (object)(e);` as `x = e;` and `x = (T)null;` as `x = null;`, with
-/// or without a declaration, for a local `x` (a name, not a member).
+/// `x = (object)(e);` as `x = e;`, `x = (T)null;` as `x = null;`, and
+/// `return (T)null;` / `yield return (T)null;` as `return null;` /
+/// `yield return null;`.
 fn without_implicit_cast(line: &str) -> Option<String> {
     let indent = &line[..line.len() - line.trim_start().len()];
     let statement = line.trim().strip_suffix(';')?;
+    for keyword in ["return ", "yield return "] {
+        if let Some(value) = statement.strip_prefix(keyword) {
+            if let Some(ty) = value
+                .strip_prefix('(')
+                .and_then(|v| v.strip_suffix(")null"))
+                && !ty.contains(['(', ')'])
+                && !ty.ends_with('*')
+            {
+                return Some(format!("{indent}{keyword}null;"));
+            }
+            return None;
+        }
+    }
     let (left, value) = statement.split_once(" = ")?;
     let name = left.rsplit(' ').next()?;
     if !is_ident(name) || left.contains(['.', '[', '(']) || value.contains('"') {
@@ -980,11 +1219,252 @@ fn initializers(stmts: &mut Vec<Stmt>, whole: &str, is_type: &dyn Fn(&str) -> bo
     }
 }
 
+/// Whether a variable sitting between `before` (trimmed right) and `after`
+/// (trimmed left) occupies a whole argument, index, parenthesized slot, or
+/// statement-level RHS/return/throw where outer parentheses around any
+/// replacement expression are redundant in C#.
+fn is_isolated_position(before: &str, after: &str) -> bool {
+    if (before.ends_with('(') || before.ends_with(','))
+        && (after.starts_with(')') || after.starts_with(','))
+    {
+        return true;
+    }
+    if before.ends_with('[') && after.starts_with(']') {
+        return true;
+    }
+    if after == ";"
+        && (before == "return"
+            || before == "throw"
+            || before == "yield return"
+            || (before.ends_with('=')
+                && !before.ends_with("==")
+                && !before.ends_with("!=")
+                && !before.ends_with("<=")
+                && !before.ends_with(">=")))
+    {
+        return true;
+    }
+    false
+}
+
+/// Shared eligibility + substitution check for inlining `T name = value;`
+/// into a single use in `use_text` (either a statement line or an `if`
+/// condition, controlled by `is_cond`).
+fn try_inline_copy(
+    name: &str,
+    value: &str,
+    use_text: &str,
+    whole: &str,
+    info: &FoldInfo,
+    is_type: &dyn Fn(&str) -> bool,
+    is_cond: bool,
+) -> Option<String> {
+    let generated = is_temporary(name) || is_local(name);
+    if !generated || occurrences(whole, name).len() != 2 {
+        return None;
+    }
+    let tidy_buf;
+    let use_text = if is_cond {
+        use_text
+    } else {
+        tidy_buf = structure::tidy(use_text);
+        tidy_buf.as_str()
+    };
+    let at_list = occurrences(use_text, name);
+    let [at] = at_list.as_slice() else {
+        return None;
+    };
+    let simple = value == "this" || is_ident(value);
+    // A primary expression (a name, member access, call, object creation)
+    // binds tighter than anything around it; a cast or an operator does not.
+    let primary = value.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '@')
+        && !value.contains(' ')
+        || value.starts_with("new ")
+            && value.ends_with(')')
+            && value
+                .split_once('(')
+                .is_some_and(|(head, _)| is_type_name(&head[4..]));
+    let tight = simple || structure::wrapped(value) || primary;
+    let writes = occurrences(use_text, value).into_iter().any(|pos| {
+        let after = use_text[pos + value.len()..].trim_start();
+        let before = use_text[..pos].trim_end();
+        (after.starts_with('=') && !after.starts_with("=="))
+            || after.starts_with("++")
+            || after.starts_with("--")
+            || before.ends_with("ref")
+            || before.ends_with("out")
+    });
+    if writes {
+        return None;
+    }
+    let exact_ref = info.exact_ref_locals.contains(name);
+    let before_raw = &use_text[..*at];
+    let after_raw = &use_text[at + name.len()..];
+    let before = before_raw.trim_end();
+    let after = after_raw.trim_start();
+    let direct_assign = (after.starts_with('=') && !after.starts_with("=="))
+        || after.starts_with("++")
+        || after.starts_with("--")
+        || matches!(
+            after.as_bytes(),
+            [
+                b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^',
+                b'=',
+                ..
+            ] | [b'<' | b'>', b'<' | b'>', b'=', ..]
+        );
+    let target = !is_temporary(name) && !exact_ref && assigned_through(after_raw);
+    let by_reference = before.ends_with("ref")
+        || before.ends_with("out")
+        || before.ends_with(" in")
+        || before.ends_with('&')
+        || direct_assign
+        || target;
+    if by_reference {
+        return None;
+    }
+    let receiver = after_raw.starts_with(['.', '[', '?']) || after_raw.starts_with("->");
+    let pure_struct_field_read =
+        crate::structs::pure_struct_constant_type(value).is_some_and(|ty| {
+            let Some(rest) = after_raw.strip_prefix('.') else {
+                return false;
+            };
+            let field_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            let field = &rest[..field_len];
+            let after_field = &rest[field_len..];
+            crate::structs::constructor_fields(ty).is_some_and(|fs| fs.contains(&field))
+                && !after_field.starts_with(['(', '[', '.'])
+        });
+    let receiver_blocked = receiver && !exact_ref && !pure_struct_field_read;
+    let target_typed = value == "default"
+        || value == "null"
+        || value.contains(" ? ")
+        || (value.contains("=>") && !value.starts_with("new "));
+    if !is_temporary(name)
+        && (simple || !value.ends_with(')'))
+        && (receiver_blocked || target_typed)
+    {
+        return None;
+    }
+    let ordered = if is_cond {
+        runs_nothing_before_cond(before_raw, value, is_type)
+    } else {
+        runs_nothing_before(before_raw, value, is_type)
+    };
+    if !ordered {
+        return None;
+    }
+    let isolated =
+        (is_cond && before.is_empty() && after.is_empty()) || is_isolated_position(before, after);
+    let replacement = if tight || isolated {
+        value.to_string()
+    } else {
+        format!("({value})")
+    };
+    Some(format!("{before_raw}{replacement}{after_raw}"))
+}
+
+/// Whether `text` is a postfix expression (name, member access, call, index)
+/// binding tighter than prefix `!`.
+fn is_postfix_expr(text: &str) -> bool {
+    if !text.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '@') {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                let verbatim = q == b'"' && i > 0 && bytes[i - 1] == b'@';
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == q {
+                        if verbatim && bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    if bytes[i] == b'\\' && !verbatim {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' | b'[' | b'<' => depth += 1,
+            b')' | b']' | b'>' => depth -= 1,
+            b' ' if depth == 0 => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    depth == 0
+}
+
+/// Folds the Clang/ARM64 `mvn` + `and #1` boolean negation sequence:
+/// `byte l = (byte)((((cond) ? 1 : 0) ^ 255));`
+/// followed by a single use of `((byte)((((int)(l)) & 1))) != 0`
+/// into `!cond` (for any bool `cond`, `((cond ? 1 : 0) ^ 255) & 1 == !cond`).
+fn fold_byte_not(stmts: &mut Vec<Stmt>, whole: &str, is_type: &dyn Fn(&str) -> bool) {
+    let mut index = 0;
+    while index + 1 < stmts.len() {
+        let folded = (|| -> Option<String> {
+            let decl_line = line(&stmts[index])?;
+            let (left, rhs) = crate::ctor::assignment(decl_line)?;
+            let name = left.strip_prefix("byte ")?;
+            if !(is_temporary(name) || is_local(name)) || occurrences(whole, name).len() != 2 {
+                return None;
+            }
+            let inner = rhs.strip_prefix("(byte)")?;
+            let xor = structure::strip_parens(inner).strip_suffix(" ^ 255")?;
+            let cond = structure::strip_parens(xor).strip_suffix(" ? 1 : 0")?;
+            let cond = structure::strip_parens(cond);
+            if cond.is_empty() {
+                return None;
+            }
+            let use_raw = match &stmts[index + 1] {
+                Stmt::Line(t) => t,
+                _ => return None,
+            };
+            let indent = &use_raw[..use_raw.len() - use_raw.trim_start().len()];
+            let use_text = structure::tidy(use_raw.trim());
+            let needle = format!("((byte)((((int)({name})) & 1))) != 0");
+            let at = use_text.find(&needle)?;
+            if occurrences(&use_text, name).len() != 1 {
+                return None;
+            }
+            if !runs_nothing_before(&use_text[..at], cond, is_type) {
+                return None;
+            }
+            let negated = if is_postfix_expr(cond) || structure::wrapped(cond) {
+                format!("!{cond}")
+            } else {
+                format!("!({cond})")
+            };
+            Some(format!(
+                "{indent}{}{negated}{}",
+                &use_text[..at],
+                &use_text[at + needle.len()..]
+            ))
+        })();
+        if let Some(replaced) = folded {
+            stmts.splice(index..=index + 1, [Stmt::Line(replaced)]);
+            continue;
+        }
+        index += 1;
+    }
+}
+
 /// `T v = e; use(v);` as `use(e);`: a variable set right before its only
-/// use, where nothing in the using statement runs before it would have and
-/// it is not passed by reference. `e` keeps parentheses where an operator
-/// around it would bind it otherwise.
-fn copies(stmts: &mut Vec<Stmt>, whole: &str, is_type: &dyn Fn(&str) -> bool) {
+/// use (in a statement or an `if` condition), where nothing in the using
+/// statement runs before it would have and it is not passed by reference.
+/// `e` keeps parentheses where an operator around it would bind it otherwise.
+fn copies(stmts: &mut Vec<Stmt>, whole: &str, info: &FoldInfo, is_type: &dyn Fn(&str) -> bool) {
     let mut index = 0;
     while index + 1 < stmts.len() {
         let Some((name, value)) = line(&stmts[index]).and_then(declaration) else {
@@ -992,95 +1472,178 @@ fn copies(stmts: &mut Vec<Stmt>, whole: &str, is_type: &dyn Fn(&str) -> bool) {
             continue;
         };
         let (name, value) = (name.to_string(), value.to_string());
-        let simple = value == "this" || is_ident(&value);
-        // A primary expression (a name, member access, call, creation)
-        // binds tighter than anything around it; a cast or an operator
-        // does not.
-        let primary = value.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '@')
-            && !value.contains(' ')
-            || value.starts_with("new ") && value.ends_with(')') && {
-                let head = value.split('(').next().unwrap_or(&value);
-                !head[4..].contains(' ')
-            };
-        let tight = simple || structure::wrapped(&value) || primary;
-        let Some(use_text) = line(&stmts[index + 1]).map(structure::tidy) else {
-            index += 1;
-            continue;
-        };
-        let use_text = use_text.as_str();
-        // The copy is read once, right after, while the variable keeps its
-        // value.
-        let writes = |text: &str| {
-            occurrences(text, &value).into_iter().any(|at| {
-                let after = text[at + value.len()..].trim_start();
-                let before = text[..at].trim_end();
-                (after.starts_with('=') && !after.starts_with("=="))
-                    || after.starts_with("++")
-                    || after.starts_with("--")
-                    || before.ends_with("ref")
-                    || before.ends_with("out")
-            })
-        };
-        let generated = is_temporary(&name)
-            || name
-                .strip_prefix('l')
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        // Passed by reference, or written through (`v.F = x` on a struct
-        // copy): the variable itself is needed. A temporary written through
-        // holds a reference (IL stores into a struct only by address).
-        let by_reference = occurrences(use_text, &name).first().is_some_and(|&at| {
-            let before = use_text[..at].trim_end();
-            let after = use_text[at + name.len()..].trim_start();
-            let direct_assign = (after.starts_with('=') && !after.starts_with("=="))
-                || after.starts_with("++")
-                || after.starts_with("--")
-                || matches!(
-                    after.as_bytes(),
-                    [
-                        b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^',
-                        b'=',
-                        ..
-                    ] | [b'<' | b'>', b'<' | b'>', b'=', ..]
-                );
-            let target = !is_temporary(&name) && assigned_through(&use_text[at + name.len()..]);
-            before.ends_with("ref")
-                || before.ends_with("out")
-                || before.ends_with(" in")
-                || before.ends_with('&')
-                || direct_assign
-                || target
-        });
-        // A local is a copy (of a struct, maybe) its use could change in
-        // place: one whose value is not a call goes only where the use
-        // reads it as a value, not as the receiver of a member or element.
-        let receiver = occurrences(use_text, &name).first().is_some_and(|&at| {
-            let after = &use_text[at + name.len()..];
-            after.starts_with(['.', '[', '?']) || after.starts_with("->")
-        });
-        // A value whose type comes from where it goes (`default`, `null`, a
-        // conditional, a lambda) would bind another way in the use.
-        let target_typed = value == "default"
-            || value == "null"
-            || value.contains(" ? ")
-            || (value.contains("=>") && !value.starts_with("new "));
-        if !generated
-            || (!is_temporary(&name)
-                && (simple || !value.ends_with(')'))
-                && (receiver || target_typed))
-            || occurrences(whole, &name).len() != 2
-            || writes(use_text)
-            || by_reference
-        {
-            index += 1;
-            continue;
-        }
-        let value = if tight { value } else { format!("({value})") };
-        match substitute(use_text, &name, &value, is_type) {
-            Some(replaced) => {
-                stmts.splice(index..=index + 1, [Stmt::Line(replaced)]);
+        match &stmts[index + 1] {
+            Stmt::Line(next_text) => {
+                if let Some(replaced) =
+                    try_inline_copy(&name, &value, next_text.trim(), whole, info, is_type, false)
+                {
+                    stmts.splice(index..=index + 1, [Stmt::Line(replaced)]);
+                    index = index.saturating_sub(1);
+                    continue;
+                }
             }
-            None => index += 1,
+            Stmt::If { cond, .. } => {
+                if let Some(replaced) =
+                    try_inline_copy(&name, &value, cond, whole, info, is_type, true)
+                {
+                    if let Stmt::If { cond, .. } = &mut stmts[index + 1] {
+                        *cond = replaced;
+                    }
+                    stmts.remove(index);
+                    index = index.saturating_sub(1);
+                    continue;
+                }
+            }
+            _ => {}
         }
+        index += 1;
+    }
+}
+
+/// Whether `stmt` is a pure statement line that cannot observe, throw before,
+/// or mutate `this.<field>`.
+fn non_interfering_with_this_field(stmt: &Stmt, field: &str) -> bool {
+    let Some(text) = line(stmt) else {
+        return false;
+    };
+    let Some((left, right)) = crate::ctor::assignment(text) else {
+        return false;
+    };
+    let right_pure = inert(right)
+        || right == "default"
+        || right.starts_with("default(") && right.ends_with(')')
+        || right == "null"
+        || (right.starts_with('(')
+            && right.ends_with(")null")
+            && !right[1..right.len() - 5].contains(['(', ')']))
+        || crate::structs::pure_struct_constant_type(right).is_some()
+        || crate::structs::pure_struct_constant_lane(right).is_some();
+    if !right_pure {
+        return false;
+    }
+    // Local declaration or plain local assignment (`T x = pure;` or `x = pure;`).
+    if let Some((ty, var)) = left.rsplit_once(' ') {
+        return !ty.starts_with("ref ") && is_ident(var);
+    }
+    if is_ident(left) {
+        return true;
+    }
+    // Store to a distinct instance field on `this` (`this.other = pure;`).
+    if let Some(other) = left.strip_prefix("this.") {
+        return is_ident(other) && other != field;
+    }
+    false
+}
+
+/// Forward-inlines single-use hoisted locals across non-interfering statements
+/// in the same block:
+/// 1. Pure Unity struct constant lane reads (`float l1 = Vector3.one.x;`)
+///    across any intervening `Stmt::Line`s.
+/// 2. Non-volatile `this.<field>` loads (`T l0 = this.field;`) across
+///    provably non-interfering pure local/distinct-field statements.
+fn forward_hoisted(
+    stmts: &mut Vec<Stmt>,
+    whole: &str,
+    info: &FoldInfo,
+    is_type: &dyn Fn(&str) -> bool,
+) {
+    let mut index = 0;
+    while index + 2 <= stmts.len() {
+        let Some((name, value)) = line(&stmts[index]).and_then(declaration) else {
+            index += 1;
+            continue;
+        };
+        let (name, value) = (name.to_string(), value.to_string());
+        if !(is_temporary(&name) || is_local(&name)) || occurrences(whole, &name).len() != 2 {
+            index += 1;
+            continue;
+        }
+        let pure_lane = crate::structs::pure_struct_constant_lane(&value).is_some();
+        let this_field = (!pure_lane && info.this_field_locals.contains(&name))
+            .then(|| value.strip_prefix("this.").filter(|f| is_ident(f)))
+            .flatten()
+            .map(str::to_string);
+        if !pure_lane && this_field.is_none() {
+            index += 1;
+            continue;
+        }
+        let mut target_idx = None;
+        for j in index + 1..stmts.len() {
+            let mentions_here = match &stmts[j] {
+                Stmt::Line(t) => !occurrences(t, &name).is_empty(),
+                Stmt::If { cond, .. } => !occurrences(cond, &name).is_empty(),
+                _ => false,
+            };
+            if mentions_here {
+                target_idx = Some(j);
+                break;
+            }
+            if pure_lane {
+                if !matches!(stmts[j], Stmt::Line(_)) {
+                    break;
+                }
+            } else if let Some(ref field) = this_field
+                && !non_interfering_with_this_field(&stmts[j], field)
+            {
+                break;
+            }
+        }
+        let Some(use_idx) = target_idx else {
+            index += 1;
+            continue;
+        };
+        if use_idx == index + 1 && !pure_lane {
+            // Adjacent non-constant case is handled by `copies`.
+            index += 1;
+            continue;
+        }
+        let replaced = match &stmts[use_idx] {
+            Stmt::Line(t) => {
+                if pure_lane {
+                    // A pure constant lane read can replace its single use at
+                    // any read position in the statement (even after earlier
+                    // arguments or subexpressions).
+                    let tidy_t = structure::tidy(t.trim());
+                    let at_list = occurrences(&tidy_t, &name);
+                    if let [at] = at_list.as_slice() {
+                        let before_raw = &tidy_t[..*at];
+                        let after_raw = &tidy_t[at + name.len()..];
+                        let before = before_raw.trim_end();
+                        let after = after_raw.trim_start();
+                        let by_ref = before.ends_with("ref")
+                            || before.ends_with("out")
+                            || before.ends_with(" in")
+                            || before.ends_with('&')
+                            || (after.starts_with('=') && !after.starts_with("=="))
+                            || after.starts_with("++")
+                            || after.starts_with("--");
+                        if !by_ref {
+                            Some(format!("{before_raw}{value}{after_raw}"))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    try_inline_copy(&name, &value, t.trim(), whole, info, is_type, false)
+                }
+            }
+            Stmt::If { cond, .. } => {
+                try_inline_copy(&name, &value, cond, whole, info, is_type, true)
+            }
+            _ => None,
+        };
+        if let Some(new_text) = replaced {
+            match &mut stmts[use_idx] {
+                Stmt::Line(t) => *t = new_text,
+                Stmt::If { cond, .. } => *cond = new_text,
+                _ => {}
+            }
+            stmts.remove(index);
+            continue;
+        }
+        index += 1;
     }
 }
 
@@ -1357,7 +1920,17 @@ mod tests {
     fn delegate_slots_keep_the_order() {
         // `F()` runs before the slot: the creation does not move past it.
         assert!(!runs_nothing_before("M(F(), __mgslot__(", "v", &is_type));
-        assert!(!runs_nothing_before("M(a, __mgslot__(", "v", &is_type));
+        assert!(runs_nothing_before("M(a, __mgslot__(", "v", &is_type));
+        assert!(!runs_nothing_before(
+            "M(a, __mgslot__(",
+            "F(ref a)",
+            &is_type
+        ));
+        assert!(!runs_nothing_before(
+            "M(this.F, __mgslot__(",
+            "new Action(this.M)",
+            &is_type
+        ));
         assert!(runs_nothing_before("x.M(__mgslot__(", "v", &is_type));
         // Markers the last pass resolves change nothing here.
         assert!(runs_nothing_before(
@@ -1559,5 +2132,86 @@ mod tests {
         let whole = printed(&stmts);
         fold_temporaries(&mut stmts, &whole, &is_type);
         assert_eq!(stmts.len(), 2);
+    }
+
+    #[test]
+    fn folds_throw_multi_arg_refs_if_cond_and_byte_not() {
+        // `throw` temporary folds cleanly.
+        let mut stmts = lines(&[
+            "global::System.NotSupportedException l0 = new global::System.NotSupportedException();",
+            "throw l0;",
+        ]);
+        let whole = printed(&stmts);
+        fold_temporaries(&mut stmts, &whole, &is_type);
+        assert_eq!(
+            printed(&stmts),
+            "throw new global::System.NotSupportedException();"
+        );
+
+        // Multi-argument call with string literal + exact-ref receiver folds in one pass.
+        let mut info = FoldInfo::default();
+        info.exact_ref_locals.insert("l0".into());
+        let mut stmts = lines(&[
+            "global::AndroidJavaClass l0 = this.pluginClass;",
+            "object[] l1 = new object[1L];",
+            "l1[0] = this.instanceName;",
+            "return l0.CallStatic<long>(\"getSessionId\", l1);",
+        ]);
+        let whole = printed(&stmts);
+        fold_temporaries_with(&mut stmts, &whole, &info, &is_type);
+        assert_eq!(
+            printed(&stmts),
+            "return this.pluginClass.CallStatic<long>(\"getSessionId\", new object[] { this.instanceName });"
+        );
+
+        // Hoisted `this.field` folds forward across distinct field store into `if` cond,
+        // but NOT across a write to the same field.
+        let mut info = FoldInfo::default();
+        info.this_field_locals.insert("l0".into());
+        let mut stmts = vec![
+            Stmt::Line("global::Fx l0 = this.deathFX;".into()),
+            Stmt::Line("this.dead = false;".into()),
+            Stmt::If {
+                cond: "(bool)((global::UnityEngine.Object)(l0))".into(),
+                then: vec![Stmt::Line("this.deathFX.Revive();".into())],
+                otherwise: vec![],
+            },
+        ];
+        let whole = printed(&stmts);
+        fold_temporaries_with(&mut stmts, &whole, &info, &is_type);
+        assert_eq!(stmts.len(), 2);
+        assert!(matches!(
+            &stmts[1],
+            Stmt::If { cond, .. } if cond == "(bool)((global::UnityEngine.Object)(this.deathFX))"
+        ));
+
+        let mut stmts_conflict = vec![
+            Stmt::Line("global::Fx l0 = this.deathFX;".into()),
+            Stmt::Line("this.deathFX = null;".into()),
+            Stmt::If {
+                cond: "l0 != null".into(),
+                then: vec![Stmt::Line("Run();".into())],
+                otherwise: vec![],
+            },
+        ];
+        let whole = printed(&stmts_conflict);
+        fold_temporaries_with(&mut stmts_conflict, &whole, &info, &is_type);
+        assert_eq!(stmts_conflict.len(), 3);
+
+        // `return (T)null;` simplifies to `return null;`, pointer stays typed.
+        assert_eq!(
+            without_implicit_cast("    return (string)null;").as_deref(),
+            Some("    return null;")
+        );
+        assert_eq!(without_implicit_cast("    return (int*)null;"), None);
+
+        // Clang ARM64 `byte ^ 255` + `& 1` boolean negation folds to `!cond`.
+        let mut stmts = lines(&[
+            "byte l0 = (byte)((((string.IsNullOrEmpty(this.id)) ? 1 : 0) ^ 255));",
+            "return ((byte)((((int)(l0)) & 1))) != 0;",
+        ]);
+        let whole = printed(&stmts);
+        fold_temporaries(&mut stmts, &whole, &is_type);
+        assert_eq!(printed(&stmts), "return !string.IsNullOrEmpty(this.id);");
     }
 }

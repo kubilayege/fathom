@@ -361,12 +361,12 @@ pub fn tidy(line: &str) -> String {
             return format!("{keyword}{};", strip_parens(value));
         }
     }
-    if !line.contains("\"")
-        && !line.contains('\'')
-        && let Some((left, right)) = crate::ctor::assignment(line)
-    {
+    if let Some((left, right)) = crate::ctor::assignment(line) {
         let right = strip_parens(right);
-        if let Some(compound) = compound_assignment(left, right) {
+        if !line.contains('"')
+            && !line.contains('\'')
+            && let Some(compound) = compound_assignment(left, right)
+        {
             return compound;
         }
         return format!("{left} = {right};");
@@ -709,17 +709,73 @@ fn drop_unreachable(stmts: &mut Vec<Stmt>) {
     }
 }
 
-/// How deep in brackets byte `at` of `text` is.
-fn depth_at(text: &str, at: usize) -> i32 {
-    let mut depth = 0;
-    for b in text[..at].bytes() {
-        match b {
+/// Finds the single top-level ` == ` or ` != ` in `plain`, outside string/char
+/// literals and `()`/`[]`/`{}` brackets, when no other top-level binary or
+/// logical operator competes with it. Generic angle brackets (`M<T>()`) stay
+/// unspaced and do not block flipping.
+fn top_level_equality(plain: &str) -> Option<(usize, &'static str, &'static str)> {
+    let bytes = plain.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    let mut found: Option<(usize, &'static str, &'static str)> = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                let verbatim = quote == b'"' && i > 0 && bytes[i - 1] == b'@';
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        if verbatim && bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    if bytes[i] == b'\\' && !verbatim {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth -= 1,
+            _ if depth == 0 => {
+                let tail = &plain[i..];
+                if tail.starts_with(" == ") {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((i, " == ", " != "));
+                    i += 4;
+                    continue;
+                }
+                if tail.starts_with(" != ") {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((i, " != ", " == "));
+                    i += 4;
+                    continue;
+                }
+                if [
+                    " && ", " || ", " & ", " | ", " ^ ", " ? ", " : ", " ?? ", " = ", " < ", " > ",
+                    " <= ", " >= ", " is ", " as ",
+                ]
+                .iter()
+                .any(|op| tail.starts_with(op))
+                    || tail.starts_with("&&")
+                    || tail.starts_with("||")
+                    || (bytes[i] == b'!' && bytes.get(i + 1) != Some(&b'='))
+                {
+                    return None;
+                }
+            }
             _ => {}
         }
+        i += 1;
     }
-    depth
+    if depth == 0 { found } else { None }
 }
 
 /// A condition as an operand of `&&`: parenthesized when it holds an
@@ -772,23 +828,10 @@ pub fn negate(cond: &str) -> String {
     // `a == b` and `a != b` are each other's negation for every type, NaN
     // included; the orderings are not.
     let plain = strip_parens(cond);
-    if and_operand(plain) == plain && !plain.contains("&&") && !plain.contains("||") {
-        for (from, to) in [(" != ", " == "), (" == ", " != ")] {
-            // The comparison must be the whole condition: one operator at
-            // the top level, not one inside a call's arguments.
-            if plain.matches(from).count() == 1
-                && !plain.contains(to)
-                && let Some(at) = plain.find(from)
-                && depth_at(plain, at) == 0
-            {
-                let (left, right) = (&plain[..at], &plain[at + from.len()..]);
-                if !left.contains(['<', '>', '!', '&', '|', '^', '"'])
-                    && !right.contains(['<', '>', '&', '|', '^', '!', '"'])
-                {
-                    return format!("{left}{to}{right}");
-                }
-            }
-        }
+    if and_operand(plain) == plain
+        && let Some((at, from, to)) = top_level_equality(plain)
+    {
+        return format!("{}{to}{}", &plain[..at], &plain[at + from.len()..]);
     }
     if let Some(inner) = unwrap_negation(plain) {
         return inner.to_string();
@@ -1439,9 +1482,21 @@ mod tests {
     fn negation_flips_only_a_whole_comparison() {
         assert_eq!(negate("(x != null)"), "x == null");
         assert_eq!(negate("a.Length == 1"), "a.Length != 1");
-        // The comparison is an argument, not the condition.
+        assert_eq!(
+            negate("(l0.GetComponent<global::Crystal.SafeArea>()) != null"),
+            "(l0.GetComponent<global::Crystal.SafeArea>()) == null"
+        );
+        assert_eq!(negate("s == \"a == b\""), "s != \"a == b\"");
+        assert_eq!(negate("(((int)(a)) & 1) == 0"), "(((int)(a)) & 1) != 0");
+        // The comparison is an argument or compound expression, not the condition.
         assert_eq!(negate("r.Read(c, (a != b))"), "!(r.Read(c, (a != b)))");
         assert_eq!(negate("a < b"), "!(a < b)");
+        assert_eq!(negate("a == b && c == d"), "!(a == b && c == d)");
+        assert_eq!(negate("a < b == c"), "!(a < b == c)");
+        assert_eq!(
+            tidy("this.s = (string.Format(\"a\", x));"),
+            "this.s = string.Format(\"a\", x);"
+        );
         // Pure double-negation unwrapping must not flip `==` into `!=`
         // (which could recurse inside a user-defined `operator !=`).
         assert_eq!(unwrap_negation("!(a <= b)"), Some("a <= b"));

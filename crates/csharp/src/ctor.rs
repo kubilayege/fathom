@@ -159,6 +159,150 @@ impl StructFieldInit {
     }
 }
 
+/// Collapses `new T { f1 = ((T.Const).f1), f2 = ((T.Const).f2), ... }` (where
+/// every instance field of a Unity struct `T` reads the matching field of the
+/// same pure static constant of `T`) back to `T.Const`, including inside nested
+/// expressions (arrays, outer struct initializers).
+fn collapse_struct_constant_inits(expr: &str, names: &Names) -> String {
+    let mut out = expr.to_string();
+    let mut from = 0;
+    while let Some(rel) = out[from..].find("new ") {
+        let start = from + rel;
+        // Require token boundary before `new `.
+        if start > 0 && out.as_bytes()[start - 1].is_ascii_alphanumeric() {
+            from = start + 4;
+            continue;
+        }
+        let after_new = &out[start + 4..];
+        let Some(brace_rel) = after_new.find(" { ") else {
+            break;
+        };
+        let ty = after_new[..brace_rel].trim();
+        let open_brace = start + 4 + brace_rel + 1;
+        let expected: Option<Vec<&str>> = crate::structs::constructor_fields(ty)
+            .map(|fs| fs.to_vec())
+            .or_else(|| {
+                names
+                    .struct_fields
+                    .get(ty)
+                    .map(|fs| fs.iter().map(String::as_str).collect())
+            });
+        let Some(expected) = expected else {
+            from = start + 4;
+            continue;
+        };
+        // Find matching `}` for `open_brace`.
+        let bytes = out.as_bytes();
+        let mut depth = 0i32;
+        let mut i = open_brace;
+        let mut close_brace = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' | b'\'' => {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != q {
+                        i += if bytes[i] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_brace = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let Some(close_brace) = close_brace else {
+            from = start + 4;
+            continue;
+        };
+        let inner = &out[open_brace + 1..close_brace];
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        let mut part_start = 0;
+        let mut pdepth = 0i32;
+        let ib = inner.as_bytes();
+        let mut j = 0;
+        let mut valid = true;
+        while j <= ib.len() {
+            let at_end = j == ib.len();
+            if !at_end {
+                match ib[j] {
+                    b'"' | b'\'' => {
+                        let q = ib[j];
+                        j += 1;
+                        while j < ib.len() && ib[j] != q {
+                            j += if ib[j] == b'\\' { 2 } else { 1 };
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    b'(' | b'[' | b'{' => pdepth += 1,
+                    b')' | b']' | b'}' => pdepth -= 1,
+                    _ => {}
+                }
+            }
+            if at_end || (ib[j] == b',' && pdepth == 0) {
+                let piece = inner[part_start..j].trim();
+                let Some((field, val)) = piece.split_once(" = ") else {
+                    valid = false;
+                    break;
+                };
+                pairs.push((field.trim(), val.trim()));
+                part_start = j + 1;
+            }
+            j += 1;
+        }
+        let collapsed = if valid && pairs.len() == expected.len() {
+            let mut common: Option<&str> = None;
+            let mut all_match = true;
+            for &(field, val) in &pairs {
+                if !expected.contains(&field) {
+                    all_match = false;
+                    break;
+                }
+                let val = crate::structure::strip_parens(val);
+                let Some(src) = val.strip_suffix(&format!(".{field}")) else {
+                    all_match = false;
+                    break;
+                };
+                let src = crate::structure::strip_parens(src);
+                match common {
+                    None => common = Some(src),
+                    Some(prev) if prev == src => {}
+                    Some(_) => {
+                        all_match = false;
+                        break;
+                    }
+                }
+            }
+            let all_fields_present =
+                all_match && expected.iter().all(|ef| pairs.iter().any(|(f, _)| f == ef));
+            if all_fields_present
+                && let Some(src) = common
+                && crate::structs::is_pure_struct_constant(ty, src)
+            {
+                Some(src.to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(src) = collapsed {
+            out.replace_range(start..=close_brace, &src);
+            from = start + src.len();
+        } else {
+            from = start + 4;
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 enum RefRoot {
     ThisField(String),
@@ -452,8 +596,14 @@ fn is_pure(text: &str) -> bool {
     true
 }
 
+fn is_dotted_path(text: &str) -> bool {
+    let text = text.strip_prefix("global::").unwrap_or(text);
+    !text.is_empty() && text.split('.').all(is_ident)
+}
+
 fn wrap(text: &str) -> String {
     if is_ident(text)
+        || is_dotted_path(text)
         || (text.starts_with('(') && text.ends_with(')') && balanced(text))
         || text.parse::<f64>().is_ok()
         || (text.starts_with('"') && text.ends_with('"'))
@@ -1768,7 +1918,8 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
     let mut parts: Vec<String> = text.split(SEPARATOR).map(str::to_string).collect();
     let mut text = parts.pop().expect("the initializer");
     for ((_, value), part) in fields.iter_mut().zip(parts) {
-        *value = part;
+        let stripped = crate::structure::strip_parens(&part);
+        *value = collapse_struct_constant_inits(stripped, names);
     }
     // Locals given their value here must not be read by the body, which
     // runs after the base constructor, unless the initializer is a constant,
@@ -2674,7 +2825,7 @@ mod tests {
         let lifted = lift(&mut stmts, &names).expect("named local array folds");
         assert_eq!(
             lifted.fields,
-            vec![("_items".into(), "(new int[] { 10, 20 })".into())]
+            vec![("_items".into(), "new int[] { 10, 20 }".into())]
         );
     }
 
@@ -2710,7 +2861,7 @@ mod tests {
             lifted.fields,
             vec![(
                 "_seq".into(),
-                "(new global::System.Collections.Generic.List<int>() { 1, 2, 3 })".into()
+                "new global::System.Collections.Generic.List<int>() { 1, 2, 3 }".into()
             )]
         );
     }
@@ -2804,7 +2955,7 @@ mod tests {
         let lifted = lift(&mut stmts, &names).expect("full struct copy collapses");
         assert_eq!(
             lifted.fields,
-            vec![("_current".into(), "(global::ConsentMapper.Map())".into())]
+            vec![("_current".into(), "global::ConsentMapper.Map()".into())]
         );
 
         // Partial copy (missing field B) must NOT collapse to `l0`.
@@ -2850,7 +3001,7 @@ mod tests {
             lifted.fields,
             vec![(
                 "_prices".into(),
-                "(new global::WavePrice[] { new global::WavePrice(20), new global::WavePrice(30) })"
+                "new global::WavePrice[] { new global::WavePrice(20), new global::WavePrice(30) }"
                     .into()
             )]
         );
@@ -2879,7 +3030,7 @@ mod tests {
             lifted_slots.fields,
             vec![(
                 "_slots".into(),
-                "(new global::FeedSlot[] { new global::FeedSlot { Y = 0.0f, Alpha = 1.0f }, new global::FeedSlot { Y = -14.0f } })".into()
+                "new global::FeedSlot[] { new global::FeedSlot { Y = 0.0f, Alpha = 1.0f }, new global::FeedSlot { Y = -14.0f } }".into()
             )]
         );
 
@@ -2916,7 +3067,7 @@ mod tests {
             lifted.fields,
             vec![(
                 "_rarities".into(),
-                "(new global::Rarity[] { global::Rarity.Rare, default, default, default })".into()
+                "new global::Rarity[] { global::Rarity.Rare, default, default, default }".into()
             )]
         );
 
@@ -2932,7 +3083,7 @@ mod tests {
             lifted_lead.fields,
             vec![(
                 "_visible".into(),
-                "(new global::Currency[] { default, global::Currency.Ticket, global::Currency.Gold })".into()
+                "new global::Currency[] { default, global::Currency.Ticket, global::Currency.Gold }".into()
             )]
         );
 
@@ -3009,5 +3160,60 @@ mod tests {
             Stmt::Line("Use(l2);".into()),
         ];
         assert!(lift(&mut static_stmts, &names).is_err());
+    }
+
+    #[test]
+    fn collapses_split_unity_struct_constant_initializers() {
+        let mut locals = HashMap::default();
+        locals.insert("l0".into(), "global::UnityEngine.Vector3".into());
+        locals.insert("l1".into(), "global::UnityEngine.Vector3".into());
+        locals.insert("l2".into(), "global::UnityEngine.Vector3".into());
+        locals.insert(
+            "l3".into(),
+            "global::System.Collections.Generic.List<int>".into(),
+        );
+        let struct_fields = HashMap::default();
+        let names = Names {
+            args: &[],
+            value_args: &[],
+            locals: &locals,
+            struct_fields: &struct_fields,
+        };
+        let mut stmts = vec![
+            Stmt::Line("l0 = global::UnityEngine.Vector3.left;".into()),
+            Stmt::Line("ref global::UnityEngine.Vector3 v1 = ref this.dir;".into()),
+            Stmt::Line("v1.x = l0.x;".into()),
+            Stmt::Line("l1 = global::UnityEngine.Vector3.left;".into()),
+            Stmt::Line("ref global::UnityEngine.Vector3 v2 = ref this.dir;".into()),
+            Stmt::Line("v2.y = l1.y;".into()),
+            Stmt::Line("l2 = global::UnityEngine.Vector3.left;".into()),
+            Stmt::Line("ref global::UnityEngine.Vector3 v3 = ref this.dir;".into()),
+            Stmt::Line("v3.z = l2.z;".into()),
+            Stmt::Line("l3 = new global::System.Collections.Generic.List<int>();".into()),
+            Stmt::Line("this.items = l3;".into()),
+            Stmt::Line(format!("{MARKER}base();")),
+        ];
+        let lifted = lift(&mut stmts, &names).expect("lifts split Vector3.left and new List");
+        assert_eq!(
+            lifted.fields,
+            vec![
+                ("dir".into(), "global::UnityEngine.Vector3.left".into()),
+                (
+                    "items".into(),
+                    "new global::System.Collections.Generic.List<int>()".into()
+                ),
+            ]
+        );
+
+        // Reordered fields of Vector4.zero collapse too; mismatched constants do not.
+        assert_eq!(
+            collapse_struct_constant_inits(
+                "new global::UnityEngine.Vector4 { z = ((global::UnityEngine.Vector4.zero).z), w = ((global::UnityEngine.Vector4.zero).w), x = ((global::UnityEngine.Vector4.zero).x), y = ((global::UnityEngine.Vector4.zero).y) }",
+                &names
+            ),
+            "global::UnityEngine.Vector4.zero"
+        );
+        let mixed = "new global::UnityEngine.Vector2 { x = global::UnityEngine.Vector2.left.x, y = global::UnityEngine.Vector2.right.y }";
+        assert_eq!(collapse_struct_constant_inits(mixed, &names), mixed);
     }
 }
