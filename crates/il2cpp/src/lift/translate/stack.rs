@@ -778,10 +778,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if is_ref(&d) && is_ref(&t) && !self.assignable_ref(&t, &d) {
                 fail!("one variable for references of unrelated classes");
             }
-            // Nor a reference and a number.
+            // Nor a reference and a number (including enums, which share 4-byte
+            // register width with references on 32-bit targets).
             let number = |t: &Ty| {
                 matches!(t, Ty::Primitive(k) if (kind::BOOLEAN..=kind::R8).contains(k)
                     || matches!(*k, kind::I | kind::U))
+                    || self.is_enum(t)
             };
             if (is_ref(&d) && number(&t)) || (number(&d) && is_ref(&t)) {
                 fail!("one variable for a reference and a number");
