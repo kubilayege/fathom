@@ -668,11 +668,14 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
         let slot = code_modules_slot
             .ok_or("Could not find the IL2CPP code registration for this metadata")?;
         // Offsets in pointer-sized words back from `codeGenModulesCount`.
+        // Unity 2021.3 LTS backported metadata v31 while keeping the 13-word
+        // CodeRegistration layout (without the two unresolved instance/static
+        // call pointer fields added in Unity 2022.3 / v29.1+).
         let layouts: &[(u64, bool)] = match metadata.version() {
             ..=24 => &[(15, true), (14, false), (12, false)],
             27 => &[(13, true), (12, false)],
             29 => &[(15, true), (13, true)],
-            _ => &[(15, true)],
+            _ => &[(15, true), (13, true)],
         };
         let mut best: Option<(u64, (u64, u64))> = None;
         for &(back_words, thunks) in layouts {

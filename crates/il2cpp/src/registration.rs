@@ -431,12 +431,12 @@ impl<'a> Registration<'a> {
                 //   v24.5:           back=15 words, adjustor thunks
                 //   v27.0:           back=12 words, no adjustor thunks
                 //   v27.1/27.2/29.0: back=13 words, adjustor thunks
-                //   v29.1/31/39:     back=15 words, adjustor thunks
+                //   v29.1/31/39:     back=15 words (or back=13 on Unity 2021.3 LTS backported v31), adjustor thunks
                 let layouts: &[(u64, bool)] = match metadata.version {
                     ..=24 => &[(15, true), (14, false), (12, false)],
                     27 => &[(13, true), (12, false)],
                     29 => &[(15, true), (13, true)],
-                    _ => &[(15, true)],
+                    _ => &[(15, true), (13, true)],
                 };
                 struct CodeRegCandidate {
                     thunks: bool,
