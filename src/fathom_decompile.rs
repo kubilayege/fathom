@@ -436,6 +436,7 @@ pub(crate) fn pseudocode_in(
             evidence: false,
             quiet: true,
             csharp: false,
+            dlls: false,
         };
         // Each requested method is rendered as its body's first owner: two
         // methods may share code (folded, or shared generic code), and the
@@ -516,7 +517,7 @@ pub(crate) fn prepare_output(directory: &Path, folder: &str) -> Result<()> {
             )
             .into());
         }
-        for listing in ["code", "cs"] {
+        for listing in ["code", "cs", "dll"] {
             let path = directory.join(listing);
             if ours && path.is_dir() {
                 std::fs::remove_dir_all(path)?;

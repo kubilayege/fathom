@@ -37,6 +37,9 @@ struct MethodRow<'a> {
     /// first attribute or, without one, its declaration.
     #[serde(skip_serializing_if = "Option::is_none")]
     line: Option<usize>,
+    /// The last line of the member that holds the method, from 1 (inclusive).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_line: Option<usize>,
     /// For a method written inside another's member (a lambda, a local
     /// function, a state machine's method), that method's token.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,6 +63,7 @@ struct Summary<'a> {
     metadata: &'a str,
     metadata_version: u32,
     assemblies: Vec<&'a str>,
+    all_assemblies: Vec<&'a str>,
     types: usize,
     methods: usize,
     lifted: usize,
@@ -295,6 +299,14 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
         .count();
     let mut files_written = 0;
     if let Some(directory) = &output {
+        if options.dlls {
+            let dll_dir = directory.join("dll");
+            std::fs::create_dir_all(&dll_dir)?;
+            for assembly in &build.assemblies {
+                let file = fathom_decompile::dir_name(&assembly.name);
+                std::fs::write(dll_dir.join(file), &assembly.bytes)?;
+            }
+        }
         for (number, module) in written.modules.iter().enumerate() {
             if module.files.is_empty() {
                 continue;
@@ -331,6 +343,7 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
                     length: address.map(|address| index.length(address)),
                     file: row.method.file.map(|file| paths[row.module][file].as_str()),
                     line: at.map(|&(file, k)| module.files[file].members[k].lines.start + 1),
+                    end_line: at.map(|&(file, k)| module.files[file].members[k].lines.end),
                     inside: match at {
                         Some(_) => None,
                         None => inside
@@ -462,6 +475,11 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
                 .iter()
                 .filter(|module| !module.files.is_empty())
                 .map(|module| module.name.as_str())
+                .collect(),
+            all_assemblies: index
+                .assemblies
+                .iter()
+                .map(|assembly| assembly.name.as_str())
                 .collect(),
             types: files_written,
             methods: rows.len(),
