@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, VecDeque};
 #[derive(Clone, PartialEq, Debug)]
 pub(super) enum Invariant {
     Usage(Usage),
+    UsageAddr(u64),
     StackAddr(u64),
 }
 
@@ -168,18 +169,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// Parses a `try/catch` dispatch chain starting at `lp`, returning
-    /// `(catch_specs, dispatch_and_rethrow_blocks)`.
+    /// `(catch_specs, dispatch_and_rethrow_blocks, hoisted_ex_vns, hoisted_count_slots)`.
+    #[allow(clippy::type_complexity)]
     pub(super) fn parse_catch_chain(
         &mut self,
         lp: i32,
         wrapper_vns: &HashSet<VarnodeId>,
         by_block: &BTreeMap<i32, Vec<OpId>>,
         successors: &HashMap<i32, Vec<i32>>,
-    ) -> R<Option<(Vec<(Ty, i32)>, HashSet<i32>)>> {
+    ) -> R<
+        Option<(
+            Vec<(Ty, i32)>,
+            HashSet<i32>,
+            HashSet<VarnodeId>,
+            HashSet<u64>,
+        )>,
+    > {
         let empty = Vec::new();
         let mut cur = lp;
         let mut seen = HashSet::default();
-        let mut arms: Vec<(Ty, i32)> = Vec::new();
+        let mut arms: Vec<(Ty, i32, VarnodeId)> = Vec::new();
         let mut excluded = HashSet::default();
         loop {
             if !seen.insert(cur) {
@@ -234,26 +243,210 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     return Ok(None);
                 }
                 let ops = by_block.get(&cur).unwrap_or(&empty);
+                let mut rethrow_ok = false;
                 if self.is_cpp_rethrow_block(ops) {
                     excluded.insert(cur);
-                    return Ok(Some((arms, excluded)));
+                    rethrow_ok = true;
+                } else {
+                    // Handle `__cxa_allocate_exception` split from `__cxa_throw`
+                    // by a synthetic EH edge inside an outer `try`.
+                    let outs = successors.get(&cur).map(Vec::as_slice).unwrap_or(&[]);
+                    if outs.len() == 1
+                        && ops.iter().any(|&o| {
+                            let op = self.op(o);
+                            op.code() == OpCode::Call
+                                && self.rt.helper(self.target(op))
+                                    == Some(Helper::CxaAllocateException)
+                        })
+                        && self.is_cpp_rethrow_block(by_block.get(&outs[0]).unwrap_or(&empty))
+                    {
+                        excluded.insert(cur);
+                        excluded.insert(outs[0]);
+                        rethrow_ok = true;
+                    }
                 }
-                // Handle `__cxa_allocate_exception` split from `__cxa_throw`
-                // by a synthetic EH edge inside an outer `try`.
-                let outs = successors.get(&cur).map(Vec::as_slice).unwrap_or(&[]);
-                if outs.len() == 1
-                    && ops.iter().any(|&o| {
+                if !rethrow_ok {
+                    eh_fail!("step7");
+                }
+                // Clang sometimes merges identical catch prologues
+                // (`__activeExceptions[count++] = *wrapper; __cxa_end_catch;`)
+                // across two catch arms and re-branches on arm `i`'s
+                // `IsAssignableFrom` result `aout`. Split such a shared
+                // prologue block back into the two arms' true entries.
+                let mut hoisted_ex_vns: HashSet<VarnodeId> = HashSet::default();
+                let mut hoisted_count_slots: HashSet<u64> = HashSet::default();
+                let mut split_done: HashSet<i32> = HashSet::default();
+                for i in 0..arms.len() {
+                    let mb = arms[i].1;
+                    if split_done.contains(&mb) {
+                        continue;
+                    }
+                    let same_idxs: Vec<usize> = arms
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, a)| a.1 == mb)
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    if same_idxs.len() != 2 || same_idxs[0] != i {
+                        continue;
+                    }
+                    let j = same_idxs[1];
+                    let mb_outs = successors.get(&mb).map(Vec::as_slice).unwrap_or(&[]);
+                    let mb_ops = by_block.get(&mb).unwrap_or(&empty);
+                    if mb_outs.len() != 2 {
+                        continue;
+                    }
+                    let Some(&last) = mb_ops.last() else {
+                        continue;
+                    };
+                    if self.op(last).code() != OpCode::Cbranch {
+                        continue;
+                    }
+                    let Some(taken_on_false) =
+                        self.is_assignable_branch_taken_on_false(last, arms[i].2)
+                    else {
+                        continue;
+                    };
+                    let mut mb_ex: HashSet<VarnodeId> = HashSet::default();
+                    let mut mb_counts: HashSet<u64> = HashSet::default();
+                    let mut has_end = false;
+                    let mut ok_mb = true;
+                    for &o in mb_ops {
                         let op = self.op(o);
-                        op.code() == OpCode::Call
-                            && self.rt.helper(self.target(op)) == Some(Helper::CxaAllocateException)
-                    })
-                    && self.is_cpp_rethrow_block(by_block.get(&outs[0]).unwrap_or(&empty))
-                {
-                    excluded.insert(cur);
-                    excluded.insert(outs[0]);
-                    return Ok(Some((arms, excluded)));
+                        match op.code() {
+                            OpCode::Call => {
+                                if self.rt.helper(self.target(op)) == Some(Helper::CxaEndCatch) {
+                                    has_end = true;
+                                } else {
+                                    ok_mb = false;
+                                    break;
+                                }
+                            }
+                            OpCode::Load => {
+                                if wrapper_vns.contains(&op.get_in(1))
+                                    && let Some(out) = op.get_out()
+                                {
+                                    mb_ex.insert(out);
+                                } else {
+                                    ok_mb = false;
+                                    break;
+                                }
+                            }
+                            OpCode::Store => {
+                                let val = op.get_in(2);
+                                if mb_ex.contains(&val)
+                                    && let Some((_, count_off)) =
+                                        self.match_active_exceptions_store(op.get_in(1))
+                                {
+                                    if let Some(c) = count_off {
+                                        mb_counts.insert(c);
+                                    }
+                                } else {
+                                    ok_mb = false;
+                                    break;
+                                }
+                            }
+                            OpCode::Copy | OpCode::Cast => {
+                                if mb_ex.contains(&op.get_in(0))
+                                    && let Some(out) = op.get_out()
+                                {
+                                    mb_ex.insert(out);
+                                }
+                            }
+                            OpCode::Subpiece
+                            | OpCode::Piece
+                            | OpCode::Multiequal
+                            | OpCode::Indirect
+                            | OpCode::IntSext
+                            | OpCode::IntZext
+                            | OpCode::IntAdd
+                            | OpCode::IntAnd
+                            | OpCode::IntEqual
+                            | OpCode::IntNotequal
+                            | OpCode::BoolNegate
+                            | OpCode::Ptrsub
+                            | OpCode::Ptradd
+                            | OpCode::Cbranch => {}
+                            _ => {
+                                ok_mb = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok_mb || !has_end {
+                        continue;
+                    }
+                    // Verify no op in `mb` defines a non-`ex` register/unique
+                    // value read outside `mb` (except `__activeExceptionsCount`
+                    // bookkeeping), and any `mb_ex` read outside `mb` is only
+                    // passed to `Helper::Raise` (a CIL `rethrow`).
+                    let mut mb_count_vns: HashSet<VarnodeId> = HashSet::default();
+                    for &o in mb_ops {
+                        let op = self.op(o);
+                        if matches!(op.code(), OpCode::Copy | OpCode::Cast | OpCode::IntAdd)
+                            && op.num_input() >= 1
+                            && self.space(op.get_in(0)) == "stack"
+                            && mb_counts.contains(&self.f.vn(op.get_in(0)).get_offset())
+                            && let Some(out) = op.get_out()
+                        {
+                            mb_count_vns.insert(out);
+                        }
+                    }
+                    let escapes_badly = mb_ops.iter().any(|&o| {
+                        let op = self.op(o);
+                        if matches!(op.code(), OpCode::Multiequal | OpCode::Indirect) {
+                            return false;
+                        }
+                        let Some(out) = op.get_out() else {
+                            return false;
+                        };
+                        if !matches!(self.space(out).as_str(), "register" | "unique") {
+                            return false;
+                        }
+                        if mb_count_vns.contains(&out) {
+                            return false;
+                        }
+                        self.f.vn(out).descend().iter().any(|&u| {
+                            let uop = self.op(u);
+                            let Some(parent) = uop.get_parent() else {
+                                return false;
+                            };
+                            if self.block_index(parent) == mb
+                                || matches!(uop.code(), OpCode::Indirect | OpCode::Multiequal)
+                            {
+                                return false;
+                            }
+                            if mb_ex.contains(&out)
+                                && uop.code() == OpCode::Call
+                                && self.rt.helper(self.target(uop)) == Some(Helper::Raise)
+                            {
+                                return false;
+                            }
+                            true
+                        })
+                    });
+                    if escapes_badly {
+                        continue;
+                    }
+                    let (arm_i_target, arm_j_target) = if taken_on_false {
+                        (mb_outs[0], mb_outs[1])
+                    } else {
+                        (mb_outs[1], mb_outs[0])
+                    };
+                    arms[i].1 = arm_i_target;
+                    arms[j].1 = arm_j_target;
+                    excluded.insert(mb);
+                    hoisted_ex_vns.extend(mb_ex);
+                    hoisted_count_slots.extend(mb_counts);
+                    split_done.insert(mb);
                 }
-                eh_fail!("step7");
+                let out_arms = arms.into_iter().map(|(ty, blk, _)| (ty, blk)).collect();
+                return Ok(Some((
+                    out_arms,
+                    excluded,
+                    hoisted_ex_vns,
+                    hoisted_count_slots,
+                )));
             };
             let aop = self.op(assign_op);
             if aop.num_input() < 3 {
@@ -314,7 +507,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             // Verify wrapper was loaded or is usable.
             let _ = wrapper_vns;
             excluded.extend(arm_blocks);
-            arms.push((catch_ty, match_block));
+            arms.push((catch_ty, match_block, aout));
             cur = miss_block;
         }
     }
@@ -330,6 +523,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         by_block: &BTreeMap<i32, Vec<OpId>>,
         by_index: &HashMap<i32, BlockId>,
         successors: &HashMap<i32, Vec<i32>>,
+        pre_dropped_ops: &HashSet<OpId>,
     ) -> R<
         Option<(
             FinallyArm,
@@ -439,19 +633,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 && self.tests_active_ex(self.op(last).get_in(1), &active_ex_highs)
             {
                 let (o0, o1) = (bouts[0], bouts[1]);
-                let r0 = self.is_raise_block(by_block.get(&o0).unwrap_or(&empty));
-                let r1 = self.is_raise_block(by_block.get(&o1).unwrap_or(&empty));
+                let r0 = self.resolve_raise_target(o0, by_block, successors, pre_dropped_ops);
+                let r1 = self.resolve_raise_target(o1, by_block, successors, pre_dropped_ops);
                 match (r0, r1) {
-                    (true, false) => {
+                    (Some((rb, tramps)), None) => {
                         exits.insert(b);
-                        raise_blocks.insert(o0);
+                        raise_blocks.insert(rb);
+                        raise_blocks.extend(tramps);
                         continuations.insert(o1);
                         endfinally_ops.insert(last);
                         continue;
                     }
-                    (false, true) => {
+                    (None, Some((rb, tramps))) => {
                         exits.insert(b);
-                        raise_blocks.insert(o1);
+                        raise_blocks.insert(rb);
+                        raise_blocks.extend(tramps);
                         continuations.insert(o0);
                         endfinally_ops.insert(last);
                         continue;
@@ -472,6 +668,143 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if finally_blocks.contains(&continuation) {
             return Ok(None);
         }
+        // Clang sometimes places a small normal-exit-selector prelude block
+        // right between `lp` and the real `finally` merge entry (e.g. setting
+        // exit selector `w20 = 0; w21 = 0;` or return value `x25 = 0` that is
+        // only read after `finally`), while other `try` exits (e.g. `return`)
+        // set their own selector and branch straight to the real `finally`
+        // entry. Advance `finally_entry` past such pure prelude blocks when
+        // nothing inside the remaining `finally` body reads values computed
+        // there.
+        let mut finally_entry = finally_entry;
+        let mut skipped_entries: HashSet<i32> = HashSet::default();
+        for _ in 0..4 {
+            if exits.contains(&finally_entry) {
+                break;
+            }
+            let cur_outs = successors
+                .get(&finally_entry)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if cur_outs.len() != 1 {
+                break;
+            }
+            let next = cur_outs[0];
+            if !finally_blocks.contains(&next) || next == finally_entry {
+                break;
+            }
+            // Only advance if `next` has another predecessor from outside
+            // `{lp} ∪ finally_blocks` (i.e. `next` is a merge of multiple `try`
+            // exits).
+            let has_other_try_pred = by_index.get(&next).is_some_and(|&nbid| {
+                let nfb = self.f.block(nbid);
+                (0..nfb.size_in()).any(|i| {
+                    let p = self.block_index(nfb.get_in(i));
+                    p != lp && !finally_blocks.contains(&p)
+                })
+            });
+            if !has_other_try_pred {
+                break;
+            }
+            let cur_ops = by_block.get(&finally_entry).unwrap_or(&empty);
+            let pure_prelude = cur_ops.iter().all(|&o| {
+                matches!(
+                    self.op(o).code(),
+                    OpCode::Branch
+                        | OpCode::Copy
+                        | OpCode::Cast
+                        | OpCode::Subpiece
+                        | OpCode::Piece
+                        | OpCode::Multiequal
+                        | OpCode::Indirect
+                )
+            });
+            if !pure_prelude {
+                break;
+            }
+            let mut remaining = finally_blocks.clone();
+            remaining.remove(&finally_entry);
+            let reads_prelude_in_remaining = cur_ops.iter().any(|&o| {
+                let op = self.op(o);
+                if matches!(op.code(), OpCode::Multiequal | OpCode::Indirect) {
+                    return false;
+                }
+                let Some(out) = op.get_out() else {
+                    return false;
+                };
+                if self.space(out) == "ram"
+                    || self.key(out).is_some_and(|h| active_ex_highs.contains(&h))
+                    || self.only_method_info(out)
+                {
+                    return false;
+                }
+                let mut work = vec![out];
+                let mut seen = HashSet::default();
+                while let Some(v) = work.pop() {
+                    if !seen.insert(v) {
+                        continue;
+                    }
+                    for &u in self.f.vn(v).descend() {
+                        let uop = self.op(u);
+                        if endfinally_ops.contains(&u) {
+                            continue;
+                        }
+                        let Some(parent) = uop.get_parent() else {
+                            continue;
+                        };
+                        let ublk = self.block_index(parent);
+                        if !remaining.contains(&ublk) {
+                            continue;
+                        }
+                        match uop.code() {
+                            OpCode::Indirect
+                            | OpCode::Copy
+                            | OpCode::Cast
+                            | OpCode::Multiequal
+                            | OpCode::Subpiece
+                            | OpCode::Piece
+                            | OpCode::IntLeft
+                            | OpCode::IntRight => {
+                                if let Some(o2) = uop.get_out() {
+                                    work.push(o2);
+                                }
+                            }
+                            _ => return true,
+                        }
+                    }
+                }
+                false
+            });
+            if reads_prelude_in_remaining {
+                break;
+            }
+            finally_blocks.remove(&finally_entry);
+            skipped_entries.insert(finally_entry);
+            // Propagate `active_ex_vns`/`active_ex_highs` across `Multiequal`s
+            // at the new `finally_entry`.
+            for &o in by_block.get(&next).unwrap_or(&empty) {
+                let op = self.op(o);
+                if op.code() != OpCode::Multiequal {
+                    continue;
+                }
+                let Some(out) = op.get_out() else { continue };
+                if self.space(out) == "ram" {
+                    continue;
+                }
+                if (0..op.num_input()).any(|i| {
+                    let inv = op.get_in(i);
+                    active_ex_vns.contains(&inv)
+                        || self.key(inv).is_some_and(|h| active_ex_highs.contains(&h))
+                }) {
+                    active_ex_vns.insert(out);
+                    if let Some(h) = self.key(out) {
+                        active_ex_highs.insert(h);
+                    }
+                }
+            }
+            finally_entry = next;
+        }
+        let entry_ops = by_block.get(&finally_entry).unwrap_or(&empty);
         // Verify no block inside `finally` returns directly (a CIL `finally`
         // can only exit via `endfinally` or `throw`).
         for &b in &finally_blocks {
@@ -495,31 +828,33 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // pre-`lp` members of the same high variable.
         let mut lp_defs: HashSet<VarnodeId> = HashSet::default();
         let mut lp_passthroughs: HashSet<VarnodeId> = HashSet::default();
-        for &o in ops {
-            let op = self.op(o);
-            let Some(out) = op.get_out() else { continue };
-            let passthrough = match op.code() {
-                OpCode::Indirect => {
-                    !self.folded_stack_store(op)
-                        && self.key(out).is_some()
-                        && self.key(op.get_in(0)) == self.key(out)
-                        && !lp_defs.contains(&op.get_in(0))
+        for &blk in std::iter::once(&lp).chain(skipped_entries.iter()) {
+            for &o in by_block.get(&blk).unwrap_or(&empty) {
+                let op = self.op(o);
+                let Some(out) = op.get_out() else { continue };
+                let passthrough = match op.code() {
+                    OpCode::Indirect => {
+                        !self.folded_stack_store(op)
+                            && self.key(out).is_some()
+                            && self.key(op.get_in(0)) == self.key(out)
+                            && !lp_defs.contains(&op.get_in(0))
+                    }
+                    OpCode::Multiequal if op.num_input() > 0 => {
+                        self.key(out).is_some()
+                            && (0..op.num_input()).all(|i| {
+                                let inv = op.get_in(i);
+                                !self.f.vn(inv).is_constant()
+                                    && self.key(inv) == self.key(out)
+                                    && !lp_defs.contains(&inv)
+                            })
+                    }
+                    _ => false,
+                };
+                if passthrough {
+                    lp_passthroughs.insert(out);
+                } else {
+                    lp_defs.insert(out);
                 }
-                OpCode::Multiequal if op.num_input() > 0 => {
-                    self.key(out).is_some()
-                        && (0..op.num_input()).all(|i| {
-                            let inv = op.get_in(i);
-                            !self.f.vn(inv).is_constant()
-                                && self.key(inv) == self.key(out)
-                                && !lp_defs.contains(&inv)
-                        })
-                }
-                _ => false,
-            };
-            if passthrough {
-                lp_passthroughs.insert(out);
-            } else {
-                lp_defs.insert(out);
             }
         }
         let fin_defs: HashSet<VarnodeId> = finally_blocks
@@ -609,7 +944,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     let pred = self.block_index(fb.get_in(i));
                     let inv = op.get_in(i);
-                    if pred == lp {
+                    if pred == lp || skipped_entries.contains(&pred) {
                         lp_vs.push(inv);
                     } else if !finally_blocks.contains(&pred) {
                         normal_vs.push((pred, inv));
@@ -719,75 +1054,110 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// reloaded resolves to what was spilled. Every leaf must agree. Pure
     /// (no `sem` memo), so it is safe while exception regions are parsed.
     pub(super) fn invariant_behind(&self, v: VarnodeId) -> Option<Invariant> {
-        // Work items are (varnode, byte offset of the tracked value in it).
+        // Work items are `(varnode, dst_off, src_off, len)`: the `len` bytes
+        // starting at `src_off` in `varnode` supply bytes `[dst_off .. dst_off + len]`
+        // of the root value `v`.
         let width = self.f.vn(v).get_size() as u64;
-        let mut seen: HashSet<(VarnodeId, u64)> = HashSet::default();
-        let mut work = vec![(v, 0u64)];
+        if width == 0 {
+            return None;
+        }
+        let mut seen: HashSet<(VarnodeId, u64, u64, u64)> = HashSet::default();
+        let mut work = vec![(v, 0u64, 0u64, width)];
         let mut found: Option<Invariant> = None;
-        while let Some((x, off)) = work.pop() {
-            if !seen.insert((x, off)) {
+        while let Some((x, dst_off, src_off, len)) = work.pop() {
+            if len == 0 || !seen.insert((x, dst_off, src_off, len)) {
                 continue;
             }
-            if seen.len() > 128 {
+            if seen.len() > 256 {
                 return None;
             }
             let n = self.f.vn(x);
-            if n.is_constant() || off + width > n.get_size() as u64 {
+            let xsz = n.get_size() as u64;
+            if n.is_constant() || src_off + len > xsz {
                 return None;
             }
-            let whole = off == 0 && n.get_size() as u64 == width;
+            let aligned_leaf = dst_off == src_off && xsz == width;
             let leaf = if self.space(x) == "ram" {
-                if !whole {
+                if !aligned_leaf {
                     return None;
                 }
-                Invariant::Usage(self.rt.usage(n.get_offset())?)
+                if let Some(u) = self.rt.usage(n.get_offset()) {
+                    Invariant::Usage(u)
+                } else if i64::from(n.get_size()) == self.layout.ptr_size
+                    && let Some(target) = self.rt.image.pointer(n.get_offset())
+                    && self.rt.usage(target).is_some()
+                {
+                    Invariant::UsageAddr(target)
+                } else {
+                    return None;
+                }
             } else {
                 let op = self.def(x)?;
                 match op.code() {
                     OpCode::Copy | OpCode::Cast | OpCode::Indirect => {
-                        work.push((op.get_in(0), off));
+                        work.push((op.get_in(0), dst_off, src_off, len));
                         continue;
                     }
                     OpCode::Multiequal => {
                         for i in 0..op.num_input() {
-                            work.push((op.get_in(i), off));
+                            work.push((op.get_in(i), dst_off, src_off, len));
                         }
                         continue;
                     }
-                    // Byte moves: track where the value's bytes come from.
+                    // Byte moves: track where each slice's bytes come from.
                     OpCode::Subpiece => {
-                        work.push((op.get_in(0), off + self.constant(op.get_in(1))?));
+                        let inner = op.get_in(0);
+                        let c = self.constant(op.get_in(1))?;
+                        if src_off + c + len > self.f.vn(inner).get_size() as u64 {
+                            return None;
+                        }
+                        work.push((inner, dst_off, src_off + c, len));
                         continue;
                     }
                     OpCode::Piece => {
-                        let low = op.get_in(1);
-                        let lsz = self.f.vn(low).get_size() as u64;
-                        if off + width <= lsz {
-                            work.push((low, off));
-                        } else if off >= lsz {
-                            work.push((op.get_in(0), off - lsz));
-                        } else {
-                            return None;
+                        let hi = op.get_in(0);
+                        let lo = op.get_in(1);
+                        let lsz = self.f.vn(lo).get_size() as u64;
+                        if src_off < lsz {
+                            let lo_len = (lsz - src_off).min(len);
+                            work.push((lo, dst_off, src_off, lo_len));
+                        }
+                        if src_off + len > lsz {
+                            let hi_src = src_off.saturating_sub(lsz);
+                            let hi_dst = dst_off + lsz.saturating_sub(src_off);
+                            let hi_len = (src_off + len) - src_off.max(lsz);
+                            work.push((hi, hi_dst, hi_src, hi_len));
                         }
                         continue;
                     }
                     OpCode::IntZext => {
                         let inner = op.get_in(0);
-                        if off + width > self.f.vn(inner).get_size() as u64 {
+                        if src_off + len > self.f.vn(inner).get_size() as u64 {
                             return None;
                         }
-                        work.push((inner, off));
+                        work.push((inner, dst_off, src_off, len));
                         continue;
                     }
                     OpCode::IntLeft => {
                         let bits = self.constant(op.get_in(1))?;
-                        if bits % 8 != 0 || off < bits / 8 {
+                        if bits % 8 != 0 || src_off < bits / 8 {
                             return None;
                         }
-                        work.push((op.get_in(0), off - bits / 8));
+                        work.push((op.get_in(0), dst_off, src_off - bits / 8, len));
                         continue;
                     }
-                    _ if !whole => return None,
+                    OpCode::IntRight => {
+                        let inner = op.get_in(0);
+                        let bits = self.constant(op.get_in(1))?;
+                        if bits % 8 != 0
+                            || src_off + bits / 8 + len > self.f.vn(inner).get_size() as u64
+                        {
+                            return None;
+                        }
+                        work.push((inner, dst_off, src_off + bits / 8, len));
+                        continue;
+                    }
+                    _ if !aligned_leaf => return None,
                     OpCode::Ptrsub => Invariant::StackAddr(self.stack_ptr_offset(x)?),
                     OpCode::Load => {
                         let ptr = op.get_in(1);
@@ -822,6 +1192,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// `finally` body outside `try`, lowering `lp` as `catch (object) { <cleanup>; rethrow; }`
     /// runs cleanup once on normal exit and once on exception exit while
     /// rethrowing the exact original exception.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn parse_duplicated_finally_lp(
         &self,
         lp: i32,
@@ -830,6 +1201,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         by_block: &BTreeMap<i32, Vec<OpId>>,
         successors: &HashMap<i32, Vec<i32>>,
         normal_reached: &HashSet<i32>,
+        pre_dropped_ops: &HashSet<OpId>,
     ) -> R<Option<(CatchArm, HashSet<OpId>, HashSet<OpId>, Vec<(i32, i32)>)>> {
         let empty = Vec::new();
         let ops = by_block.get(&lp).unwrap_or(&empty);
@@ -881,14 +1253,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         // BFS from `lp` without entering `normal_reached`, forcing any
         // `if (ex != 0) raise(ex) else cont` branch to its `raise` arm and
-        // marking `raise(ex)` calls as CIL `rethrow`.
+        // marking `raise(ex)` calls as CIL `rethrow`. A pure-`Raise` tail
+        // block shared with another `finally` handler may appear in
+        // `normal_reached`; allow entering it as a `raise` arm so the caller
+        // can clone it into a private `synth_rethrows` block.
         let mut blocks: HashSet<i32> = HashSet::default();
         let mut rethrows: HashSet<OpId> = HashSet::default();
         let mut forced_edges: Vec<(i32, i32)> = Vec::new();
+        let mut allowed_shared_raises: HashSet<i32> = HashSet::default();
         let mut q = VecDeque::new();
         q.push_back(lp);
         while let Some(b) = q.pop_front() {
-            if normal_reached.contains(&b) || !blocks.insert(b) {
+            if (normal_reached.contains(&b) && !allowed_shared_raises.contains(&b))
+                || !blocks.insert(b)
+            {
                 continue;
             }
             let bops = by_block.get(&b).unwrap_or(&empty);
@@ -911,19 +1289,33 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 && self.tests_active_ex(self.op(last).get_in(1), &ex_highs)
             {
                 let (o0, o1) = (bouts[0], bouts[1]);
-                let r0 = !normal_reached.contains(&o0)
-                    && self.is_raise_block(by_block.get(&o0).unwrap_or(&empty));
-                let r1 = !normal_reached.contains(&o1)
-                    && self.is_raise_block(by_block.get(&o1).unwrap_or(&empty));
+                let check_raise = |target: i32| -> Option<(i32, Vec<i32>)> {
+                    let (rb, tramps) =
+                        self.resolve_raise_target(target, by_block, successors, pre_dropped_ops)?;
+                    let r_ops = by_block.get(&rb).unwrap_or(&empty);
+                    let r_outs = successors.get(&rb).map(Vec::as_slice).unwrap_or(&[]);
+                    let ok = (!normal_reached.contains(&rb)
+                        && tramps.iter().all(|t| !normal_reached.contains(t)))
+                        || self.is_pure_raise_block(r_ops, r_outs);
+                    ok.then_some((rb, tramps))
+                };
+                let r0 = check_raise(o0);
+                let r1 = check_raise(o1);
                 match (r0, r1) {
-                    (true, false) => {
-                        forced_edges.push((b, o0));
-                        q.push_back(o0);
+                    (Some((rb, _tramps)), None) => {
+                        if normal_reached.contains(&rb) {
+                            allowed_shared_raises.insert(rb);
+                        }
+                        forced_edges.push((b, rb));
+                        q.push_back(rb);
                         continue;
                     }
-                    (false, true) => {
-                        forced_edges.push((b, o1));
-                        q.push_back(o1);
+                    (None, Some((rb, _tramps))) => {
+                        if normal_reached.contains(&rb) {
+                            allowed_shared_raises.insert(rb);
+                        }
+                        forced_edges.push((b, rb));
+                        q.push_back(rb);
                         continue;
                     }
                     _ => return Ok(None),
@@ -939,7 +1331,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
             for &s in bouts {
-                if normal_reached.contains(&s) {
+                if normal_reached.contains(&s) && !allowed_shared_raises.contains(&s) {
                     // Cleanup must not fall into normal code without rethrowing.
                     return Ok(None);
                 }
@@ -995,6 +1387,72 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Some(Helper::Raise | Helper::CxaThrow | Helper::CxaRethrow)
                 )
         })
+    }
+
+    pub(super) fn resolve_raise_target(
+        &self,
+        mut b: i32,
+        by_block: &BTreeMap<i32, Vec<OpId>>,
+        successors: &HashMap<i32, Vec<i32>>,
+        pre_dropped_ops: &HashSet<OpId>,
+    ) -> Option<(i32, Vec<i32>)> {
+        let empty = Vec::new();
+        let mut tramps = Vec::new();
+        for _ in 0..4 {
+            let ops = by_block.get(&b).unwrap_or(&empty);
+            if self.is_raise_block(ops) {
+                return Some((b, tramps));
+            }
+            let outs = successors.get(&b).map(Vec::as_slice).unwrap_or(&[]);
+            if outs.len() != 1 || tramps.contains(&b) {
+                return None;
+            }
+            let pure = ops.iter().all(|&o| {
+                pre_dropped_ops.contains(&o)
+                    || matches!(
+                        self.op(o).code(),
+                        OpCode::Branch
+                            | OpCode::Copy
+                            | OpCode::Cast
+                            | OpCode::Subpiece
+                            | OpCode::Piece
+                            | OpCode::Multiequal
+                            | OpCode::Indirect
+                    )
+            });
+            if !pure {
+                return None;
+            }
+            tramps.push(b);
+            b = outs[0];
+        }
+        None
+    }
+
+    pub(super) fn is_pure_raise_block(&self, ops: &[OpId], outs: &[i32]) -> bool {
+        if !outs.is_empty() {
+            return false;
+        }
+        let mut has_raise = false;
+        for &o in ops {
+            let op = self.op(o);
+            match op.code() {
+                OpCode::Call => {
+                    if matches!(
+                        self.rt.helper(self.target(op)),
+                        Some(Helper::Raise | Helper::CxaThrow | Helper::CxaRethrow)
+                    ) {
+                        has_raise = true;
+                    } else {
+                        return false;
+                    }
+                }
+                OpCode::Callind | OpCode::Callother | OpCode::Store => return false,
+                OpCode::Return if op.get_halt_type() == 0 => return false,
+                _ => {}
+            }
+        }
+        has_raise
     }
 
     /// Matches `Ptradd(Ptrsub(sp, base), IntSext(stack[count]), 8)` used by

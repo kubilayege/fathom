@@ -519,6 +519,7 @@ impl<'a> Runtime<'a> {
             ("_Unwind_Resume", Helper::UnwindResume),
             ("_ZSt9terminatev", Helper::Terminate),
             ("abort", Helper::Abort),
+            ("__stack_chk_fail", Helper::Abort),
             ("memcpy", Helper::Memcpy),
             ("memset", Helper::Memset),
             ("memmove", Helper::Memmove),

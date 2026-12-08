@@ -260,6 +260,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         OpCode::Branch
                             | OpCode::Copy
                             | OpCode::Cast
+                            | OpCode::Subpiece
+                            | OpCode::Piece
                             | OpCode::Multiequal
                             | OpCode::Indirect
                     )
@@ -306,6 +308,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         OpCode::Branch
                             | OpCode::Copy
                             | OpCode::Cast
+                            | OpCode::Subpiece
+                            | OpCode::Piece
                             | OpCode::Multiequal
                             | OpCode::Indirect
                     ) || (op.code() == OpCode::Call
@@ -337,6 +341,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             | OpCode::Cbranch
                             | OpCode::Copy
                             | OpCode::Cast
+                            | OpCode::Subpiece
+                            | OpCode::Piece
                             | OpCode::Multiequal
                             | OpCode::Indirect
                             | OpCode::BoolNegate
@@ -463,6 +469,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         lp_begin_ops: HashMap<i32, OpId>,
         transferred_seeds: &HashMap<i32, i32>,
     ) -> R<EhPlan> {
+        // 0. Strip ARM64 stack-protector canary checks (`mrs tpidr_el0`, load
+        //    at `+0x28`, compare with stack canary slot, branch to
+        //    `__stack_chk_fail`) before reachability and LP parsing so they
+        //    neither split `__cxa_allocate_exception` -> `__cxa_throw` nor emit
+        //    untranslatable `Callother(tpidr_el0)` ops.
+        let mut excluded_blocks: HashSet<i32> = HashSet::default();
+        let mut active_ex_highs: HashSet<u32> = HashSet::default();
+        let mut pre_dropped_ops: HashSet<OpId> = HashSet::default();
+        self.strip_stack_canaries(
+            by_block,
+            by_index,
+            successors,
+            &mut excluded_blocks,
+            &mut active_ex_highs,
+            &mut pre_dropped_ops,
+        );
+
         // 1. Compute normal-flow reachability from `entry` (ignoring EH edges,
         //    which were already forced to their normal successor in `successors`).
         let mut normal_reached: HashSet<i32> = HashSet::default();
@@ -492,23 +515,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // 3. Parse every landing pad into Catches, Finally, or duplicated Finally.
         let mut parsed_regions: Vec<(i32, HashSet<i32>, HandlerKind)> = Vec::new();
         let mut lp_dispatch_blocks: HashMap<i32, HashSet<i32>> = HashMap::default();
-        let mut excluded_blocks: HashSet<i32> = HashSet::default();
         let mut endfinally_ops: HashSet<OpId> = HashSet::default();
-        let mut active_ex_highs: HashSet<u32> = HashSet::default();
         let mut finally_reloads: HashMap<i32, Vec<(VarnodeId, VarnodeId)>> = HashMap::default();
-        let mut pre_dropped_ops: HashSet<OpId> = HashSet::default();
         let mut pre_rethrow_calls: HashSet<OpId> = HashSet::default();
+        let mut hoisted_ex_vns: HashSet<VarnodeId> = HashSet::default();
+        let mut pre_active_ex_count_slots: HashSet<u64> = HashSet::default();
         let mut raw_catch_entries: Vec<(usize, usize, i32, HashSet<VarnodeId>)> = Vec::new();
         let mut dup_finally_blocks: Vec<HashSet<i32>> = Vec::new();
 
         for &lp in &all_lps {
             let begin_op = lp_begin_ops[&lp];
             let wrapper_vns = self.wrapper_varnodes(begin_op);
-            if let Some((arms, excl)) =
+            if let Some((arms, excl, h_ex, h_counts)) =
                 self.parse_catch_chain(lp, &wrapper_vns, by_block, successors)?
             {
                 lp_dispatch_blocks.insert(lp, excl.clone());
                 excluded_blocks.extend(excl);
+                hoisted_ex_vns.extend(h_ex);
+                pre_active_ex_count_slots.extend(h_counts);
                 let ridx = parsed_regions.len();
                 let mut catch_arms = Vec::with_capacity(arms.len());
                 for (aidx, (catch_ty, arm_entry)) in arms.into_iter().enumerate() {
@@ -522,9 +546,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     });
                 }
                 parsed_regions.push((lp, HashSet::default(), HandlerKind::Catches(catch_arms)));
-            } else if let Some((fin, excl, ef_ops, reloads)) =
-                self.parse_finally_lp(lp, &wrapper_vns, by_block, by_index, successors)?
-            {
+            } else if let Some((fin, excl, ef_ops, reloads)) = self.parse_finally_lp(
+                lp,
+                &wrapper_vns,
+                by_block,
+                by_index,
+                successors,
+                &pre_dropped_ops,
+            )? {
                 lp_dispatch_blocks.insert(lp, excl.clone());
                 excluded_blocks.extend(excl);
                 endfinally_ops.extend(ef_ops);
@@ -544,6 +573,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     by_block,
                     successors,
                     &normal_reached,
+                    &pre_dropped_ops,
                 )?
             {
                 lp_dispatch_blocks.insert(lp, HashSet::from_iter([lp]));
@@ -591,7 +621,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let shared_rethrows: HashSet<i32> = df_counts
                 .into_iter()
                 .filter(|&(b, c)| {
-                    if c < 2
+                    if (c < 2 && !excluded_blocks.contains(&b) && !normal_reached.contains(&b))
                         || dup_fin_entries.contains(&b)
                         || !successors.get(&b).is_none_or(Vec::is_empty)
                     {
@@ -653,7 +683,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 for old_b in shared_rethrows {
                     let still_referenced = successors.values().any(|ss| ss.contains(&old_b));
-                    if !still_referenced {
+                    if !still_referenced && !normal_reached.contains(&old_b) {
                         excluded_blocks.insert(old_b);
                     }
                 }
@@ -699,7 +729,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 *arm_block_counts.entry(b).or_default() += 1;
             }
         }
-        for (i, &(ridx, aidx, arm_entry, _)) in raw_catch_entries.iter().enumerate() {
+        let mut shared_catch_tails: HashSet<i32> = HashSet::default();
+        for (i, &(ridx, aidx, arm_entry, ref wrapper_vns)) in raw_catch_entries.iter().enumerate() {
             if let Some(synth) = tail_merged_arm[i] {
                 if let HandlerKind::Catches(arms) = &mut parsed_regions[ridx].2 {
                     arms[aidx].entry = synth;
@@ -713,7 +744,95 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .filter(|b| arm_block_counts[b] == 1)
                 .collect();
             if !exclusive.contains(&arm_entry) {
-                eh_fail!("step16");
+                // Clang merged multiple identical catch arms (e.g.
+                // `catch (FileNotFoundException) { return Missing; }
+                //  catch (DirectoryNotFoundException) { return Missing; }`)
+                // onto the same entry block. When the shared tail neither uses
+                // the caught exception wrapper, nor rethrows, nor has nested
+                // EH seeds, nor reads values computed in unemitted dispatch
+                // blocks, give each arm a synthetic 0-op handler block that
+                // `leave`s to the shared post-catch tail.
+                let empty = Vec::new();
+                let pure_shared_tail = reach_from_arm[i].iter().all(|&b| {
+                    if eh_seed_lps.contains_key(&b) {
+                        return false;
+                    }
+                    let ops = by_block.get(&b).unwrap_or(&empty);
+                    for &o in ops {
+                        let op = self.op(o);
+                        if op.code() == OpCode::Call
+                            && matches!(
+                                self.rt.helper(self.target(op)),
+                                Some(Helper::CxaRethrow | Helper::CxaThrow)
+                            )
+                        {
+                            return false;
+                        }
+                        if op.code() == OpCode::Load && wrapper_vns.contains(&op.get_in(1)) {
+                            return false;
+                        }
+                        if matches!(op.code(), OpCode::Multiequal | OpCode::Indirect) {
+                            if op.code() == OpCode::Multiequal
+                                && let Some(out) = op.get_out()
+                                && matches!(self.space(out).as_str(), "register" | "unique")
+                                && !self.key(out).is_some_and(|h| active_ex_highs.contains(&h))
+                            {
+                                let fb_opt = by_index.get(&b).map(|&bid| self.f.block(bid));
+                                if let Some(fb) = fb_opt {
+                                    for k in 0..op.num_input().min(fb.size_in()) {
+                                        let pred = self.block_index(fb.get_in(k));
+                                        if excluded_blocks.contains(&pred) {
+                                            let u = op.get_in(k);
+                                            if self.f.vn(u).is_constant()
+                                                || self.key(u) != self.key(out)
+                                            {
+                                                return false;
+                                            }
+                                            if let Some(d) = self.f.vn(u).get_def()
+                                                && let Some(db) = self
+                                                    .op(d)
+                                                    .get_parent()
+                                                    .map(|p| self.block_index(p))
+                                                && excluded_blocks.contains(&db)
+                                            {
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        for k in 0..op.num_input() {
+                            let inp = op.get_in(k);
+                            if wrapper_vns.contains(&inp) {
+                                return false;
+                            }
+                            if matches!(self.space(inp).as_str(), "register" | "unique")
+                                && let Some(d) = self.f.vn(inp).get_def()
+                                && let Some(db) =
+                                    self.op(d).get_parent().map(|p| self.block_index(p))
+                                && excluded_blocks.contains(&db)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                });
+                if !pure_shared_tail {
+                    eh_fail!("step16");
+                }
+                let synth = next_synth;
+                next_synth -= 1;
+                successors.insert(synth, vec![arm_entry]);
+                synth_blocks.insert(synth);
+                shared_catch_tails.extend(reach_from_arm[i].iter().copied());
+                if let HandlerKind::Catches(arms) = &mut parsed_regions[ridx].2 {
+                    arms[aidx].entry = synth;
+                    arms[aidx].blocks = HashSet::from_iter([synth]);
+                }
+                continue;
             }
             if let HandlerKind::Catches(arms) = &mut parsed_regions[ridx].2 {
                 arms[aidx].blocks = exclusive;
@@ -795,6 +914,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             inside.extend(more);
         }
+        // Live blocks containing a call or check whose throw is not covered by
+        // any call-site handler range cannot belong to a `try` unless they are
+        // direct entry seeds (handled by `split_entries`). Blocking forward
+        // expansion at them stops a `try` inside an outer loop from wrapping
+        // around the loop back-edge and swallowing unprotected loop code.
+        let mut unprotected_blocks: HashSet<i32> = HashSet::default();
+        for &b in &live_blocks {
+            if self
+                .unprotected_throw(b, by_block, by_index, &pre_dropped_ops)?
+                .is_some()
+            {
+                unprotected_blocks.insert(b);
+            }
+        }
         // A block whose call throws to another handler, not one of a `try`
         // inside this one: the `try` does not reach through it (it sits in
         // a loop with the `try`, before or after it). Only a call's own
@@ -838,7 +971,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     if stop_set.contains(&b)
                         || excluded_blocks.contains(&b)
                         || !live_blocks.contains(&b)
-                        || (!seeds.contains(&b) && elsewhere(lp, b))
+                        || (!seeds.contains(&b)
+                            && (elsewhere(lp, b) || unprotected_blocks.contains(&b)))
                         || !fwd.insert(b)
                     {
                         continue;
@@ -1105,8 +1239,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                 }
             }
-            for r in &mut regions {
-                let entries = region_entries(entry, &live_blocks, successors, &r.try_blocks);
+            for ri in 0..regions.len() {
+                let entries =
+                    region_entries(entry, &live_blocks, successors, &regions[ri].try_blocks);
                 if entries.len() <= 1 {
                     continue;
                 }
@@ -1126,7 +1261,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     continue;
                 };
                 // Collect every block on paths from `lca` to `entries` not yet
-                // in `r.try_blocks`.
+                // in `regions[ri].try_blocks`.
                 let mut bridge: HashSet<i32> = HashSet::default();
                 let mut q: VecDeque<i32> = entries.iter().copied().collect();
                 let mut ok = true;
@@ -1135,7 +1270,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         continue;
                     }
                     for &p in preds.get(&cur).map(Vec::as_slice).unwrap_or(&[]) {
-                        if r.try_blocks.contains(&p) || bridge.contains(&p) {
+                        if regions[ri].try_blocks.contains(&p) || bridge.contains(&p) {
                             continue;
                         }
                         if !dominates(&idom, lca, p) {
@@ -1174,11 +1309,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if !bridge.iter().all(|&b| is_non_throwing(b)) {
                     continue;
                 }
-                let mut cand = r.try_blocks.clone();
+                let mut cand = regions[ri].try_blocks.clone();
                 cand.extend(bridge.iter().copied());
                 // For `Finally`, never pull in a block that can exit outside
                 // `cand ∪ {fin.entry}` (that path did not execute `finally`).
-                if let HandlerKind::Finally(ref fin) = r.handler {
+                if let HandlerKind::Finally(ref fin) = regions[ri].handler {
                     let stays_in = bridge.iter().all(|&b| {
                         successors.get(&b).is_some_and(|ss| {
                             !ss.is_empty() && ss.iter().all(|s| cand.contains(s) || *s == fin.entry)
@@ -1188,8 +1323,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         continue;
                     }
                 }
-                if region_entries(entry, &live_blocks, successors, &cand).len() == 1 {
-                    r.try_blocks = cand;
+                // Never widen an inner `try` past an enclosing `try` (or into
+                // a partial overlap with another region's `try_blocks`).
+                let nesting_ok = regions.iter().enumerate().all(|(rj, other)| {
+                    rj == ri
+                        || widening_preserves_nesting(
+                            &regions[ri].try_blocks,
+                            &cand,
+                            &other.try_blocks,
+                        )
+                });
+                if nesting_ok && region_entries(entry, &live_blocks, successors, &cand).len() == 1 {
+                    regions[ri].try_blocks = cand;
                 }
             }
         }
@@ -1325,32 +1470,52 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if entries.len() < 2 || entries.len() > 255 {
                     continue;
                 }
-                // Block sets strictly enclosing this `try`: every entering edge
-                // must come from inside all of them.
-                let mut enclosing_sets: Vec<&HashSet<i32>> = Vec::new();
+                // Block sets strictly enclosing this `try`:
+                // - Any enclosing handler block set (`catch`/`finally`) must
+                //   contain every entering predecessor `p`.
+                // - Any enclosing `try` set `bs` must EITHER contain every
+                //   entering predecessor `p`, OR have all of its own entries
+                //   (from outside `bs`) inside `entries` (and not contain the
+                //   method entry) so placing dispatcher `d` inside `try_set ⊂ bs`
+                //   simultaneously gives both `try_set` and `bs` the single
+                //   entry `d`.
+                let mut enclosing_handlers: Vec<&HashSet<i32>> = Vec::new();
+                let mut enclosing_trys: Vec<&HashSet<i32>> = Vec::new();
                 for r in &regions {
                     if r.try_blocks != try_set && try_set.is_subset(&r.try_blocks) {
-                        enclosing_sets.push(&r.try_blocks);
+                        enclosing_trys.push(&r.try_blocks);
                     }
                     match &r.handler {
                         HandlerKind::Catches(arms) => {
                             for a in arms {
                                 if try_set.is_subset(&a.blocks) {
-                                    enclosing_sets.push(&a.blocks);
+                                    enclosing_handlers.push(&a.blocks);
                                 }
                             }
                         }
                         HandlerKind::Finally(fin) => {
                             if try_set.is_subset(&fin.blocks) {
-                                enclosing_sets.push(&fin.blocks);
+                                enclosing_handlers.push(&fin.blocks);
                             }
                         }
                     }
                 }
+                let entry_set: HashSet<i32> = entries.iter().copied().collect();
+                let enclosing_trys_ok = enclosing_trys.iter().all(|bs| {
+                    enclosing_try_allows_shared_dispatch(
+                        entry,
+                        &live_blocks,
+                        successors,
+                        bs,
+                        &edges,
+                        &entry_set,
+                    )
+                });
                 let sound = entries.iter().all(|e| !entry_of.contains_key(e))
+                    && enclosing_trys_ok
                     && edges.iter().all(|&(p, _)| {
                         !finally_blocks.contains(&p)
-                            && enclosing_sets.iter().all(|bs| bs.contains(&p))
+                            && enclosing_handlers.iter().all(|bs| bs.contains(&p))
                     });
                 if !sound {
                     continue;
@@ -1575,9 +1740,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let mut catch_ex_loads: HashMap<VarnodeId, (usize, usize)> = HashMap::default();
         let mut rethrow_calls: HashSet<OpId> = pre_rethrow_calls;
         let mut active_ex_array_bases: HashSet<u64> = HashSet::default();
-        let mut active_ex_count_slots: HashSet<u64> = HashSet::default();
+        let mut active_ex_count_slots: HashSet<u64> = pre_active_ex_count_slots;
         let empty = Vec::new();
 
+        for &b in &shared_catch_tails {
+            for &o in by_block.get(&b).unwrap_or(&empty) {
+                let op = self.op(o);
+                if op.code() == OpCode::Call
+                    && self.rt.helper(self.target(op)) == Some(Helper::CxaEndCatch)
+                {
+                    dropped_ops.insert(o);
+                }
+            }
+        }
         for (ri, r) in regions.iter().enumerate() {
             if let HandlerKind::Catches(arms) = &r.handler {
                 for (ai, arm) in arms.iter().enumerate() {
@@ -1652,7 +1827,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if op.code() == OpCode::Call
                     && self.rt.helper(self.target(op)) == Some(Helper::Raise)
                     && op.num_input() > 1
-                    && self.is_load_from_active_exceptions(op.get_in(1), &active_ex_array_bases)
+                    && (self.is_load_from_active_exceptions(op.get_in(1), &active_ex_array_bases)
+                        || hoisted_ex_vns.contains(&op.get_in(1)))
                 {
                     rethrow_calls.insert(o);
                 }
@@ -1785,6 +1961,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         let Some(out) = op.get_out() else { continue };
                         if !matches!(self.space(out).as_str(), "register" | "unique")
                             || self.key(out).is_some_and(|h| active_ex_highs.contains(&h))
+                            || self.only_method_info(out)
+                            || self.invariant_behind(out).is_some()
                             || !read_in_arm(self, out)
                         {
                             continue;
@@ -1901,6 +2079,325 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 }
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
+    /// Detects and strips ARM64 stack-protector canary checks
+    /// (`mrs tpidr_el0`, load at `+0x28`, compare with stack canary slot,
+    /// branch to `__stack_chk_fail`).
+    fn strip_stack_canaries(
+        &self,
+        by_block: &BTreeMap<i32, Vec<OpId>>,
+        by_index: &HashMap<i32, BlockId>,
+        successors: &mut HashMap<i32, Vec<i32>>,
+        excluded_blocks: &mut HashSet<i32>,
+        active_ex_highs: &mut HashSet<u32>,
+        pre_dropped_ops: &mut HashSet<OpId>,
+    ) {
+        let empty = Vec::new();
+        let is_stack_chk_fail_block = |b: i32| -> bool {
+            if !successors.get(&b).is_none_or(Vec::is_empty) {
+                return false;
+            }
+            for &o in by_block.get(&b).unwrap_or(&empty) {
+                let op = self.op(o);
+                match op.code() {
+                    OpCode::Call => {
+                        return self.rt.helper(self.target(op)) == Some(Helper::Abort);
+                    }
+                    OpCode::Callind | OpCode::Store => return false,
+                    _ => {}
+                }
+            }
+            false
+        };
+        // Traces a value loaded from `tpidr_el0 + 0x28`, returning
+        // `(tpidr_callother_op, ops_to_drop)` if matched.
+        let match_tpidr_canary_load = |mut v: VarnodeId| -> Option<(OpId, Vec<OpId>)> {
+            let mut ops = Vec::new();
+            for _ in 0..4 {
+                let d = self.f.vn(v).get_def()?;
+                let op = self.op(d);
+                if matches!(op.code(), OpCode::Copy | OpCode::Cast) {
+                    ops.push(d);
+                    v = op.get_in(0);
+                } else {
+                    break;
+                }
+            }
+            let load_id = self.f.vn(v).get_def()?;
+            let load_op = self.op(load_id);
+            if load_op.code() != OpCode::Load {
+                return None;
+            }
+            ops.push(load_id);
+            let mut ptr = load_op.get_in(1);
+            for _ in 0..4 {
+                let d = self.f.vn(ptr).get_def()?;
+                let op = self.op(d);
+                if matches!(op.code(), OpCode::Copy | OpCode::Cast) {
+                    ops.push(d);
+                    ptr = op.get_in(0);
+                } else {
+                    break;
+                }
+            }
+            let add_id = self.f.vn(ptr).get_def()?;
+            let add_op = self.op(add_id);
+            if add_op.code() != OpCode::IntAdd {
+                return None;
+            }
+            let base = if self.constant(add_op.get_in(1)) == Some(0x28) {
+                add_op.get_in(0)
+            } else if self.constant(add_op.get_in(0)) == Some(0x28) {
+                add_op.get_in(1)
+            } else {
+                return None;
+            };
+            ops.push(add_id);
+            let mut cur = base;
+            for _ in 0..4 {
+                let d = self.f.vn(cur).get_def()?;
+                let op = self.op(d);
+                if matches!(op.code(), OpCode::Copy | OpCode::Cast) {
+                    ops.push(d);
+                    cur = op.get_in(0);
+                } else {
+                    break;
+                }
+            }
+            let tpidr_id = self.f.vn(cur).get_def()?;
+            let tpidr_op = self.op(tpidr_id);
+            if tpidr_op.code() == OpCode::Callother
+                && tpidr_op.num_input() >= 2
+                && self.register(tpidr_op.get_in(1)).as_deref() == Some("tpidr_el0")
+            {
+                Some((tpidr_id, ops))
+            } else {
+                None
+            }
+        };
+
+        let mut tpidr_ops: HashSet<OpId> = HashSet::default();
+        let mut canary_highs: HashSet<u32> = HashSet::default();
+        let mut canary_stack_offs: HashSet<u64> = HashSet::default();
+        let mut updates: Vec<(i32, i32)> = Vec::new();
+        for (&b, ops) in by_block {
+            // Inspect the raw Ghidra block successors (not only `successors`):
+            // `flow.rs::skippable` can mistake a canary check right before a
+            // `RaiseNamed` block for a null/bounds check and force the edge to
+            // `__stack_chk_fail`, which we must undo here.
+            let raw_outs: Vec<i32> = match by_index.get(&b) {
+                Some(&bid) => {
+                    let fb = self.f.block(bid);
+                    (0..fb.size_out())
+                        .map(|i| self.block_index(fb.get_out(i)))
+                        .collect()
+                }
+                None => successors.get(&b).cloned().unwrap_or_default(),
+            };
+            if raw_outs.len() != 2 {
+                continue;
+            }
+            let Some(&last) = ops.last() else { continue };
+            let last_op = self.op(last);
+            if last_op.code() != OpCode::Cbranch {
+                continue;
+            }
+            let f0 = is_stack_chk_fail_block(raw_outs[0]);
+            let f1 = is_stack_chk_fail_block(raw_outs[1]);
+            let (fail_s, keep_s) = match (f0, f1) {
+                (true, false) => (raw_outs[0], raw_outs[1]),
+                (false, true) => (raw_outs[1], raw_outs[0]),
+                _ => continue,
+            };
+            let mut cond = last_op.get_in(1);
+            let mut check_ops = vec![last];
+            for _ in 0..4 {
+                let Some(d) = self.f.vn(cond).get_def() else {
+                    break;
+                };
+                let op = self.op(d);
+                if matches!(op.code(), OpCode::Copy | OpCode::Cast | OpCode::BoolNegate) {
+                    check_ops.push(d);
+                    cond = op.get_in(0);
+                } else {
+                    break;
+                }
+            }
+            let Some(cmp_id) = self.f.vn(cond).get_def() else {
+                continue;
+            };
+            let cmp_op = self.op(cmp_id);
+            if !matches!(cmp_op.code(), OpCode::IntEqual | OpCode::IntNotequal) {
+                continue;
+            }
+            check_ops.push(cmp_id);
+            let (a, c) = (cmp_op.get_in(0), cmp_op.get_in(1));
+            let matched = if let Some((tid, lops)) = match_tpidr_canary_load(a) {
+                Some((tid, lops, c))
+            } else if let Some((tid, lops)) = match_tpidr_canary_load(c) {
+                Some((tid, lops, a))
+            } else {
+                None
+            };
+            let Some((tpidr_id, load_ops, mut slot_vn)) = matched else {
+                continue;
+            };
+            for _ in 0..4 {
+                let Some(d) = self.f.vn(slot_vn).get_def() else {
+                    break;
+                };
+                let op = self.op(d);
+                if matches!(op.code(), OpCode::Copy | OpCode::Cast) {
+                    slot_vn = op.get_in(0);
+                } else {
+                    break;
+                }
+            }
+            if self.space(slot_vn) != "stack" {
+                continue;
+            }
+            canary_stack_offs.insert(self.f.vn(slot_vn).get_offset());
+            if let Some(h) = self.key(slot_vn) {
+                canary_highs.insert(h);
+            }
+            tpidr_ops.insert(tpidr_id);
+            pre_dropped_ops.extend(check_ops);
+            pre_dropped_ops.extend(load_ops);
+            excluded_blocks.insert(fail_s);
+            updates.push((b, keep_s));
+        }
+        if updates.is_empty() {
+            return;
+        }
+        for (b, keep_s) in updates {
+            successors.insert(b, vec![keep_s]);
+        }
+        // Propagate `canary_highs` to any `Multiequal` merging only canary slots.
+        loop {
+            let mut added = false;
+            for ops in by_block.values() {
+                for &o in ops {
+                    let op = self.op(o);
+                    if op.code() == OpCode::Multiequal
+                        && op.num_input() > 0
+                        && let Some(out) = op.get_out()
+                        && let Some(oh) = self.key(out)
+                        && !canary_highs.contains(&oh)
+                        && (0..op.num_input()).all(|i| {
+                            let inv = op.get_in(i);
+                            self.key(inv).is_some_and(|h| canary_highs.contains(&h))
+                                || (self.space(inv) == "stack"
+                                    && canary_stack_offs.contains(&self.f.vn(inv).get_offset()))
+                        })
+                    {
+                        canary_highs.insert(oh);
+                        added = true;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        // Drop prologue `tpidr_el0 + 0x28` load chains that only feed `canary_highs`
+        // (and drop the `Callother` itself once all its uses are dropped).
+        for &tpidr_id in &tpidr_ops {
+            let Some(tpidr_out) = self.op(tpidr_id).get_out() else {
+                continue;
+            };
+            for &u in self.f.vn(tpidr_out).descend() {
+                if pre_dropped_ops.contains(&u) {
+                    continue;
+                }
+                let uop = self.op(u);
+                if uop.code() != OpCode::IntAdd
+                    || (self.constant(uop.get_in(1)) != Some(0x28)
+                        && self.constant(uop.get_in(0)) != Some(0x28))
+                {
+                    continue;
+                }
+                let mut chain = vec![u];
+                let mut cur = match uop.get_out() {
+                    Some(v) => v,
+                    None => continue,
+                };
+                let mut load_out = None;
+                for _ in 0..4 {
+                    let ds = self.f.vn(cur).descend();
+                    if ds.len() != 1 {
+                        break;
+                    }
+                    let d = ds[0];
+                    let dop = self.op(d);
+                    match dop.code() {
+                        OpCode::Copy | OpCode::Cast => {
+                            chain.push(d);
+                            if let Some(o) = dop.get_out() {
+                                cur = o;
+                            } else {
+                                break;
+                            }
+                        }
+                        OpCode::Load => {
+                            chain.push(d);
+                            load_out = dop.get_out();
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                let Some(lv) = load_out else { continue };
+                let mut store_ops = Vec::new();
+                let only_feeds_canary = self.f.vn(lv).descend().iter().all(|&lu| {
+                    if pre_dropped_ops.contains(&lu) {
+                        return true;
+                    }
+                    let luop = self.op(lu);
+                    match luop.code() {
+                        OpCode::Multiequal | OpCode::Indirect => luop
+                            .get_out()
+                            .and_then(|o| self.key(o))
+                            .is_some_and(|h| canary_highs.contains(&h)),
+                        OpCode::Copy | OpCode::Cast => {
+                            let ok = luop
+                                .get_out()
+                                .and_then(|o| self.key(o))
+                                .is_some_and(|h| canary_highs.contains(&h));
+                            if ok {
+                                store_ops.push(lu);
+                            }
+                            ok
+                        }
+                        OpCode::Store => {
+                            let ok = luop.get_in(2) == lv
+                                && self
+                                    .stack_ptr_offset(luop.get_in(1))
+                                    .is_some_and(|off| canary_stack_offs.contains(&off));
+                            if ok {
+                                store_ops.push(lu);
+                            }
+                            ok
+                        }
+                        _ => false,
+                    }
+                });
+                if only_feeds_canary {
+                    pre_dropped_ops.extend(chain);
+                    pre_dropped_ops.extend(store_ops);
+                }
+            }
+            if self
+                .f
+                .vn(tpidr_out)
+                .descend()
+                .iter()
+                .all(|u| pre_dropped_ops.contains(u))
+            {
+                pre_dropped_ops.insert(tpidr_id);
+            }
+        }
+        active_ex_highs.extend(canary_highs);
+    }
+
     /// The start of the call-site range with a handler an address is in.
     fn handling_site(&self, at: u64) -> Option<u64> {
         self.eh_sites
@@ -1943,6 +2440,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if !matches!(op.code(), OpCode::Call | OpCode::Callind) {
                 continue;
             }
+            let at = op.get_addr().get_offset();
+            let covered_start = self.handling_site(at);
+            if let Some(start) = covered_start
+                && first_handled.is_none()
+            {
+                first_handled = Some((i, start));
+            }
             if op.code() == OpCode::Call
                 && matches!(
                     self.rt.helper(self.target(op)),
@@ -1956,20 +2460,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             | Helper::IsInst
                             | Helper::CxaBeginCatch
                             | Helper::CxaEndCatch
+                            | Helper::Memcpy
+                            | Helper::Memset
+                            | Helper::Memmove
+                            | Helper::Libm(_)
                     )
                 )
             {
                 continue;
             }
-            let at = op.get_addr().get_offset();
-            match self.handling_site(at) {
-                Some(start) => {
-                    if first_handled.is_none() {
-                        first_handled = Some((i, start));
-                    }
-                }
-                None if self.unhandled_at(at) => unhandled.push(i),
-                None => {}
+            if covered_start.is_none() && self.unhandled_at(at) {
+                unhandled.push(i);
             }
         }
         // A check whose failure arm calls a raiser.
@@ -2140,6 +2641,46 @@ fn region_handler_blocks(r: &TryRegion) -> HashSet<i32> {
     }
 }
 
+/// Returns true if widening a `try` region from `old_try` to `cand` preserves
+/// ECMA-335 nesting with respect to `other_try`: an inner (or co-located)
+/// `try` never widens outside `other_try`, and `cand` never partially overlaps
+/// `other_try`.
+fn widening_preserves_nesting(
+    old_try: &HashSet<i32>,
+    cand: &HashSet<i32>,
+    other_try: &HashSet<i32>,
+) -> bool {
+    if old_try.is_subset(other_try) {
+        return cand.is_subset(other_try);
+    }
+    cand.is_disjoint(other_try) || cand.is_subset(other_try) || other_try.is_subset(cand)
+}
+
+/// Returns true if placing an entry dispatcher inside a multi-entry inner `try`
+/// (with entering `edges` and entry blocks `inner_entries`) is sound with
+/// respect to a strictly enclosing `outer_try`: either every entering
+/// predecessor is already inside `outer_try`, or `outer_try` does not contain
+/// the method `entry` and every external entry of `outer_try` is also in
+/// `inner_entries` (so both `inner` and `outer` share the same single entry
+/// dispatcher).
+fn enclosing_try_allows_shared_dispatch(
+    entry: i32,
+    live_blocks: &HashSet<i32>,
+    successors: &HashMap<i32, Vec<i32>>,
+    outer_try: &HashSet<i32>,
+    edges: &[(i32, i32)],
+    inner_entries: &HashSet<i32>,
+) -> bool {
+    if edges.iter().all(|&(p, _)| outer_try.contains(&p)) {
+        return true;
+    }
+    if outer_try.contains(&entry) {
+        return false;
+    }
+    let outer_entries = region_entries(entry, live_blocks, successors, outer_try);
+    !outer_entries.is_empty() && outer_entries.is_subset(inner_entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2175,5 +2716,80 @@ mod tests {
             region_entries(0, &live, &succs, &try_after),
             [2].into_iter().collect()
         );
+    }
+
+    #[test]
+    fn widening_never_escapes_enclosing_try_or_partially_overlaps() {
+        let inner: HashSet<i32> = [2, 3].into_iter().collect();
+        let outer: HashSet<i32> = [1, 2, 3, 4].into_iter().collect();
+        // Widening inner to stay within outer is allowed.
+        let cand_inside: HashSet<i32> = [1, 2, 3].into_iter().collect();
+        assert!(widening_preserves_nesting(&inner, &cand_inside, &outer));
+        // Widening inner past outer (e.g. pulling in b0) is rejected.
+        let cand_escape: HashSet<i32> = [0, 1, 2, 3].into_iter().collect();
+        assert!(!widening_preserves_nesting(&inner, &cand_escape, &outer));
+        // Widening a co-located try past its sibling is rejected.
+        assert!(!widening_preserves_nesting(&outer, &cand_escape, &outer));
+        // Partial overlap with a disjoint sibling is rejected.
+        let sibling: HashSet<i32> = [4, 5].into_iter().collect();
+        let cand_overlap: HashSet<i32> = [2, 3, 4].into_iter().collect();
+        assert!(!widening_preserves_nesting(&inner, &cand_overlap, &sibling));
+    }
+
+    #[test]
+    fn shared_dispatch_allowed_only_when_outer_entries_match_inner() {
+        // b0 -> [b1, b2]; inner = {1, 2}, outer = {1, 2, 3}, b1 -> [b3], b2 -> [b3].
+        let live: HashSet<i32> = [0, 1, 2, 3].into_iter().collect();
+        let succs: HashMap<i32, Vec<i32>> =
+            [(0, vec![1, 2]), (1, vec![3]), (2, vec![3]), (3, vec![])]
+                .into_iter()
+                .collect();
+        let outer: HashSet<i32> = [1, 2, 3].into_iter().collect();
+        let edges = vec![(0, 1), (0, 2)];
+        let inner_entries: HashSet<i32> = [1, 2].into_iter().collect();
+        assert!(enclosing_try_allows_shared_dispatch(
+            0,
+            &live,
+            &succs,
+            &outer,
+            &edges,
+            &inner_entries,
+        ));
+        // If b0 also jumps directly to b3 (an outer-only entry), shared dispatch is unsound.
+        let mut succs_extra = succs.clone();
+        succs_extra.insert(0, vec![1, 2, 3]);
+        assert!(!enclosing_try_allows_shared_dispatch(
+            0,
+            &live,
+            &succs_extra,
+            &outer,
+            &edges,
+            &inner_entries,
+        ));
+        // If every entering predecessor is inside `outer`, dispatch is local to `inner`.
+        let outer_with_entry: HashSet<i32> = [0, 1, 2, 3].into_iter().collect();
+        assert!(enclosing_try_allows_shared_dispatch(
+            0,
+            &live,
+            &succs,
+            &outer_with_entry,
+            &edges,
+            &inner_entries,
+        ));
+        // If `outer` contains the method entry AND an entering edge comes from
+        // outside `outer`, shared dispatch is unsound.
+        let mut live_ext = live.clone();
+        live_ext.insert(4);
+        let mut succs_ext = succs.clone();
+        succs_ext.insert(4, vec![1]);
+        let edges_ext = vec![(0, 1), (0, 2), (4, 1)];
+        assert!(!enclosing_try_allows_shared_dispatch(
+            0,
+            &live_ext,
+            &succs_ext,
+            &outer_with_entry,
+            &edges_ext,
+            &inner_entries,
+        ));
     }
 }
