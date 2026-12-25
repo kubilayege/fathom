@@ -11,7 +11,7 @@
 | **Metadata sürümleri** | **v24 (24.0–24.5), v27 (27.0–27.2), v29 (29.0–29.1), v31, v39** | 5 sürümün tamamı gerçek Android oyunlarda canlı doğrulandı |
 | **Android ARM64 (`arm64-v8a`)** | Tam destek (`info`, `methods`, `types`, pseudocode, `--csharp` C# lifter) | **17 gerçek build** (%85–97,6 lift, korpusta 0 Roslyn hatası) |
 | **Android ARM32 (`armeabi-v7a`)** | Tam destek (`info`, `methods`, `types`, pseudocode, `--csharp` AAPCS32 softfp lifter) | **3 gerçek build** (%99,5–100 pseudocode, **%67,6–77,7** C# lift, Vita Mahjong'da **0 Roslyn hatası**) |
-| **iOS ARM64 (`Mach-O` / `UnityFramework`)** | Tam loader + `.ipa`/`.app` keşfi (`LC_DYLD_CHAINED_FIXUPS`, `LC_DYLD_INFO_ONLY`, fat slicing, `LC_SYMTAB`, `__eh_frame`) | Gerçek bir `.xcarchive` ile doğrulandı (2026-12-25, metadata v31, 128.662 metot): `Assembly-CSharp`'ta pseudocode 7.027 / 7.027, C# lift 5.176 / 6.814 (%76,0). Pseudocode'da interface çağrıları henüz adlandırılmıyor |
+| **iOS ARM64 (`Mach-O` / `UnityFramework`)** | Tam loader + `.ipa`/`.app` keşfi (`LC_DYLD_CHAINED_FIXUPS`, `LC_DYLD_INFO_ONLY`, fat slicing, `LC_SYMTAB`, `__eh_frame`) | Gerçek bir `.xcarchive` ile doğrulandı (2026-12-25, metadata v31, 128.662 metot): `Assembly-CSharp`'ta pseudocode 7.027 / 7.027, C# lift 5.859 / 6.814 (%86,0). Pseudocode'da interface çağrıları henüz adlandırılmıyor |
 | **ELF Relocations** | `DT_RELA`, `DT_REL` (ARM32), `DT_RELR` / `DT_ANDROID_RELR` / `SHT_RELR`, Android `APS2` (`DT_ANDROID_RELA`/`DT_ANDROID_REL`) | Birim + end-to-end `deep_il2cpp_metadata` testleri |
 | **Custom Attributes** | v29+ tam blob (return-value dahil); **v24/v27** metadata + **ARM64 & ARM32/Thumb-2** `customAttributeGenerators` statik decode | Gerçek v24 (`3.754` ARM32 / `3.601` ARM64 parametreli attr) ve v27 (`3.498` ARM32 / `3.372` ARM64 parametreli attr) build'lerde doğrulandı |
 | **Pseudocode Interface Dispatch** | v29 (29.0 & 29.1), v31, v39 (ve uyumlu v27) | `com.gameloops.beecolony` (104), `com.vitastudio.mahjong` (35), `cubeblast` (166), `beecolony` (412) |
@@ -77,7 +77,7 @@
 | Alan | Eksik / Kalan İş | Öncelik |
 | --- | --- | --- |
 | **`armeabi-v7a` `translate/` kalıpları (%67,6–77,7 → %85+)** | `arch_arm32` + pre-v29 ARM32/Thumb-2 attribute decode + 0 Roslyn hatası tamamlandı; kalan farklar `translate/` içinde 32-bit `where a struct result goes`, >64-bit aritmetik (`long`), VFP `fpscr` girişleri ve 32-bit sınıf hiyerarşi kontrollerinden kaynaklanıyor. | Orta |
-| **iOS C# lift oranı (%76,0)** | Gerçek build ile doğrulandı; kayıpların başlıca nedenleri Apple clang'in birleştirdiği global'ler ve inline edilmeyen `il2cpp_codegen_*` yardımcıları. | Yüksek |
+| **iOS C# lift oranı (%86,0)** | Gerçek build ile doğrulandı; kalan kayıpların başlıca nedenleri tam paylaşımlı generic kod (delegate çağrıları ve `il2cpp_codegen_get_instance_field_data_pointer`, yaklaşık 300 metot) ile çağırana inline edilen P/Invoke sarmalayıcıları (`il2cpp_codegen_marshal_string`, yaklaşık 180 metot). | Yüksek |
 | **Windows / PC / macOS (`x86_64` / `x86` PE)** | `GameAssembly.dll` (x86_64/x86) desteklenmiyor (yalnızca ARM64 ve ARM32). | İhtiyaca bağlı |
 | **PairIP / Şifreli Metadata** | Google Play PairIP şifreli `metadataUsage` değişkenleri (`libpairipcore.so`) ve obfuscated/encrypted `global-metadata.dat` bilinçli olarak fail-closed bırakılıyor (kırma/decrypt yok). | Tasarım gereği kapsam dışı |
 | **Çok eski metadata (`< v24`, Unity 2017–2018)** | v21–v23 desteklenmiyor. | Düşük |

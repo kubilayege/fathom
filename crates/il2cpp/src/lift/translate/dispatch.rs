@@ -50,16 +50,25 @@ impl Translator<'_, '_, '_, '_> {
                         _ => break,
                     }
                 }
-                let Some(m) = merge else { continue };
-                let merge_op = self.op(m);
-                let Some(merged) = merge_op.get_out() else {
-                    continue;
+                // Without a merge the compiler gave each path its own copy
+                // of the call and of all that follows (Apple clang's tail
+                // duplication): the runtime's path is then complete.
+                let (merged, inputs) = match merge {
+                    Some(m) => {
+                        let merge_op = self.op(m);
+                        let Some(merged) = merge_op.get_out() else {
+                            continue;
+                        };
+                        let inputs = (0..merge_op.num_input()).map(|i| merge_op.get_in(i));
+                        (Some(merged), inputs.collect())
+                    }
+                    None if self.reads_invoke_data(at) => (None, Vec::new()),
+                    None => continue,
                 };
                 // Every other input: a vtable entry of the same object's
                 // class, at an offset the walk found.
                 let mut found = true;
-                for i in 0..merge_op.num_input() {
-                    let x = merge_op.get_in(i);
+                for x in inputs {
                     if chain.contains(&x) {
                         continue;
                     }
@@ -94,7 +103,7 @@ impl Translator<'_, '_, '_, '_> {
                     offset: 0,
                     index: None,
                 });
-                for v in chain.into_iter().chain([merged]) {
+                for v in chain.into_iter().chain(merged) {
                     self.sem_overrides.insert(v, address.clone());
                 }
                 self.dropped.insert(o);
@@ -122,6 +131,30 @@ impl Translator<'_, '_, '_, '_> {
             }
         }
         Ok(forced)
+    }
+
+    /// Whether `v` is used only as a `VirtualInvokeData*`: its method
+    /// pointer is read, and its MethodInfo at the next word.
+    fn reads_invoke_data(&self, v: VarnodeId) -> bool {
+        let uses = self.f.vn(v).descend();
+        !uses.is_empty()
+            && uses.iter().all(|&u| {
+                let op = self.op(u);
+                match op.code() {
+                    OpCode::Load => op.get_in(1) == v,
+                    OpCode::Ptradd | OpCode::Ptrsub | OpCode::IntAdd => {
+                        op.get_in(0) == v
+                            && op.get_out().is_some_and(|out| {
+                                self.f
+                                    .vn(out)
+                                    .descend()
+                                    .iter()
+                                    .all(|&l| self.op(l).code() == OpCode::Load)
+                            })
+                    }
+                    _ => false,
+                }
+            })
     }
 
     /// The (object, interface, slot) of a call of the runtime's interface

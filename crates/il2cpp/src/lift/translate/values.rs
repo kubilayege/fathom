@@ -46,6 +46,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             {
                 return Ok(Sem::UsageAddr(target));
             }
+            // A base library class the runtime keeps, read straight from
+            // `il2cpp_defaults` (one linked image, as on iOS).
+            if i64::from(n.get_size()) == self.layout.ptr_size
+                && let Some(offset) = self.rt.defaults.and_then(|d| address.checked_sub(d))
+                && let Some(d) = self
+                    .rt
+                    .default_class(offset as i64)
+                    .and_then(|k| self.e.layout.primitives.get(&k))
+                    .and_then(|&d| self.rt.metadata.type_def(d))
+            {
+                return Ok(Sem::Usage(Usage::Class(d.byval_type)));
+            }
             return Ok(Sem::Global(address));
         }
         if let Some(sp) = self.stack_param_of(v)? {

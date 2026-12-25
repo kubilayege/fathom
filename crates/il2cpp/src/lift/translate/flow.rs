@@ -131,6 +131,254 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(self.skippable_state(ops, forced_next, None)? == Some(true))
     }
 
+    /// The arm to keep of a lazy init test when the compiler copied the
+    /// code after the init into both arms (Apple clang's tail duplication):
+    /// `if (!ready) { init(); X } else { X }`. C# has neither the test nor
+    /// the init, so both arms are the same source code, and the arm that
+    /// finds everything ready is it.
+    ///
+    /// The other arm has to prove what the test is about: it either
+    /// initializes metadata and sets the very flag tested, or initializes
+    /// the very class whose field is tested.
+    fn duplicated_init_keep(
+        &mut self,
+        b: BlockId,
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+    ) -> R<Option<i32>> {
+        let fb = self.f.block(b);
+        if fb.size_out() != 2 {
+            return Ok(None);
+        }
+        let Some(&last) = by_block
+            .get(&self.block_index(b))
+            .and_then(|ops| ops.last())
+        else {
+            return Ok(None);
+        };
+        if self.op(last).code() != OpCode::Cbranch {
+            return Ok(None);
+        }
+        let Some((tested, when_zero)) = self.zero_tested(self.op(last).get_in(1)) else {
+            return Ok(None);
+        };
+        let flag = self.flag_place(tested)?;
+        let class = self.class_field_of(tested)?;
+        if flag.is_none() && class.is_none() {
+            return Ok(None);
+        }
+        // Where a value of zero (not ready) goes.
+        let taken = when_zero ^ self.op(last).is_boolean_flip();
+        let init = self.block_index(fb.get_out(i32::from(taken)));
+        let keep = self.block_index(fb.get_out(i32::from(!taken)));
+        let (mut metadata, mut set, mut calls) = (false, false, 0);
+        for &o in by_block.get(&init).map(Vec::as_slice).unwrap_or(&[]) {
+            let op = self.op(o);
+            match op.code() {
+                OpCode::Call => {
+                    metadata |= self.is_metadata_init(op)?;
+                    calls += 1;
+                    if calls > 1
+                        || class.is_none()
+                        || !matches!(
+                            self.rt.helper(self.target(op)),
+                            Some(Helper::ClassInit | Helper::ClassInitReturn)
+                        )
+                    {
+                        continue;
+                    }
+                    // The class may still be in its register from the
+                    // test, and then the call shows no argument.
+                    let of = if op.num_input() < 2 {
+                        class
+                    } else {
+                        match self.sem(op.get_in(1))? {
+                            Sem::Usage(Usage::Class(t)) => Some(ClassOf::Type(t)),
+                            Sem::Klass(object) => Some(ClassOf::Object(object)),
+                            _ => None,
+                        }
+                    };
+                    if of == class {
+                        return Ok(Some(keep));
+                    }
+                }
+                OpCode::Copy
+                    if self.constant(op.get_in(0)) == Some(1)
+                        && let Some(out) = op.get_out()
+                        && self.space(out) == "ram" =>
+                {
+                    set |= flag == Some((false, self.f.vn(out).get_offset()));
+                }
+                OpCode::Store
+                    if op.num_input() >= 3
+                        && self.f.vn(op.get_in(2)).get_size() == 1
+                        && self.constant(op.get_in(2)) == Some(1) =>
+                {
+                    let place = self.pointed_flag(op.get_in(1))?;
+                    set |= place.is_some() && place == flag;
+                }
+                _ => {}
+            }
+        }
+        Ok((metadata && set).then_some(keep))
+    }
+
+    /// Drops what only the tests of the forced init branches compute. The
+    /// test can be worked out in an earlier block than its branch, where it
+    /// would otherwise be kept as a value for later.
+    fn drop_init_conditions(
+        &mut self,
+        init_forced: &HashSet<i32>,
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+    ) -> R<()> {
+        let mut unused: HashSet<OpId> = HashSet::default();
+        let mut work: Vec<VarnodeId> = Vec::new();
+        for index in init_forced {
+            if let Some(&last) = by_block.get(index).and_then(|ops| ops.last())
+                && self.op(last).code() == OpCode::Cbranch
+            {
+                unused.insert(last);
+                work.push(self.op(last).get_in(1));
+            }
+        }
+        while let Some(v) = work.pop() {
+            let Some(d) = self.f.vn(v).get_def() else {
+                continue;
+            };
+            let op = self.op(d);
+            let runtime_only = match op.code() {
+                OpCode::Copy
+                | OpCode::Cast
+                | OpCode::IntZext
+                | OpCode::IntAnd
+                | OpCode::IntEqual
+                | OpCode::IntNotequal
+                | OpCode::BoolNegate
+                | OpCode::Subpiece => self.space(v) != "ram",
+                OpCode::Load => matches!(self.sem(v)?, Sem::Global(_) | Sem::ClassField { .. }),
+                _ => false,
+            };
+            if runtime_only
+                && self.f.vn(v).descend().iter().all(|u| unused.contains(u))
+                && unused.insert(d)
+            {
+                self.dropped.insert(d);
+                work.extend((0..op.num_input()).map(|i| op.get_in(i)));
+            }
+        }
+        Ok(())
+    }
+
+    /// The class whose runtime field `v` holds, also where the read was
+    /// copied into the arms before a merge.
+    fn class_field_of(&mut self, v: VarnodeId) -> R<Option<ClassOf>> {
+        let reads = match self.def(v) {
+            Some(op) if op.code() == OpCode::Multiequal => {
+                (0..op.num_input()).map(|i| op.get_in(i)).collect()
+            }
+            _ => vec![v],
+        };
+        let mut found = None;
+        for read in reads {
+            let Sem::ClassField { of, offset } = self.sem(read)? else {
+                return Ok(None);
+            };
+            if found.is_some_and(|f| f != (of, offset)) {
+                return Ok(None);
+            }
+            found = Some((of, offset));
+        }
+        Ok(found.map(|(of, _)| of))
+    }
+
+    /// The value a branch condition compares, whole or its low bit, with
+    /// zero or one, and what the condition is when that value is zero.
+    fn zero_tested(&self, cond: VarnodeId) -> Option<(VarnodeId, bool)> {
+        let mut v = cond;
+        let mut steps: Vec<(OpCode, u64)> = Vec::new();
+        for _ in 0..12 {
+            let op = self.def(v).filter(|_| self.space(v) != "ram");
+            let step = match op.map(|op| (op, op.code())) {
+                Some((op, code @ (OpCode::Copy | OpCode::Cast | OpCode::IntZext))) => {
+                    (op.get_in(0), code, 0)
+                }
+                Some((op, code @ OpCode::BoolNegate)) => (op.get_in(0), code, 0),
+                Some((
+                    op,
+                    code @ (OpCode::IntEqual
+                    | OpCode::IntNotequal
+                    | OpCode::IntAnd
+                    | OpCode::Subpiece),
+                )) => (
+                    op.get_in(0),
+                    code,
+                    self.constant(op.get_in(1)).filter(|&c| c <= 1)?,
+                ),
+                Some((_, OpCode::Load | OpCode::Multiequal)) | None => {
+                    let zero = steps.iter().rev().fold(0, |x, &(code, c)| match code {
+                        OpCode::BoolNegate => u64::from(x == 0),
+                        OpCode::IntEqual => u64::from(x == c),
+                        OpCode::IntNotequal => u64::from(x != c),
+                        OpCode::IntAnd => x & c,
+                        OpCode::Subpiece => x >> (8 * c),
+                        _ => x,
+                    });
+                    return Some((v, zero != 0));
+                }
+                Some(_) => return None,
+            };
+            v = step.0;
+            steps.push((step.1, step.2));
+        }
+        None
+    }
+
+    /// Where a one-byte global is kept: its address, or, when the first
+    /// part is true, the address of the pointer to it.
+    fn flag_place(&mut self, v: VarnodeId) -> R<Option<(bool, u64)>> {
+        if self.f.vn(v).get_size() != 1 {
+            return Ok(None);
+        }
+        if self.space(v) == "ram" {
+            return Ok(Some((false, self.f.vn(v).get_offset())));
+        }
+        match self.def(v) {
+            Some(op) if op.code() == OpCode::Load => self.pointed_flag(op.get_in(1)),
+            Some(op) if matches!(op.code(), OpCode::Copy | OpCode::Cast) => {
+                self.flag_place(op.get_in(0))
+            }
+            // The read was copied into the arms before a merge.
+            Some(op) if op.code() == OpCode::Multiequal => {
+                let mut place = None;
+                for i in 0..op.num_input() {
+                    let read = self.root(op.get_in(i));
+                    let is_read = self.space(read) == "ram"
+                        || self.def(read).is_some_and(|d| d.code() == OpCode::Load);
+                    let at = if is_read {
+                        self.flag_place(read)?
+                    } else {
+                        None
+                    };
+                    if at.is_none() || i > 0 && at != place {
+                        return Ok(None);
+                    }
+                    place = at;
+                }
+                Ok(place)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn pointed_flag(&mut self, pointer: VarnodeId) -> R<Option<(bool, u64)>> {
+        if let Some(address) = self.constant(pointer) {
+            return Ok(Some((false, address)));
+        }
+        Ok(match self.sem(pointer)? {
+            Sem::Global(slot) => Some((true, slot)),
+            _ => None,
+        })
+    }
+
     /// Classifies a block for init-guard collapsing:
     /// - `None`: has observable C# effects (cannot be skipped).
     /// - `Some(true)`: skippable and performs at least one runtime init op.
@@ -1160,6 +1408,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                 }
             }
+            // Once no pure init chain is left: a lazy init whose arms both
+            // go on with their own copy of the code after it.
+            if !changed {
+                for &b in &blocks {
+                    let index = self.block_index(b);
+                    if forced.contains_key(&index) {
+                        continue;
+                    }
+                    if let Some(keep) = self.duplicated_init_keep(b, &by_block)? {
+                        forced.insert(index, keep);
+                        init_forced.insert(index);
+                        changed = true;
+                    }
+                }
+            }
             if !changed {
                 break;
             }
@@ -1255,6 +1518,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 ord
             };
+        self.drop_init_conditions(&init_forced, &by_block)?;
         let _ = &mut order;
         for &b in &order {
             let label = self.asm.label();
