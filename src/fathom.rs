@@ -234,6 +234,8 @@ pub(crate) struct Options {
     pub(crate) csharp: bool,
     /// decompile --csharp: also write rebuilt .NET assemblies under DIR/dll.
     pub(crate) dlls: bool,
+    /// diff: only what changed, one line each.
+    pub(crate) stat: bool,
 }
 
 pub(crate) const OPTIONS_HELP: &str = "Options:
@@ -242,7 +244,8 @@ pub(crate) const OPTIONS_HELP: &str = "Options:
   -t, --type NAME       Only these types by full name; repeatable, * matches any text
   -m, --method NAME     Only these methods, as Method or Type.Method; repeatable, * allowed
       --all             Include engine, runtime and bundled library code
-      --json            methods, types, info: JSON Lines instead of text
+      --json            methods, types, info, diff: JSON Lines instead of text
+      --stat            diff: only what changed, one line each (A added, D removed, M changed)
       --raw             decompile: also keep the unformatted pseudocode
       --evidence        decompile: also keep line anchors, control flow and proven calls
       --csharp          decompile: C# under DIR/cs, native pseudocode where a body does not lift
@@ -260,6 +263,7 @@ pub(crate) fn parse_options(args: impl Iterator<Item = OsString>) -> Result<Opti
         quiet: false,
         csharp: false,
         dlls: false,
+        stat: false,
     };
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -289,6 +293,7 @@ pub(crate) fn parse_options(args: impl Iterator<Item = OsString>) -> Result<Opti
             "--evidence" => options.evidence = true,
             "--csharp" => options.csharp = true,
             "--dlls" => options.dlls = true,
+            "--stat" => options.stat = true,
             "-q" | "--quiet" => options.quiet = true,
             _ if text.starts_with('-') && text.len() > 1 => {
                 return Err(format!("Unknown option {text}").into());

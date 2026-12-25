@@ -10,13 +10,14 @@ mod deep_parameters;
 mod deep_pool;
 mod deep_print;
 mod deep_types;
+mod fathom;
+mod fathom_cs;
+mod fathom_decompile;
+mod fathom_diff;
 mod il2cpp_image;
 mod il2cpp_index;
 mod il2cpp_meta;
 mod inspect;
-mod fathom;
-mod fathom_cs;
-mod fathom_decompile;
 pub use fathom_decompile::{PseudocodeRequest, pseudocode};
 mod fathom_input;
 mod symbol_binary;
@@ -34,6 +35,7 @@ const GAME_HELP: &str = "Usage:
   PROGRAM info INPUT... [options]
   PROGRAM methods INPUT... [options]
   PROGRAM types INPUT... [options]
+  PROGRAM diff OLD NEW [--stat] [options]
   PROGRAM symbol-index INPUT... [-o FILE] [options]
   PROGRAM symbolicate --index FILE --address ADDR [options]
 
@@ -50,6 +52,9 @@ pseudocode in a comment where it does not lift. With --type or --method and no
 -o it prints the selected methods instead. Without options it takes the
 studio's own code: every assembly except the runtime and the engine, minus
 bundled libraries.
+
+diff compares two builds of a game, OLD first (one path each), and prints the
+types, fields and methods that changed as a unified diff of their C#.
 
 Use `PROGRAM symbol-index --help` and `PROGRAM symbolicate --help` for crash
 symbolication options.
@@ -131,6 +136,7 @@ fn run(program: &'static str, out: &mut impl Write) -> inspect::Result<()> {
         Some("info") => game(|options, out| fathom::info(options, out), out),
         Some("methods") => game(|options, out| fathom::methods(options, out), out),
         Some("types") => game(|options, out| fathom::types(options, out), out),
+        Some("diff") => game(|options, out| fathom_diff::run(options, out), out),
         Some("symbol-index") => symbolicate::index_command(program, args[1..].iter().cloned(), out),
         Some("symbolicate") => {
             symbolicate::symbolicate_command(program, args[1..].iter().cloned(), out)
@@ -218,7 +224,9 @@ fn binary_command(
                 out,
             )?;
         }
-        Some(action @ ("decompile-map" | "--decompile-worker")) if matches!(args.len(), 2 | 4 | 6) => {
+        Some(action @ ("decompile-map" | "--decompile-worker"))
+            if matches!(args.len(), 2 | 4 | 6) =>
+        {
             let path = args.next().expect("one file argument");
             let map = args.next().expect("one map argument");
             let mut metadata = None;
@@ -228,7 +236,9 @@ fn binary_command(
                     Some("--il2cpp-metadata") if metadata.is_none() => {
                         metadata = Some(args.next().ok_or_else(usage)?);
                     }
-                    Some("--precomputed") if action == "--decompile-worker" && precomputed.is_none() => {
+                    Some("--precomputed")
+                        if action == "--decompile-worker" && precomputed.is_none() =>
+                    {
                         precomputed = Some(args.next().ok_or_else(usage)?);
                     }
                     _ => return Err(usage().into()),

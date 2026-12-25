@@ -18,6 +18,7 @@ fathom decompile INPUT... -m Bee.Tick      # print the matching methods instead
 fathom decompile INPUT... --csharp -o out  # C#, one file per type (see "C# output")
 fathom methods INPUT... [--json]           # address, length, type, method and signature
 fathom types INPUT... --json               # fields with offsets, enum values, base class
+fathom diff OLD NEW                        # what changed between two builds (see "Compare two builds")
 fathom symbol-index INPUT... -o build.json # reusable versioned method index for crash symbolication
 fathom symbolicate --index build.json --address 0x2CC87A0
 ```
@@ -154,6 +155,26 @@ On an Apple M5 with 24 GiB (10 cores), December 5, 2026, from the extracted APKs
 Lifting takes most of the time: 43 s of Bee Colony's 53 s, and 471 s of Cat Block Jam's 508 s. Writing the C# takes 2 to 10 s and the pseudocode for the methods that do not lift 8 to 29 s. Bee Colony's default selection includes PrimeTween, whose struct-heavy code accounts for 750 of its 1,260 methods that do not lift. Its `Assembly-CSharp` alone (`-a Assembly-CSharp`) lifts 4,549 of 5,007 methods (90.9%).
 
 A single method (`-m`) takes 2.9 s for `Game.Colony.Simulation.Bee.AdvancePhase` in Bee Colony, and 1.7 s and 3.6 s for one method each in Gift Sort and Cat Block Jam. Two runs write byte-identical `cs` folders and `methods.jsonl`: checked for Bee Colony's default selection, and for the `Assembly-CSharp` of Bee Colony and Pile Pop. For `Assembly-CSharp`, the lifter's counts equal those of `tools/corpus/run.sh` on the same game. `FATHOM_GAME=... cargo test --release --test game -- --ignored` checks this, and passes on Bee Colony (version 31) and Pile Pop (version 39, PairIP).
+
+## Compare two builds
+
+```sh
+fathom diff old.apk new.apk                # the changed methods, as C#
+fathom diff old.apk new.apk --stat         # only their names
+fathom diff old.apk new.apk --json         # one JSON row per difference
+fathom diff old.apk new.apk -t Game.Shop   # one type
+```
+
+`diff` takes two builds of one game, each any `INPUT` above that is one path. It compares the selected types (the same `-a`, `-t`, `-m` and `--all` as `decompile`) and prints the types and methods that were added (`A`), removed (`D`) or changed (`M`), with the fields and the C# as a line diff.
+
+Methods whose machine code is the same once the addresses in it are replaced by what they point to did not change. That is most of them, and only the rest are lifted, in both builds. A method that was compiled differently from the same C# (a field that moved, another register) is not reported. The names of locals, lambdas and state machines are matched first, so a new local does not rename the others in the diff.
+
+Limits:
+
+- Only ARM64 code is recognised as the same. In an `armeabi-v7a` build every method is lifted, which takes as long as decompiling both builds.
+- Methods are matched by type, name and signature. A renamed method shows as one removed and one added, and names an obfuscator changes in each build match nothing.
+- Methods that do not lift are compared as pseudocode, which can differ for reasons the source does not have.
+- When two fields of a type trade places, its own methods are compared as C#. Code of other types that reads them has the same machine code and is not reported.
 
 ## Crash symbolication
 

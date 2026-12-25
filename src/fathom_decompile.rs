@@ -437,6 +437,7 @@ pub(crate) fn pseudocode_in(
             quiet: true,
             csharp: false,
             dlls: false,
+            stat: false,
         };
         // Each requested method is rendered as its body's first owner: two
         // methods may share code (folded, or shared generic code), and the
