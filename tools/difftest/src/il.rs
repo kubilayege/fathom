@@ -227,7 +227,7 @@ impl<'w, 'a> Interp<'w, 'a> {
                 !moved
             )));
         }
-        if moved {
+        if moved && !args[1].is_empty() {
             self.same_value(&there[1], &args[1], u, Some(e))
                 .map_err(|m| Stop::Wrong(format!("Current: {m}")))?;
         }
@@ -285,12 +285,21 @@ impl<'w, 'a> Interp<'w, 'a> {
     fn answer(&mut self, k: usize, callee: &Callee, s: &Shape, args: &[Vec<u8>]) -> R<Vec<u8>> {
         let (value, outs) = effects(self.w, k, self.seed, callee, s, args);
         for (i, b) in outs {
+            // The builder is handed the state machine and leaves it alone.
+            if self.is_machine(&s.params[i].ty) {
+                continue;
+            }
             let p = u64::from_le_bytes(args[i][..8].try_into().expect("8"));
             if p != 0 && !self.w.write(p, &b) {
                 return unclear("out parameter");
             }
         }
         Ok(value)
+    }
+
+    /// Whether `ty` is the state machine both run.
+    fn is_machine(&self, ty: &Ty) -> bool {
+        self.machine.is_some() && self.w.def_and_args(ty).map(|d| d.0) == self.machine
     }
 
     pub fn calls_left(&self) -> usize {
@@ -604,6 +613,10 @@ impl<'w, 'a> Interp<'w, 'a> {
             if u.attrs & 2 != 0 && u.attrs & 1 == 0 {
                 return Ok(());
             }
+            // The state machine itself, whose variables are its own.
+            if self.is_machine(&u.ty) {
+                return Ok(());
+            }
             let Some(size) = self.w.size(&u.ty) else {
                 return Ok(());
             };
@@ -885,6 +898,23 @@ impl<'w, 'a> Interp<'w, 'a> {
         let m = self.w.metadata.method(callee.method).need("method")?;
         let owner = self.w.rows.method_owner[callee.method as usize];
         let d = self.w.metadata.type_def(owner).need("type")?;
+        // UniTask's awaiter is only the task it awaits, and builds inline
+        // `GetAwaiter` to its constructor.
+        if self.machine.is_some() && d.name == "Awaiter" && m.name == ".ctor" && args.len() == 2 {
+            let outer = self.w.rows.enclosing[owner as usize];
+            let task = self
+                .w
+                .metadata
+                .type_def(outer)
+                .is_some_and(|o| matches!(o.name, "UniTask" | "UniTask`1"));
+            if task && s.params[1].by_ref {
+                let at = |i: usize| u64::from_le_bytes(args[i][..8].try_into().expect("8"));
+                let size = self.w.size(&s.params[1].ty).need("size of a task")?;
+                let task = self.w.read(at(1), size).need("a task")?.to_vec();
+                self.w.write(at(0), &task);
+                return Ok(Some(Vec::new()));
+            }
+        }
         if d.namespace != "UnityEngine" {
             return Ok(None);
         }
@@ -1263,7 +1293,7 @@ impl<'w, 'a> Interp<'w, 'a> {
     fn field(&self, f: &Frame<'_, 'a>, t: Token) -> R<(Ty, u32, u64, Ty)> {
         if let Some((def, past, ty)) = self.r.extra_field(f.module, t) {
             let owner = self.r.def_ty(def);
-            if self.w.is_value(&owner) {
+            if self.w.is_value(&owner) && self.machine != Some(def) {
                 return unclear("a field only the recompiled struct has");
             }
             let l = self.w.layouts().of(&owner).need("layout")?;

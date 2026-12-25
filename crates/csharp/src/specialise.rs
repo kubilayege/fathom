@@ -731,7 +731,7 @@ fn retarget(t: &mut Terminator, to: &dyn Fn(BlockId) -> BlockId) {
 }
 
 /// What a computation on known 32-bit integers gives.
-fn fold(op: &Op, args: &[ValueId], values: &HashMap<ValueId, i64>) -> Option<i64> {
+pub(crate) fn fold(op: &Op, args: &[ValueId], values: &HashMap<ValueId, i64>) -> Option<i64> {
     let at = |i: usize| values.get(args.get(i)?).map(|v| *v as i32);
     Some(match op {
         Op::Const(Constant::I4(v)) => *v,
@@ -778,7 +778,7 @@ fn fold(op: &Op, args: &[ValueId], values: &HashMap<ValueId, i64>) -> Option<i64
 }
 
 /// Whether a branch on known values is taken.
-fn holds(
+pub(crate) fn holds(
     condition: Condition,
     operands: &[ValueId],
     values: &HashMap<ValueId, i64>,
@@ -995,6 +995,12 @@ pub(crate) fn reset_locals(
     }
     crate::iterators::redefine(f);
     Ok(())
+}
+
+/// The locals read from block `b` on before they are set.
+pub(crate) fn read_from(f: &Function, b: BlockId) -> HashSet<u16> {
+    let reads = Reads::of(f, f.locals.len(), &|_| None, &|_| None);
+    reads.live().swap_remove(b.0 as usize)
 }
 
 /// Which locals are read before they are set.

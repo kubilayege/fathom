@@ -3,14 +3,14 @@
 //!
 //!   difftest <libil2cpp.so> <global-metadata.dat> <dll dir> <assembly>
 //!            [--seeds N] [--only Type.Method] [--jobs N] [--verbose]
-//!            [--mutate] [--recompiled <dll> [--iterators]]
+//!            [--mutate] [--recompiled <dll> [--state-machines]]
 //!
 //! `--mutate` checks the check: it breaks one instruction in every body and
 //! counts how many of the methods that were the same are now found to differ.
 //!
 //! `--recompiled` takes the assembly a compiler made from the lifted C# and
 //! checks that one's IL. Its state machines are numbered its own way, so they
-//! cannot run beside the machine code: `--iterators` runs each against the
+//! cannot run beside the machine code: `--state-machines` runs each against the
 //! lifted one instead.
 //!
 //! `UNICORN_LIB` names Unicorn's dynamic library.
@@ -50,7 +50,7 @@ struct Args {
     verbose: bool,
     mutate: bool,
     recompiled: Option<String>,
-    iterators: bool,
+    machines: bool,
 }
 
 fn main() -> Result<(), String> {
@@ -62,7 +62,7 @@ fn main() -> Result<(), String> {
         verbose: false,
         mutate: false,
         recompiled: None,
-        iterators: false,
+        machines: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
@@ -74,7 +74,7 @@ fn main() -> Result<(), String> {
             "--verbose" => a.verbose = true,
             "--mutate" => a.mutate = true,
             "--recompiled" => a.recompiled = Some(next()?),
-            "--iterators" => a.iterators = true,
+            "--state-machines" => a.machines = true,
             _ => a.paths.push(s),
         }
     }
@@ -131,15 +131,15 @@ fn main() -> Result<(), String> {
     }
     let run =
         |checked: &HashMap<String, Vec<u8>>, todo: &[u32], broken: &HashMap<u32, Mutation>| {
-            if a.iterators {
-                run_iterators(world, &assemblies, checked, assembly, todo, &a, broken)
+            if a.machines {
+                run_machines(world, &assemblies, checked, assembly, todo, &a, broken)
             } else {
                 let recompiled = a.recompiled.is_some().then_some(assembly.as_str());
                 run_all(world, checked, todo, &a, broken, recompiled)
             }
         };
-    if a.iterators && a.recompiled.is_none() {
-        return Err("--iterators needs --recompiled".into());
+    if a.machines && a.recompiled.is_none() {
+        return Err("--state-machines needs --recompiled".into());
     }
     if a.recompiled.is_some() {
         let r = Resolver::new(&metadata, &registration, &rows, &assemblies, None);
@@ -149,7 +149,7 @@ fn main() -> Result<(), String> {
                 .type_def(t)
                 .is_some_and(|d| d.name.starts_with('<') && d.name.contains(">d"))
         };
-        todo.retain(|&m| machine(m) == a.iterators && r.body(m).is_some());
+        todo.retain(|&m| machine(m) == a.machines && r.body(m).is_some());
     }
     let mut results = run(&compiled, &todo, &HashMap::new());
     if a.mutate {
@@ -376,7 +376,7 @@ fn run_all(
 }
 
 /// Every iterator the C# has as `yield`, beside the lifted one.
-fn run_iterators(
+fn run_machines(
     (image, metadata, registration, rows): Game,
     lifted: &HashMap<String, Vec<u8>>,
     compiled: &HashMap<String, Vec<u8>>,
@@ -392,7 +392,7 @@ fn run_iterators(
     let mut out = Vec::new();
     for &m in todo {
         let t = rows.method_owner[m as usize];
-        let Some(it) = machines::iterator(metadata, t).filter(|it| it.move_next == m) else {
+        let Some(it) = machines::state_machine(metadata, t).filter(|it| it.move_next == m) else {
             continue;
         };
         let generic = metadata
@@ -404,7 +404,11 @@ fn run_iterators(
         let outer = metadata
             .type_def(rows.enclosing[t as usize])
             .map_or("", |d| d.name);
-        let name = format!("{outer}.{}", metadata.type_def(t).map_or("", |d| d.name));
+        let kind = if it.is_async { " async" } else { "" };
+        let name = format!(
+            "{outer}.{}{kind}",
+            metadata.type_def(t).map_or("", |d| d.name)
+        );
         if a.only.as_ref().is_some_and(|o| !name.contains(o.as_str())) {
             continue;
         }

@@ -349,7 +349,7 @@ mod tests {
         // l0 = arg0 * 8L; never read. l1 = arg0; read by the return.
         let mut f = function(Op::LdArg(1));
         f.locals = vec![Ty::kind(StackKind::I8), Ty::kind(StackKind::I8)];
-        let mut next = |f: &mut Function, index: u32| value(f, 3, index);
+        let next = |f: &mut Function, index: u32| value(f, 3, index);
         let (a, k, m) = (next(&mut f, 0), next(&mut f, 1), next(&mut f, 2));
         let (b, c) = (next(&mut f, 4), next(&mut f, 6));
         f.blocks[3].insts = vec![

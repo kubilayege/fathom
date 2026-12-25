@@ -1552,7 +1552,7 @@ mod tests {
             unreachable_bytes: 0,
             diagnostics: Vec::new(),
         };
-        let mut value = |f: &mut Function, block: u32, index: u32| {
+        let value = |f: &mut Function, block: u32, index: u32| {
             f.values.push(Value {
                 ty: Ty::kind(StackKind::I4),
                 def: ValueDef::Inst {

@@ -14,7 +14,7 @@ target/release/difftest libil2cpp.so global-metadata.dat DLL_DIR Assembly-CSharp
 target/release/difftest ... --only Type.Method --verbose   # one method, step by step
 target/release/difftest ... --mutate                       # how many broken bodies it would notice
 target/release/difftest ... --recompiled NEW.dll           # the written C# instead of the lifted IL
-target/release/difftest ... --recompiled NEW.dll --iterators
+target/release/difftest ... --recompiled NEW.dll --state-machines
 ```
 
 `DLL_DIR` is the `lift/dll` folder `tools/corpus/run.sh` writes. `corpus.sh OUT_ROOT` runs the test on every game of such a run and writes `difftest.txt` beside each `lift` folder.
@@ -26,6 +26,6 @@ Each method is `same`, `differs` or `unclear`. `unclear` means that one side met
 
 `--recompiled` takes the assembly the C# compiler builds from Fathom's C#. The test finds each method again by its type, name and signature (lambdas and closures by what they were made for and in which order) and runs that body against the machine code. A method that is `same` as lifted IL and `differs` here went wrong while it was written as C#, or the compiler left out something nobody uses, such as an unused delegate.
 
-`--iterators` compares the state machines instead, since the compiler numbers their states anew. It creates both, calls `MoveNext` on each up to 12 times and compares what they do and yield on every call. It combines with `--mutate`.
+`--state-machines` compares the state machines instead, since the compiler numbers their states anew. It creates both, calls `MoveNext` on each up to 12 times and compares what they do and yield on every call. Async methods run the same way: an awaiter that has not completed suspends, and the next call resumes there. It combines with `--mutate`.
 
 The tool is a workspace of its own, so building Fathom does not need Unicorn.

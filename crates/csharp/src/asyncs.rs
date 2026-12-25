@@ -458,7 +458,13 @@ pub fn rewrite(
     let mut results: HashSet<usize> = HashSet::default();
     for b in 0..f.blocks.len() {
         let Some(at) = f.blocks[b].insts.iter().position(
-            |i| matches!(i.op, Op::Call { method, .. } if name_of(method) == "SetResult"),
+            // (The body may call another SetResult, a TaskCompletionSource's.)
+            |i| {
+                matches!(i.op, Op::Call { method, .. } if name_of(method) == "SetResult")
+                    && i.args.first().and_then(|&a| def(&f, a)).is_some_and(|(xb, xi)| {
+                        matches!(f.block(xb).insts[xi].op, Op::LdFldA(t) if role_of(t) == Some(Role::Builder))
+                    })
+            },
         ) else {
             continue;
         };
@@ -553,6 +559,7 @@ pub fn rewrite(
     }
     redefine(&mut f);
     fold_constant_branches(&mut f);
+    fold_selectors(&mut f, move_next.locals.len());
 
     // Field accesses on the state machine become variables.
     let machine = crate::iterators::state_machine_values(&mut f);
@@ -943,6 +950,7 @@ fn resumes_here(
     let block = f.block(back);
     let mut reloaded = false;
     let mut running = false;
+    let mut chosen: HashMap<u16, i64> = HashMap::default();
     for inst in &block.insts {
         match inst.op {
             Op::LdArg(0) | Op::LdLoc(_) | Op::LdLocA(_) | Op::Const(_) | Op::LdObj(_) => {}
@@ -976,16 +984,82 @@ fn resumes_here(
             }
             // The state local, -1.
             Op::StLoc(_) if constant(f, inst.args[0]) == Some(-1) => {}
+            // Which way the try statements on the way are entered.
+            Op::StLoc(n) if let Some(k) = constant(f, inst.args[0]) => {
+                chosen.insert(n, k);
+            }
             _ => return Err("resumption doing more than reloading the awaiter".into()),
         }
     }
     let Terminator::Jump(edge) = &block.terminator else {
         return Err("resumption that does not go on".into());
     };
-    if !reloaded || !running || !edge.args.is_empty() || through(f, edge.target) != resume {
+    if !reloaded || !running || !edge.args.is_empty() || !arrives(f, edge.target, &chosen, resume) {
         return Err("suspended state resumes elsewhere".into());
     }
+    // An await that had completed goes on without them.
+    if !chosen.is_empty() {
+        let read = crate::specialise::read_from(f, resume);
+        if chosen.keys().any(|n| read.contains(n)) {
+            return Err("resumption setting what the method reads".into());
+        }
+    }
     Ok(state)
+}
+
+/// Whether the code from `from` only finds its way to `to`, by the values
+/// of the locals in `chosen`. Code cannot jump into a try statement: to
+/// resume inside one, lifted code enters it at its start and goes on by a
+/// number set before.
+fn arrives(f: &Function, from: BlockId, chosen: &HashMap<u16, i64>, to: BlockId) -> bool {
+    let mut b = from;
+    for _ in 0..64 {
+        b = through(f, b);
+        if b == to {
+            return true;
+        }
+        let block = f.block(b);
+        let mut known: HashMap<ValueId, i64> = HashMap::default();
+        for inst in &block.insts {
+            let value = match inst.op {
+                Op::LdLoc(n) => chosen.get(&n).copied(),
+                Op::Const(Constant::I4(v)) => Some(v as i64),
+                Op::Compare(_) | Op::Binary(_) => {
+                    crate::specialise::fold(&inst.op, &inst.args, &known)
+                }
+                _ => return false,
+            };
+            if let (Some(value), Some(result)) = (value, inst.result) {
+                known.insert(result, value);
+            }
+        }
+        let next = match &block.terminator {
+            Terminator::Jump(e) => Some(e),
+            Terminator::Switch {
+                value,
+                targets,
+                default,
+            } => known.get(value).map(|&v| {
+                usize::try_from(v)
+                    .ok()
+                    .and_then(|v| targets.get(v))
+                    .unwrap_or(default)
+            }),
+            Terminator::Branch {
+                condition,
+                operands,
+                taken,
+                fallthrough,
+            } => crate::specialise::holds(*condition, operands, &known)
+                .map(|yes| if yes { taken } else { fallthrough }),
+            _ => None,
+        };
+        match next {
+            Some(e) if e.args.is_empty() => b = e.target,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Whether the local `n` only ever is cleared and stored in awaiter fields.
@@ -1101,6 +1175,81 @@ fn constants(f: &Function) -> HashMap<ValueId, i64> {
     known
 }
 
+/// The numbers lifted code enters a try statement by (see [`arrives`]):
+/// locals of `MoveNext`, the first `own`, only ever set to constants and
+/// switched on. Those that resumed an await are never set now, and their
+/// cases go.
+fn fold_selectors(f: &mut Function, own: usize) {
+    for _ in 0..4 {
+        let live = reachable(f);
+        for (b, live) in live.iter().enumerate() {
+            if !live {
+                f.blocks[b].insts.clear();
+                f.blocks[b].terminator = Terminator::Return(None);
+            }
+        }
+        // What each is set to, all starting as 0.
+        let mut set: Vec<Option<HashSet<i64>>> = vec![Some(HashSet::from_iter([0])); own];
+        for block in &f.blocks {
+            for inst in &block.insts {
+                match inst.op {
+                    Op::StLoc(n) if (n as usize) < own => {
+                        match (constant(f, inst.args[0]), &mut set[n as usize]) {
+                            (Some(k), Some(set)) => {
+                                set.insert(k);
+                            }
+                            (_, set) => *set = None,
+                        }
+                    }
+                    Op::LdLocA(n) if (n as usize) < own => set[n as usize] = None,
+                    _ => {}
+                }
+            }
+        }
+        let mut changed = false;
+        for b in 0..f.blocks.len() {
+            let Terminator::Switch { value, .. } = f.blocks[b].terminator else {
+                continue;
+            };
+            let Some((_, Op::LdLoc(n))) = op_in(f, b, value) else {
+                continue;
+            };
+            let Some(Some(values)) = set.get(*n as usize) else {
+                continue;
+            };
+            let Terminator::Switch {
+                targets, default, ..
+            } = &mut f.blocks[b].terminator
+            else {
+                unreachable!("matched a switch")
+            };
+            for (case, target) in targets.iter_mut().enumerate() {
+                if !values.contains(&(case as i64)) && target != default {
+                    *target = default.clone();
+                    changed = true;
+                }
+            }
+            // One way left: no switch.
+            let mut ways = values.iter().map(|&v| {
+                usize::try_from(v)
+                    .ok()
+                    .and_then(|v| targets.get(v))
+                    .unwrap_or(default)
+            });
+            let first = ways.next().cloned();
+            if let Some(first) = first.filter(|first| ways.all(|w| w == first)) {
+                f.blocks[b].terminator = Terminator::Jump(first);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        prune(f);
+        redefine(f);
+    }
+}
+
 /// A branch or switch on constants goes the one way it can.
 fn fold_constant_branches(f: &mut Function) {
     let known = constants(f);
@@ -1152,4 +1301,134 @@ fn fold_constant_branches(f: &mut Function) {
     }
     prune(f);
     redefine(f);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fathom_cil::sig::Primitive;
+
+    fn i4() -> Ty {
+        Ty::exact(StackKind::I4, TypeSig::Primitive(Primitive::I4))
+    }
+
+    fn to(b: u32) -> Edge {
+        Edge {
+            target: BlockId(b),
+            args: Vec::new(),
+        }
+    }
+
+    /// A function of blocks that each set or read local 0, or do nothing.
+    enum Does {
+        Set(i32, u32),
+        Switch(Vec<u32>, u32),
+        End,
+    }
+
+    fn function(blocks: Vec<Does>) -> Function {
+        let mut f = Function {
+            method: Token(0x0600_0001),
+            args: Vec::new(),
+            locals: vec![i4()],
+            init_locals: true,
+            ret: None,
+            blocks: Vec::new(),
+            values: Vec::new(),
+            regions: Vec::new(),
+            max_stack: 2,
+            unreachable_bytes: 0,
+            diagnostics: Vec::new(),
+        };
+        for (b, does) in blocks.into_iter().enumerate() {
+            let value = ValueId(f.values.len() as u32);
+            let inst = |op, args, result| Inst {
+                il_offset: 0,
+                op,
+                args,
+                result,
+                prefixes: Default::default(),
+            };
+            let (insts, terminator) = match does {
+                Does::Set(n, next) => (
+                    vec![
+                        inst(Op::Const(Constant::I4(n)), vec![], Some(value)),
+                        inst(Op::StLoc(0), vec![value], None),
+                    ],
+                    Terminator::Jump(to(next)),
+                ),
+                Does::Switch(targets, default) => (
+                    vec![inst(Op::LdLoc(0), vec![], Some(value))],
+                    Terminator::Switch {
+                        value,
+                        targets: targets.into_iter().map(to).collect(),
+                        default: to(default),
+                    },
+                ),
+                Does::End => (vec![], Terminator::Return(None)),
+            };
+            if !insts.is_empty() {
+                f.values.push(Value {
+                    ty: i4(),
+                    def: ValueDef::Inst {
+                        block: BlockId(b as u32),
+                        index: 0,
+                    },
+                });
+            }
+            f.blocks.push(Block {
+                il_start: b as u32 * 0x10,
+                il_end: b as u32 * 0x10 + 0x10,
+                region: None,
+                params: Vec::new(),
+                insts,
+                terminator,
+            });
+        }
+        f
+    }
+
+    /// The number set before a try statement picks where in it to go on.
+    #[test]
+    fn a_resumption_arrives_by_the_number_it_set() {
+        let f = function(vec![Does::Switch(vec![1, 2], 1), Does::End, Does::End]);
+        let chosen = |n| HashMap::from_iter([(0u16, n)]);
+        assert!(arrives(&f, BlockId(0), &chosen(1), BlockId(2)));
+        assert!(!arrives(&f, BlockId(0), &chosen(0), BlockId(2)));
+        // Nothing known of the number: nothing proven.
+        assert!(!arrives(&f, BlockId(0), &HashMap::default(), BlockId(2)));
+    }
+
+    #[test]
+    fn a_number_set_one_way_leaves_no_switch() {
+        let mut f = function(vec![
+            Does::Set(0, 1),
+            Does::Switch(vec![2, 3], 2),
+            Does::End,
+            Does::End,
+        ]);
+        fold_selectors(&mut f, 1);
+        assert!(
+            f.blocks
+                .iter()
+                .all(|b| !matches!(b.terminator, Terminator::Switch { .. }))
+        );
+    }
+
+    #[test]
+    fn a_number_set_two_ways_keeps_its_switch() {
+        let mut f = function(vec![
+            Does::Set(1, 1),
+            Does::Switch(vec![2, 3], 2),
+            Does::End,
+            Does::End,
+        ]);
+        // A local starts as 0: both cases may be meant.
+        fold_selectors(&mut f, 1);
+        assert!(
+            f.blocks
+                .iter()
+                .any(|b| matches!(b.terminator, Terminator::Switch { .. }))
+        );
+    }
 }

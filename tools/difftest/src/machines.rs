@@ -1,7 +1,8 @@
-//! Checks the iterators written as `yield`: the lifted `MoveNext` and the one
-//! the compiler made from the C# run call after call from the first state, and
-//! have to return the same, make the same calls and leave the same behind.
-//! Their states and fields are their own, so only what others see counts.
+//! Checks the iterators written as `yield` and the async methods written as
+//! `await`: the lifted `MoveNext` and the one the compiler made from the C# run
+//! call after call from the first state, and have to return the same, make the
+//! same calls and leave the same behind. Their states and fields are their
+//! own, so only what others see counts.
 
 use crate::il::{Interp, Stop};
 use crate::native::{End, Event, Outcome};
@@ -13,42 +14,55 @@ use fathom_il2cpp::registration::TypeUse;
 /// Times `MoveNext` is called: loops may never end.
 const CALLS: usize = 12;
 
-/// An iterator's class, its `MoveNext` and its `<>2__current`.
+/// A state machine's class, its `MoveNext`, and the field that tells how it
+/// goes on: an iterator's `<>2__current`, an async method's `<>1__state`.
 #[derive(Clone, Copy)]
-pub struct Iterator {
+pub struct StateMachine {
     pub class: u32,
     pub move_next: u32,
-    current: u32,
+    pub is_async: bool,
+    field: u32,
 }
 
-/// The iterator `class` is.
-pub fn iterator(metadata: &Metadata, class: u32) -> Option<Iterator> {
+/// The state machine `class` is.
+pub fn state_machine(metadata: &Metadata, class: u32) -> Option<StateMachine> {
     let d = metadata.type_def(class)?;
     if !d.name.starts_with('<') || !d.name.contains(">d") {
         return None;
     }
-    let current = (0..u32::from(d.field_count)).find(|&f| {
-        metadata
-            .field(d.field_start + f)
-            .is_some_and(|f| f.name == "<>2__current")
+    let field = |name: &str| {
+        (0..u32::from(d.field_count)).find(|&f| {
+            metadata
+                .field(d.field_start + f)
+                .is_some_and(|f| f.name == name)
+        })
+    };
+    let is_async = field("<>t__builder").is_some();
+    let field = field(if is_async {
+        "<>1__state"
+    } else {
+        "<>2__current"
     })?;
     let move_next = (d.method_start..d.method_start + u32::from(d.method_count))
         .find(|&m| metadata.method(m).is_some_and(|m| m.name == "MoveNext"))?;
-    Some(Iterator {
+    Some(StateMachine {
         class,
         move_next,
-        current,
+        is_async,
+        field,
     })
 }
 
-/// The state machine as the iterator method leaves it.
-fn start(w: &mut World, r: &Resolver, it: Iterator, seed: u64) -> Result<u64, String> {
+/// The state machine as the method it is made for leaves it.
+fn start(w: &mut World, r: &Resolver, it: StateMachine, seed: u64) -> Result<u64, String> {
     w.reset();
     let ty = r.def_ty(it.class);
     let d = w.metadata.type_def(it.class).ok_or("type")?;
     let l = w.layouts().of(&ty).ok_or("layout")?;
     let mut rng = Rng::new(&[seed, u64::from(it.move_next), 5]);
     let class = w.class(&ty);
+    let is_value = w.is_value(&ty);
+    let header = if is_value { 16 } else { 0 };
     let mut values = Vec::new();
     for (f, offset, ty) in &l.fields {
         let name = w.metadata.field(d.field_start + f).map_or("", |f| f.name);
@@ -64,17 +78,20 @@ fn start(w: &mut World, r: &Resolver, it: Iterator, seed: u64) -> Result<u64, St
                 .object_of(ty, 4, &mut rng, Arena::Test)
                 .to_le_bytes()
                 .to_vec(),
+            "<>1__state" if it.is_async => (-1i32).to_le_bytes().to_vec(),
             // Its own: the state, `Current`, locals. All start as nothing.
             _ if name.starts_with('<') => continue,
             _ => w.make(ty, 3, &mut rng, Arena::Test),
         };
-        values.push((u64::from(*offset), value));
+        values.push((u64::from(*offset - header), value));
     }
     w.record();
     // Room for what only the recompiled class keeps, in both runs.
     let size = u64::from(l.size).div_ceil(16) * 16 + r.extra_size(it.class);
     let o = w.allocate(size);
-    w.write(o, &class.to_le_bytes());
+    if !is_value {
+        w.write(o, &class.to_le_bytes());
+    }
     for (offset, value) in values {
         w.write(o + offset, &value);
     }
@@ -84,15 +101,19 @@ fn start(w: &mut World, r: &Resolver, it: Iterator, seed: u64) -> Result<u64, St
     }
 }
 
-/// Calls `MoveNext` until it says there is no more.
-fn drive(i: &mut Interp, it: Iterator, o: u64) -> Result<(), Stop> {
-    let l = i.w.layouts().of(&i.r.def_ty(it.class));
-    let (offset, ty) = l
-        .and_then(|l| {
-            let f = l.fields.iter().find(|f| f.0 == it.current)?;
-            Some((u64::from(f.1), f.2.clone()))
-        })
-        .ok_or_else(|| Stop::Unclear("no Current".into()))?;
+/// Calls `MoveNext` until it says there is no more, or for an async method
+/// until it is not suspended.
+fn drive(i: &mut Interp, it: StateMachine, o: u64) -> Result<(), Stop> {
+    let class = i.r.def_ty(it.class);
+    let header = if i.w.is_value(&class) { 16 } else { 0 };
+    let (offset, ty) =
+        i.w.layouts()
+            .of(&class)
+            .and_then(|l| {
+                let f = l.fields.iter().find(|f| f.0 == it.field)?;
+                Some((u64::from(f.1 - header), f.2.clone()))
+            })
+            .ok_or_else(|| Stop::Unclear("no field to go on by".into()))?;
     let u: TypeUse = plain(i.w.normal(&ty));
     let size = i.w.size(&u.ty).unwrap_or(8);
     let callee = Callee {
@@ -102,9 +123,16 @@ fn drive(i: &mut Interp, it: Iterator, o: u64) -> Result<(), Stop> {
     };
     i.machine = Some(it.class);
     for _ in 0..CALLS {
-        let more = i.run(&callee, vec![o.to_le_bytes().to_vec()])? != [0];
-        let current = i.w.read(o + offset, size).unwrap_or(&[]).to_vec();
-        i.moved(more, current, &u)?;
+        let returned = i.run(&callee, vec![o.to_le_bytes().to_vec()])?;
+        let field = i.w.read(o + offset, size).unwrap_or(&[]).to_vec();
+        let (more, field) = if it.is_async {
+            // Which state is the compiler's own; suspended ones are not
+            // negative.
+            (field.get(3).is_some_and(|b| b & 0x80 == 0), Vec::new())
+        } else {
+            (returned != [0], field)
+        };
+        i.moved(more, field, &u)?;
         if !more {
             break;
         }
@@ -117,7 +145,7 @@ pub fn trial<'a>(
     w: &mut World<'a>,
     lifted: &Resolver<'a>,
     recompiled: &Resolver<'a>,
-    it: Iterator,
+    it: StateMachine,
     seed: u64,
 ) -> Result<usize, Stop> {
     let nothing = Outcome {
