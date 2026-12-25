@@ -128,6 +128,14 @@ fn unmodified(sig: &TypeSig) -> &TypeSig {
     }
 }
 
+/// `new ty(args)`; a native integer's constructor is a cast in C#.
+fn creation(ty: &str, args: &[String]) -> String {
+    match ty {
+        "nint" | "nuint" => format!("({ty})({})", args.join(", ")),
+        _ => format!("new {ty}({})", args.join(", ")),
+    }
+}
+
 fn paren(text: &str) -> String {
     let simple = text
         .chars()
@@ -348,8 +356,19 @@ fn declare_at(stmts: &mut [Stmt], prefix: &str, ty: &str, total: usize) -> bool 
                 label(l).is_some_and(|l| before.contains(&format!("goto {l};")))
                     && rest[i + 1..]
                         .iter()
-                        .find(|m| !crate::ctor::occurrences(m, name).is_empty())
-                        .is_some_and(|m| !assigns(m))
+                        .position(|m| !crate::ctor::occurrences(m, name).is_empty())
+                        .is_some_and(|m| {
+                            let m = i + 1 + m;
+                            // An assignment a further jump goes around does
+                            // not count.
+                            !assigns(&rest[m])
+                                || rest[i + 1..m].iter().any(|g| {
+                                    g.split("goto ").nth(1).is_some_and(|g| {
+                                        let to = g.trim_end().trim_end_matches(';');
+                                        rest[m..].iter().any(|l| label(l).as_deref() == Some(to))
+                                    })
+                                })
+                        })
             });
             if passes {
                 return false;
@@ -1021,6 +1040,20 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         let n_locals = self.function.locals.len();
         if n_locals == 0 {
             return info;
+        }
+        for block in &self.function.blocks {
+            for inst in &block.insts {
+                if let Op::Call {
+                    kind: CallKind::NewObj,
+                    method,
+                    ..
+                } = &inst.op
+                    && let Ok((_, Some(owner), _, _, Some(sig))) = self.method_ref(*method)
+                    && !self.is_collection(&sig)
+                {
+                    info.not_collections.insert(owner);
+                }
+            }
         }
         let explicit_layout = TypeDefRow::read(
             &self
@@ -3580,7 +3613,12 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             }
             Op::UnboxAny(token) | Op::CastClass(token) => {
                 let ty = self.token_sig(*token)?;
-                let text = format!("({})({})", self.ty(&ty)?, self.as_object(&args[0])?);
+                let object = if self.casts_through_object(args[0].ty.as_ref(), &ty) {
+                    format!("(object)({})", args[0].text)
+                } else {
+                    self.as_object(&args[0])?
+                };
+                let text = format!("({})({object})", self.ty(&ty)?);
                 Some(Expr::new(text, Some(ty)))
             }
             Op::Unbox(token) => {
@@ -4171,6 +4209,18 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         owner: Option<&TypeSig>,
         receiver: Option<&Expr>,
     ) -> bool {
+        self.candidates(kind, name, owner, receiver) == Some((1, false))
+    }
+
+    /// How many methods C# may look `name` up in for this call the metadata
+    /// has, and whether there may be more it no longer has.
+    fn candidates(
+        &self,
+        kind: CallKind,
+        name: &str,
+        owner: Option<&TypeSig>,
+        receiver: Option<&Expr>,
+    ) -> Option<(usize, bool)> {
         let class = |sig: &TypeSig| match unmodified(sig) {
             TypeSig::Type(_, token) => Some(*token),
             TypeSig::GenericInst(generic, _) => match &**generic {
@@ -4179,30 +4229,19 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             },
             _ => None,
         };
-        let Some(owner) = owner.and_then(class) else {
-            return false;
-        };
-        let Some(owner_chain) = self.class_chain(owner) else {
-            return false;
-        };
+        let owner_chain = self.class_chain(owner.and_then(class)?)?;
         if kind == CallKind::NewObj {
-            return !self.may_have_more(owner_chain[0], ".ctor")
-                && self.methods_named(owner_chain[0], ".ctor") == 1;
+            return Some((
+                self.methods_named(owner_chain[0], ".ctor"),
+                self.may_have_more(owner_chain[0], ".ctor"),
+            ));
         }
         let mut types: Vec<TypeDefId> = owner_chain;
         if let Some(receiver) = receiver {
             if receiver.byref {
-                return false;
+                return None;
             }
-            let Some(chain) = receiver
-                .ty
-                .as_ref()
-                .and_then(class)
-                .and_then(|t| self.class_chain(t))
-            else {
-                return false;
-            };
-            types.extend(chain);
+            types.extend(self.class_chain(receiver.ty.as_ref().and_then(class)?)?);
         }
         types.sort_unstable_by_key(|id| (id.module.0, id.rid));
         types.dedup();
@@ -4210,13 +4249,12 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             TypeDefRow::read(&self.universe.module(id.module).metadata().tables, id.rid)
                 .is_ok_and(|row| row.flags & 0x20 != 0)
         });
-        !interface
-            && !types.iter().any(|&id| self.may_have_more(id, name))
-            && types
-                .iter()
-                .map(|&id| self.methods_named(id, name))
-                .sum::<usize>()
-                == 1
+        (!interface).then(|| {
+            (
+                types.iter().map(|&id| self.methods_named(id, name)).sum(),
+                types.iter().any(|&id| self.may_have_more(id, name)),
+            )
+        })
     }
 
     /// Whether, of the methods C# may look `name` up in for this call (as
@@ -5753,6 +5791,13 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             format!("<{}>", type_args.join(", "))
         };
         let uses_locals = args.iter().any(|a| a.uses_locals);
+        // A type nothing uses: naming it does nothing.
+        if result.is_none_or(|r| self.uses[r.0 as usize] == 0)
+            && name == "GetTypeFromHandle"
+            && owner_text.ends_with("System.Type")
+        {
+            return Ok(());
+        }
 
         // Array methods of multi-dimensional arrays.
         if let Some(TypeSig::Array(element, _)) = owner_sig.as_ref().map(unmodified) {
@@ -6011,6 +6056,22 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 }
             }
         }
+        // `in` is only needed to choose between methods; a parameter of an
+        // engine method is one in some versions of Unity and by value in
+        // others.
+        if callee.modes.contains(&"in")
+            && self
+                .candidates(kind, &name, owner_sig.as_ref(), receiver)
+                .is_some_and(|(known, _)| known == 1)
+        {
+            for (text, mode) in texts.iter_mut().zip(&callee.modes) {
+                if *mode == "in"
+                    && let Some(plain) = text.strip_prefix("in ")
+                {
+                    *text = plain.to_string();
+                }
+            }
+        }
 
         // A delegate creation over a method group as an argument where one
         // method of the name takes this many arguments: the group, which
@@ -6103,7 +6164,7 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         // Constructors.
         if name == ".ctor" || name == "_ctor" {
             if kind == CallKind::NewObj {
-                let text = format!("new {owner_text}({})", texts.join(", "));
+                let text = creation(&owner_text, &texts);
                 let mut expr = Expr::new(text, owner_sig);
                 expr.uses_locals = uses_locals;
                 if let Some(result) = result {
@@ -6148,10 +6209,8 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
                 }
                 self.address_as(receiver, Some(owner))?
             };
-            return self.statement(format!(
-                "{target} = new {owner_text}({});",
-                texts.join(", ")
-            ));
+            let value = creation(&owner_text, &texts);
+            return self.statement(format!("{target} = {value};"));
         }
 
         // Properties, events and operators.
@@ -6603,6 +6662,60 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             TypeSig::Primitive(Primitive::Object) => system("Object"),
             _ => None,
         }
+    }
+
+    /// Whether C# refuses a cast from `from` to `to` written directly: from a
+    /// class to a type parameter, or from a sealed class to an interface it
+    /// does not list.
+    fn casts_through_object(&self, from: Option<&TypeSig>, to: &TypeSig) -> bool {
+        let Some(from) = from.filter(|t| self.is_reference_type(t)) else {
+            return false;
+        };
+        let module = self.cx.universe_module;
+        let flags = |sig: &TypeSig| {
+            let id = self.sig_definition(module, sig)?;
+            let tables = &self.universe.module(id.module).metadata().tables;
+            Some((id, TypeDefRow::read(tables, id.rid).ok()?.flags))
+        };
+        let from = unmodified(from);
+        if matches!(from, TypeSig::Primitive(Primitive::Object)) {
+            return false;
+        }
+        match unmodified(to) {
+            TypeSig::Var(_) | TypeSig::MVar(_) => {
+                !matches!(from, TypeSig::Var(_) | TypeSig::MVar(_))
+                    && flags(from).is_some_and(|(_, f)| f & 0x20 == 0)
+            }
+            to => match (flags(from), flags(to)) {
+                (Some((id, f)), Some((_, t))) => {
+                    f & 0x100 != 0
+                        && t & 0x20 != 0
+                        && (matches!(to, TypeSig::GenericInst(..))
+                            || self
+                                .interfaces_of(id)
+                                .is_none_or(|i| flags(to).is_some_and(|(to, _)| !i.contains(&to))))
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// Whether C# takes a collection initializer for type `sig`: it is an
+    /// `IEnumerable`, or not known not to be.
+    fn is_collection(&self, sig: &TypeSig) -> bool {
+        let Some(id) = self.sig_definition(self.cx.universe_module, sig) else {
+            return true;
+        };
+        let Some(interfaces) = self.interfaces_of(id) else {
+            return true;
+        };
+        interfaces.iter().any(|i| {
+            let module = self.universe.module(i.module).metadata();
+            TypeDefRow::read(&module.tables, i.rid)
+                .ok()
+                .and_then(|row| module.strings.get(row.name.0).ok())
+                .is_some_and(|name| name == "IEnumerable")
+        })
     }
 
     /// Every interface `id`, its base classes and their interfaces

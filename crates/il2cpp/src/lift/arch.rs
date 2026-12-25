@@ -96,6 +96,12 @@ pub trait Arch: Sync {
     /// Where a thin wrapper (a jump, or a frame around one call) leads.
     fn unwrap(&self, image: &Image, address: u64) -> u64;
 
+    /// The write barrier behind `il2cpp_gc_wbarrier_set_field`, which may
+    /// store the value itself and jump to it.
+    fn barrier(&self, image: &Image, export: u64) -> u64 {
+        self.unwrap(image, export)
+    }
+
     /// The global a function returns the first word of.
     fn global_read(&self, image: &Image, address: u64) -> Option<u64>;
 
@@ -260,6 +266,12 @@ pub trait Arch: Sync {
     /// `address`) reads.
     fn static_fields_offset(&self, image: &Image, address: u64) -> Option<i64>;
 
+    /// Whether `[start, end)` can be code: not when it has an instruction no
+    /// build of the runtime uses (PairIP encrypts parts of the library).
+    fn readable(&self, _image: &Image, _start: u64, _end: u64) -> bool {
+        true
+    }
+
     /// Whether code from `target` to `end` can leave other than by its
     /// last call: a return, or a jump or indirect jump out.
     fn leaves(&self, image: &Image, target: u64, end: u64) -> bool;
@@ -272,6 +284,10 @@ pub trait Arch: Sync {
     /// Cortex-A53 erratum 843419) back into `bytes` so bounded analysis
     /// stays inside each function.
     fn unpatch_veneers(&self, _image: &Image, _bytes: &mut [u8]) {}
+
+    /// Rewrites instructions of `bytes` that Ghidra's processor description
+    /// gets wrong as equal ones it gets right.
+    fn respell_instructions(&self, _image: &Image, _bytes: &mut [u8]) {}
 
     /// Whether the code at `address` is an outlined `ClassInit` guard:
     /// loads a 32-bit flag from `x0`, returns when non-zero, and calls/tail-branches
@@ -404,6 +420,11 @@ enum Symbol {
     Field(u64, i64, i32),
 }
 
+/// Whether an ARM64 instruction writes memory.
+fn is_store(w: u32) -> bool {
+    w & 0x0a40_0000 == 0x0800_0000
+}
+
 /// The word at `address` when it is code.
 fn code_word(image: &Image, address: u64) -> Option<u32> {
     image
@@ -533,6 +554,23 @@ impl Arch for Arm64 {
 
     /// Follows thin wrappers: `b X`, or `str x30, [sp, #-16]!` with at
     /// most two plain instructions (argument setup) before `bl X`.
+    fn barrier(&self, image: &Image, export: u64) -> u64 {
+        let mut inner = self.unwrap(image, export);
+        for k in 0..2 {
+            let at = inner + 4 * k;
+            match code_word(image, at) {
+                Some(w) if is_store(w) && w != 0xf81f_0ffe => {
+                    if code_word(image, at + 4).is_some_and(is_b) {
+                        inner = self.unwrap(image, at + 4);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        inner
+    }
+
     fn unwrap(&self, image: &Image, mut address: u64) -> u64 {
         'outer: for _ in 0..4 {
             let entry = skip_hints(image, address);
@@ -554,6 +592,8 @@ impl Arch for Arm64 {
                             w & 0x7c00_0000 != 0x1400_0000
                                 && w & 0xfe00_0000 != 0xd600_0000
                                 && w != 0xf81f_0ffe
+                                // A store is work of the function's own.
+                                && !is_store(w)
                         })
                     });
                     if plain {
@@ -2401,6 +2441,18 @@ impl Arch for Arm64 {
             .map(|w| i64::from((w >> 10) & 0xfff) * 8)
     }
 
+    fn readable(&self, image: &Image, start: u64, end: u64) -> bool {
+        // Bits 25 to 28 name the instruction's group: 0 to 3 are reserved or
+        // vector extensions the runtime is not built for; zeros fill gaps.
+        (start..end).step_by(4).all(|a| {
+            image
+                .bytes(a, 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes)
+                .is_some_and(|i| i == 0 || i >> 25 & 0xf > 3)
+        })
+    }
+
     fn leaves(&self, image: &Image, target: u64, end: u64) -> bool {
         let mut at = target;
         while at < end {
@@ -2455,6 +2507,19 @@ impl Arch for Arm64 {
         }
     }
 
+    fn respell_instructions(&self, image: &Image, bytes: &mut [u8]) {
+        for (_, offset, size) in image.executable_segments() {
+            let range = offset as usize..offset.saturating_add(size) as usize;
+            let Some(code) = bytes.get_mut(range) else {
+                continue;
+            };
+            for slot in code.chunks_exact_mut(4) {
+                let word = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+                slot.copy_from_slice(&respell_min_max(word).to_le_bytes());
+            }
+        }
+    }
+
     fn float_op(&self, image: &Image, address: u64) -> Option<FloatOp> {
         decode_float_op(code_word(image, address)?)
     }
@@ -2479,6 +2544,17 @@ impl Arch for Arm64 {
         }
         None
     }
+}
+
+/// `fmax s4, s3, s4` as `fmax s4, s4, s3`, and the same for `fmin`, `fmaxnm`
+/// and `fminnm`. Ghidra copies the first operand to the destination before it
+/// compares, which loses the second one when it is the destination.
+fn respell_min_max(word: u32) -> u32 {
+    let (to, first, second) = (word & 31, word >> 5 & 31, word >> 16 & 31);
+    if word & 0xff20_cc00 != 0x1e20_4800 || to != second {
+        return word;
+    }
+    word & !(31 << 5 | 31 << 16) | second << 5 | first << 16
 }
 
 /// Truth value of an AArch64 condition code (`0..=13`) when `FCMP`/`FCMPE`

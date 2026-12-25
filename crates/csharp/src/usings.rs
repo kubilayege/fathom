@@ -1399,6 +1399,9 @@ fn without_discard(line: &str) -> Option<String> {
         || call.starts_with('(')
         || call.starts_with("new ")
         || call.contains("?.")
+        || ["checked(", "unchecked(", "default(", "typeof(", "sizeof("]
+            .iter()
+            .any(|word| call.starts_with(word))
         || !call.starts_with(is_ident_start)
     {
         return None;
@@ -1612,11 +1615,25 @@ fn safe_types(
 ) {
     let relations = &universe.module(module).relations;
     let mut unsafe_code: HashSet<u32> = HashSet::default();
+    // Native pseudocode stands in block comments, with pointers of its own.
+    let mut inside = false;
+    let comment: Vec<bool> = out
+        .iter()
+        .map(|line| {
+            let line = line.trim();
+            inside |= line.starts_with("/*");
+            let is_comment = inside;
+            inside &= !line.ends_with("*/");
+            is_comment
+        })
+        .collect();
     for (&rid, indices) in by_scope {
         if rid == 0 || rid & NAMESPACE_SCOPE != 0 {
             continue;
         }
-        if indices.iter().any(|&i| uses_pointers(&out[i]))
+        if indices
+            .iter()
+            .any(|&i| !comment[i] && uses_pointers(&out[i]))
             || type_il_uses_pointers(universe, module, rid)
         {
             // Its enclosing types contain its code too.

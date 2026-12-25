@@ -7,6 +7,27 @@ use super::*;
 type Push<T> = Box<dyn Fn(&mut T)>;
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
+    /// The type both operands of a comparison are read as, `ty` being one's.
+    /// Whether two references are the same object is asked of any two;
+    /// reading one as the other's class would test its class too.
+    pub(super) fn compared_as(&mut self, op: &PcodeOp, ty: Option<Ty>) -> R<Option<Ty>> {
+        if let Some(want) = &ty
+            && is_ref(want)
+        {
+            for i in 0..op.num_input() {
+                let x = op.get_in(i);
+                if !self.f.vn(x).is_constant()
+                    && self
+                        .ty(x)?
+                        .is_some_and(|h| is_ref(&h) && !self.assignable_ref(&h, want))
+                {
+                    return Ok(Some(Ty::Primitive(kind::OBJECT)));
+                }
+            }
+        }
+        Ok(ty)
+    }
+
     /// The type `op` reads its input `x` as when `x` holds the other kind
     /// of number: an integer of its size when `op` is an integer operation
     /// and `x` a float, a float when `op` is a float operation and `x` an
@@ -267,7 +288,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             Ok(())
         };
         let compare = |t: &mut Self, il: u8, negate: bool, swap: bool| -> R<()> {
-            let ty = operand(t)?;
+            let mut ty = operand(t)?;
+            ty = t.compared_as(op, ty)?;
             let (x, y) = if swap {
                 (op.get_in(1), op.get_in(0))
             } else {

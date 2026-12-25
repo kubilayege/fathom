@@ -6,6 +6,7 @@ pub mod abi;
 pub mod arch;
 pub mod arch_arm32;
 pub mod ctors;
+pub mod dead;
 pub mod dump;
 pub mod ext_templates;
 pub mod ghidra;
@@ -21,6 +22,7 @@ use crate::assemblies::Emitter;
 use crate::image::Image;
 use crate::metadata::Metadata;
 use crate::registration::{Registration, Ty, TypeUse, kind};
+use crate::replay::Recorded;
 use fathom_cil::det::{HashMap, HashSet};
 use fathom_cil::write::Body;
 use ghidra::{Proto, Session, Slot};
@@ -77,8 +79,8 @@ pub struct Lifter<'a> {
     ext_templates: HashMap<u32, Vec<ext_templates::ExtTemplate>>,
     /// Shared generic code given the prototype of a method it is.
     shared: HashSet<u64>,
-    /// Methods already known not to lift, with why.
-    known_failures: HashMap<u32, String>,
+    /// Bodies lifted ahead, or why they do not lift.
+    ahead: HashMap<u32, Result<Recorded, String>>,
     /// Semantic signatures of canonical code (Tier-2 outlined copies).
     outlined_sigs: HashMap<u64, Option<Vec<u64>>>,
     /// Whether a Tier-2 match is being made (no nested ones).
@@ -280,7 +282,7 @@ impl<'a> Lifter<'a> {
             templates: HashMap::default(),
             ext_templates: HashMap::default(),
             shared: HashSet::default(),
-            known_failures: HashMap::default(),
+            ahead: HashMap::default(),
             outlined_sigs: HashMap::default(),
             outlined_busy: false,
             outlined_tried: HashSet::default(),
@@ -291,6 +293,9 @@ impl<'a> Lifter<'a> {
     fn session(runtime: &Runtime<'a>, library: &[u8]) -> crate::Result<Session> {
         let mut patched = library.to_vec();
         runtime.arch.unpatch_veneers(runtime.image, &mut patched);
+        runtime
+            .arch
+            .respell_instructions(runtime.image, &mut patched);
         Ok(Session::new(patched)?)
     }
 
@@ -405,6 +410,39 @@ impl<'a> Lifter<'a> {
     fn spec_proto(&self, spec: u32) -> Option<Proto> {
         let s = self.runtime.registration.method_spec(spec)?;
         self.proto_with_args(s.method, &s.class_args, &s.method_args)
+    }
+
+    /// The prototype of a delegate call when the code of that `Invoke` is
+    /// fully shared: the call then passes values of the class's type
+    /// parameters by address, in line as well.
+    fn shared_invoke(
+        &self,
+        owner: u32,
+        method: u32,
+        class_args: &[Ty],
+    ) -> Result<Option<Proto>, String> {
+        let rt = &self.runtime;
+        let delegate = rt
+            .metadata
+            .type_def(owner)
+            .filter(|d| d.parent != crate::metadata::NONE)
+            .and_then(|d| rt.layouts.def_of(&rt.registration.ty(d.parent)))
+            .and_then(|p| rt.metadata.type_def(p))
+            .is_some_and(|p| p.name == "MulticastDelegate");
+        if class_args.is_empty() || !delegate {
+            return Ok(None);
+        }
+        let own = rt.instance_method_code(method, class_args);
+        let Some(code) = own.or_else(|| rt.fully_shared_bodies.get(&method).copied()) else {
+            return Ok(None);
+        };
+        if !rt.fully_shared.contains(&code) {
+            return Ok(None);
+        }
+        if rt.fully_shared_ret(code, method) {
+            return Err("a delegate whose shared code returns through a pointer".into());
+        }
+        Ok(self.fully_shared_proto(code, method))
     }
 
     /// The prototype of a fully shared generic body at `target` for `method`.
@@ -895,7 +933,7 @@ impl<'a> Lifter<'a> {
                         .is_some_and(|d| n == format!("{}.{}", d.name, m.name))
             });
             let started = std::time::Instant::now();
-            let mut call_proto_req: Option<translate::CallProtoRequest> = None;
+            let mut call_proto_req: Vec<translate::CallProtoRequest> = Vec::new();
             let result = self.session.analyze(
                 address,
                 length,
@@ -952,19 +990,22 @@ impl<'a> Lifter<'a> {
             }
             match result {
                 Err(reason) if reason.starts_with("NEEDCTOR:") => {
-                    let class: u32 = reason["NEEDCTOR:".len()..]
-                        .parse()
-                        .map_err(|_| "class index")?;
-                    self.constructor_templates(class)?;
+                    for class in reason["NEEDCTOR:".len()..].split(',') {
+                        self.constructor_templates(class.parse().map_err(|_| "class index")?)?;
+                    }
                 }
                 Err(reason) if reason.starts_with("NEEDEXT:") => {
-                    let class: u32 =
-                        leading_number(&reason["NEEDEXT:".len()..]).ok_or("ext class index")?;
-                    let (img, _) = e.layout.types[class as usize];
-                    self.load_ext_templates(class, img)?;
+                    for class in reason["NEEDEXT:".len()..].split(',') {
+                        let class: u32 = leading_number(class).ok_or("ext class index")?;
+                        let (img, _) = e.layout.types[class as usize];
+                        self.load_ext_templates(class, img)?;
+                    }
                 }
-                Err(reason) if reason.starts_with("NEEDCALLPROTO:") => {
-                    let mut parts = reason["NEEDCALLPROTO:".len()..].split(':');
+                Err(reason)
+                    if reason.starts_with("NEEDCALLPROTO:")
+                        || reason.starts_with("NEEDCALLSPEC:") =>
+                {
+                    let mut parts = reason.split(':').skip(1);
                     let callpoint: u64 = parts
                         .next()
                         .and_then(leading_number)
@@ -976,50 +1017,34 @@ impl<'a> Lifter<'a> {
                     if fixed.contains(&callpoint) {
                         return Err("a virtual call's prototype did not settle".into());
                     }
-                    let proto = match call_proto_req.take() {
-                        Some((cp, m_id, ref class_args, ref method_args))
-                            if cp == callpoint && m_id == callee =>
-                        {
-                            self.proto_with_args(callee, class_args, method_args)
-                        }
-                        _ => self.proto(callee),
-                    }
-                    .ok_or("prototype")?;
-                    if proto
-                        .params
+                    let by_spec = reason.starts_with("NEEDCALLSPEC:");
+                    let request = call_proto_req
                         .iter()
-                        .chain([&proto.ret])
-                        .any(|s| matches!(s, Slot::Struct(..)) && slot_size(s, ptr_size).is_none())
-                    {
-                        return Err("a virtual call that passes a struct of unknown layout".into());
-                    }
+                        .find(|r| r.callpoint == callpoint && !by_spec && r.method == callee)
+                        .cloned();
+                    let proto = match request {
+                        Some(request) => self.requested_proto(e, &request)?,
+                        None if by_spec => {
+                            self.known_layout(self.spec_proto(callee).ok_or("prototype")?)?
+                        }
+                        None => self.known_layout(self.proto(callee).ok_or("prototype")?)?,
+                    };
                     if std::env::var_os("FATHOM_LIFT_DEBUG").is_some() {
                         eprintln!(
                             "  call {callpoint:#x} given the prototype of {callee}: {proto:?}"
                         );
                     }
                     self.session.call_proto(address, callpoint, &proto);
-                }
-                Err(reason) if reason.starts_with("NEEDCALLSPEC:") => {
-                    let mut parts = reason["NEEDCALLSPEC:".len()..].split(':');
-                    let callpoint: u64 = parts
-                        .next()
-                        .and_then(leading_number)
-                        .ok_or("call address")?;
-                    let spec: u32 = parts.next().and_then(leading_number).ok_or("method spec")?;
-                    if fixed.contains(&callpoint) {
-                        return Err("a virtual call's prototype did not settle".into());
+                    // The other calls that would ask next. What goes wrong
+                    // with one is for the call to say when it does.
+                    for request in &call_proto_req {
+                        if request.callpoint != callpoint
+                            && !fixed.contains(&request.callpoint)
+                            && let Ok(proto) = self.requested_proto(e, request)
+                        {
+                            self.session.call_proto(address, request.callpoint, &proto);
+                        }
                     }
-                    let proto = self.spec_proto(spec).ok_or("prototype")?;
-                    if proto
-                        .params
-                        .iter()
-                        .chain([&proto.ret])
-                        .any(|s| matches!(s, Slot::Struct(..)) && slot_size(s, ptr_size).is_none())
-                    {
-                        return Err("a virtual call that passes a struct of unknown layout".into());
-                    }
-                    self.session.call_proto(address, callpoint, &proto);
                 }
                 Err(reason) if reason.starts_with("NEEDPROTO:") => {
                     let mut parts = reason["NEEDPROTO:".len()..].split(':');
@@ -1040,6 +1065,40 @@ impl<'a> Lifter<'a> {
             }
         }
         Err("constructor templates did not settle".into())
+    }
+
+    /// The prototype a virtual call asked for.
+    fn requested_proto(
+        &mut self,
+        e: &Emitter,
+        request: &translate::CallProtoRequest,
+    ) -> Result<Proto, String> {
+        let proto = if let Some(spec) = request.spec {
+            self.spec_proto(spec)
+        } else {
+            let owner = e.layout.method_owner[request.method as usize];
+            match self.shared_invoke(owner, request.method, &request.class_args)? {
+                Some(proto) => Some(proto),
+                None => {
+                    self.proto_with_args(request.method, &request.class_args, &request.method_args)
+                }
+            }
+        };
+        self.known_layout(proto.ok_or("prototype")?)
+    }
+
+    /// `proto`, if the size of every struct in it is known.
+    fn known_layout(&self, proto: Proto) -> Result<Proto, String> {
+        let ptr_size = self.runtime.arch.pointer_size();
+        if proto
+            .params
+            .iter()
+            .chain([&proto.ret])
+            .any(|s| matches!(s, Slot::Struct(..)) && slot_size(s, ptr_size).is_none())
+        {
+            return Err("a virtual call that passes a struct of unknown layout".into());
+        }
+        Ok(proto)
     }
 
     /// Reads the constructors of type definition `class` into templates.
@@ -1261,10 +1320,34 @@ impl<'a> Lifter<'a> {
             .map_or(0, |a| self.runtime.extent(a))
     }
 
-    /// Whether `method`'s body lifts, or why not, without keeping it: for
-    /// finding out ahead, in parallel, which bodies to lift.
-    pub fn screen(&mut self, e: &mut Emitter, method: u32) -> Result<(), String> {
-        self.try_body_contained(e, method).map(|_| ())
+    /// `method`'s body with what it asked `e` for, or why it does not lift:
+    /// for lifting ahead, in parallel, with an emitter of its own.
+    pub fn lift_ahead(&mut self, e: &mut Emitter, method: u32) -> Result<Recorded, String> {
+        if !self.wanted(e, method) {
+            return Err("not lifted on request (FATHOM_LIFT_ONLY)".into());
+        }
+        e.requests = Some(Vec::new());
+        let body = self.try_body_contained(e, method);
+        let requests = e.requests.take();
+        Ok(Recorded {
+            body: body?,
+            requests: requests.unwrap_or_default(),
+        })
+    }
+
+    /// FATHOM_LIFT_ONLY=Method,Type.Method,number lifts only those methods
+    /// (for looking at one method of a large assembly).
+    fn wanted(&self, e: &Emitter, method: u32) -> bool {
+        let Ok(only) = std::env::var("FATHOM_LIFT_ONLY") else {
+            return true;
+        };
+        let metadata = self.runtime.metadata;
+        let name = metadata.method(method).map_or("?", |m| m.name);
+        let owner = metadata
+            .type_def(e.layout.method_owner[method as usize])
+            .map_or("?", |d| d.name);
+        only.split(',')
+            .any(|n| n == name || n == method.to_string() || n == format!("{owner}.{name}"))
     }
 
     /// [`Self::try_body`], with a panic in it a failure of this method
@@ -1285,10 +1368,9 @@ impl<'a> Lifter<'a> {
             })
     }
 
-    /// Records that `method` failed to lift for `reason` (found by
-    /// [`Self::screen`]), so [`Self::body`] does not analyse it again.
-    pub fn known_failure(&mut self, method: u32, reason: String) {
-        self.known_failures.insert(method, reason);
+    /// Keeps what [`Self::lift_ahead`] found of `method` for [`Self::body`].
+    pub fn lifted_ahead(&mut self, method: u32, body: Result<Recorded, String>) {
+        self.ahead.insert(method, body);
     }
 
     fn failure_record(&self, e: &Emitter, method: u32, reason: String) -> Failure {
@@ -1328,24 +1410,16 @@ impl<'a> Lifter<'a> {
 
     /// The lifted body of `method`, or None (and the reason counted).
     pub fn body(&mut self, e: &mut Emitter, method: u32) -> Option<Body> {
-        // FATHOM_LIFT_ONLY=Method,Type.Method,number lifts only those
-        // methods (for looking at one method of a large assembly).
-        if let Ok(only) = std::env::var("FATHOM_LIFT_ONLY") {
-            let metadata = self.runtime.metadata;
-            let name = metadata.method(method).map_or("?", |m| m.name);
-            let owner = metadata
-                .type_def(e.layout.method_owner[method as usize])
-                .map_or("?", |d| d.name);
-            let wanted = only
-                .split(',')
-                .any(|n| n == name || n == method.to_string() || n == format!("{owner}.{name}"));
-            if !wanted {
-                self.stats.failed += 1;
-                return None;
-            }
+        if !self.wanted(e, method) {
+            self.stats.failed += 1;
+            return None;
         }
-        let result = match self.known_failures.remove(&method) {
-            Some(reason) => Err(reason),
+        let result = match self.ahead.remove(&method) {
+            Some(Err(reason)) => Err(reason),
+            Some(Ok(recorded)) => match recorded.replay(e) {
+                Some(body) => Ok(body),
+                None => self.try_body_contained(e, method),
+            },
             None => self.try_body_contained(e, method),
         };
         match result {

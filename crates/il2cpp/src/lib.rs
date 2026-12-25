@@ -9,10 +9,12 @@
 pub mod assemblies;
 mod attributes;
 pub mod csharp;
+pub mod fingerprint;
 pub mod image;
 pub mod lift;
 pub mod metadata;
 pub mod registration;
+mod replay;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -98,10 +100,10 @@ pub fn write_assemblies_lifting(
     chosen.dedup();
     // FATHOM_LIFT_SEQUENTIAL=1 lifts every body in order, without the
     // parallel pass: to compare with it.
-    let failures = if std::env::var_os("FATHOM_LIFT_SEQUENTIAL").is_some() {
+    let ahead = if std::env::var_os("FATHOM_LIFT_SEQUENTIAL").is_some() {
         Vec::new()
     } else {
-        screen(
+        lift_ahead(
             library,
             &image,
             &metadata,
@@ -112,8 +114,8 @@ pub fn write_assemblies_lifting(
         )?
     };
     let mut lifter = lift::Lifter::new(library, &image, &metadata, &registration)?;
-    for (method, reason) in failures {
-        lifter.known_failure(method, reason);
+    for (method, body) in ahead {
+        lifter.lifted_ahead(method, body);
     }
     // What this build proves of UniTask, for the C# writer (written as
     // those methods' bodies in the otherwise body-less UniTask assembly).
@@ -215,12 +217,12 @@ pub(crate) fn write_assemblies_lifting_closed(
     };
 
     let sequential = std::env::var_os("FATHOM_LIFT_SEQUENTIAL").is_some();
-    let mut failures: fathom_cil::det::HashMap<u32, String> = fathom_cil::det::HashMap::default();
+    let mut lifter = lift::Lifter::new(library, &image, &parsed, &registration)?;
     if !sequential {
         let lifted_vec: Vec<bool> = (0..parsed.method_count() as usize)
             .map(|m| method_in_tops(m as u32, tops))
             .collect();
-        for (m, reason) in screen(
+        for (m, body) in lift_ahead(
             library,
             &image,
             &parsed,
@@ -229,7 +231,7 @@ pub(crate) fn write_assemblies_lifting_closed(
             &chosen,
             &|m| lifted_vec[m as usize],
         )? {
-            failures.insert(m, reason);
+            lifter.lifted_ahead(m, body);
         }
     }
 
@@ -263,13 +265,6 @@ pub(crate) fn write_assemblies_lifting_closed(
         body
     };
 
-    let mut lifter = lift::Lifter::new(library, &image, &parsed, &registration)?;
-    let mut failure_list: Vec<(u32, String)> =
-        failures.iter().map(|(&m, r)| (m, r.clone())).collect();
-    failure_list.sort_by_key(|(m, _)| *m);
-    for (m, reason) in failure_list {
-        lifter.known_failure(m, reason);
-    }
     let proven = lifter.unitask_facts();
     let chosen_set: fathom_cil::det::HashSet<u32> = chosen.iter().copied().collect();
     let mut written: Vec<Option<Written>> = (0..parsed.image_count()).map(|_| None).collect();
@@ -350,7 +345,7 @@ pub(crate) fn write_assemblies_lifting_closed(
             let new_methods: Vec<bool> = (0..parsed.method_count() as usize)
                 .map(|m| method_in_tops(m as u32, &newly_added_tops))
                 .collect();
-            let mut new_failures = screen(
+            for (m, body) in lift_ahead(
                 library,
                 &image,
                 &parsed,
@@ -358,11 +353,8 @@ pub(crate) fn write_assemblies_lifting_closed(
                 &layout,
                 &changed_images,
                 &|m| new_methods[m as usize],
-            )?;
-            new_failures.sort_by_key(|(m, _)| *m);
-            for (m, reason) in new_failures {
-                failures.insert(m, reason.clone());
-                lifter.known_failure(m, reason);
+            )? {
+                lifter.lifted_ahead(m, body);
             }
         }
         for &i in &changed_images {
@@ -398,12 +390,11 @@ pub(crate) fn write_assemblies_lifting_closed(
 /// Code this long (in bytes) takes long enough to analyse to start first.
 const BIG: u64 = 4096;
 
-/// The methods `thread` of `threads` screens, of `sizes` (method, code
+/// The methods `thread` of `threads` lifts, of `sizes` (method, code
 /// size, in order): longest first, each to the thread with the least work
-/// so far (code size plus a fixed cost per method), ties to the lowest
+/// so far ([`cost`]), ties to the lowest
 /// thread. The same on every run for the same thread count.
 fn share(sizes: &[(u32, u64)], threads: usize, thread: usize) -> fathom_cil::det::HashSet<u32> {
-    let cost = |size: u64| size + 256;
     let mut order: Vec<usize> = (0..sizes.len()).collect();
     order.sort_by_key(|&k| std::cmp::Reverse(sizes[k].1));
     let mut load = vec![0u64; threads.max(1)];
@@ -422,9 +413,42 @@ fn share(sizes: &[(u32, u64)], threads: usize, thread: usize) -> fathom_cil::det
     mine
 }
 
-/// The methods of images `chosen` whose bodies do not lift, with why,
-/// found by as many threads as the machine runs at once.
-fn screen(
+/// How many decompiler sessions over a library of `library` bytes fit in
+/// half of this machine's memory: each has its own copy of the library, and
+/// grows by some hundred megabytes over the bodies it analyses.
+fn memory_threads(library: u64) -> usize {
+    let each = (768 << 20) + 4 * library;
+    let memory = physical_memory().unwrap_or(16 << 30);
+    (memory / 2 / each).max(1) as usize
+}
+
+fn physical_memory() -> Option<u64> {
+    if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        return String::from_utf8(out.stdout).ok()?.trim().parse().ok();
+    }
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kilobytes: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kilobytes << 10)
+}
+
+/// How long a body of `size` bytes takes to analyse, roughly: longer ones
+/// take longer per byte, except that the longest are mostly tables.
+fn cost(size: u64) -> u64 {
+    let size = size.min(5000);
+    256 + size + size * size / 256
+}
+
+/// A method's body lifted ahead of writing it, or why it does not lift.
+type Ahead = (u32, std::result::Result<replay::Recorded, String>);
+
+/// Lifts the bodies of the methods of images `chosen` by as many threads as
+/// the machine runs at once, to be written in order afterwards.
+fn lift_ahead(
     library: &[u8],
     image: &image::Image,
     metadata: &metadata::Metadata,
@@ -432,32 +456,23 @@ fn screen(
     layout: &Layout,
     chosen: &[u32],
     lift: &(dyn Fn(u32) -> bool + Sync),
-) -> Result<Vec<(u32, String)>> {
+) -> Result<Vec<Ahead>> {
     if chosen.is_empty() {
         return Ok(Vec::new());
     }
-    // Cap concurrent Ghidra sessions for very large libraries so peak RSS
-    // stays bounded on 16 GiB machines while keeping full throughput on normal builds.
-    let mem_cap = if library.len() >= 64 * 1024 * 1024 {
-        4
-    } else if library.len() >= 32 * 1024 * 1024 {
-        6
-    } else {
-        8
-    };
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
-        .min(mem_cap);
+        .min(memory_threads(library.len() as u64));
     // What a thread's decompiler learnt from the bodies it analysed before
     // (a prototype of shared code, say) can decide whether a body lifts: so
     // each thread gets a fixed share, and the bodies found not to lift are
     // the same on every run (on the same machine). The shares are dealt by
     // how long the bodies take to analyse, roughly: longest first, each to
     // the thread with the least so far.
-    let results: Vec<Result<Vec<(u32, String)>>> = std::thread::scope(|scope| {
+    let results: Vec<Result<Vec<Ahead>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
             .map(|thread| {
-                scope.spawn(move || -> Result<Vec<(u32, String)>> {
+                scope.spawn(move || -> Result<Vec<Ahead>> {
                     let started = std::time::Instant::now();
                     let mut lifter = lift::Lifter::new(library, image, metadata, registration)?;
                     let ready = started.elapsed();
@@ -471,7 +486,7 @@ fn screen(
                         })?;
                     }
                     let mine = share(&sizes, threads, thread);
-                    let mut failed = Vec::new();
+                    let mut done = Vec::new();
                     let mut count = 0;
                     // Long bodies first, so none starts when the rest are done.
                     for big in [true, false] {
@@ -480,7 +495,7 @@ fn screen(
                                 if (lifter.code_size(i, m) >= BIG) == big && mine.contains(&m) {
                                     count += 1;
                                     let at = std::time::Instant::now();
-                                    let result = lifter.screen(e, m);
+                                    let result = lifter.lift_ahead(e, m);
                                     if std::env::var_os("FATHOM_LIFT_TIMES").is_some()
                                         && at.elapsed().as_secs() >= 3
                                     {
@@ -491,9 +506,7 @@ fn screen(
                                             result.as_ref().err()
                                         );
                                     }
-                                    if let Err(reason) = result {
-                                        failed.push((m, reason));
-                                    }
+                                    done.push((m, result));
                                 }
                                 None
                             })?;
@@ -501,11 +514,11 @@ fn screen(
                     }
                     if std::env::var_os("FATHOM_LIFT_TIMES").is_some() {
                         eprintln!(
-                            "screen thread: ready in {ready:.1?}, {count} methods, done at {:.1?}",
+                            "lifting thread: ready in {ready:.1?}, {count} methods, done at {:.1?}",
                             started.elapsed()
                         );
                     }
-                    Ok(failed)
+                    Ok(done)
                 })
             })
             .collect();
@@ -517,12 +530,14 @@ fn screen(
             })
             .collect()
     });
-    let mut failed = Vec::new();
+    let mut done = Vec::new();
     for r in results {
-        failed.extend(r?);
+        done.extend(r?);
     }
     // What another body's analysis taught the decompiler first (a
     // prototype for shared code) may make these lift: they are tried again.
-    failed.retain(|(_, reason)| !reason.starts_with("a call to unknown code"));
-    Ok(failed)
+    done.retain(
+        |(_, body)| !matches!(body, Err(reason) if reason.starts_with("a call to unknown code")),
+    );
+    Ok(done)
 }

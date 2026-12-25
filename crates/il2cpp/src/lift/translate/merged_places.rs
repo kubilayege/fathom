@@ -173,7 +173,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     .string_literal(*idx)
                     .ok_or("string literal")?
                     .to_string();
-                let token = self.e.builder.user_string(&text);
+                let token = self.e.user_string(&text);
                 self.asm.ldstr(token);
             }
             EdgePlaceSource::MergedVar(u) => {
@@ -273,24 +273,41 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // ending in >= 1 `Load` of uniform byte size.
         struct SinkInfo {
             load_size: i64,
+            /// Added to the merged address before every load, and the sums.
+            delta: i64,
+            sums: Vec<VarnodeId>,
             loads: Vec<(OpId, VarnodeId)>,
             direct_load: bool,
             downstream_merges: Vec<VarnodeId>,
         }
         let mut sink_info: HashMap<VarnodeId, SinkInfo> = HashMap::default();
+        // What an op adds to the address `cur`, when a constant.
+        let added = |t: &Self, uop: &PcodeOp, cur: VarnodeId| -> Option<i64> {
+            if uop.get_in(0) != cur {
+                return None;
+            }
+            let c = t.constant(uop.get_in(1))? as i64;
+            match uop.code() {
+                OpCode::IntAdd | OpCode::Ptrsub => Some(c),
+                OpCode::Ptradd => Some(c.wrapping_mul(t.constant(uop.get_in(2))? as i64)),
+                _ => None,
+            }
+        };
         loop {
             sink_info.clear();
             let mut to_remove: Vec<VarnodeId> = Vec::new();
             for &m in candidates.keys() {
                 let mut visited: HashSet<(VarnodeId, bool)> = HashSet::default();
-                let mut stack: Vec<(VarnodeId, bool)> = vec![(m, true)];
+                let mut stack: Vec<(VarnodeId, bool, i64)> = vec![(m, true, 0)];
+                let mut delta: Option<i64> = None;
+                let mut sums: Vec<VarnodeId> = Vec::new();
                 let mut loads: Vec<(OpId, VarnodeId)> = Vec::new();
                 let mut load_size: Option<i64> = None;
                 let mut direct_load = false;
                 let mut downstream_merges: Vec<VarnodeId> = Vec::new();
                 let mut ok = true;
                 let mut saw_use = false;
-                while let Some((cur, is_direct)) = stack.pop() {
+                while let Some((cur, is_direct, sum)) = stack.pop() {
                     if !visited.insert((cur, is_direct)) {
                         continue;
                     }
@@ -310,21 +327,37 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                     ok = false;
                                     break;
                                 }
-                                stack.push((out, is_direct));
+                                if sum != 0 {
+                                    sums.push(out);
+                                }
+                                stack.push((out, is_direct, sum));
+                            }
+                            OpCode::IntAdd | OpCode::Ptradd | OpCode::Ptrsub => {
+                                let Some((out, c)) = uop.get_out().zip(added(self, &uop, cur))
+                                else {
+                                    ok = false;
+                                    break;
+                                };
+                                if matches!(self.space(out).as_str(), "ram" | "stack") {
+                                    ok = false;
+                                    break;
+                                }
+                                sums.push(out);
+                                stack.push((out, is_direct, sum + c));
                             }
                             OpCode::Multiequal => {
                                 let Some(out) = uop.get_out() else {
                                     ok = false;
                                     break;
                                 };
-                                if out == m || !candidates.contains_key(&out) {
+                                if out == m || sum != 0 || !candidates.contains_key(&out) {
                                     ok = false;
                                     break;
                                 }
                                 if is_direct && !downstream_merges.contains(&out) {
                                     downstream_merges.push(out);
                                 }
-                                stack.push((out, false));
+                                stack.push((out, false, 0));
                             }
                             OpCode::Load => {
                                 if uop.num_input() < 2 || uop.get_in(1) != cur {
@@ -344,6 +377,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                         break;
                                     }
                                 }
+                                if delta.is_some_and(|d| d != sum) {
+                                    ok = false;
+                                    break;
+                                }
+                                delta = Some(sum);
                                 if is_direct {
                                     direct_load = true;
                                 }
@@ -359,11 +397,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         break;
                     }
                 }
+                let delta = delta.unwrap_or(0);
+                if delta != 0 && !downstream_merges.is_empty() {
+                    ok = false;
+                }
                 if ok && saw_use && !loads.is_empty() {
                     sink_info.insert(
                         m,
                         SinkInfo {
                             load_size: load_size.unwrap(),
+                            delta,
+                            sums,
                             loads,
                             direct_load,
                             downstream_merges,
@@ -461,6 +505,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         }
                     }
                     if candidates.contains_key(&base_x) {
+                        // Its place would be read before the addition.
+                        if info.delta != 0 {
+                            bad = true;
+                            break;
+                        }
                         if failed_resolve.contains(&base_x) {
                             bad = true;
                             break;
@@ -481,12 +530,22 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     let def_op = self.f.vn(base_x).get_def();
                     let saved = self.current;
                     self.current = def_op;
-                    let addr = self.addr_of(base_x).ok().flatten();
+                    let mut addr = self.addr_of(base_x).ok().flatten();
+                    // An object itself, whose field is reached by what is
+                    // added after the merge.
+                    if addr.is_none() && info.delta != 0 {
+                        addr = self.base_of(base_x).ok().flatten().map(|base| Addr {
+                            base,
+                            offset: 0,
+                            index: None,
+                        });
+                    }
                     self.current = saved;
-                    let Some(addr) = addr else {
+                    let Some(mut addr) = addr else {
                         bad = true;
                         break;
                     };
+                    addr.offset += info.delta;
                     if !self.addr_stable_at_block_end(
                         &addr, def_op, pred, by_block, &op_block, &preds_of,
                     ) {
@@ -838,6 +897,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let rm = &resolved[&m];
             self.sem_overrides.insert(m, Sem::PlaceAddr(rm.ty.clone()));
             let canon_m = self.place_addr_share.get(&m).copied().unwrap_or(m);
+            for &sum in &sink_info[&m].sums {
+                self.sem_overrides
+                    .insert(sum, Sem::PlaceAddr(rm.ty.clone()));
+                self.place_addr_share.insert(sum, canon_m);
+            }
             for (pred, source) in &rm.arms {
                 if let EdgePlaceSource::MergedVar(u) = source {
                     let canon_u = self.place_addr_share.get(u).copied().unwrap_or(*u);

@@ -146,15 +146,37 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// For a field in an explicit-layout union with multiple fields at the
     /// same offset, chooses the field matching `want` (by exact type, generic
-    /// constraint, or unique assignable reference type).
-    pub(super) fn disambiguate_union_place(&self, p: Place, want: Option<&Ty>) -> Place {
-        let Some(w) = want else {
-            return p;
-        };
+    /// constraint, or unique assignable reference type) among those of the
+    /// access's `size`.
+    pub(super) fn disambiguate_union_place(&self, p: Place, want: Option<&Ty>, size: i64) -> Place {
+        let own = self.place_ty(&p);
         let pick = |cands: &[(u32, Ty)]| -> Option<(u32, Ty)> {
             if cands.len() <= 1 {
                 return None;
             }
+            let sized: Vec<(u32, Ty)> = cands
+                .iter()
+                .filter(|(_, t)| self.size_of(t) == size)
+                .cloned()
+                .collect();
+            let cands = if sized.is_empty() { cands } else { &sized };
+            let is_float = |t: &Ty| matches!(t, Ty::Primitive(kind::R4 | kind::R8));
+            // One of the right size when nothing says which: a number's.
+            let any = || {
+                let own_fits = own.as_ref().is_some_and(|t| self.size_of(t) == size);
+                if own_fits || sized.is_empty() {
+                    return None;
+                }
+                let float = want.is_some_and(&is_float);
+                sized
+                    .iter()
+                    .find(|(_, t)| is_float(t) == float && !is_ref(t) && !self.is_struct(t))
+                    .or(sized.first())
+                    .cloned()
+            };
+            let Some(w) = want else {
+                return any();
+            };
             if let Some(m) = cands.iter().find(|(_, t)| t == w) {
                 return Some(m.clone());
             }
@@ -209,7 +231,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     return Some(first.clone());
                 }
             }
-            None
+            any()
         };
         match p {
             Place::Inner {
@@ -598,13 +620,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             fail!("a write to a read-only field of another assembly");
         }
-        if rid <= self.e.builder.row_count(TableId::Field) {
-            let token = Token::new(TableId::Field, rid);
-            let flags = self.e.builder.get(token, 0);
-            self.e.builder.set(token, 0, flags & !0x20);
-        } else {
-            self.e.writable_fields.insert(rid);
-        }
+        self.e.make_writable(rid);
         Ok(())
     }
 
@@ -1409,26 +1425,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         false
     }
 
-    /// Makes a member of this assembly that inlined code uses visible to
-    /// the code it was inlined into: `private` becomes `internal`,
-    /// `protected` becomes `protected internal`. Nothing runs differently.
-    pub(super) fn widen(&mut self, token: Token, column: usize) {
-        if token.rid() > self.e.builder.row_count(TableId::Field)
-            && token.table_id() == Some(TableId::Field)
-        {
-            // The field's row comes later; it is widened when written.
-            self.e.widen_fields.insert(token.rid());
-            return;
-        }
-        let flags = self.e.builder.get(token, column);
-        let wider = match flags & 7 {
-            1 | 2 => 3,
-            4 => 5,
-            other => other,
-        };
-        self.e.builder.set(token, column, (flags & !7) | wider);
-    }
-
     /// Reads instance field `field` of `owner` through the getter that
     /// returns it, when this assembly cannot name the field (the object or
     /// the struct's address pushed): whether it did.
@@ -1534,29 +1530,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if class.is_empty() {
             return self.rt.method_addresses.get(&mi).copied();
         }
-        // Reference type arguments share the code of `object`'s.
-        let canonical: Vec<Ty> = class
-            .iter()
-            .map(|t| {
-                if is_ref(t) {
-                    Ty::Primitive(kind::OBJECT)
-                } else {
-                    t.clone()
-                }
-            })
-            .collect();
-        self.rt
-            .instance_code
-            .get(&(mi, class.to_vec()))
-            .or_else(|| self.rt.instance_code.get(&(mi, canonical)))
-            .or_else(|| {
-                class
-                    .iter()
-                    .all(is_ref)
-                    .then(|| self.rt.class_method_code.get(&mi))
-                    .flatten()
-            })
-            .copied()
+        self.rt.instance_method_code(mi, class)
     }
 
     /// A public non-virtual accessor of instance field `field` of `owner`
@@ -1954,7 +1928,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 def: owner,
                 value_type: false,
             });
-            self.widen(Token::new(TableId::Field, rid), 0);
+            self.e.widen_field(rid);
             // The field's type must be as visible as the field now is.
             if let Some(field_ty) = self
                 .rt

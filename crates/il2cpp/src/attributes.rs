@@ -13,9 +13,9 @@ use crate::Result;
 use crate::assemblies::Emitter;
 use crate::metadata::{Image as MetaImage, NONE};
 use crate::registration::{Ty, kind};
+use fathom_cil::Token;
 use fathom_cil::det::{HashMap, HashSet};
 use fathom_cil::write::compressed_u32 as put_compressed;
-use fathom_cil::{TableId, Token};
 
 /// An emitted metadata row that may own custom attributes.
 #[derive(Clone, Copy, Debug)]
@@ -378,8 +378,7 @@ pub(crate) fn write(e: &mut Emitter, owners: &[Owner]) -> Result<()> {
             };
             let ctor_token = e.method_ref(ctor, None);
             let value = e.builder.blob(&blob);
-            e.builder
-                .add(TableId::CustomAttribute, &[parent.0, ctor_token.0, value]);
+            e.add_attribute(parent, ctor, ctor_token, value);
         }
     }
     Ok(())
@@ -795,10 +794,7 @@ fn write_pre_v29(e: &mut Emitter, image: &MetaImage, owners: &[Owner]) -> Result
             };
             let ctor_token = e.method_ref(ctor, None);
             let value = e.builder.blob(&blob);
-            e.builder.add(
-                TableId::CustomAttribute,
-                &[owner.parent.0, ctor_token.0, value],
-            );
+            e.add_attribute(owner.parent, ctor, ctor_token, value);
         }
     }
     Ok(())
@@ -4021,7 +4017,7 @@ mod tests {
             let asm_attrs = module
                 .relations
                 .custom_attributes
-                .get(&Token::new(TableId::Assembly, 1));
+                .get(&Token::new(fathom_cil::TableId::Assembly, 1));
             assert_eq!(
                 asm_attrs.map(Vec::len),
                 Some(1),

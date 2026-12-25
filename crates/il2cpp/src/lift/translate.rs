@@ -30,7 +30,7 @@ use crate::metadata::NONE;
 use crate::registration::{Ty, TypeUse, kind};
 use fathom_cil::det::{HashMap, HashSet};
 use fathom_cil::sig::TypeSig;
-use fathom_cil::write::{self, Body};
+use fathom_cil::write::Body;
 use fathom_cil::{TableId, Token};
 use ghidra_decompiler::architecture::Architecture;
 use ghidra_decompiler::block::BlockId;
@@ -89,7 +89,16 @@ pub struct ClassLayout {
 
 /// Request from the translator to re-analyse an indirect call at `callpoint`
 /// with a substituted prototype: `(callpoint, method, class_args, method_args)`.
-pub type CallProtoRequest = (u64, u32, Vec<Ty>, Vec<Ty>);
+#[derive(Clone, Debug)]
+pub struct CallProtoRequest {
+    /// The address of the call.
+    pub callpoint: u64,
+    pub method: u32,
+    pub class_args: Vec<Ty>,
+    pub method_args: Vec<Ty>,
+    /// The method spec called, whose prototype is asked for instead.
+    pub spec: Option<u32>,
+}
 
 /// `ty` with a class's type parameters (`!n`) and a method's (`!!n`)
 /// replaced by the arguments given; ones without an argument stay.
@@ -815,7 +824,9 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     /// ordered/unordered comparison instead of reusing the mismatched local.
     float_cmp_nan: HashMap<VarnodeId, bool>,
     /// Optional substituted prototype request for an indirect call re-analysis.
-    call_proto_req: &'e mut Option<CallProtoRequest>,
+    call_proto_req: &'e mut Vec<CallProtoRequest>,
+    /// Classes whose templates a pass had no answer for: asked for together.
+    wanted_templates: Vec<u32>,
 }
 
 /// Unique key for a `PcodeOp` within a `Funcdata`.
@@ -832,7 +843,7 @@ fn int_ty(size: i32) -> Ty {
     })
 }
 
-fn is_ref(ty: &Ty) -> bool {
+pub(super) fn is_ref(ty: &Ty) -> bool {
     match ty {
         Ty::Primitive(k) => matches!(*k, kind::STRING | kind::OBJECT),
         Ty::Def { value_type, .. } | Ty::GenericInst { value_type, .. } => !value_type,
@@ -866,7 +877,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         class_rgctx: &'x [(i32, u32)],
         fixed_calls: &'x HashSet<u64>,
         eh_sites: &'x [crate::image::EhSite],
-        call_proto_req: &'e mut Option<CallProtoRequest>,
+        call_proto_req: &'e mut Vec<CallProtoRequest>,
     ) -> Self {
         Self {
             f,
@@ -973,6 +984,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             fill_stack: Vec::new(),
             float_cmp_nan: HashMap::default(),
             call_proto_req,
+            wanted_templates: Vec::new(),
         }
     }
 
@@ -982,8 +994,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// Groups varnodes into variables: SSA webs joined by MULTIEQUAL and
-    /// INDIRECT, and each stack slot as one variable (its address may be
-    /// taken). Ghidra's own high variables also merge unrelated values
+    /// INDIRECT, and each stack slot whose address may be taken as one
+    /// variable (another slot only holds what registers had no room for, and
+    /// unrelated values at that, some of them alive together). Ghidra's own high variables also merge unrelated values
     /// that share a register, which would give one local several types.
     fn build_classes(&mut self) {
         let f = self.f;
@@ -1016,7 +1029,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 all.push(v);
                 let n = f.vn(v);
-                if n.get_space().is_some_and(|s| s.get_name() == "stack") {
+                if n.is_addr_tied() && n.get_space().is_some_and(|s| s.get_name() == "stack") {
                     let first = *slots.entry((n.get_offset(), n.get_size())).or_insert(v);
                     unions.push((first, v));
                 }

@@ -117,7 +117,20 @@ struct ReturnTarget {
     finally_depth: usize,
 }
 
+/// Whether `line` declares a variable in a pattern (`x is T t ? …`): two of
+/// it, one inside the other's block, do not compile.
+fn declares_a_pattern_variable(line: &str) -> bool {
+    line.split(" is ").skip(1).any(|rest| {
+        rest.split(" ?")
+            .next()
+            .is_some_and(|pattern| pattern.contains(' ') && !pattern.starts_with("not "))
+    })
+}
+
 fn classify_return_line(line: &str) -> Option<(bool, bool)> {
+    if declares_a_pattern_variable(line) {
+        return None;
+    }
     if line == "return;" {
         return Some((true, true));
     }

@@ -354,7 +354,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.asm.stloc(local);
             actual = d;
         }
-        let label = self.labels[&actual];
+        let Some(&label) = self.labels.get(&actual) else {
+            fail!("a jump to a block never written");
+        };
         if self
             .eh
             .as_ref()

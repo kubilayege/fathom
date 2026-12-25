@@ -4,11 +4,13 @@
 use crate::Result;
 use crate::image::EhSite;
 use fathom_cil::det::HashMap;
+use ghidra_decompiler::action::BREAK_START;
 use ghidra_decompiler::address::Address;
 use ghidra_decompiler::architecture::Architecture;
 use ghidra_decompiler::arena::ArenaId;
 use ghidra_decompiler::block::{BlockKind, FlowBlock};
 use ghidra_decompiler::database::{Database, SymbolId, SymbolKind};
+use ghidra_decompiler::embedded_languages::EMBEDDED_FILES;
 use ghidra_decompiler::flow::{ERROR_BADDATA, ERROR_UNIMPLEMENTED, FlowInfo};
 use ghidra_decompiler::fspec::{FuncProto, PrototypePieces};
 use ghidra_decompiler::funcdata::Funcdata;
@@ -177,6 +179,117 @@ fn install_arm32_softfp_model(architecture: &mut Architecture) -> Result<()> {
     Ok(())
 }
 
+/// Ghidra's AAPCS64 model with a missing part put in: once a struct of
+/// floats does not fit in the registers left, every float after it goes on
+/// the stack too (rule C.3). Ghidra takes away registers for the struct's
+/// size only, counting 16 bytes for each, so a `float` after a `Vector3`
+/// that went on the stack was read from `s7`.
+fn install_arm64_model(architecture: &mut Architecture) -> Result<()> {
+    let spec = EMBEDDED_FILES
+        .iter()
+        .find(|f| f.path.ends_with("AARCH64.cspec"))
+        .and_then(|f| std::str::from_utf8(f.data).ok())
+        .ok_or("no ARM64 compiler spec")?;
+    let start = spec
+        .find("<prototype name=\"__cdecl\"")
+        .ok_or("no ARM64 prototype")?;
+    let end = spec[start..]
+        .find("</prototype>")
+        .ok_or("no end of the ARM64 prototype")?;
+    let partly = "<consume_extra storage=\"float\"/>";
+    let model = &spec[start..start + end + "</prototype>".len()];
+    if model.matches(partly).count() != 1 {
+        return Err("another ARM64 prototype than expected".into());
+    }
+    let model = model
+        .replace(partly, "<consume_remaining storage=\"float\"/>")
+        .replace("name=\"__cdecl\"", "name=\"__aapcs64\"");
+    let manager = architecture.manager.clone();
+    let trans = architecture.translate.clone();
+    let mut decoder = XmlDecode::new(Some(&manager), 0);
+    decoder.set_translate(trans.as_deref());
+    decoder.ingest_stream(&mut model.as_bytes()).map_err(err)?;
+    let model_id = architecture.decode_proto(&mut decoder).map_err(err)?;
+    architecture.set_default_model(model_id);
+    Ok(())
+}
+
+/// Makes the analysis stop before each dead code pass, for
+/// [`keep_filled_locals`]. The two passes share a name; the inner one is
+/// renamed so that each can be found.
+fn stop_before_dead_code(architecture: &mut Architecture) -> Result<()> {
+    architecture
+        .with_current_action(|action, _| {
+            let inner = action.get_sub_action("mainloop:deadcode").map(|a| {
+                a.base_mut().name = "innerdeadcode".to_string();
+                a.base_mut().breakpoint |= BREAK_START;
+            });
+            let outer = action
+                .get_sub_action("fullloop:deadcode")
+                .map(|a| a.base_mut().breakpoint |= BREAK_START);
+            Ok(inner.and(outer).is_some())
+        })
+        .map_err(err)?
+        .then_some(())
+        .ok_or_else(|| "no dead code pass to stop at".to_string().into())
+}
+
+/// Runs the current action to its end.
+fn run_action(
+    function: &mut Funcdata,
+    architecture: &mut Architecture,
+) -> ghidra_decompiler::error::Result<i32> {
+    architecture.with_current_action(|action, architecture| {
+        action.reset(function, architecture);
+        loop {
+            let result = action.perform(function, architecture)?;
+            if result >= 0 {
+                return Ok(result);
+            }
+            keep_filled_locals(function);
+        }
+    })
+}
+
+/// Counts what a call leaves in a local passed to it by address as written.
+///
+/// Ghidra drops the values a method leaves in memory a later call may read
+/// when they come from nothing but unset stack. A local only ever filled
+/// through its address is such stack to it, so `SinCos(a, out s, out c);
+/// view.up = new(s, c); view.Project(…)` lost its second statement.
+fn keep_filled_locals(function: &mut Funcdata) {
+    let mut filled = Vec::new();
+    let mut cur = function.begin_op_alive();
+    while let Some(id) = cur {
+        let op = function.op(id);
+        if op.code() == OpCode::Indirect
+            && !op.is_indirect_store()
+            && let Some(out) = op.get_out()
+            && !function.vn(out).is_direct_write()
+            && function
+                .vn(out)
+                .get_space()
+                .is_some_and(|s| s.get_name() == "stack")
+        {
+            filled.push(out);
+        }
+        cur = function.obank.next_in_list(id, PcodeOp::INSERT_LIST);
+    }
+    for &v in &filled {
+        function.vn_mut(v).set_direct_write();
+    }
+    while let Some(v) = filled.pop() {
+        for op in function.vn(v).descend().to_vec() {
+            if let Some(out) = function.op(op).get_out()
+                && !function.vn(out).is_direct_write()
+            {
+                function.vn_mut(out).set_direct_write();
+                filled.push(out);
+            }
+        }
+    }
+}
+
 fn set_arm_tmode(architecture: &mut Architecture, address: u64, length: u64, thumb: bool) {
     let Some(space) = architecture.manager.get_default_code_space() else {
         return;
@@ -214,7 +327,10 @@ impl Session {
             {
                 architecture.set_default_model(softfp);
             }
+        } else if program.language_id().starts_with("AARCH64") {
+            install_arm64_model(program.architecture())?;
         }
+        stop_before_dead_code(program.architecture())?;
         Ok(Self {
             program,
             is_32bit,
@@ -495,10 +611,7 @@ impl Session {
                         )?;
                     }
                 }
-                let mut analysis = architecture.with_current_action(|action, architecture| {
-                    action.reset(function, architecture);
-                    action.perform(function, architecture)
-                });
+                let mut analysis = run_action(function, architecture);
                 // Ghidra's ActionRestartGroup calls clear_analysis and re-runs
                 // plain follow_flow (without our EH landing pads) when it
                 // learns a dead-code delay or prototype override. Because
@@ -520,10 +633,7 @@ impl Session {
                             no_throw,
                             architecture,
                         )?;
-                        analysis = architecture.with_current_action(|action, architecture| {
-                            action.reset(function, architecture);
-                            action.perform(function, architecture)
-                        });
+                        analysis = run_action(function, architecture);
                     }
                     if analysis.is_ok() && !has_eh_sentinel(function) {
                         reclaim_function(function, architecture, first_new)?;

@@ -7,9 +7,9 @@ the Android IL2CPP game corpus.
 
 Default root: `$FATHOM_CORPUS` (defaults to `~/.cache/fathom/corpus`).
 
-The 11 games are listed in `games.txt` as `<group> <package>`:
-- `corpus31`: 6 Unity metadata v31 games (including `com.joygame.beecolony` and `com.joygame.packwars`)
-- `corpus39`: 5 Unity metadata v39 games
+The 18 games are listed in `games.txt` as `<group> <package>`:
+- `corpus31`: 11 Unity metadata v31 games (including `com.joygame.beecolony` and `com.joygame.packwars`)
+- `corpus39`: 7 Unity metadata v39 games
 
 Each game's extracted APK inputs live under:
 ```
@@ -82,6 +82,9 @@ $FATHOM_CORPUS/<group>/<package>/in/
   every checkpoint; the counts must not increase.
   `uv run tools/corpus/bugshapes.py` (or `python3` with `tree_sitter` and
   `tree_sitter_c_sharp` importable; `--json OUT` for a full report).
+- `../difftest/corpus.sh OUT_ROOT` — runs every game's lifted methods and the
+  machine code they came from on the same inputs and compares what they do
+  (see `../difftest/README.md`).
 - `fidelity-triage.json` — seeded random sample of `differs` methods triaged as
   `equivalent`, `wrong`, or `unclear` with one-line reasons, root-cause groups,
   and normalized lifted body hashes.

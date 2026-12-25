@@ -608,6 +608,8 @@ pub struct ModuleWriter<'u, 'a> {
     uses_runtime: bool,
     /// Whether a method pins an object, which `PinTarget` (and `Unsafe`) serves.
     uses_pin_target: bool,
+    /// The lines of the operator C# needs next to the one just written.
+    missing_operator: Option<Vec<String>>,
     /// Constructor bodies of the type being written, translated before its
     /// fields so their field initializers can go on the declarations.
     ctor_bodies: HashMap<u32, (String, Option<String>)>,
@@ -887,6 +889,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             nested,
             uses_runtime: false,
             uses_pin_target: false,
+            missing_operator: None,
             ctor_bodies: HashMap::default(),
             primary: None,
             last_async: false,
@@ -1981,16 +1984,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             "class"
         };
         // Await cannot be in an unsafe context: a type with async methods
-        // marks its other members unsafe instead.
-        let has_async = !interface
-            && self
-                .universe
-                .module(self.module)
-                .metadata()
-                .type_methods(rid)
-                .unwrap_or_default()
-                .into_iter()
-                .any(|m| self.is_async(m));
+        // marks its other members unsafe instead, as does a type around it.
+        let has_async = self.has_async(rid);
         let saved_safe = std::mem::replace(&mut self.safe_type, has_async);
         if !has_async {
             modifiers.insert(1, "unsafe".into());
@@ -2089,6 +2084,9 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             let start = self.out.len();
             let from = self.inlined.len();
             self.write_method(method, &generics, &name, interface, value_type);
+            for line in self.missing_operator.take().unwrap_or_default() {
+                self.line(line);
+            }
             self.push_member(vec![method], start, from);
             let raw = MethodDefRow::read(self.tables(), method)
                 .map(|row| self.string(row.name))
@@ -3220,6 +3218,21 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
     }
 
     /// Whether a method of this module is an async method's kickoff.
+    /// Whether type `rid`, or a type in it, has async methods.
+    fn has_async(&self, rid: u32) -> bool {
+        self.universe
+            .module(self.module)
+            .metadata()
+            .type_methods(rid)
+            .unwrap_or_default()
+            .into_iter()
+            .any(|m| self.is_async(m))
+            || self
+                .nested
+                .get(&rid)
+                .is_some_and(|types| types.iter().any(|&t| self.has_async(t)))
+    }
+
     fn is_async(&self, rid: u32) -> bool {
         self.has_attribute(
             Token::new(TableId::MethodDef, rid),
@@ -3914,7 +3927,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 .get(index.0)
                 .unwrap_or_default()
         };
-        let mut ctors: Vec<MethodSig> = Vec::new();
+        let mut ctors: Vec<(MethodSig, u32)> = Vec::new();
         for ctor in base_module
             .metadata()
             .type_methods(base.rid)
@@ -3936,23 +3949,38 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             let Ok(signature) = sig::method(blob(ctor_row.signature)) else {
                 continue;
             };
-            ctors.push(signature);
+            ctors.push((signature, ctor));
         }
-        if ctors.iter().any(|c| c.params.is_empty()) {
+        if ctors.iter().any(|(c, _)| c.params.is_empty()) {
             return None;
         }
-        let fewest = ctors.iter().min_by_key(|c| c.params.len())?;
+        let (fewest, ctor) = ctors.iter().min_by_key(|(c, _)| c.params.len())?;
+        let id = MethodDefId {
+            module: base.module,
+            rid: *ctor,
+        };
+        let modes = param_modes(self.universe, id, fewest);
         let count = fewest.params.len();
-        let same_arity = ctors.iter().filter(|c| c.params.len() == count).count() > 1;
+        let same_arity = ctors
+            .iter()
+            .filter(|(c, _)| c.params.len() == count)
+            .count()
+            > 1;
         let ambiguous = ctors.len() > 1;
         let namer = TypeNamer {
             universe: self.universe,
             module: base.module,
         };
         let mut args = Vec::new();
-        for param in &fewest.params {
+        for (param, mode) in fewest.params.iter().zip(modes) {
             let generic = format!("{param:?}").contains("Var(");
-            if matches!(param, TypeSig::ByRef(_)) || (same_arity && generic) {
+            let param = match param {
+                // A value may stand for an `in` parameter.
+                TypeSig::ByRef(inner) if mode == "in" => inner,
+                TypeSig::ByRef(_) => return None,
+                other => other,
+            };
+            if same_arity && generic {
                 return None;
             }
             args.push(if ambiguous && !generic {
@@ -4582,7 +4610,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             .get(&rid)
             .and_then(|&owner| TypeDefRow::read(self.tables(), owner).ok())
             .is_some_and(|row| self.string(row.name).starts_with('<'));
-        if name.starts_with('<') && !owner_generated {
+        if name.starts_with('<') && !owner_generated && flags & 0x40 == 0 {
             modifiers.push("private");
         } else {
             modifiers.push(Self::member_visibility(flags));
@@ -4752,6 +4780,60 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
         None
     }
 
+    /// C# has `==` and `!=`, `<` and `>`, `<=` and `>=` in pairs only: the
+    /// one the build's stripping left out, written with the other.
+    fn missing_operator(
+        &self,
+        rid: u32,
+        symbol: &str,
+        modifiers: &str,
+        params: &str,
+        names: &[String],
+    ) -> Option<Vec<String>> {
+        let (partner, name) = match symbol {
+            "==" => ("!=", "op_Inequality"),
+            "!=" => ("==", "op_Equality"),
+            "<" => (">", "op_GreaterThan"),
+            ">" => ("<", "op_LessThan"),
+            "<=" => (">=", "op_GreaterThanOrEqual"),
+            ">=" => ("<=", "op_LessThanOrEqual"),
+            _ => return None,
+        };
+        let signature = |rid: u32| {
+            let row = MethodDefRow::read(self.tables(), rid).ok()?;
+            let blobs = &self.universe.module(self.module).metadata().blobs;
+            Some((self.string(row.name), blobs.get(row.signature.0).ok()?))
+        };
+        let (_, own) = signature(rid)?;
+        let relations = &self.universe.module(self.module).relations;
+        let owner = *relations.method_owner.get(&rid)?;
+        let metadata = self.universe.module(self.module).metadata();
+        for other in metadata.type_methods(owner).unwrap_or_default() {
+            if signature(other).is_some_and(|(n, sig)| n == name && sig == own) {
+                return None;
+            }
+        }
+        let [a, b] = names else { return None };
+        let value = if matches!(symbol, "==" | "!=") {
+            format!("!({a} {symbol} {b})")
+        } else {
+            // `a > b` is `b < a`, where both are of one type.
+            let ty = params.split_once(&format!(" {a}, "))?.0;
+            if params != format!("{ty} {a}, {ty} {b}") {
+                return None;
+            }
+            format!("{b} {symbol} {a}")
+        };
+        Some(vec![
+            String::new(),
+            "// fathom: not in the build (stripped); C# needs the pair".to_string(),
+            format!("{modifiers} bool operator {partner}({params})"),
+            "{".to_string(),
+            format!("    return {value};"),
+            "}".to_string(),
+        ])
+    }
+
     fn write_method(
         &mut self,
         rid: u32,
@@ -4884,6 +4966,13 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             && operator_declaration(&raw).is_some()
         {
             let symbol = operator_declaration(&raw).expect("checked");
+            self.missing_operator = self.missing_operator(
+                rid,
+                symbol,
+                &modifiers.join(" "),
+                &params,
+                &context.arg_names,
+            );
             match symbol {
                 "implicit" | "explicit" => {
                     format!("{} {symbol} operator {ret}({params})", modifiers.join(" "))

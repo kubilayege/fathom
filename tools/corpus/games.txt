@@ -12,3 +12,10 @@ corpus39 com.pile.pop
 corpus39 com.rotatelab.cubeblast
 corpus39 com.tripledot.blockorder
 corpus39 com.tidyup.game
+corpus31 com.beecomgames.voxaboom
+corpus31 com.Garawell.LoopDefense
+corpus31 com.unicostudio.mindstackcard
+corpus31 com.peb.whackstack
+corpus31 com.cyphergames.royalsmash
+corpus39 com.mbs.ninjasort
+corpus39 com.vs.antflow

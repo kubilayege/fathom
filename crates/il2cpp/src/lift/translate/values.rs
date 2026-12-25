@@ -171,6 +171,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             OpCode::Copy | OpCode::Cast | OpCode::Indirect => match self.sem(input(0))? {
                 Sem::Value => Sem::Value,
+                // Nor does one written right before it (the runtime's own
+                // functions, such as a write barrier, leave it alone).
+                Sem::Usage(Usage::String(_))
+                    if op.code() == OpCode::Indirect
+                        && self.space(v) == "stack"
+                        && self.passed_managed(op) =>
+                {
+                    Sem::Value
+                }
                 other => other,
             },
             OpCode::Multiequal => {
@@ -341,7 +350,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Some(k @ (Sem::MethodInfo | Sem::Ignore | Sem::Global(_) | Sem::Mixed(_))) => k,
                     Some(k) => {
                         for x in plain {
-                            if !self.copies_of(x, h)
+                            if !self.carries(x, v, &k)?
                                 && !(k == Sem::Packed && self.sem(x)? == Sem::Packed)
                             {
                                 return Ok(Sem::Mixed(format!("a merge of a value with {k:?}")));
@@ -860,24 +869,30 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         true
     }
 
-    /// Whether `x` is only a copy of high variable `h` (a loop carrying a
-    /// value along).
-    pub(super) fn copies_of(&self, mut x: VarnodeId, h: Option<u32>) -> bool {
-        for _ in 0..16 {
-            if h.is_some()
-                && self.key(x) == h
-                && self.def(x).is_none_or(|d| d.code() == OpCode::Multiequal)
-            {
-                return true;
+    /// Whether `x` brings the merge `v` nothing but `kind`: a loop carrying
+    /// `v` along, or merges of what is `kind` itself.
+    fn carries(&mut self, x: VarnodeId, v: VarnodeId, kind: &Sem) -> R<bool> {
+        let mut seen = HashSet::default();
+        let mut work = vec![x];
+        while let Some(x) = work.pop() {
+            if x == v || !seen.insert(x) {
+                continue;
             }
             match self.def(x) {
                 Some(op) if matches!(op.code(), OpCode::Copy | OpCode::Cast | OpCode::Indirect) => {
-                    x = op.get_in(0)
+                    work.push(op.get_in(0));
                 }
-                _ => return false,
+                Some(op) if op.code() == OpCode::Multiequal => {
+                    work.extend((0..op.num_input()).map(|i| op.get_in(i)));
+                }
+                // A register nothing gave a value holds nothing to bring.
+                None if !self.f.vn(x).is_constant()
+                    && !matches!(self.input_arg(x), Ok(Some(_))) => {}
+                _ if self.sem(x)? == *kind => {}
+                _ => return Ok(false),
             }
         }
-        false
+        Ok(true)
     }
 
     /// Follows copies back to the varnode a value is computed in.
@@ -2058,7 +2073,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Some(p) => {
                         let p = if self.has_union_siblings(&p) {
                             let want = self.use_type(v, 0)?;
-                            self.disambiguate_union_place(p, want.as_ref())
+                            let size = i64::from(self.f.vn(v).get_size());
+                            self.disambiguate_union_place(p, want.as_ref(), size)
                         } else {
                             p
                         };

@@ -437,6 +437,66 @@ impl Asm {
     }
 }
 
+/// A local that is read though nothing ever sets it: the machine code
+/// filled it in a way the lifter did not see, and the IL would go on with
+/// zeros. Copies into locals that are themselves never read do not count.
+pub fn unset_local_read(code: &[u8]) -> Option<u16> {
+    use fathom_cil::opcodes::{Operand, decode};
+    let insts = decode(code).ok()?;
+    let local = |i: usize| -> Option<(u16, u16)> {
+        let inst = insts.get(i)?;
+        match (inst.opcode.value, &inst.operand) {
+            (op @ (0xfe0c..=0xfe0e), Operand::Var(n)) => Some((op, *n)),
+            _ => None,
+        }
+    };
+    let mut set = std::collections::HashSet::new();
+    let mut read = std::collections::BTreeSet::new();
+    // Plain copies: (from, to).
+    let mut copies = Vec::new();
+    for i in 0..insts.len() {
+        match local(i) {
+            Some((0xfe0c, n)) => match local(i + 1) {
+                Some((0xfe0e, to)) => copies.push((n, to)),
+                _ => {
+                    read.insert(n);
+                }
+            },
+            Some((0xfe0e, n)) => {
+                if i == 0 || !matches!(local(i - 1), Some((0xfe0c, _))) {
+                    set.insert(n);
+                }
+            }
+            // `ldobj` and `ldfld` only read through the address; whatever
+            // else takes it may write.
+            Some((_, n)) => match insts.get(i + 1).map(|next| next.opcode.value) {
+                Some(0x71 | 0x7b) => {
+                    read.insert(n);
+                }
+                _ => {
+                    set.insert(n);
+                }
+            },
+            None => {}
+        }
+    }
+    loop {
+        let before = (set.len(), read.len());
+        for &(from, to) in &copies {
+            if set.contains(&from) {
+                set.insert(to);
+            }
+            if read.contains(&to) {
+                read.insert(from);
+            }
+        }
+        if (set.len(), read.len()) == before {
+            break;
+        }
+    }
+    read.into_iter().find(|n| !set.contains(n))
+}
+
 /// Drops the cast checks at `checks` (each `ldloc|ldarg x; castclass K;
 /// pop`, overwritten with `nop`s) after which the code always goes on, in
 /// the same exception regions, through loads that neither throw nor change
@@ -512,5 +572,46 @@ fn drop_redundant_cast_checks(code: &mut [u8], checks: &[u32], regions: &[(u32, 
             let end = pop.offset as usize + 1;
             code[check as usize..end].fill(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unset_locals() {
+        let code = |build: fn(&mut Asm)| {
+            let mut asm = Asm::default();
+            build(&mut asm);
+            asm.code
+        };
+        // Read, never set.
+        let c = code(|a| {
+            a.ldloc(1);
+            a.pop();
+        });
+        assert_eq!(unset_local_read(&c), Some(1));
+        // Set through its address.
+        let c = code(|a| {
+            a.ldloca(1);
+            a.initobj(Token(0x0200_0001));
+            a.ldloc(1);
+            a.pop();
+        });
+        assert_eq!(unset_local_read(&c), None);
+        // Copied into a local nothing reads, then into one that is read.
+        let c = code(|a| {
+            a.ldloc(1);
+            a.stloc(2);
+        });
+        assert_eq!(unset_local_read(&c), None);
+        let c = code(|a| {
+            a.ldloc(1);
+            a.stloc(2);
+            a.ldloca(2);
+            a.ldobj(Token(0x0200_0001));
+        });
+        assert_eq!(unset_local_read(&c), Some(1));
     }
 }

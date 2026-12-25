@@ -461,7 +461,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .string_literal(index)
                 .ok_or("string literal")?
                 .to_string();
-            let token = self.e.builder.user_string(&text);
+            let token = self.e.user_string(&text);
             self.asm.ldstr(token);
             self.store_direct(v)?;
         }
@@ -503,7 +503,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .string_literal(literals[1])
                 .ok_or("string literal")?
                 .to_string();
-            let tok1 = self.e.builder.user_string(&t1);
+            let tok1 = self.e.user_string(&t1);
             self.asm.ldstr(tok1);
             self.store_direct(v)?;
             self.asm.br(end);
@@ -514,7 +514,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .string_literal(literals[0])
                 .ok_or("string literal")?
                 .to_string();
-            let tok0 = self.e.builder.user_string(&t0);
+            let tok0 = self.e.user_string(&t0);
             self.asm.ldstr(tok0);
             self.store_direct(v)?;
             self.asm.place(end);
@@ -538,7 +538,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .string_literal(str_idx)
                 .ok_or("string literal")?
                 .to_string();
-            let token = self.e.builder.user_string(&text);
+            let token = self.e.user_string(&text);
             self.asm.ldstr(token);
             self.store_direct(v)?;
             self.asm.br(end);
@@ -906,9 +906,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return Ok(false);
         }
         for (_, ty, vn) in &writes {
-            // A constant lane is only written to an integer local.
+            // A constant lane is only written to a number.
             if !matches!(vn, Some(Lane::Value(_)))
-                && !matches!(ty, Ty::Primitive(k) if (kind::BOOLEAN..=kind::U8).contains(k))
+                && !matches!(ty, Ty::Primitive(k) if (kind::BOOLEAN..=kind::R8).contains(k))
             {
                 return Ok(false);
             }
@@ -924,6 +924,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 None => Some(0),
             };
             match c {
+                Some(c) if ty == Ty::Primitive(kind::R4) => {
+                    self.asm.ldc_r4(f32::from_bits(c as u32));
+                }
+                Some(c) if ty == Ty::Primitive(kind::R8) => self.asm.ldc_r8(f64::from_bits(c)),
                 Some(c) if self.size_of(&ty) == 8 => self.asm.ldc_i8(c as i64),
                 Some(c) => self.asm.ldc_i4(c as u32 as i32),
                 None => {}

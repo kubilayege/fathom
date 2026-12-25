@@ -1913,7 +1913,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     continue;
                 }
                 let Some(tmpls) = self.ext_templates.get(&owner) else {
-                    fail!("NEEDEXT:{owner}");
+                    self.wanted_templates.push(owner);
+                    continue;
                 };
                 let mut candidates: Vec<&ExtTemplate> = tmpls
                     .iter()
@@ -2276,7 +2277,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 continue;
             }
             let Some(tmpls) = self.ext_templates.get(&owner) else {
-                fail!("NEEDEXT:{owner}");
+                self.wanted_templates.push(owner);
+                continue;
             };
             // Determine the instantiated element type of `throw_callee`.
             let call_elem_ty = if let Some(sp) = &c.spec
@@ -2489,10 +2491,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if ancestors.is_empty() {
                     continue;
                 }
-                for &(_, owner_def, _, _) in &ancestors {
-                    if !self.ext_templates.contains_key(&owner_def) {
-                        fail!("NEEDEXT:{owner_def}");
-                    }
+                let missing: Vec<u32> = ancestors
+                    .iter()
+                    .map(|&(_, owner_def, _, _)| owner_def)
+                    .filter(|owner_def| !self.ext_templates.contains_key(owner_def))
+                    .collect();
+                if !missing.is_empty() {
+                    self.wanted_templates.extend(missing);
+                    continue;
                 }
 
                 // Walk backward from `ci_blk` (supporting both linear forced chains and

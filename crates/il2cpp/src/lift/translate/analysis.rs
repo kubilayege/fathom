@@ -2,6 +2,7 @@
 //! constructors, what stack slots hold, and arguments nothing reads.
 
 use super::*;
+use crate::lift::dead::{Use, argument_use};
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Finds base constructor calls on new objects of a derived class (an
@@ -88,6 +89,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 let kd = self.rt.metadata.type_def(k).ok_or("type")?;
                 let mut found = Vec::new();
+                let missing =
+                    (kd.method_start..kd.method_start + u32::from(kd.method_count)).any(|mi| {
+                        self.rt
+                            .metadata
+                            .method(mi)
+                            .is_some_and(|m| m.name == ".ctor" && m.flags & 0x10 == 0)
+                            && !self.templates.contains_key(&mi)
+                    });
+                if missing {
+                    self.wanted_templates.push(k);
+                    continue;
+                }
                 for mi in kd.method_start..kd.method_start + u32::from(kd.method_count) {
                     let Some(m) = self.rt.metadata.method(mi) else {
                         continue;
@@ -96,8 +109,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         continue;
                     }
                     let template = match self.templates.get(&mi) {
-                        None => fail!("NEEDCTOR:{k}"),
-                        Some(None) => continue,
+                        None | Some(None) => continue,
                         Some(Some(t)) => t.clone(),
                     };
                     if let Some(args) = self.match_template(
@@ -2100,6 +2112,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if super::values::bit_cast(&actual, param).is_some() {
             return Ok(true);
         }
+        // A struct of one field is passed as that field.
+        if self.is_struct(&actual)
+            && let Some(leaves) = self.leaves(
+                Place::Local {
+                    local: u16::MAX,
+                    ty: actual.clone(),
+                },
+                &actual,
+            )
+            && let [(0, _, only)] = leaves.as_slice()
+            && self.size_of(only) == self.size_of(&actual)
+            && (self.fits(only, param) || super::values::bit_cast(only, param).is_some())
+        {
+            return Ok(true);
+        }
         if self.fits(&actual, param)
             || self
                 .tested(arg)
@@ -2159,6 +2186,48 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         Ok(true)
+    }
+
+    /// Whether the code a call runs reads parameter `k` (`this` first).
+    fn argument_use(&mut self, op: &PcodeOp, k: usize) -> R<Use> {
+        if op.code() != OpCode::Call || self.rt.image.is_32bit() {
+            return Ok(Use::Unknown);
+        }
+        let target = self.target(op);
+        let Ok(Some(callee)) = self.callee(op) else {
+            return Ok(Use::Unknown);
+        };
+        let (class, generic) = callee.spec.as_ref().map_or((Vec::new(), Vec::new()), |s| {
+            (s.class_args.clone(), s.method_args.clone())
+        });
+        let m = self.rt.metadata.method(callee.method).ok_or("method")?;
+        let mut slots = Vec::new();
+        if !callee.is_static {
+            slots.push(Slot::Pointer);
+        }
+        for i in 0..u32::from(m.parameter_count) {
+            let p = self
+                .rt
+                .metadata
+                .parameter(m.parameter_start + i)
+                .ok_or("parameter")?;
+            let u = self.rt.registration.type_use(p.type_index);
+            slots.push(if self.rt.fully_shared_param(target, callee.method, i) {
+                Slot::Pointer
+            } else {
+                crate::lift::slot(
+                    &self.rt.layouts,
+                    &TypeUse {
+                        ty: subst(&u.ty, &class, &generic),
+                        ..u
+                    },
+                )
+            });
+        }
+        Ok(match abi::assign(&slots).get(k) {
+            Some(Some((false, r))) => argument_use(self.rt, target, *r),
+            _ => Use::Unknown,
+        })
     }
 
     /// Finds call arguments the caller never set: the register still holds
@@ -2246,9 +2315,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 self.space(self.root(arg)) != "stack"
                                     && !self.arg_fits_param(arg, param)?
                             }
+                            // The same of a field of a struct an earlier
+                            // call returned in registers.
+                            Sem::Packed if is_ref(param) && self.f.vn(arg).get_size() == 8 => {
+                                match self.part(arg, 0, 8)? {
+                                    Some(part) => self
+                                        .part_ty(&part)?
+                                        .is_some_and(|t| is_ref(&t) && !self.fits(&t, param)),
+                                    None => false,
+                                }
+                            }
                             _ => false,
                         }
                     };
+                    // What the callee reads was put there for it: the type
+                    // this method gives the value is what is wrong.
+                    if dead && !is_receiver && self.argument_use(op, k)? == Use::Read {
+                        fail!("an argument the callee reads as another type");
+                    }
                     if dead {
                         self.dead_args.insert((o, slot));
                         if is_receiver {

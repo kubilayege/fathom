@@ -713,12 +713,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                     if !fixed
                                         && (op.num_input() != 4 || self.is_struct(&info.elem_ty))
                                     {
-                                        *self.call_proto_req = Some((
+                                        *self.call_proto_req = vec![CallProtoRequest {
                                             callpoint,
-                                            info.add_with_resize_method,
-                                            spec.class_args.clone(),
-                                            spec.method_args.clone(),
-                                        ));
+                                            method: info.add_with_resize_method,
+                                            class_args: spec.class_args.clone(),
+                                            method_args: spec.method_args.clone(),
+                                            spec: None,
+                                        }];
                                         fail!(
                                             "NEEDCALLPROTO:{callpoint}:{}",
                                             info.add_with_resize_method

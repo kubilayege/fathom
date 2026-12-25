@@ -619,6 +619,30 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 }
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
+    /// Whether nothing reads `v` but comparisons and branches: a field the
+    /// C# only dereferences for a member it does not use. Its null check is
+    /// all that is left of it.
+    fn only_compared(&self, v: VarnodeId) -> bool {
+        if self.space(v) == "ram" {
+            return false;
+        }
+        let (mut seen, mut work) = (HashSet::default(), vec![v]);
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            for &o in self.f.vn(v).descend() {
+                let op = self.f.op(o);
+                match op.code() {
+                    OpCode::Copy | OpCode::Cast => work.extend(op.get_out()),
+                    OpCode::IntEqual | OpCode::IntNotequal | OpCode::Cbranch => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
     /// The null checks no dereference covers ([`Self::null_check_covered`]),
     /// kept: at the end of a block that branched to the raiser, or at an
     /// outlined `NullCheck` call. Their values.
@@ -638,7 +662,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             // A value only code the C# calls instead reads (a list's items
             // in an inlined `List.Add`) is that code's to check.
-            if !self.is_needed(x)
+            if !(self.is_needed(x) || self.only_compared(x))
                 || self.sem(x)? != Sem::Value
                 || !self.ty(x)?.is_some_and(|t| is_ref(&t))
             {

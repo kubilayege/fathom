@@ -39,6 +39,9 @@ pub enum Lift<'a> {
     /// same-assembly type references in metadata and lifted bodies so every
     /// emitted assembly compiles on its own.
     TypesClosed(&'a (dyn Fn(u32) -> bool + Sync)),
+    /// The methods it accepts (by metadata method index), in the top-level
+    /// types that hold them; the other methods of those types keep stubs.
+    Methods(&'a (dyn Fn(u32) -> bool + Sync)),
 }
 
 /// An IL2CPP build's assemblies, with the bodies [`build`] was asked to
@@ -56,7 +59,7 @@ pub struct Build<'a> {
     /// Each method that was to be lifted (metadata index): `None` when it
     /// lifted, or why not.
     pub outcomes: HashMap<u32, Option<lift::Failure>>,
-    /// The top-level types chosen by [`Lift::Types`].
+    /// The top-level types chosen by [`Lift::Types`] and its like.
     tops: Option<HashSet<u32>>,
     /// Each type's top-level type.
     top_of: Vec<u32>,
@@ -145,6 +148,16 @@ pub fn build<'a>(library: &[u8], metadata: &'a [u8], lift: Lift) -> Result<Build
                 })
                 .collect();
             (Some(tops), close, lifted)
+        }
+        Lift::Methods(accept) => {
+            let lifted: Vec<bool> = (0..parsed.method_count()).map(accept).collect();
+            let tops = lifted
+                .iter()
+                .zip(&layout.method_owner)
+                .filter(|(lifted, _)| **lifted)
+                .filter_map(|(_, &owner)| top_of.get(owner as usize).copied())
+                .collect();
+            (Some(tops), false, lifted)
         }
     };
     let mut build = Build {

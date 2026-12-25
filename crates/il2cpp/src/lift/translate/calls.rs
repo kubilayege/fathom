@@ -2,6 +2,7 @@
 //! slot, or as shared generic code), its prototype and arguments, and the
 //! IL that calls it.
 
+use super::parts::Part;
 use super::*;
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
@@ -270,6 +271,30 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if !is_ref(param) {
             let float = |t: &Ty| matches!(t, Ty::Primitive(kind::R4 | kind::R8));
             return float(param) == float(arg);
+        }
+        // An array or a string takes no object of a class, and arrays only
+        // those whose elements are alike.
+        let class = |t: &Ty| match t {
+            Ty::Def { def, .. } | Ty::GenericInst { def, .. } => {
+                self.rt.metadata.type_def(*def).is_some_and(|d| {
+                    d.flags & 0x20 == 0
+                        && !(d.namespace == "System" && matches!(d.name, "Object" | "Array"))
+                })
+            }
+            _ => false,
+        };
+        match (param, arg) {
+            (Ty::SzArray(want), Ty::SzArray(have)) => {
+                return match (is_ref(want), is_ref(have)) {
+                    (true, true) => self.fits(have, want) || self.fits(want, have),
+                    (false, false) => self.size_of(want) == self.size_of(have),
+                    _ => false,
+                };
+            }
+            (Ty::SzArray(_), Ty::Primitive(kind::STRING))
+            | (Ty::Primitive(kind::STRING), Ty::SzArray(_)) => return false,
+            (Ty::SzArray(_) | Ty::Primitive(kind::STRING), other) if class(other) => return false,
+            _ => {}
         }
         let (Ty::Def { def: want, .. } | Ty::GenericInst { def: want, .. }) = param else {
             return true;
@@ -815,86 +840,31 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(None)
     }
 
-    /// Makes a private nested type of this assembly (and the type arguments
-    /// and elements in `ty`) internal.
     pub(super) fn widen_type(&mut self, ty: &Ty) {
-        match ty {
-            Ty::Def { def, .. } => {
-                let (image, type_rid) = self.e.layout.types[*def as usize];
-                if image == self.e.image {
-                    let token = Token::new(TableId::TypeDef, type_rid);
-                    let flags = self.e.builder.get(token, 0);
-                    // NestedPrivate and NestedFamANDAssem become NestedAssembly;
-                    // NestedFamily becomes NestedFamORAssem.
-                    let wider = match flags & 7 {
-                        3 | 6 => Some(5),
-                        4 => Some(7),
-                        _ => None,
-                    };
-                    if let Some(wider) = wider {
-                        self.e.builder.set(token, 0, (flags & !7) | wider);
-                        // What its visible fields hold must now be visible too.
-                        if let Some(d) = self.rt.metadata.type_def(*def) {
-                            for f in 0..u32::from(d.field_count) {
-                                let Some(field) = self.rt.metadata.field(d.field_start + f) else {
-                                    continue;
-                                };
-                                let use_ = self.rt.registration.type_use(field.type_index);
-                                if matches!(use_.attrs & 7, 3 | 5 | 6) {
-                                    self.widen_type(&use_.ty);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(&outer) = self.e.layout.enclosing.get(*def as usize)
-                        && outer != NONE
-                    {
-                        self.widen_type(&Ty::Def {
-                            def: outer,
-                            value_type: false,
-                        });
-                    }
-                }
-            }
-            Ty::GenericInst { def, args, .. } => {
-                self.widen_type(&Ty::Def {
-                    def: *def,
-                    value_type: false,
-                });
-                for a in args {
-                    self.widen_type(a);
-                }
-            }
-            Ty::SzArray(inner) | Ty::Array(inner, _) | Ty::Ptr(inner) => self.widen_type(inner),
-            _ => {}
-        }
-    }
-
-    /// Makes a method of this assembly that inlined code calls visible to
-    /// the code it was inlined into.
-    pub(super) fn widen_method_row(&mut self, rid: u32) {
-        let token = Token::new(TableId::MethodDef, rid);
-        if rid <= self.e.builder.row_count(TableId::MethodDef) {
-            let flags = self.e.builder.get(token, 2);
-            let wider = match flags & 7 {
-                1 | 2 => 3,
-                4 => 5,
-                other => other,
-            };
-            self.e.builder.set(token, 2, (flags & !7) | wider);
-        } else {
-            self.e.widen_methods.insert(rid);
-        }
+        self.e.widen_type(ty);
     }
 
     pub(super) fn widen_method(&mut self, method: u32) -> R<()> {
+        self.widen_called(method, None)
+    }
+
+    /// [`Self::widen_method`] of a method called on `receiver`, which C#
+    /// asks about too when the method is `protected`.
+    fn widen_called(&mut self, method: u32, receiver: Option<VarnodeId>) -> R<()> {
         let owner = self.e.layout.method_owner[method as usize];
         let flags = self
             .rt
             .metadata
             .method(method)
             .map_or(6, |m| u32::from(m.flags) & 7);
-        if self.accessible(owner, flags) {
+        let accessible = match receiver {
+            Some(v) if !self.is_this(v)? => {
+                let ty = self.ty(v)?;
+                self.instance_accessible(owner, flags, ty.as_ref())
+            }
+            _ => self.accessible(owner, flags),
+        };
+        if accessible {
             return Ok(());
         }
         let (image, rid) = self.e.layout.methods[method as usize];
@@ -919,7 +889,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.widen_type(&ty);
             }
         }
-        self.widen_method_row(rid);
+        self.e.widen_method(rid);
         // A virtual method's overrides must have its access (and it
         // theirs): widen the slot's methods up and down the hierarchy in
         // this assembly too.
@@ -948,7 +918,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     {
                         let (img, r) = self.e.layout.methods[mi as usize];
                         if img == self.e.image {
-                            self.widen_method_row(r);
+                            self.e.widen_method(r);
                         }
                     }
                 }
@@ -970,7 +940,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         let (image, rid) =
                             self.e.layout.methods[(d.method_start + sibling) as usize];
                         if image == self.e.image {
-                            self.widen_method_row(rid);
+                            self.e.widen_method(rid);
                         }
                     }
                 }
@@ -1469,7 +1439,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 fail!("an inlined constructor calls a base constructor on an allocated subclass");
             }
         }
-        self.widen_method(callee.method)?;
+        let receiver = args.first().copied().filter(|_| !callee.is_static);
+        self.widen_called(callee.method, receiver)?;
         let token = self.method_token(callee.method, callee.spec.as_ref());
         let returns = callee.ret != Ty::Primitive(kind::VOID);
         if std::env::var_os("FATHOM_LIFT_TRACE").is_some() && m.name == ".ctor" {
@@ -1540,6 +1511,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 && self.passes(&t) != abi::Pass::Indirect
                 && let parts::StructOf::Fields(parts) = self.struct_of(arg, &t)?
             {
+                // The calls the arguments before it come from ran before a
+                // read that can raise.
+                let mut raises = false;
+                for part in &parts {
+                    raises |= self.part_may_raise(part)?;
+                }
+                if raises {
+                    for (j, &before) in args.iter().enumerate().take(k) {
+                        if !filled.contains_key(&j)
+                            && !(j == 0 && value_receiver)
+                            && !by_ref[j]
+                            && !shared_param[j]
+                            && let Some(local) = self.called_first(before)?
+                        {
+                            filled.insert(j, local);
+                        }
+                    }
+                }
                 let local = self.fill(&t, &parts)?;
                 filled.insert(k, local);
             }
@@ -1958,6 +1947,133 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         )
     }
 
+    /// Whether reading `part` can raise: it is in an object that is not
+    /// `this`.
+    fn part_may_raise(&mut self, part: &Part) -> R<bool> {
+        let mut place = match part {
+            Part::Place(place) | Part::Wide { place, .. } => place,
+            Part::Masked { inner, .. } => return self.part_may_raise(inner),
+            _ => return Ok(false),
+        };
+        while let Place::Inner { outer, .. } = place {
+            place = outer;
+        }
+        Ok(match place {
+            Place::Field { object, .. } => !self.is_this(*object)?,
+            Place::Element { .. } | Place::Length(_) => true,
+            _ => false,
+        })
+    }
+
+    /// The local given the result of the call `v` comes from, made here, if
+    /// that was left to where `v` is read and `v` is a reference.
+    fn called_first(&mut self, v: VarnodeId) -> R<Option<u16>> {
+        let v = self.resolve_alias(v);
+        let Some(&def) = self.deferred_vn.get(&v) else {
+            return Ok(None);
+        };
+        if !matches!(self.op(def).code(), OpCode::Call | OpCode::Callind) {
+            return Ok(None);
+        }
+        let Some(ty) = self.ty(v)?.filter(is_ref) else {
+            return Ok(None);
+        };
+        self.load(v, Some(&ty))?;
+        let local = self.temp(&ty);
+        self.asm.stloc(local);
+        Ok(Some(local))
+    }
+
+    /// Whether `v` is, or is only cast into, a float register.
+    fn in_float_register(&self, v: VarnodeId) -> bool {
+        let float = |v: VarnodeId| {
+            self.register(v)
+                .is_some_and(|name| self.rt.arch.is_float_register(&name))
+        };
+        float(v)
+            || self.f.vn(v).descend().iter().any(|&o| {
+                let user = self.op(o);
+                matches!(user.code(), OpCode::Cast | OpCode::Copy)
+                    && user.get_out().is_some_and(float)
+            })
+    }
+
+    /// Whether the call `op` of a method with these parameters and result has
+    /// to be analysed with the method's prototype: structs pass in ways only
+    /// that tells, and Ghidra may have dropped arguments of a call through
+    /// the RGCTX.
+    fn needs_exact_proto(
+        &self,
+        op: &PcodeOp,
+        declared: &[Ty],
+        ret_ty: &Ty,
+        is_static: bool,
+        is_rgctx_fn: bool,
+    ) -> bool {
+        // Ghidra took the result for an integer: the float register the code
+        // reads it from is then nothing the call wrote.
+        let float_result = matches!(ret_ty, Ty::Primitive(kind::R4 | kind::R8))
+            && !op.get_out().is_some_and(|v| self.in_float_register(v));
+        let arm32 = self.rt.arch.pointer_size() == 4
+            && (declared.len() > 3
+                || declared.iter().chain([ret_ty]).any(|t| {
+                    matches!(t, Ty::Primitive(kind::I8 | kind::U8 | kind::R4 | kind::R8))
+                }));
+        (is_rgctx_fn && op.num_input() < declared.len() as i32 + 2)
+            || float_result
+            || arm32
+            || declared
+                .iter()
+                .skip(usize::from(!is_static))
+                .chain([ret_ty])
+                .any(|t| self.is_struct(t))
+    }
+
+    /// After a call asked for its prototype: also asks for those of the other
+    /// calls that will, so that the method is analysed again once and not
+    /// once for each.
+    pub(super) fn ask_for_other_call_protos(&mut self) {
+        let mut all = std::mem::take(self.call_proto_req);
+        let mut id = self.f.begin_op_alive();
+        while let Some(o) = id {
+            id = self.f.obank.next_in_list(o, PcodeOp::INSERT_LIST);
+            let op = self.op(o);
+            let callpoint = op.get_addr().get_offset();
+            if op.code() != OpCode::Callind
+                || self.fixed_calls.contains(&callpoint)
+                || all.iter().any(|r| r.callpoint == callpoint)
+            {
+                continue;
+            }
+            let saved = self.current.replace(o);
+            match self.delegate_invoke(o) {
+                Err(_) => all.append(self.call_proto_req),
+                Ok(Some(_)) => {}
+                Ok(None) => all.extend(self.missing_call_proto(op)),
+            }
+            self.current = saved;
+        }
+        *self.call_proto_req = all;
+    }
+
+    /// The prototype the virtual call `op` will ask for.
+    fn missing_call_proto(&mut self, op: &PcodeOp) -> Option<CallProtoRequest> {
+        let (method, class_args, method_args, ret_ty, spec, is_rgctx_fn) =
+            self.indirect_target(op).ok()?;
+        let m = self.rt.metadata.method(method)?;
+        let is_static = m.flags & 0x10 != 0;
+        let declared = self.call_params(op).ok()?.map(|(_, t)| t)?;
+        (declared.len() == usize::from(m.parameter_count) + usize::from(!is_static)
+            && self.needs_exact_proto(op, &declared, &ret_ty, is_static, is_rgctx_fn))
+        .then(|| CallProtoRequest {
+            callpoint: op.get_addr().get_offset(),
+            method,
+            class_args,
+            method_args,
+            spec,
+        })
+    }
+
     /// Asks for the prototype of the first indirect call whose prototype is
     /// not fixed yet: until then Ghidra guesses its registers, so a struct
     /// it returns in `s0`-`s3`, or float registers it guesses it takes,
@@ -1989,7 +2105,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if let Some(spec) = spec_id {
                 fail!("NEEDCALLSPEC:{callpoint}:{spec}");
             }
-            *self.call_proto_req = Some((callpoint, m, class_args, method_args));
+            *self.call_proto_req = vec![CallProtoRequest {
+                callpoint,
+                method: m,
+                class_args,
+                method_args,
+                spec: None,
+            }];
             fail!("NEEDCALLPROTO:{callpoint}:{m}");
         }
         Ok(())
@@ -2104,31 +2226,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 method.name
             );
         }
-        // Structs pass in ways only the method's prototype tells: the
-        // call is analysed again with it. For RGCTX indirect calls whose
-        // arguments Ghidra dropped, also ask for the exact prototype.
         let callpoint = op.get_addr().get_offset();
         let fixed = self.fixed_calls.contains(&callpoint);
-        let param_skip = usize::from(!is_static);
-        let need_rgctx_proto = is_rgctx_fn && op.num_input() < declared.len() as i32 + 2;
-        let need_arm32_proto = self.rt.arch.pointer_size() == 4
-            && (declared.len() > 3
-                || declared.iter().chain([&ret_ty]).any(|t| {
-                    matches!(t, Ty::Primitive(kind::I8 | kind::U8 | kind::R4 | kind::R8))
-                }));
-        if !fixed
-            && (need_rgctx_proto
-                || need_arm32_proto
-                || declared
-                    .iter()
-                    .skip(param_skip)
-                    .chain([&ret_ty])
-                    .any(|t| self.is_struct(t)))
-        {
+        if !fixed && self.needs_exact_proto(op, &declared, &ret_ty, is_static, is_rgctx_fn) {
             if let Some(spec) = spec_id {
                 fail!("NEEDCALLSPEC:{callpoint}:{spec}");
             }
-            *self.call_proto_req = Some((callpoint, m, class_args, method_args));
+            *self.call_proto_req = vec![CallProtoRequest {
+                callpoint,
+                method: m,
+                class_args,
+                method_args,
+                spec: None,
+            }];
             fail!("NEEDCALLPROTO:{callpoint}:{m}");
         }
         let hidden = fixed && self.passes_ret(&ret_ty) == abi::Pass::Indirect;

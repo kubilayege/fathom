@@ -187,9 +187,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             .string_literal(index)
                             .ok_or("string literal")?
                             .to_string();
-                        let token = self.e.builder.user_string(&text);
-                        let slot = self.f.vn(v).get_offset();
-                        let local = self.stack_local(slot, Some(&Ty::Primitive(kind::STRING)))?;
+                        let token = self.e.user_string(&text);
+                        let local = self.merge_local(v, Some(&Ty::Primitive(kind::STRING)))?;
                         self.asm.ldstr(token);
                         self.asm.stloc(local);
                     } else {
@@ -207,7 +206,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             .string_literal(index)
                             .ok_or("string literal")?
                             .to_string();
-                        let token = self.e.builder.user_string(&text);
+                        let token = self.e.user_string(&text);
                         self.asm.ldstr(token);
                         self.store_direct(v)?;
                     }
@@ -261,9 +260,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             self.written_uninits.insert(v);
                         } else if code == OpCode::Indirect {
                             if self.folded_stack_store(op) {
-                                let slot = self.f.vn(v).get_offset();
                                 let want = self.ty(v)?;
-                                let local = self.stack_local(slot, want.as_ref())?;
+                                let local = self.merge_local(v, want.as_ref())?;
                                 if self.holder_of(holder).ok() != Some(Holder::Local(local)) {
                                     self.load(holder, want.as_ref())?;
                                     self.asm.stloc(local);
@@ -306,7 +304,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         };
                         let slot = self.f.vn(v).get_offset();
                         let want = self.stack_types.get(&slot).cloned();
-                        let local = self.stack_local(slot, want.as_ref())?;
+                        let local = self.merge_local(v, want.as_ref())?;
                         let self_struct = want.as_ref().is_some_and(|w| {
                             self.is_struct(w)
                                 && matches!(
@@ -372,6 +370,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 Sem::Wide(a) => {
                     if self.is_needed(v) {
                         self.copy_wide(v, &a)?;
+                        // One arm of a merge: the struct also goes to the
+                        // variable the other arms are kept in.
+                        if code != OpCode::Multiequal
+                            && let Some(t) = self.struct_variable(v)?
+                            && self.size_of(&t) == i64::from(self.f.vn(v).get_size())
+                        {
+                            let holder = self.holder_of(v)?;
+                            self.build_struct(v, &t)?;
+                            match holder {
+                                Holder::Local(l) => self.asm.stloc(l),
+                                Holder::Arg(a) => self.asm.starg(a),
+                            }
+                        }
                     }
                     return Ok(false);
                 }
@@ -382,9 +393,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             OpCode::Indirect if self.folded_stack_store(op) => {
                 let v = out.unwrap();
                 let value = op.get_in(0);
-                let slot = self.f.vn(v).get_offset();
                 let mut want = self.ty(value)?;
-                let local = self.stack_local(slot, want.as_ref())?;
+                let local = self.merge_local(v, want.as_ref())?;
                 if want.is_none() {
                     want = self.local_types.get(&local).cloned();
                 }
@@ -397,12 +407,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 // A value wider than the slot's variable (an 8-byte store
                 // into a slot that holds an `int`): the variable keeps only
                 // some of its bytes.
-                if self.stack_local_ty(local, slot).is_some_and(|lt| {
-                    !self.is_struct(&lt) && self.size_of(&lt) < i64::from(self.f.vn(v).get_size())
-                }) {
+                if self
+                    .stack_local_ty(local, self.f.vn(v).get_offset())
+                    .is_some_and(|lt| {
+                        !self.is_struct(&lt)
+                            && self.size_of(&lt) < i64::from(self.f.vn(v).get_size())
+                    })
+                {
                     fail!("a store wider than its stack variable");
                 }
-                if self.holder_of(value).ok() != Some(Holder::Local(local)) {
+                // A literal of the same variable is not in it: it is written
+                // where it is used.
+                if self.holder_of(value).ok() != Some(Holder::Local(local))
+                    || matches!(self.sem(value)?, Sem::Usage(_))
+                {
                     self.load(value, want.as_ref())?;
                     self.asm.stloc(local);
                 }
@@ -448,7 +466,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 // downstream `use_type`, which would emit `(StructType)int`).
                 let want = if let Some(ht) = holder_ty.as_ref()
                     && (self.is_struct(ht)
-                        || (is_zero_const
+                        || ((is_zero_const || self.is_zero(src))
                             && (matches!(ht, Ty::Var(_) | Ty::MVar(_)) || is_ref(ht))))
                 {
                     Some(ht.clone())
@@ -464,6 +482,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     && self.holder_of(src).ok() == self.holder_of(v).ok()
                     && self.holder_of(v).is_ok()
                 {
+                    return Ok(false);
+                }
+                // Null, by way of a zeroed struct with one reference.
+                if !is_zero_const
+                    && self.is_zero(src)
+                    && holder_ty.as_ref().is_some_and(is_ref)
+                    && self.inline_targets.last() != Some(&v)
+                    && let Holder::Local(l) = self.holder_of(v)?
+                {
+                    self.asm.ldnull();
+                    self.asm.stloc(l);
                     return Ok(false);
                 }
                 let built_holder_struct = holder_ty
@@ -541,10 +570,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         let local = self.stack_local(slot, want.as_ref())?;
                         // A load wider than the slot's variable reads bytes
                         // the variable does not have.
-                        if self.stack_local_ty(local, slot).is_some_and(|lt| {
-                            !self.is_struct(&lt)
-                                && self.size_of(&lt) < i64::from(self.f.vn(v).get_size())
-                        }) {
+                        if self
+                            .stack_local_ty(local, self.f.vn(v).get_offset())
+                            .is_some_and(|lt| {
+                                !self.is_struct(&lt)
+                                    && self.size_of(&lt) < i64::from(self.f.vn(v).get_size())
+                            })
+                        {
                             fail!("a load wider than its stack variable");
                         }
                         self.asm.ldloc(local);
@@ -552,7 +584,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Some(p) => {
                         let p = if self.has_union_siblings(&p) {
                             let want = self.use_type(v, 0)?;
-                            self.disambiguate_union_place(p, want.as_ref())
+                            let size = i64::from(self.f.vn(v).get_size());
+                            self.disambiguate_union_place(p, want.as_ref(), size)
                         } else {
                             p
                         };
@@ -612,7 +645,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             OpCode::Store => {
                 let value = op.get_in(2);
-                let place = self.place_of(op.get_in(1))?;
+                let mut place = self.place_of(op.get_in(1))?;
+                if let Some(p) = place.take_if(|p| self.has_union_siblings(p)) {
+                    let want = self.ty(value)?;
+                    let size = i64::from(self.f.vn(value).get_size());
+                    place = Some(self.disambiguate_union_place(p, want.as_ref(), size));
+                }
                 // Several fields at once, or a struct's bytes.
                 let wide = match &place {
                     Some(Place::Stack(_)) | None => false,
@@ -637,12 +675,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         self.asm.stloc(local);
                     }
                     Some(p) => {
-                        let p = if self.has_union_siblings(&p) {
-                            let want = self.ty(value)?;
-                            self.disambiguate_union_place(p, want.as_ref())
-                        } else {
-                            p
-                        };
                         let store_size = i64::from(self.f.vn(value).get_size());
                         let is_zero = self.is_zero(value);
                         if let Some((outer, sty)) =
@@ -770,6 +802,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             OpCode::Return => {
                 if op.get_halt_type() != 0 {
+                    // After a method that never returns: C# still wants the
+                    // body to end.
+                    let in_eh = self.eh.as_ref().is_some_and(|eh| eh.in_region(block));
+                    if !in_eh && !self.sig.ret.by_ref {
+                        let ret = self.sig.ret.ty.clone();
+                        let has_val = ret != Ty::Primitive(kind::VOID);
+                        if has_val {
+                            self.load_default(&ret);
+                        }
+                        self.asm.ret(has_val);
+                        return Ok(true);
+                    }
                     self.asm.ldnull();
                     self.asm.throw();
                     return Ok(true);

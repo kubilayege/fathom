@@ -1,0 +1,16 @@
+[package]
+name = "difftest"
+version = "0.1.0"
+edition = "2024"
+description = "Runs lifted IL and the machine code it was lifted from on the same inputs and compares what they do."
+publish = false
+
+# Not part of the main workspace: only this tool loads Unicorn (at run time).
+[workspace]
+
+[dependencies]
+fathom-cil = { path = "../../crates/cil" }
+fathom-il2cpp = { path = "../../crates/il2cpp" }
+
+[profile.release]
+debug = 1

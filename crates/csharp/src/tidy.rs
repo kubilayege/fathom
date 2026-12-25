@@ -24,6 +24,9 @@ pub struct FoldInfo {
     /// Locals (`l0`, ...) initialized once by a non-volatile `LdFld` directly
     /// on `this` (with no `LdLocA`, in a non-explicit-layout type).
     pub this_field_locals: HashSet<String>,
+    /// Created types that are no `IEnumerable`: their `Add` calls cannot be
+    /// a collection initializer.
+    pub not_collections: HashSet<String>,
 }
 
 /// Whether `name` is one the body writer made up for a temporary or a
@@ -796,7 +799,7 @@ pub fn fold_temporaries_with(
 ) {
     for _ in 0..4 {
         let before = stmts.clone();
-        initializers(stmts, whole, is_type);
+        initializers(stmts, whole, info, is_type);
         array_initializers(stmts, whole, is_type);
         fold_byte_not(stmts, whole, is_type);
         copies(stmts, whole, info, is_type);
@@ -1139,10 +1142,37 @@ fn substitute(
     ))
 }
 
+/// Whether all of `text` creates an object (`new T(…)`), with nothing read
+/// from the new object (`new T(…).F()`).
+fn is_creation(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("new ") else {
+        return false;
+    };
+    // The arguments' parenthesis: not one inside the type's own arguments
+    // (`List<(int, int)>`).
+    let mut angles = 0u32;
+    let open = rest.char_indices().find(|&(_, c)| {
+        match c {
+            '<' => angles += 1,
+            '>' => angles = angles.saturating_sub(1),
+            _ => {}
+        }
+        c == '(' && angles == 0
+    });
+    open.is_some_and(|(at, _)| {
+        crate::ctor::matching_close(&rest[at..], b'(', b')') == Some(rest.len() - at - 1)
+    })
+}
+
 /// `T v = new T(...); v.A = x; v.B = y; use(v);` as
 /// `use(new T(...) { A = x, B = y });`, and the same with `v.Add(x)` as a
 /// collection initializer.
-fn initializers(stmts: &mut Vec<Stmt>, whole: &str, is_type: &dyn Fn(&str) -> bool) {
+fn initializers(
+    stmts: &mut Vec<Stmt>,
+    whole: &str,
+    info: &FoldInfo,
+    is_type: &dyn Fn(&str) -> bool,
+) {
     let mut index = 0;
     while index < stmts.len() {
         // A temporary's declaration, or a local's (declared or assigned:
@@ -1159,14 +1189,14 @@ fn initializers(stmts: &mut Vec<Stmt>, whole: &str, is_type: &dyn Fn(&str) -> bo
             .strip_prefix("new ")
             .and_then(|c| c.strip_suffix("()"))
             .is_some_and(crate::closures::is_closure_class);
-        if !(is_temporary(&name) || is_local(&name))
-            || !creation.starts_with("new ")
-            || !creation.ends_with(')')
-            || closure
-        {
+        if !(is_temporary(&name) || is_local(&name)) || !is_creation(&creation) || closure {
             index += 1;
             continue;
         }
+        let collection = !creation
+            .strip_prefix("new ")
+            .and_then(|c| c.split_once('('))
+            .is_some_and(|(ty, _)| info.not_collections.contains(ty));
         let mut members = Vec::new();
         let mut adds = Vec::new();
         let mut next = index + 1;
@@ -1175,7 +1205,7 @@ fn initializers(stmts: &mut Vec<Stmt>, whole: &str, is_type: &dyn Fn(&str) -> bo
                 break;
             };
             if let Some(args) = rest.strip_prefix("Add(").and_then(|r| r.strip_suffix(");")) {
-                if !occurrences(args, &name).is_empty() || !members.is_empty() {
+                if !collection || !occurrences(args, &name).is_empty() || !members.is_empty() {
                     break;
                 }
                 adds.push(if crate::ctor::top_level_comma(args).is_some() {
@@ -1784,6 +1814,20 @@ mod tests {
         let whole = printed(&stmts);
         fold_temporaries(&mut stmts, &whole, &is_type);
         assert_eq!(printed(&stmts), "P l0 = new P(1) { A = 2, B = x + 1 };");
+    }
+
+    #[test]
+    fn no_object_initializer_after_a_call_on_the_new_object() {
+        let kept = [
+            "S l0 = new G(\")\").GetComponent<S>();",
+            "l0.A = 2;",
+            "return l0;",
+        ];
+        let mut stmts = lines(&kept);
+        let whole = printed(&stmts);
+        fold_temporaries(&mut stmts, &whole, &is_type);
+        assert_eq!(printed(&stmts), kept.join("\n"));
+        assert!(is_creation("new L<(int, int)>(F(1), \"(\")"));
     }
 
     #[test]

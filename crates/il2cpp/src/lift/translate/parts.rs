@@ -17,6 +17,8 @@ pub(super) struct BlockOps {
     at: HashMap<OpId, (i32, usize)>,
     preds: HashMap<i32, Vec<i32>>,
     entry: i32,
+    /// `Translator::ops_between`, by the two blocks.
+    between: std::cell::RefCell<HashMap<(i32, i32), Option<std::rc::Rc<[OpId]>>>>,
 }
 
 impl BlockOps {
@@ -439,9 +441,61 @@ impl Translator<'_, '_, '_, '_> {
                     at,
                     preds,
                     entry,
+                    between: Default::default(),
                 })
             })
             .clone()
+    }
+
+    /// The ops that may write memory in the blocks on the paths from `db` to
+    /// `cb` (neither included), or None if a path from the entry misses `db`.
+    fn ops_between(&self, index: &BlockOps, db: i32, cb: i32) -> Option<std::rc::Rc<[OpId]>> {
+        if let Some(known) = index.between.borrow().get(&(db, cb)) {
+            return known.clone();
+        }
+        let find = || {
+            let mut between: HashSet<i32> = HashSet::default();
+            let mut work = vec![cb];
+            while let Some(b) = work.pop() {
+                if b == index.entry {
+                    return None;
+                }
+                // A block nothing enters (a landing pad Ghidra did not
+                // connect) is on no path from the entry.
+                let Some(ps) = index.preds.get(&b).filter(|ps| !ps.is_empty()) else {
+                    continue;
+                };
+                for &p in ps {
+                    if p != db && p != cb && between.insert(p) {
+                        if between.len() > 4096 {
+                            return None;
+                        }
+                        work.push(p);
+                    }
+                }
+            }
+            let ops = between.iter().filter_map(|b| index.by_block.get(b));
+            // What only sets a register or a temporary writes no memory.
+            Some(
+                ops.flatten()
+                    .copied()
+                    .filter(|&o| {
+                        let op = self.op(o);
+                        matches!(
+                            op.code(),
+                            OpCode::Store
+                                | OpCode::Call
+                                | OpCode::Callind
+                                | OpCode::Callother
+                                | OpCode::Indirect
+                        ) || op.get_out().is_none_or(|v| self.space(v) == "stack")
+                    })
+                    .collect(),
+            )
+        };
+        let found = find();
+        index.between.borrow_mut().insert((db, cb), found.clone());
+        found
     }
 
     /// Whether bytes `lo..hi` of stack varnode `v` are still what the slot
@@ -499,32 +553,11 @@ impl Translator<'_, '_, '_, '_> {
             }
             window.extend_from_slice(&ops(cb)[from..cpos]);
         } else {
-            // Every block on a path from `db` to `cb`; a path from the
-            // entry that misses `db` leaves the read unproven.
-            let mut between: HashSet<i32> = HashSet::default();
-            let mut work = vec![cb];
-            while let Some(b) = work.pop() {
-                if b == index.entry {
-                    return Ok(false);
-                }
-                // A block nothing enters (a landing pad Ghidra did not
-                // connect) is on no path from the entry.
-                let Some(ps) = index.preds.get(&b).filter(|ps| !ps.is_empty()) else {
-                    continue;
-                };
-                for &p in ps {
-                    if p != db && p != cb && between.insert(p) {
-                        if between.len() > 4096 {
-                            return Ok(false);
-                        }
-                        work.push(p);
-                    }
-                }
-            }
+            let Some(between) = self.ops_between(&index, db, cb) else {
+                return Ok(false);
+            };
             window.extend_from_slice(ops(db).get(from..).unwrap_or(&[]));
-            for b in between {
-                window.extend_from_slice(ops(b));
-            }
+            window.extend_from_slice(&between);
             window.extend_from_slice(&ops(cb)[..cpos]);
         }
         let saved = self.current;
@@ -2760,10 +2793,22 @@ impl Translator<'_, '_, '_, '_> {
                 offset: a.offset + offset,
                 ..a.clone()
             };
-            let Some(p) = self.place_at(at)? else {
+            let Some(mut p) = self.place_at(at)? else {
                 offset += 1;
                 continue;
             };
+            // Of fields that share their bytes, the widest one written.
+            if self.has_union_siblings(&p) {
+                for w in [8, 4, 2, 1] {
+                    let wider = self.disambiguate_union_place(p.clone(), None, w);
+                    if offset + w <= size
+                        && self.place_ty(&wider).is_some_and(|t| self.size_of(&t) == w)
+                    {
+                        p = wider;
+                        break;
+                    }
+                }
+            }
             let ty = self.place_ty(&p).ok_or("a field of a wide store")?;
             let width = self.size_of(&ty);
             if offset + width > size {

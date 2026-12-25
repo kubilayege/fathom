@@ -120,6 +120,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             && let Some(ms) = self.members.get(&h).cloned()
         {
             for m in ms {
+                // A merged address has a local of its own, for what its
+                // loads read (`place_addr_local`).
+                if matches!(self.sem(m), Ok(Sem::PlaceAddr(_))) {
+                    continue;
+                }
                 if let Some(mt) = self.ty(m)?
                     && is_ref(&mt)
                     && mt != ty
@@ -568,7 +573,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     .string_literal(index)
                     .ok_or("string literal")?
                     .to_string();
-                let token = self.e.builder.user_string(&text);
+                let token = self.e.user_string(&text);
                 self.asm.ldstr(token);
                 return Ok(());
             }
@@ -678,6 +683,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.space(m) == "stack" && self.f.vn(m).get_offset() == slot && !is_piece_class(m)
             })
             .collect();
+        // What the address of the slot leads to.
+        let tied = |&m: &VarnodeId| self.f.vn(m).is_addr_tied();
+        let real_at_slot: Vec<VarnodeId> = if real_at_slot.iter().any(tied) {
+            real_at_slot.into_iter().filter(tied).collect()
+        } else {
+            real_at_slot
+        };
         let is_zero_init_wide = |m: VarnodeId, ws: i64| -> bool {
             if i64::from(self.f.vn(m).get_size()) <= ws {
                 return false;
@@ -753,6 +765,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(l)
     }
 
+    /// The local of stack varnode `v`: its slot's when code may reach the
+    /// slot through its address, or that of `v`'s own variable, one of
+    /// several the slot may hold in turn.
+    pub(super) fn merge_local(&mut self, v: VarnodeId, want: Option<&Ty>) -> R<u16> {
+        if !self.f.vn(v).is_addr_tied()
+            && let Holder::Local(l) = self.holder_of(v)?
+        {
+            return Ok(l);
+        }
+        self.stack_local(self.f.vn(v).get_offset(), want)
+    }
+
     /// Validates `v`'s type against its holder and returns the holder.
     fn checked_holder(&mut self, v: VarnodeId) -> R<Holder> {
         let holder = self.holder_of(v)?;
@@ -804,26 +828,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 fail!("one variable for a struct and a number");
             }
         }
-        // A stack value wider than the integer local it is kept in, whose
-        // upper bytes are another local: `stloc` keeps the low bytes and
-        // the other local never gets its part. Ghidra writes two adjacent
+        // A stack value kept in an integer local, whose upper bytes are
+        // another local: `stloc` fills the one and the other never gets its
+        // part. Ghidra writes two adjacent
         // `int` locals as one 8-byte value (`IntLeft(IntZext(hi), 32)` puts
         // `hi` in the upper local); `emit_stack_piece` and
         // `emit_stack_shifted` split the shapes they understand before this.
         if let Holder::Local(_) = holder
             && self.space(v) == "stack"
-            && let Some(lt) = declared_local
+            && declared_local.is_some()
         {
             let at = self.f.vn(v).get_offset();
-            let narrow = self.size_of(&lt).max(1) as u64;
             let wide = u64::from(self.f.vn(v).get_size() as u32);
-            if wide > narrow
-                && self
-                    .stack_types
-                    .keys()
-                    .any(|&k| k.wrapping_sub(at) >= narrow && k.wrapping_sub(at) < wide)
+            if self
+                .stack_types
+                .keys()
+                .any(|&k| (1..wide).contains(&k.wrapping_sub(at)))
             {
-                fail!("a wide stack value stored into a narrower local");
+                fail!("a wide stack value that covers another local");
             }
         }
         Ok(holder)
@@ -1919,8 +1941,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         .string_literal(index)
                         .ok_or("string literal")?
                         .to_string();
-                    let token = self.e.builder.user_string(&text);
-                    let local = self.stack_local(slot, Some(&Ty::Primitive(kind::STRING)))?;
+                    let token = self.e.user_string(&text);
+                    let local = self.merge_local(out, Some(&Ty::Primitive(kind::STRING)))?;
                     self.asm.ldstr(token);
                     self.asm.stloc(local);
                 }
@@ -1928,7 +1950,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     let holder = self.uninit_origin(val)?;
                     if self.constructed.contains(&holder) && !self.written_uninits.contains(&val) {
                         let want = self.stack_types.get(&slot).cloned().or(self.ty(holder)?);
-                        let local = self.stack_local(slot, want.as_ref())?;
+                        let local = self.merge_local(out, want.as_ref())?;
                         let load_want = self.local_types.get(&local).cloned().or(want);
                         if self.holder_of(holder).ok() != Some(Holder::Local(local)) {
                             self.load(holder, load_want.as_ref())?;
@@ -1938,7 +1960,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 Sem::Value | Sem::Packed => {
                     let want = self.stack_types.get(&slot).cloned().or(self.ty(val)?);
-                    let local = self.stack_local(slot, want.as_ref())?;
+                    let local = self.merge_local(out, want.as_ref())?;
                     let load_want = self.local_types.get(&local).cloned().or(want);
                     if let Some(ref st) = load_want
                         && self.is_struct(st)

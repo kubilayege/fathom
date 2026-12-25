@@ -93,7 +93,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             let uop = self.op(u);
             let fast_in = self.root(uop.get_in(fast_i));
-            let same_val = self.same_vn(src_vn, fast_in);
+            // The very same value: the merge makes one variable of all its
+            // inputs, so the variable says nothing.
+            let same_val = src_vn == fast_in;
             let same_load = if !same_val {
                 let sp = match &slow_load_place {
                     Some(p) => p,
@@ -613,6 +615,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 && self.same_stack_origin(value) == Some(out_off))
     }
 
+    /// Whether the call an `Indirect` stands for is of a method, not of the
+    /// runtime.
+    pub(super) fn passed_managed(&self, op: &PcodeOp) -> bool {
+        if self.space(op.get_in(1)) != "iop" {
+            return true;
+        }
+        let call = self.op(PcodeOp::get_op_from_const(
+            self.f.vn(op.get_in(1)).get_addr(),
+        ));
+        match call.code() {
+            OpCode::Call => self.rt.helper(self.target(call)).is_none(),
+            _ => true,
+        }
+    }
+
     /// Whether `v` is this method's `this`, through copies and casts.
     pub(super) fn is_this(&mut self, mut v: VarnodeId) -> R<bool> {
         if self.sig.is_static {
@@ -688,6 +705,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     pub fn run(mut self) -> R<Body> {
+        let body = self.translate();
+        if let Err(reason) = &body
+            && (reason.starts_with("NEEDCALLPROTO:") || reason.starts_with("NEEDCALLSPEC:"))
+        {
+            self.ask_for_other_call_protos();
+        }
+        body
+    }
+
+    /// Fails with the classes a pass wanted the templates of, if any.
+    fn ask_for_templates(&mut self, need: &str) -> R<()> {
+        let mut wanted = std::mem::take(&mut self.wanted_templates);
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        wanted.sort_unstable();
+        wanted.dedup();
+        let wanted: Vec<String> = wanted.iter().map(u32::to_string).collect();
+        fail!("{need}:{}", wanted.join(","));
+    }
+
+    fn translate(&mut self) -> R<Body> {
         let f = self.f;
         let mut by_block = crate::lift::dump::ops_by_block(f);
         self.build_classes();
@@ -1449,7 +1488,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             &mut transferred_eh_seeds,
         )?;
         let mut branch_overrides: HashMap<i32, Vec<i32>> = HashMap::default();
-        self.recover_inlined_externals(
+        let recovered = self.recover_inlined_externals(
             &blocks,
             &by_block,
             &by_index,
@@ -1457,7 +1496,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             &mut branch_overrides,
             eh_detected.as_ref().map(|(_, seeds, _, _)| seeds),
             &mut transferred_eh_seeds,
-        )?;
+        );
+        self.ask_for_templates("NEEDEXT")?;
+        recovered?;
         self.sem_memo.clear();
         self.ty_memo.clear();
         for &b in &blocks {
@@ -1524,7 +1565,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let label = self.asm.label();
             self.labels.insert(b, label);
         }
-        self.plan_constructors(&order, &by_block)?;
+        let planned = self.plan_constructors(&order, &by_block);
+        self.ask_for_templates("NEEDCTOR")?;
+        planned?;
         self.find_stack_types(&order, &by_block, Some(&successors))?;
         self.drop_dead_stack_writes(&order, &by_block, &by_index, &successors)?;
         self.propagate_spilled_stack_addrs(&by_block)?;
@@ -2005,12 +2048,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         let max_stack = self.asm.max_depth;
         let (code, _, clauses) = std::mem::take(&mut self.asm).finish()?;
+        if crate::lift::il::unset_local_read(&code).is_some() {
+            fail!("a local that nothing sets");
+        }
         let locals = if self.locals.is_empty() {
             0
         } else {
-            let blob = write::locals_blob(&self.locals);
-            let at = self.e.builder.blob(&blob);
-            self.e.builder.add(TableId::StandAloneSig, &[at]).0
+            self.e.locals(&self.locals).0
         };
         Ok(Body {
             code,

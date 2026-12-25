@@ -8,10 +8,14 @@
 use crate::Result;
 use crate::metadata::{Metadata, NONE, TypeDef};
 use crate::registration::{Registration, Ty, TypeUse, kind};
+use crate::replay::Request;
 use fathom_cil::det::HashMap;
 use fathom_cil::sig::{ArrayShape, MethodSig, Primitive, TypeKind, TypeSig, header};
 use fathom_cil::write::{self, Body, Builder};
 use fathom_cil::{TableId, Token};
+
+/// The attribute that makes a `ref` parameter `in`.
+const READ_ONLY: &str = "IsReadOnlyAttribute";
 
 /// Where each definition went: image index and row number.
 pub struct Layout {
@@ -156,9 +160,13 @@ pub struct Emitter<'a> {
     pub widen_fields: fathom_cil::det::HashSet<u32>,
     /// The same for method rows.
     pub widen_methods: fathom_cil::det::HashSet<u32>,
+    /// Parameters with an `IsReadOnlyAttribute`: `in` ones.
+    read_only: fathom_cil::det::HashSet<Token>,
     /// Read-only field rows lifted code writes outside a constructor, to
     /// be written without `initonly`.
     pub writable_fields: fathom_cil::det::HashSet<u32>,
+    /// What a body being recorded asked for so far.
+    pub(crate) requests: Option<Vec<Request>>,
 }
 
 impl<'a> Emitter<'a> {
@@ -184,6 +192,220 @@ impl<'a> Emitter<'a> {
             widen_fields: fathom_cil::det::HashSet::default(),
             writable_fields: fathom_cil::det::HashSet::default(),
             widen_methods: fathom_cil::det::HashSet::default(),
+            read_only: fathom_cil::det::HashSet::default(),
+            requests: None,
+        }
+    }
+
+    /// Runs `ask`, and keeps what it was when a body is recorded. What it
+    /// asks for itself is part of it.
+    fn recorded<T>(
+        &mut self,
+        ask: impl FnOnce(&mut Self) -> T,
+        request: impl FnOnce(&T) -> Request,
+    ) -> T {
+        let requests = self.requests.take();
+        let got = ask(self);
+        if let Some(mut requests) = requests {
+            requests.push(request(&got));
+            self.requests = Some(requests);
+        }
+        got
+    }
+
+    /// A type in signature form.
+    pub fn sig(&mut self, ty: &Ty) -> TypeSig {
+        self.recorded(|e| e.make_sig(ty), |s| Request::Sig(ty.clone(), s.clone()))
+    }
+
+    /// A TypeDefOrRef token for a type: a definition, reference or spec.
+    pub fn type_def_or_ref(&mut self, ty: &Ty) -> Token {
+        self.recorded(
+            |e| e.make_type_def_or_ref(ty),
+            |&t| Request::Type(ty.clone(), t),
+        )
+    }
+
+    /// A MethodDef or MemberRef token for method `m` on `parent` (a
+    /// TypeDef, TypeRef or TypeSpec token; the declaring type when None).
+    pub fn method_ref(&mut self, m: u32, parent: Option<Token>) -> Token {
+        self.recorded(
+            |e| e.make_method_ref(m, parent),
+            |&t| Request::Method(m, parent, t),
+        )
+    }
+
+    /// A MemberRef or FieldDef token for field `f` of type `owner`, on
+    /// `parent` (a TypeSpec for fields of generic instances).
+    pub fn field_ref(&mut self, owner: u32, f: u32, parent: Option<Token>) -> Token {
+        self.recorded(
+            |e| e.make_field_ref(owner, f, parent),
+            |&t| Request::Field(owner, f, parent, t),
+        )
+    }
+
+    /// A MethodSpec token for a generic method instance.
+    pub fn method_spec(&mut self, method: Token, args: &[Ty]) -> Token {
+        self.recorded(
+            |e| e.make_method_spec(method, args),
+            |&t| Request::MethodSpec(method, args.to_vec(), t),
+        )
+    }
+
+    /// The token of a string literal.
+    pub fn user_string(&mut self, text: &str) -> Token {
+        self.recorded(
+            |e| e.builder.user_string(text),
+            |&t| Request::Text(text.to_string(), t),
+        )
+    }
+
+    /// The signature token of a body's locals.
+    pub fn locals(&mut self, locals: &[TypeSig]) -> Token {
+        self.recorded(
+            |e| {
+                let at = e.builder.blob(&write::locals_blob(locals));
+                e.builder.add(TableId::StandAloneSig, &[at])
+            },
+            |&t| Request::Locals(locals.to_vec(), t),
+        )
+    }
+
+    /// Makes a private nested type of this assembly (and the type arguments
+    /// and elements in `ty`) internal.
+    pub fn widen_type(&mut self, ty: &Ty) {
+        self.recorded(|e| e.do_widen_type(ty), |()| Request::WidenType(ty.clone()));
+    }
+
+    /// Makes a method of this assembly visible to all of it.
+    pub fn widen_method(&mut self, rid: u32) {
+        self.recorded(
+            |e| {
+                if rid <= e.builder.row_count(TableId::MethodDef) {
+                    e.widen_row(Token::new(TableId::MethodDef, rid), 2);
+                } else {
+                    e.widen_methods.insert(rid);
+                }
+            },
+            |()| Request::WidenMethod(rid),
+        );
+    }
+
+    /// The same for a field.
+    pub fn widen_field(&mut self, rid: u32) {
+        self.recorded(
+            |e| {
+                if rid <= e.builder.row_count(TableId::Field) {
+                    e.widen_row(Token::new(TableId::Field, rid), 0);
+                } else {
+                    // The field's row comes later; it is widened when written.
+                    e.widen_fields.insert(rid);
+                }
+            },
+            |()| Request::WidenField(rid),
+        );
+    }
+
+    /// Drops `readonly` from a field lifted code writes.
+    pub fn make_writable(&mut self, rid: u32) {
+        self.recorded(
+            |e| {
+                if rid <= e.builder.row_count(TableId::Field) {
+                    let token = Token::new(TableId::Field, rid);
+                    let flags = e.builder.get(token, 0);
+                    e.builder.set(token, 0, flags & !0x20);
+                } else {
+                    e.writable_fields.insert(rid);
+                }
+            },
+            |()| Request::Writable(rid),
+        );
+    }
+
+    /// `private` becomes `internal`, `protected` `protected internal`.
+    fn widen_row(&mut self, token: Token, column: usize) {
+        let flags = self.builder.get(token, column);
+        let wider = match flags & 7 {
+            1 | 2 => 3,
+            4 => 5,
+            other => other,
+        };
+        self.builder.set(token, column, (flags & !7) | wider);
+    }
+
+    fn do_widen_type(&mut self, ty: &Ty) {
+        match ty {
+            Ty::Def { def, .. } => {
+                let (image, type_rid) = self.layout.types[*def as usize];
+                if image == self.image {
+                    let token = Token::new(TableId::TypeDef, type_rid);
+                    let flags = self.builder.get(token, 0);
+                    // NestedPrivate and NestedFamANDAssem become NestedAssembly;
+                    // NestedFamily becomes NestedFamORAssem.
+                    let wider = match flags & 7 {
+                        3 | 6 => Some(5),
+                        4 => Some(7),
+                        _ => None,
+                    };
+                    if let Some(wider) = wider {
+                        self.builder.set(token, 0, (flags & !7) | wider);
+                        // What its visible fields hold must now be visible too.
+                        if let Some(d) = self.metadata.type_def(*def) {
+                            for f in 0..u32::from(d.field_count) {
+                                let Some(field) = self.metadata.field(d.field_start + f) else {
+                                    continue;
+                                };
+                                let use_ = self.registration.type_use(field.type_index);
+                                if matches!(use_.attrs & 7, 3 | 5 | 6) {
+                                    self.do_widen_type(&use_.ty);
+                                }
+                            }
+                            // And what its visible methods take and return,
+                            // and what it derives from.
+                            for m in 0..u32::from(d.method_count) {
+                                let Some(method) = self.metadata.method(d.method_start + m) else {
+                                    continue;
+                                };
+                                if !matches!(method.flags & 7, 3 | 5 | 6) {
+                                    continue;
+                                }
+                                let params = (0..u32::from(method.parameter_count))
+                                    .filter_map(|p| {
+                                        self.metadata.parameter(method.parameter_start + p)
+                                    })
+                                    .map(|p| p.type_index);
+                                let types: Vec<u32> =
+                                    std::iter::once(method.return_type).chain(params).collect();
+                                for ty in types {
+                                    self.do_widen_type(&self.registration.type_use(ty).ty);
+                                }
+                            }
+                            if d.parent != NONE {
+                                self.do_widen_type(&self.registration.ty(d.parent));
+                            }
+                        }
+                    }
+                    if let Some(&outer) = self.layout.enclosing.get(*def as usize)
+                        && outer != NONE
+                    {
+                        self.do_widen_type(&Ty::Def {
+                            def: outer,
+                            value_type: false,
+                        });
+                    }
+                }
+            }
+            Ty::GenericInst { def, args, .. } => {
+                self.do_widen_type(&Ty::Def {
+                    def: *def,
+                    value_type: false,
+                });
+                for a in args {
+                    self.do_widen_type(a);
+                }
+            }
+            Ty::SzArray(inner) | Ty::Array(inner, _) | Ty::Ptr(inner) => self.do_widen_type(inner),
+            _ => {}
         }
     }
 
@@ -262,6 +484,11 @@ impl<'a> Emitter<'a> {
         {
             return self.type_token(t);
         }
+        self.library_type_ref(namespace, name)
+    }
+
+    /// A reference to a type of the base library, which may lack it.
+    fn library_type_ref(&mut self, namespace: &str, name: &str) -> Token {
         let corlib = self
             .layout
             .primitives
@@ -283,12 +510,49 @@ impl<'a> Emitter<'a> {
         token
     }
 
+    /// Adds the attribute that constructor `ctor` (`token`) makes to
+    /// `parent`.
+    pub(crate) fn add_attribute(&mut self, parent: Token, ctor: u32, token: Token, value: u32) {
+        let owner = self.layout.method_owner[ctor as usize];
+        if self.def(owner).name == READ_ONLY {
+            self.read_only.insert(parent);
+        }
+        self.builder
+            .add(TableId::CustomAttribute, &[parent.0, token.0, value]);
+    }
+
+    /// Marks the parameter `param` as `in`, where the build has stripped the
+    /// compiler's attribute for it: `[In] ref` is what is left, and code
+    /// that uses the method needs the attribute to read it as `in`.
+    fn mark_read_only(&mut self, param: Token) {
+        if self.read_only.contains(&param) {
+            return;
+        }
+        let parent = self.library_type_ref("System.Runtime.CompilerServices", READ_ONLY);
+        let sig = vec![header::HAS_THIS, 0, 1];
+        let key = (parent, ".ctor".to_string(), sig);
+        let ctor = match self.member_refs.get(&key) {
+            Some(&t) => t,
+            None => {
+                let (name, blob) = (self.builder.string(&key.1), self.builder.blob(&key.2));
+                let t = self
+                    .builder
+                    .add(TableId::MemberRef, &[parent.0, name, blob]);
+                self.member_refs.insert(key, t);
+                t
+            }
+        };
+        let value = self.builder.blob(&[1, 0, 0, 0]);
+        self.builder
+            .add(TableId::CustomAttribute, &[param.0, ctor.0, value]);
+    }
+
     fn is_value_type(&self, t: u32) -> bool {
         self.def(t).is_value_type()
     }
 
     /// A type in signature form.
-    pub fn sig(&mut self, ty: &Ty) -> TypeSig {
+    fn make_sig(&mut self, ty: &Ty) -> TypeSig {
         match ty {
             Ty::Primitive(k) => TypeSig::Primitive(match *k {
                 kind::VOID => Primitive::Void,
@@ -355,7 +619,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// A TypeDefOrRef token for a type: a definition, reference or spec.
-    pub fn type_def_or_ref(&mut self, ty: &Ty) -> Token {
+    fn make_type_def_or_ref(&mut self, ty: &Ty) -> Token {
         if let Ty::Def { def, .. } = ty {
             return self.type_token(*def);
         }
@@ -432,7 +696,7 @@ impl<'a> Emitter<'a> {
 
     /// A MethodDef or MemberRef token for method `m` on `parent` (a
     /// TypeDef, TypeRef or TypeSpec token; the declaring type when None).
-    pub fn method_ref(&mut self, m: u32, parent: Option<Token>) -> Token {
+    fn make_method_ref(&mut self, m: u32, parent: Option<Token>) -> Token {
         let (image, rid) = self.layout.methods[m as usize];
         let owner = self.layout.method_owner[m as usize];
         let parent = parent.unwrap_or_else(|| self.type_token(owner));
@@ -461,7 +725,7 @@ impl<'a> Emitter<'a> {
 
     /// A MemberRef or FieldDef token for field `f` of type `owner`, on
     /// `parent` (a TypeSpec for fields of generic instances).
-    pub fn field_ref(&mut self, owner: u32, f: u32, parent: Option<Token>) -> Token {
+    fn make_field_ref(&mut self, owner: u32, f: u32, parent: Option<Token>) -> Token {
         let (image, rid) = self.layout.fields[f as usize];
         let parent = parent.unwrap_or_else(|| self.type_token(owner));
         if image == self.image && parent.table_id() == Some(TableId::TypeDef) {
@@ -486,7 +750,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// A MethodSpec token for a generic method instance.
-    pub fn method_spec(&mut self, method: Token, args: &[Ty]) -> Token {
+    fn make_method_spec(&mut self, method: Token, args: &[Ty]) -> Token {
         let args: Vec<TypeSig> = args.iter().map(|a| self.sig(a)).collect();
         let blob = write::method_spec_blob(&args);
         if let Some(&token) = self.method_specs.get(&(method, blob.clone())) {
@@ -733,6 +997,7 @@ pub(crate) fn start<'a>(
     );
 
     let mut owners: Vec<crate::attributes::Owner> = Vec::new();
+    let mut read_only: Vec<Token> = Vec::new();
     owners.push(crate::attributes::Owner {
         original_token: assembly.token,
         custom_attribute_index: assembly.custom_attribute_index,
@@ -924,12 +1189,16 @@ pub(crate) fn start<'a>(
                 let parameter = metadata
                     .parameter(method.parameter_start + p)
                     .ok_or("parameter")?;
-                let flags = registration.type_use(parameter.type_index).attrs;
+                let use_ = registration.type_use(parameter.type_index);
+                let flags = use_.attrs;
                 let name = e.builder.string(parameter.name);
                 let param = e
                     .builder
                     .add(TableId::Param, &[u32::from(flags), p + 1, name]);
                 param_rid += 1;
+                if use_.by_ref && flags & 3 == 1 && method.flags & attrs::METHOD_PINVOKE == 0 {
+                    read_only.push(param);
+                }
                 owners.push(crate::attributes::Owner {
                     original_token: parameter.token,
                     custom_attribute_index: parameter.custom_attribute_index,
@@ -999,6 +1268,9 @@ pub(crate) fn start<'a>(
     }
 
     crate::attributes::write(&mut e, &owners)?;
+    for param in read_only {
+        e.mark_read_only(param);
+    }
     let entry = if info.entry_point != NONE {
         Token::new(
             TableId::MethodDef,

@@ -647,7 +647,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if self.dropped.contains(&o) || self.inline_skip.contains(&o) {
                     continue;
                 }
-                let eff = self.intrinsic_effect(o).unwrap_or(Effect::SideEffect);
+                let mut eff = self.intrinsic_effect(o).unwrap_or(Effect::SideEffect);
+                // A check that can raise: no call may move past it.
+                let checks = self.null_check_ops.contains_key(&o)
+                    || (self.op(o).code() == OpCode::Cbranch
+                        && (self.cast_checks.contains_key(&b)
+                            || self.null_checks.contains_key(&b)
+                            || self.bounds_checks.contains_key(&b)));
+                if checks && eff == Effect::Pure {
+                    eff = Effect::ReadsMem;
+                }
                 op_effect.insert(o, eff);
                 let op = self.op(o);
                 let w = if op.code() == OpCode::Indirect {
@@ -939,8 +948,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
             OpCode::Load => {
+                // A load of several fields copies them out where it is.
                 if let Some(out) = op.get_out()
-                    && self.sem(out)? != Sem::Value
+                    && !matches!(self.sem(out)?, Sem::Value | Sem::Wide(_))
                 {
                     Effect::Pure
                 } else {
@@ -1632,6 +1642,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if self.space(v) == "stack" || self.byref_arg(v).ok().flatten().is_some() {
                     *reads_stack = true;
                 }
+                // An element's index is read itself, not what was scaled and
+                // added up from it for the address.
+                if let Some(Sem::Addr(Addr {
+                    index: Some((Index::Value(i), _)),
+                    ..
+                })) = self.sem(v).ok()
+                {
+                    let i = self.resolve_alias(i);
+                    if let Some((ch, cs)) = self.deferred_vn.get(&i).and_then(|d| tree_reads.get(d))
+                    {
+                        reads_highs.extend(ch.iter().copied());
+                        *reads_stack |= *cs;
+                    }
+                    reads_highs.extend(self.key(i));
+                }
                 if let Some(&child_def) = self.deferred_vn.get(&v) {
                     if let Some(&ceff) = tree_effect.get(&child_def) {
                         *eff = (*eff).max(ceff);
@@ -1662,8 +1687,29 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         )
                     )
                 {
+                    // A pointer stepped through an array is read as the
+                    // index counted along with it.
+                    if let Some(h) = self.key(v)
+                        && self.inductions.contains_key(&h)
+                    {
+                        reads_highs.insert(h);
+                    }
                     work_ops.push(d);
                     continue;
+                }
+                // A struct put together from scalars is read as those.
+                if let Some(d) = self.f.vn(v).get_def()
+                    && self.sem(v).ok() == Some(Sem::Packed)
+                    && !matches!(
+                        self.op(d).code(),
+                        OpCode::Call
+                            | OpCode::Callind
+                            | OpCode::Load
+                            | OpCode::Multiequal
+                            | OpCode::Indirect
+                    )
+                {
+                    work_ops.push(d);
                 }
                 if let Some(h) = self.key(v) {
                     reads_highs.insert(h);
@@ -1726,7 +1772,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Some(p) => {
                         let p = if self.has_union_siblings(&p) {
                             let want = self.use_type(v, 0)?;
-                            self.disambiguate_union_place(p, want.as_ref())
+                            let size = i64::from(self.f.vn(v).get_size());
+                            self.disambiguate_union_place(p, want.as_ref(), size)
                         } else {
                             p
                         };
@@ -1911,6 +1958,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 break;
             }
         }
+        // `0 < x` of numbers: the constant says nothing of its type.
+        if matches!(
+            op.code(),
+            OpCode::FloatLess | OpCode::FloatLessequal | OpCode::FloatEqual | OpCode::FloatNotequal
+        ) && !matches!(ty, Some(Ty::Primitive(kind::R4 | kind::R8)))
+        {
+            ty = match self.f.vn(op.get_in(0)).get_size() {
+                4 => Some(Ty::Primitive(kind::R4)),
+                8 => Some(Ty::Primitive(kind::R8)),
+                _ => ty,
+            };
+        }
+        let ty = self.compared_as(op, ty)?;
         let (x, y) = (op.get_in(0), op.get_in(1));
         if matches!(op.code(), OpCode::IntEqual | OpCode::IntNotequal)
             && let Some(ref tp @ (Ty::Var(_) | Ty::MVar(_))) = ty

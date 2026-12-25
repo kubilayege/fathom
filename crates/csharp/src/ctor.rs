@@ -850,6 +850,38 @@ fn branch(flow: Flow) -> Result<Branch, String> {
     })
 }
 
+/// A local filled through `out` holds what the call put there: the value it
+/// had before (`int n = 0; int.TryParse(s, out n)`) is not what a later
+/// mention of it means.
+fn out_values(items: &mut Vec<Item>, names: &Names) -> Result<(), String> {
+    for name in names.locals.keys() {
+        let passed = |item: &Item| match item {
+            Item::Bind(_, t) | Item::Field(_, t) | Item::Effect(_, t) => {
+                occurrences(t, name).iter().any(|&at| {
+                    let before = &t[..at];
+                    before.ends_with("out ") || before.ends_with("ref ")
+                })
+            }
+            _ => false,
+        };
+        let Some(first) = items.iter().position(passed) else {
+            continue;
+        };
+        let bound = |item: &Item| matches!(item, Item::Bind(n, _) if n == name);
+        if items[first..].iter().any(bound) {
+            return Err(format!(
+                "local {name} set after it was passed by reference before the base constructor call"
+            ));
+        }
+        let mut index = 0;
+        items.retain(|item| {
+            index += 1;
+            index > first || !bound(item)
+        });
+    }
+    Ok(())
+}
+
 /// Turns the statements before the marker into the initializer and field
 /// initializers, removing them and the marker from `stmts`.
 pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
@@ -871,10 +903,11 @@ pub fn lift(stmts: &mut Vec<Stmt>, names: &Names) -> Result<Lifted, String> {
         .and_then(|m| m.strip_suffix(';'))
         .ok_or("malformed initializer marker")?
         .to_string();
-    let flow = flow(prologue)?;
+    let mut flow = flow(prologue)?;
     if flow.throws.is_some() {
         return Err("constructor that throws before calling the base constructor".into());
     }
+    out_values(&mut flow.items, names)?;
 
     // Field stores come first, as C# runs field initializers first.
     let mut fields: Vec<(String, String)> = Vec::new();
@@ -2211,7 +2244,7 @@ fn split_top_level(text: &str) -> Vec<&str> {
 
 /// Matching closing delimiter for the opening delimiter at byte 0 (`(`, `[`,
 /// `{`, or `<`), skipping string/char literals.
-fn matching_close(text: &str, open: u8, close: u8) -> Option<usize> {
+pub(crate) fn matching_close(text: &str, open: u8, close: u8) -> Option<usize> {
     let bytes = text.as_bytes();
     if bytes.first() != Some(&open) {
         return None;

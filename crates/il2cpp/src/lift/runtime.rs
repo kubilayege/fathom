@@ -326,6 +326,9 @@ pub struct Runtime<'a> {
     pub fully_shared: HashSet<u64>,
     /// TypeDef indices of IL2CPP's `__Il2CppFullySharedGeneric*` placeholders.
     pub placeholders: HashSet<u32>,
+    /// The enum each kind of number's enums share generic code through
+    /// (`System.Int32Enum`), by its kind.
+    shared_enums: HashMap<u8, u32>,
     /// The placeholder `MethodSpec` compiled at a fully shared `(address, method)`.
     pub fully_shared_specs: HashMap<(u64, u32), crate::registration::MethodSpec>,
     /// The fully shared code of each generic method definition that has
@@ -443,6 +446,27 @@ impl<'a> Runtime<'a> {
                 })
             })
             .collect();
+        let shared_enums = (0..metadata.type_count())
+            .filter_map(|t| {
+                let d = metadata.type_def(t)?;
+                let known = d.namespace == "System"
+                    && matches!(
+                        d.name,
+                        "ByteEnum"
+                            | "SByteEnum"
+                            | "Int16Enum"
+                            | "UInt16Enum"
+                            | "Int32Enum"
+                            | "UInt32Enum"
+                            | "Int64Enum"
+                            | "UInt64Enum"
+                    );
+                match registration.ty(if known { d.element_type } else { return None }) {
+                    Ty::Primitive(k) => Some((k, t)),
+                    _ => None,
+                }
+            })
+            .collect();
         let mut fully_shared = HashSet::default();
         let mut fully_shared_specs = HashMap::default();
         let mut fully_shared_bodies: HashMap<u32, u64> = HashMap::default();
@@ -557,6 +581,7 @@ impl<'a> Runtime<'a> {
             specs,
             class_method_code,
             instance_code,
+            shared_enums,
             generic_class_method_rep,
             fully_shared,
             placeholders,
@@ -581,7 +606,12 @@ impl<'a> Runtime<'a> {
         // The internal function each export wraps.
         let mut resolved = plt_helpers;
         for (&export, &helper) in &internals {
-            resolved.insert(runtime.unwrap(export), helper);
+            let inner = if helper == Helper::WriteBarrier {
+                runtime.arch.barrier(runtime.image, export)
+            } else {
+                runtime.unwrap(export)
+            };
+            resolved.insert(inner, helper);
         }
         if let Some(&(_, a)) = runtime_symbols
             .iter()
@@ -619,7 +649,7 @@ impl<'a> Runtime<'a> {
         runtime.write_barrier = runtime_symbols
             .iter()
             .find(|(n, _)| *n == "il2cpp_gc_wbarrier_set_field")
-            .map(|&(_, a)| runtime.unwrap(a));
+            .map(|&(_, a)| runtime.arch.barrier(runtime.image, a));
         runtime.cas8 = runtime.find_cas8();
         runtime
     }
@@ -838,15 +868,17 @@ impl<'a> Runtime<'a> {
             return known;
         }
         let inner = self.unwrap(target);
+        // A managed method that ends in a jump to a helper (a setter and
+        // its write barrier) does more than the helper.
+        let managed = self.methods.contains_key(&target) || self.specs.contains_key(&target);
         let found = self
             .internals
             .get(&inner)
+            .filter(|_| !managed)
             .or_else(|| self.internals.get(&target))
             .copied()
             .or_else(|| {
-                let managed =
-                    self.methods.contains_key(&target) || self.specs.contains_key(&target);
-                if managed {
+                if managed || !self.readable(inner) {
                     return None;
                 }
                 if self.is_isinst(inner) {
@@ -993,6 +1025,14 @@ impl<'a> Runtime<'a> {
         })
     }
 
+    /// Whether the code at `address` is there to be read. What encrypted
+    /// code looks like by chance says nothing of the function.
+    fn readable(&self, address: u64) -> bool {
+        let end = self.next_start(address).unwrap_or(address + 4);
+        self.arch
+            .readable(self.image, address, end.min(address + 128))
+    }
+
     /// The runtime exception a raiser creates: a short call chain loads
     /// "System" and "<Name>Exception" into argument registers.
     fn exception_name(
@@ -1001,7 +1041,7 @@ impl<'a> Runtime<'a> {
         depth: usize,
         visited: &mut BTreeSet<u64>,
     ) -> Option<&'static str> {
-        if depth > 3 || !visited.insert(address) {
+        if depth > 3 || !visited.insert(address) || !self.readable(address) {
             return None;
         }
         let (strings, callees) = self.arch.raiser_scan(self.image, address);
@@ -1075,6 +1115,7 @@ impl<'a> Runtime<'a> {
                     .map_or(target + self.extent(target), |e| e.pc_end);
                 !self.arch.leaves(self.image, target, end)
                     && end >= target + 4
+                    && self.arch.readable(self.image, target, end)
                     && self
                         .arch
                         .last_call(self.image, end)
@@ -1152,6 +1193,54 @@ impl<'a> Runtime<'a> {
             }
             only_from_pads.then_some(terminate)
         })
+    }
+
+    /// The code method `method` of a generic class has for the instance with
+    /// type arguments `class`: its own, or the one it shares with others.
+    /// `None` when only code for any type at all is left to run it.
+    pub fn instance_method_code(&self, method: u32, class: &[Ty]) -> Option<u64> {
+        let code = |args: Vec<Ty>| self.instance_code.get(&(method, args)).copied();
+        // References share the code of `object`, enums that of `Int32Enum`
+        // and its like.
+        let shared = |enums: bool| -> Vec<Ty> {
+            class
+                .iter()
+                .map(|t| {
+                    if super::translate::is_ref(t) {
+                        return Ty::Primitive(kind::OBJECT);
+                    }
+                    let held = match t {
+                        Ty::Def {
+                            def,
+                            value_type: true,
+                        } if enums => self
+                            .metadata
+                            .type_def(*def)
+                            .filter(|d| d.is_enum())
+                            .map(|d| self.registration.ty(d.element_type)),
+                        _ => None,
+                    };
+                    match held {
+                        Some(Ty::Primitive(k)) => self.shared_enums.get(&k).map(|&def| Ty::Def {
+                            def,
+                            value_type: true,
+                        }),
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| t.clone())
+                })
+                .collect()
+        };
+        code(class.to_vec())
+            .or_else(|| code(shared(false)))
+            .or_else(|| code(shared(true)))
+            .or_else(|| {
+                class
+                    .iter()
+                    .all(super::translate::is_ref)
+                    .then(|| self.class_method_code.get(&method).copied())
+                    .flatten()
+            })
     }
 
     /// The extent of the function at `address`: up to the next known

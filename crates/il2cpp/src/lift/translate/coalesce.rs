@@ -116,13 +116,18 @@ impl Translator<'_, '_, '_, '_> {
             return self.zero_slot(*start, ty);
         }
         self.store_place(p, |t| {
-            let l = t.temp(ty);
-            t.asm.ldloca(l);
-            let token = t.e.type_def_or_ref(ty);
-            t.asm.initobj(token);
-            t.asm.ldloc(l);
+            t.load_default(ty);
             Ok(())
         })
+    }
+
+    /// Pushes `default(ty)`.
+    pub(super) fn load_default(&mut self, ty: &Ty) {
+        let l = self.temp(ty);
+        self.asm.ldloca(l);
+        let token = self.e.type_def_or_ref(ty);
+        self.asm.initobj(token);
+        self.asm.ldloc(l);
     }
 
     /// Whether this assembly can set every field of struct `ty`.

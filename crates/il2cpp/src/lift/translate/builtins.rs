@@ -678,7 +678,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             has_struct = true;
         }
         if !fixed && (has_struct || op.num_input() < types.len() as i32 + 2) {
-            *self.call_proto_req = Some((callpoint, invoke, class, Vec::new()));
+            *self.call_proto_req = vec![CallProtoRequest {
+                callpoint,
+                method: invoke,
+                class_args: class,
+                method_args: Vec::new(),
+                spec: None,
+            }];
             fail!("NEEDCALLPROTO:{callpoint}:{invoke}");
         }
         types.push(pointer);
