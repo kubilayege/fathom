@@ -6594,6 +6594,53 @@ while (!(flag));";
     }
 
     #[test]
+    fn reference_against_integer_zero_is_against_null() {
+        use fathom_cil::write::{Body, Builder};
+
+        let mut b = Builder::new();
+        let mod_name = b.string("Test.dll");
+        let guid = b.guid([4; 16]);
+        b.add(TableId::Module, &[0, mod_name, guid, 0, 0]);
+        let asm_name = b.string("Test");
+        let empty = b.string("");
+        b.add(
+            TableId::Assembly,
+            &[0x8004, 1, 0, 0, 0, 0, 0, asm_name, empty],
+        );
+        let corlib = b.string("mscorlib");
+        let asm_ref = b.add(TableId::AssemblyRef, &[4, 0, 0, 0, 0, 0, corlib, empty, 0]);
+        let sys_ns = b.string("System");
+        let obj_name = b.string("Object");
+        let obj_ref = b.add(TableId::TypeRef, &[asm_ref.0, obj_name, sys_ns]);
+        let module_name = b.string("<Module>");
+        b.add(TableId::TypeDef, &[0, module_name, empty, 0, 1, 1]);
+        let ns = b.string("Demo");
+        let name = b.string("C");
+        b.add(TableId::TypeDef, &[0x0010_0001, name, ns, obj_ref.0, 1, 1]);
+        let rva = b.body(&Body {
+            // ldarg.0; ldc.i8 0; ceq; ret
+            code: vec![0x02, 0x21, 0, 0, 0, 0, 0, 0, 0, 0, 0xfe, 0x01, 0x2a],
+            max_stack: 2,
+            locals: 0,
+            init_locals: false,
+            clauses: Vec::new(),
+        });
+        let sig = b.blob(&[0x00, 0x01, 0x02, 0x0e]); // static bool(string)
+        let last = b.string("IsLast");
+        b.add(TableId::MethodDef, &[rva, 0, 0x0016, last, sig, 1]);
+
+        let bytes = b.finish(Token(0));
+        let files = vec![fathom_cil::LoadedFile {
+            path: std::path::PathBuf::from("Test.dll"),
+            bytes,
+        }];
+        let universe = Universe::new(&files);
+        let (code, _) = ModuleWriter::new(&universe, ModuleId(0)).write();
+        assert!(code.contains("== null"), "{code}");
+        assert!(!code.contains("0L"), "{code}");
+    }
+
+    #[test]
     fn enum_members_skips_obsolete_error_members() {
         use fathom_cil::write::Builder;
 

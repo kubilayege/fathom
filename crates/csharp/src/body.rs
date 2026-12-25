@@ -4059,7 +4059,23 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
     /// declares `==` or `!=` (string, delegates and `UnityEngine.Object`
     /// do), compared with null or with a type it converts to or from.
     fn reference_comparison(&self, left: &Expr, operator: &str, right: &Expr) -> String {
-        let is_null = |e: &Expr| e.text == "null" && e.ty.is_none();
+        // An integer zero is the null of an address: boxed, it would be an
+        // object of its own, equal to nothing.
+        let is_null = |e: &Expr| {
+            (e.text == "null" && e.ty.is_none())
+                || (integer_literal(&e.text) == Some(0)
+                    && matches!(
+                        e.ty.as_ref().map(unmodified),
+                        Some(TypeSig::Primitive(
+                            Primitive::I4
+                                | Primitive::U4
+                                | Primitive::I8
+                                | Primitive::U8
+                                | Primitive::IntPtr
+                                | Primitive::UIntPtr
+                        ))
+                    ))
+        };
         let plain =
             |e: &Expr| !e.byref && e.ty.as_ref().is_some_and(|t| self.compares_by_reference(t));
         let bare = |e: &Expr| {
