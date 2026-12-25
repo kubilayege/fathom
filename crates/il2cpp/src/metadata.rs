@@ -1,7 +1,7 @@
 //! `global-metadata.dat`: the definitions IL2CPP keeps from the assemblies
 //! it compiled. Versions 24 (24.0–24.5, Unity 2018.3–2020.1), 27 (Unity
-//! 2020.2–2021.1), 29 (Unity 2021.3–2022.2), 31 (Unity 2022.3–6000.0), and 39
-//! (Unity 6000.1 and later).
+//! 2020.2–2021.1), 29 (Unity 2021.3–2022.2), 31 (Unity 2022.3–6000.0), 39
+//! (Unity 6000.1 and later), and 107 (Unity 6000.5).
 //!
 //! Indices are positions in the tables below; `NONE` (all bits set) marks a
 //! missing index. Type references (`type_index`) point into the
@@ -18,12 +18,18 @@
 //! element type and a string literal's length (the next literal's start
 //! ends it), and adds a module token to an assembly. The row sizes this
 //! gives are checked for every table on reading.
+//!
+//! Version 107 narrows more indices the same way: where a type's fields,
+//! events, properties, nested types, interfaces and interface offsets
+//! start, the field of a default value and of a field reference, and a
+//! generic container's parameters, whose count and kind also shrink to two
+//! bytes and one. It adds a section (inline arrays) before the images.
 
 use crate::Result;
 
 const MAGIC: u32 = 0xfab1_1baf;
 /// The metadata versions read.
-pub const VERSIONS: [u32; 5] = [24, 27, 29, 31, 39];
+pub const VERSIONS: [u32; 6] = [24, 27, 29, 31, 39, 107];
 pub const NONE: u32 = u32::MAX;
 
 /// The structural metadata layout variant detected from the header and tables.
@@ -36,15 +42,23 @@ pub enum Layout {
     V29,
     V31,
     V39,
+    V107,
 }
 
-/// The bytes of the indices whose width varies (version 39).
+/// The bytes of the indices whose width varies (versions 39 and 107).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Widths {
     ty: usize,
     def: usize,
     container: usize,
     parameter: usize,
+    field: usize,
+    event: usize,
+    property: usize,
+    nested: usize,
+    interface: usize,
+    interface_offset: usize,
+    generic_parameter: usize,
 }
 
 /// How many bytes index a table of `count` rows, all bits set kept for
@@ -337,7 +351,7 @@ impl<'a> Metadata<'a> {
         if !VERSIONS.contains(&version) {
             return Err(format!(
                 "IL2CPP metadata version {version} is not supported yet (versions 24, 27, 29, 31, \
-                 and 39 are)"
+                 39, and 107 are)"
             ));
         }
         // Each section: offset and size; version 39 adds the row count.
@@ -348,6 +362,7 @@ impl<'a> Metadata<'a> {
         //   v24.2 - v24.5: 32 sections (264 bytes, first section at 264)
         //   v27 / v29 / v31: 31 sections (256 bytes)
         //   v39: 31 sections * 12 bytes + 8 = 380 bytes
+        //   v107: 32 sections * 12 bytes + 8 = 392 bytes
         let header_sections = if version == 24 {
             // Sections 0..=19 sit at identical header offsets across all v24
             // sub-versions; cross-check the minimum non-zero section offset
@@ -371,6 +386,8 @@ impl<'a> Metadata<'a> {
             } else {
                 33
             }
+        } else if version >= 107 {
+            32
         } else {
             31
         };
@@ -386,6 +403,14 @@ impl<'a> Metadata<'a> {
         };
         let count = |index: usize| -> Result<usize> { Ok(word(16 + index * entry)? as usize) };
         let widths = if v39 {
+            // Version 107 narrows these too.
+            let narrow = |index: usize| -> Result<usize> {
+                Ok(if version >= 107 {
+                    index_width(count(index)?)
+                } else {
+                    4
+                })
+            };
             let parameters = count(10)?;
             Widths {
                 ty: section(10)?
@@ -397,6 +422,13 @@ impl<'a> Metadata<'a> {
                 def: index_width(count(19)?),
                 container: index_width(count(14)?),
                 parameter: index_width(parameters),
+                field: narrow(11)?,
+                event: narrow(3)?,
+                property: narrow(4)?,
+                nested: narrow(15)?,
+                interface: narrow(16)?,
+                interface_offset: narrow(18)?,
+                generic_parameter: narrow(12)?,
             }
         } else {
             Widths {
@@ -404,6 +436,13 @@ impl<'a> Metadata<'a> {
                 def: 4,
                 container: 4,
                 parameter: 4,
+                field: 4,
+                event: 4,
+                property: 4,
+                nested: 4,
+                interface: 4,
+                interface_offset: 4,
+                generic_parameter: 4,
             }
         };
         let layout = match version {
@@ -439,7 +478,8 @@ impl<'a> Metadata<'a> {
             27 => Layout::V27,
             29 => Layout::V29,
             31 => Layout::V31,
-            _ => Layout::V39,
+            39 => Layout::V39,
+            _ => Layout::V107,
         };
         let w = widths;
         let table = |index: usize, row: usize| -> Result<Table<'a>> {
@@ -456,7 +496,9 @@ impl<'a> Metadata<'a> {
         let empty_table = |row: usize| Table { bytes: &[], row };
         let v24_0 = layout == Layout::V24_0;
         let has_rgctx_in_meta = matches!(layout, Layout::V24_0 | Layout::V24_1);
-        let shift = usize::from(has_rgctx_in_meta); // +1 after section 19 when rgctxEntries is at 20
+        // +1 after section 19 when rgctxEntries (v24.0, v24.1) or the inline
+        // arrays (v107) are at 20.
+        let shift = usize::from(has_rgctx_in_meta || layout == Layout::V107);
         let images_sec = 20 + shift;
         let assemblies_sec = 21 + shift;
         let images_row = if v24_0 { 32 } else { 32 + 2 * w.def };
@@ -488,11 +530,16 @@ impl<'a> Metadata<'a> {
             let _ = table(22 + shift, 8)?; // metadataUsageLists
             (table(23 + shift, 8)?, 24 + shift, 25 + shift)
         } else {
-            (empty_table(8), 22, 23)
+            (empty_table(8), 22 + shift, 23 + shift)
         };
         let (attribute_data, attribute_ranges, attribute_type_ranges, attribute_types) =
             if version >= 29 {
-                (section(24)?, table(25, 8)?, empty_table(12), empty_table(4))
+                (
+                    section(24 + shift)?,
+                    table(25 + shift, 8)?,
+                    empty_table(12),
+                    empty_table(4),
+                )
             } else {
                 let (info_sec, types_sec) = if version < 27 {
                     (26 + shift, 27 + shift)
@@ -513,7 +560,9 @@ impl<'a> Metadata<'a> {
             Layout::V24_0 => 56,
             Layout::V24_1 => 52,
             Layout::V24_2 | Layout::V27 | Layout::V29 => 32,
-            Layout::V31 | Layout::V39 => 20 + w.def + w.ty + w.parameter + w.container,
+            Layout::V31 | Layout::V39 | Layout::V107 => {
+                20 + w.def + w.ty + w.parameter + w.container
+            }
         };
         let param_row = if v24_0 { 16 } else { 8 + w.ty };
         let field_row = if v24_0 { 16 } else { 8 + w.ty };
@@ -522,7 +571,17 @@ impl<'a> Metadata<'a> {
             Layout::V24_1 => 100,
             Layout::V24_2 => 92,
             Layout::V27 | Layout::V29 | Layout::V31 => 88,
-            Layout::V39 => 68 + 3 * w.ty + w.container,
+            // Eight starts of four bytes each on version 39.
+            Layout::V39 | Layout::V107 => {
+                44 + 3 * w.ty
+                    + w.container
+                    + w.field
+                    + w.event
+                    + w.property
+                    + w.nested
+                    + w.interface
+                    + w.interface_offset
+            }
         };
         let mut metadata = Self {
             data,
@@ -538,13 +597,20 @@ impl<'a> Metadata<'a> {
             properties: table(4, prop_row)?,
             methods: table(5, method_row)?,
             parameter_defaults: table(6, 4 + w.parameter + w.ty)?,
-            field_defaults: table(7, 8 + w.ty)?,
+            field_defaults: table(7, 4 + w.field + w.ty)?,
             default_data: section(8)?,
             parameters: table(10, param_row)?,
             fields: table(11, field_row)?,
             generic_parameters: table(12, 12 + w.container)?,
             generic_constraints: table(13, w.ty)?,
-            generic_containers: table(14, 16)?,
+            generic_containers: table(
+                14,
+                if version >= 107 {
+                    7 + w.generic_parameter
+                } else {
+                    16
+                },
+            )?,
             nested_types: table(15, 4)?,
             interfaces: table(16, w.ty)?,
             vtable_methods: table(17, 4)?,
@@ -554,7 +620,7 @@ impl<'a> Metadata<'a> {
             images,
             assemblies,
             metadata_usage_pairs,
-            field_refs: table(field_refs_sec, 4 + w.ty)?,
+            field_refs: table(field_refs_sec, w.field + w.ty)?,
             referenced_assemblies: table(ref_asms_sec, 4)?,
             attribute_data,
             attribute_ranges,
@@ -680,14 +746,14 @@ impl<'a> Metadata<'a> {
             rgctx_count,
             generic_container: c.index(w.container),
             flags: c.u32(),
-            field_start: c.u32(),
+            field_start: c.index(w.field),
             method_start: c.u32(),
-            event_start: c.u32(),
-            property_start: c.u32(),
-            nested_start: c.u32(),
-            interfaces_start: c.u32(),
+            event_start: c.index(w.event),
+            property_start: c.index(w.property),
+            nested_start: c.index(w.nested),
+            interfaces_start: c.index(w.interface),
             vtable_start: c.u32(),
-            interface_offsets_start: c.u32(),
+            interface_offsets_start: c.index(w.interface_offset),
             method_count: c.u16(),
             property_count: c.u16(),
             field_count: c.u16(),
@@ -849,6 +915,14 @@ impl<'a> Metadata<'a> {
 
     pub fn generic_container(&self, index: u32) -> Option<GenericContainer> {
         let r = self.generic_containers.row(index)?;
+        if self.version >= 107 {
+            return Some(GenericContainer {
+                owner: u32_at(r, 0),
+                count: u32::from(u16_at(r, 4)),
+                is_method: r[6] != 0,
+                parameter_start: Cursor::new(&r[7..]).index(self.widths.generic_parameter),
+            });
+        }
         Some(GenericContainer {
             owner: u32_at(r, 0),
             count: u32_at(r, 4),
@@ -992,7 +1066,7 @@ impl<'a> Metadata<'a> {
     /// (Il2CppType index of the declaring type, field index within it).
     pub fn field_ref(&self, index: u32) -> Option<(u32, u32)> {
         let mut c = Cursor::new(self.field_refs.row(index)?);
-        Some((c.index(self.widths.ty), c.u32()))
+        Some((c.index(self.widths.ty), c.index(self.widths.field)))
     }
 
     /// The text of a string literal.
@@ -1045,7 +1119,7 @@ impl<'a> Metadata<'a> {
     }
 
     pub fn field_default(&self, field: u32) -> Option<DefaultValue> {
-        self.find_default(&self.field_defaults, 4, field)
+        self.find_default(&self.field_defaults, self.widths.field, field)
     }
 
     pub fn parameter_default(&self, parameter: u32) -> Option<DefaultValue> {
@@ -1870,5 +1944,98 @@ mod tests {
                 assert_eq!(meta.attribute_types(&img1, ev.token, NONE), None);
             }
         }
+    }
+
+    /// Version 107: 32 sections with row counts, the inline arrays before
+    /// the images, and indices as narrow as their tables allow. The rows
+    /// are laid out as Unity 6000.5 writes them.
+    #[test]
+    fn reads_version_107() {
+        let mut sections: Vec<(Vec<u8>, u32)> = vec![(Vec::new(), 0); 32];
+        let strings = b"\0Box`1\0Game\0T\0size\0Game.dll\0";
+        sections[2] = (strings.to_vec(), 1);
+        // Parameters: one row of name, token and a 2-byte type index.
+        sections[10] = ([&[1, 0, 0, 0, 1, 0, 0, 8][..], &[7, 0]].concat(), 1);
+        // Fields: `size` of type 7.
+        sections[11] = ([&[14, 0, 0, 0, 7, 0][..], &[1, 0, 0, 4]].concat(), 1);
+        // Field default: field 0 (one byte), type 7, data at 3.
+        sections[7] = (vec![0, 7, 0, 3, 0, 0, 0], 1);
+        // Generic parameter `T` of container 0 (one byte).
+        sections[12] = ([&[0, 12, 0, 0, 0][..], &[0; 8]].concat(), 1);
+        // Generic container: owner 0, one parameter, of a type, from 0.
+        sections[14] = (vec![0, 0, 0, 0, 1, 0, 0, 0], 1);
+        // Field reference: type 9, field 0.
+        sections[23] = (vec![9, 0, 0], 1);
+        let mut row = Vec::new();
+        push32(&mut row, 1); // name
+        push32(&mut row, 7); // namespace
+        push16(&mut row, 5); // by-value type
+        push16(&mut row, 0xffff); // declaring type
+        push16(&mut row, 6); // parent
+        row.push(0); // generic container
+        push32(&mut row, 0x10_0001); // flags
+        row.push(0); // field start
+        push32(&mut row, 2); // method start
+        row.extend([0xff; 4]); // event, property, nested, interface starts
+        push32(&mut row, 3); // vtable start
+        row.push(0xff); // interface offsets start
+        for count in [4u16, 0, 1, 0, 0, 8, 0, 0] {
+            push16(&mut row, count);
+        }
+        push32(&mut row, 0); // bits
+        push32(&mut row, 0x0200_0002); // token
+        sections[19] = (row, 1);
+        let mut image = Vec::new();
+        push32(&mut image, 19); // name
+        push32(&mut image, 0); // assembly
+        image.push(0); // type start
+        push32(&mut image, 1);
+        image.push(0xff); // exported type start
+        for value in [0, NONE, 1, 0, 0] {
+            push32(&mut image, value);
+        }
+        sections[21] = (image, 1);
+
+        let mut out = vec![0; 392];
+        out[..4].copy_from_slice(&MAGIC.to_le_bytes());
+        out[4..8].copy_from_slice(&107u32.to_le_bytes());
+        for (i, (bytes, count)) in sections.iter().enumerate() {
+            let at = 8 + 12 * i;
+            let start = out.len() as u32;
+            out[at..at + 4].copy_from_slice(&start.to_le_bytes());
+            out[at + 4..at + 8].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out[at + 8..at + 12].copy_from_slice(&count.to_le_bytes());
+            out.extend(bytes);
+            out.resize(out.len().next_multiple_of(4), 0);
+        }
+        let meta = Metadata::parse(&out).expect("version 107");
+        let ty = meta.type_def(0).unwrap();
+        assert_eq!((ty.namespace, ty.name), ("Game", "Box`1"));
+        assert_eq!((ty.byval_type, ty.declaring_type, ty.parent), (5, NONE, 6));
+        assert_eq!(
+            (ty.field_start, ty.method_start, ty.vtable_start),
+            (0, 2, 3)
+        );
+        assert_eq!((ty.event_start, ty.nested_start), (NONE, NONE));
+        assert_eq!(ty.interface_offsets_start, NONE);
+        assert_eq!(
+            (ty.method_count, ty.field_count, ty.vtable_count),
+            (4, 1, 8)
+        );
+        assert_eq!(ty.token, 0x0200_0002);
+        let field = meta.field(0).unwrap();
+        assert_eq!((field.name, field.type_index), ("size", 7));
+        let default = meta.field_default(0).unwrap();
+        assert_eq!((default.type_index, default.data), (7, 3));
+        let container = meta.generic_container(0).unwrap();
+        assert_eq!((container.owner, container.count), (0, 1));
+        assert_eq!((container.is_method, container.parameter_start), (false, 0));
+        assert_eq!(meta.generic_parameter(0).unwrap().name, "T");
+        assert_eq!(meta.field_ref(0), Some((9, 0)));
+        let image = meta.image(0).unwrap();
+        assert_eq!(
+            (image.name, image.type_start, image.type_count),
+            ("Game.dll", 0, 1)
+        );
     }
 }

@@ -1,15 +1,15 @@
 //! Typed rows of `global-metadata.dat`, metadata versions 24 (24.0–24.5), 27,
-//! 29, 31, and 39.
+//! 29, 31, 39, and 107.
 //!
 //! Version 39 gives each section a row count besides its offset and size, and
-//! writes some indices as narrowly as the table they index allows.
+//! writes some indices as narrowly as the table they index allows. Version 107 narrows more of them (see `fathom_il2cpp::metadata`).
 
 use std::collections::HashMap;
 
 use crate::inspect::Result;
 
 const MAGIC: u32 = 0xfab1_1baf;
-pub(crate) const VERSIONS: [u32; 5] = [24, 27, 29, 31, 39];
+pub(crate) const VERSIONS: [u32; 6] = [24, 27, 29, 31, 39, 107];
 pub(crate) const NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -21,6 +21,7 @@ enum Layout {
     V29,
     V31,
     V39,
+    V107,
 }
 
 pub(crate) const TYPE_INTERFACE: u32 = 0x20;
@@ -48,13 +49,19 @@ impl<'a> Table<'a> {
     }
 }
 
-/// The bytes of the indices whose width varies (version 39).
+/// The bytes of the indices whose width varies (versions 39 and 107).
 #[derive(Clone, Copy)]
 struct Widths {
     ty: usize,
     def: usize,
     container: usize,
     parameter: usize,
+    field: usize,
+    event: usize,
+    property: usize,
+    nested: usize,
+    interface: usize,
+    interface_offset: usize,
 }
 
 fn index_width(count: usize) -> usize {
@@ -205,7 +212,7 @@ impl<'a> Metadata<'a> {
         let version = u32_at(data, 4).unwrap_or(0);
         if !VERSIONS.contains(&version) {
             return Err(format!(
-                "IL2CPP metadata version {version} is not supported yet (versions 24, 27, 29, 31, and 39 are)"
+                "IL2CPP metadata version {version} is not supported yet (versions 24, 27, 29, 31, 39, and 107 are)"
             )
             .into());
         }
@@ -231,6 +238,8 @@ impl<'a> Metadata<'a> {
             } else {
                 33
             }
+        } else if version >= 107 {
+            32
         } else {
             31
         };
@@ -250,6 +259,14 @@ impl<'a> Metadata<'a> {
             Ok(u32_at(data, 16 + index * entry).ok_or("Truncated metadata header")? as usize)
         };
         let widths = if v39 {
+            // Version 107 narrows these too.
+            let narrow = |index: usize| -> Result<usize> {
+                Ok(if version >= 107 {
+                    index_width(count(index)?)
+                } else {
+                    4
+                })
+            };
             let parameters = count(10)?;
             Widths {
                 ty: section(10)?
@@ -261,6 +278,12 @@ impl<'a> Metadata<'a> {
                 def: index_width(count(19)?),
                 container: index_width(count(14)?),
                 parameter: index_width(parameters),
+                field: narrow(11)?,
+                event: narrow(3)?,
+                property: narrow(4)?,
+                nested: narrow(15)?,
+                interface: narrow(16)?,
+                interface_offset: narrow(18)?,
             }
         } else {
             Widths {
@@ -268,6 +291,12 @@ impl<'a> Metadata<'a> {
                 def: 4,
                 container: 4,
                 parameter: 4,
+                field: 4,
+                event: 4,
+                property: 4,
+                nested: 4,
+                interface: 4,
+                interface_offset: 4,
             }
         };
         let layout = match version {
@@ -305,7 +334,8 @@ impl<'a> Metadata<'a> {
             27 => Layout::V27,
             29 => Layout::V29,
             31 => Layout::V31,
-            _ => Layout::V39,
+            39 => Layout::V39,
+            _ => Layout::V107,
         };
         let w = widths;
         let table = |index: usize, row: usize| -> Result<Table<'a>> {
@@ -317,19 +347,36 @@ impl<'a> Metadata<'a> {
         };
         let v24_0 = layout == Layout::V24_0;
         let has_rgctx = matches!(layout, Layout::V24_0 | Layout::V24_1);
-        let images_sec = if has_rgctx { 21 } else { 20 };
+        // Version 107 puts the inline arrays before the images.
+        let images_sec = if has_rgctx || layout == Layout::V107 {
+            21
+        } else {
+            20
+        };
         let method_row = match layout {
             Layout::V24_0 => 56,
             Layout::V24_1 => 52,
             Layout::V24_2 | Layout::V27 | Layout::V29 => 32,
-            Layout::V31 | Layout::V39 => 20 + w.def + w.ty + w.parameter + w.container,
+            Layout::V31 | Layout::V39 | Layout::V107 => {
+                20 + w.def + w.ty + w.parameter + w.container
+            }
         };
         let type_row = match layout {
             Layout::V24_0 => 104,
             Layout::V24_1 => 100,
             Layout::V24_2 => 92,
             Layout::V27 | Layout::V29 | Layout::V31 => 88,
-            Layout::V39 => 68 + 3 * w.ty + w.container,
+            // Eight starts of four bytes each on version 39.
+            Layout::V39 | Layout::V107 => {
+                44 + 3 * w.ty
+                    + w.container
+                    + w.field
+                    + w.event
+                    + w.property
+                    + w.nested
+                    + w.interface
+                    + w.interface_offset
+            }
         };
         let mut metadata = Self {
             version,
@@ -356,7 +403,7 @@ impl<'a> Metadata<'a> {
                 })
                 .collect()
         };
-        metadata.field_defaults = defaults(table(7, 8 + w.ty)?, 4);
+        metadata.field_defaults = defaults(table(7, 4 + w.field + w.ty)?, w.field);
         metadata.parameter_defaults = defaults(table(6, 4 + w.parameter + w.ty)?, w.parameter);
         if v39 {
             metadata.enum_type = (0..metadata.type_count())
@@ -430,11 +477,11 @@ impl<'a> Metadata<'a> {
         }
         let generic_container = c.index(w.container)?;
         let flags = c.u32()?;
-        let field_start = c.u32()?;
+        let field_start = c.index(w.field)?;
         let method_start = c.u32()?;
-        c.skip(8);
-        let nested_start = c.u32()?;
-        c.skip(12);
+        c.skip(w.event + w.property);
+        let nested_start = c.index(w.nested)?;
+        c.skip(w.interface + 4 + w.interface_offset); // and vtableStart
         let method_count = c.u16()?;
         c.skip(2);
         let field_count = c.u16()?;

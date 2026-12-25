@@ -5,7 +5,7 @@ use object::read::elf::{Dyn, ElfFile64, ProgramHeader, SectionHeader};
 use object::{Architecture, Object, ObjectKind};
 
 const IL2CPP_MAGIC: u32 = 0xfab1_1baf;
-const VERSIONS: [u32; 5] = [24, 27, 29, 31, 39];
+const VERSIONS: [u32; 6] = [24, 27, 29, 31, 39, 107];
 const RELA_SIZE: usize = 24;
 const RELR_SIZE: usize = 8;
 const SHT_RELR_RAW: u32 = 19;
@@ -32,6 +32,7 @@ enum Layout {
     V29,
     V31,
     V39,
+    V107,
 }
 
 type Slot = (u64, u16);
@@ -88,6 +89,10 @@ struct Widths {
     def: usize,
     container: usize,
     parameter: usize,
+    field: usize,
+    /// The event, property, nested type, interface and interface offset
+    /// starts of a type together with its vtable start.
+    other_starts: usize,
 }
 
 fn index_width(count: usize) -> usize {
@@ -194,6 +199,8 @@ impl<'a> Metadata<'a> {
             } else {
                 33
             }
+        } else if version >= 107 {
+            32
         } else {
             31
         };
@@ -221,6 +228,20 @@ impl<'a> Metadata<'a> {
                 def: index_width(table_count(data, 19)?),
                 container: index_width(table_count(data, 14)?),
                 parameter: index_width(parameters),
+                field: if version >= 107 {
+                    index_width(table_count(data, 11)?)
+                } else {
+                    4
+                },
+                other_starts: if version >= 107 {
+                    let mut bytes = 4;
+                    for table in [3, 4, 15, 16, 18] {
+                        bytes += index_width(table_count(data, table)?);
+                    }
+                    bytes
+                } else {
+                    24
+                },
             }
         } else {
             Widths {
@@ -228,6 +249,8 @@ impl<'a> Metadata<'a> {
                 def: 4,
                 container: 4,
                 parameter: 4,
+                field: 4,
+                other_starts: 24,
             }
         };
         let methods = &data[methods];
@@ -261,13 +284,14 @@ impl<'a> Metadata<'a> {
             27 => Layout::V27,
             29 => Layout::V29,
             31 => Layout::V31,
-            _ => Layout::V39,
+            39 => Layout::V39,
+            _ => Layout::V107,
         };
         let method_row_size = match layout {
             Layout::V24_0 => 56,
             Layout::V24_1 => 52,
             Layout::V24_2 | Layout::V27 | Layout::V29 => 32,
-            Layout::V31 | Layout::V39 => {
+            Layout::V31 | Layout::V39 | Layout::V107 => {
                 20 + widths.def + widths.ty + widths.parameter + widths.container
             }
         };
@@ -276,7 +300,9 @@ impl<'a> Metadata<'a> {
             Layout::V24_1 => 100,
             Layout::V24_2 => 92,
             Layout::V27 | Layout::V29 | Layout::V31 => 88,
-            Layout::V39 => 68 + 3 * widths.ty + widths.container,
+            Layout::V39 | Layout::V107 => {
+                40 + 3 * widths.ty + widths.container + widths.field + widths.other_starts
+            }
         };
         if !methods.len().is_multiple_of(method_row_size)
             || !types.len().is_multiple_of(type_row_size)
@@ -358,9 +384,9 @@ impl<'a> Metadata<'a> {
         }
         let generic_container = c.index(self.widths.container)?;
         let type_flags = c.u32()?;
-        let _field_start = c.u32()?;
+        let _field_start = c.index(self.widths.field)?;
         let method_start = c.u32()?;
-        c.skip(24)?;
+        c.skip(self.widths.other_starts)?;
         let method_count = c.u16()?;
 
         if type_flags & TYPE_INTERFACE == 0

@@ -8,7 +8,7 @@
 
 | Boyut | Mevcut Durum | Doğrulama |
 | --- | --- | --- |
-| **Metadata sürümleri** | **v24 (24.0–24.5), v27 (27.0–27.2), v29 (29.0–29.1), v31, v39** | 5 sürümün tamamı gerçek Android oyunlarda canlı doğrulandı |
+| **Metadata sürümleri** | **v24 (24.0–24.5), v27 (27.0–27.2), v29 (29.0–29.1), v31, v39, v107** | Tamamı gerçek Android oyunlarda canlı doğrulandı; v107 (Unity 6000.5) tek oyunda: `Assembly-CSharp`'ta pseudocode 7.151 / 7.151, C# lift 6.573 / 7.151 (%91,9), Roslyn'de 6 hata |
 | **Android ARM64 (`arm64-v8a`)** | Tam destek (`info`, `methods`, `types`, pseudocode, `--csharp` C# lifter) | **17 gerçek build** (%85–97,6 lift, korpusta 0 Roslyn hatası) |
 | **Android ARM32 (`armeabi-v7a`)** | Tam destek (`info`, `methods`, `types`, pseudocode, `--csharp` AAPCS32 softfp lifter) | **3 gerçek build** (%99,5–100 pseudocode, **%67,6–77,7** C# lift, Vita Mahjong'da **0 Roslyn hatası**) |
 | **iOS ARM64 (`Mach-O` / `UnityFramework`)** | Tam loader + `.ipa`/`.app` keşfi (`LC_DYLD_CHAINED_FIXUPS`, `LC_DYLD_INFO_ONLY`, fat slicing, `LC_SYMTAB`, `__eh_frame`) | Gerçek bir `.xcarchive` ile doğrulandı (2026-12-25, metadata v31, 128.662 metot): `Assembly-CSharp`'ta pseudocode 7.027 / 7.027, C# lift 5.859 / 6.814 (%86,0). Pseudocode'da interface çağrıları henüz adlandırılmıyor |

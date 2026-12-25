@@ -13,6 +13,8 @@ const HELPER_SCAN_INSTRUCTIONS: usize = 32;
 const TAIL_PROLOGUE_SCAN_BYTES: usize = 32 * AARCH64_INSTRUCTION_BYTES as usize;
 const PROOF_INSTRUCTION_BUDGET: usize = 512;
 const PROOF_DEPTH_LIMIT: usize = 8;
+/// How far a conditional branch may skip ahead within a straight-line path.
+const SKIP_LIMIT_BYTES: u64 = 8 * AARCH64_INSTRUCTION_BYTES;
 
 pub(crate) fn apply_tail_transfers(
     function: &mut Funcdata,
@@ -578,6 +580,21 @@ fn infer_noreturn_with_candidates(
     proof.proven
 }
 
+/// Where a conditional branch (`b.cond`, `cbz`, `cbnz`, `tbz`, `tbnz`) goes
+/// when it is taken.
+fn conditional_branch_target(instruction: u32, site: u64) -> Option<u64> {
+    let (field, bits) =
+        if instruction & 0xff00_0010 == 0x5400_0000 || instruction & 0x7e00_0000 == 0x3400_0000 {
+            (instruction >> 5 & 0x7_ffff, 19)
+        } else if instruction & 0x7e00_0000 == 0x3600_0000 {
+            (instruction >> 5 & 0x3fff, 14)
+        } else {
+            return None;
+        };
+    let words = i64::from((field << (32 - bits)) as i32 >> (32 - bits));
+    site.checked_add_signed(words * AARCH64_INSTRUCTION_BYTES as i64)
+}
+
 struct NoreturnProof<'a, F> {
     read: F,
     known_entries: &'a BTreeSet<u64>,
@@ -611,6 +628,10 @@ impl<F: Fn(u64) -> Option<u32>> NoreturnProof<'_, F> {
         let mut calls = [0; HELPER_SCAN_INSTRUCTIONS];
         let mut call_count = 0;
         let mut site = start;
+        // Code before this address runs only when a short forward branch over
+        // it is not taken. Both ways meet there, so the path goes on, but
+        // nothing in between can prove it.
+        let mut skipped_until = start;
         for index in 0..HELPER_SCAN_INSTRUCTIONS {
             if *budget == 0 || !executable_address(self.ranges, site) {
                 break;
@@ -624,7 +645,16 @@ impl<F: Fn(u64) -> Option<u32>> NoreturnProof<'_, F> {
                 break;
             };
             let opcode = instruction & 0xfc00_0000;
-            if matches!(opcode, 0x1400_0000 | 0x9400_0000) {
+            if site < skipped_until {
+                if opcode != 0x9400_0000 && !is_straight_line_instruction(instruction) {
+                    break;
+                }
+            } else if let Some(target) = conditional_branch_target(instruction, site)
+                && target > site
+                && target - site <= SKIP_LIMIT_BYTES
+            {
+                skipped_until = target;
+            } else if matches!(opcode, 0x1400_0000 | 0x9400_0000) {
                 let Some(target) = direct_branch_target(instruction, site) else {
                     break;
                 };
@@ -741,5 +771,39 @@ mod tests {
             &std::iter::once(0x1000..0x1200).collect::<Vec<_>>(),
         );
         assert_eq!(proven, BTreeSet::from([0x1000, 0x1040, 0x1080, 0x10c0]));
+    }
+
+    /// Unity 6000.5's raiser runs a hook only when one is set, then throws.
+    #[test]
+    fn proves_through_a_short_forward_skip() {
+        fn bl(from: u64, to: u64) -> u32 {
+            0x9400_0000 | (((to as i64 - from as i64) / 4) as u32 & 0x03ff_ffff)
+        }
+        let words = BTreeMap::from([
+            // Throws on both ways past the branch.
+            (0x1000, 0x3600_0040), // tbz w0, #0, 0x1008
+            (0x1004, bl(0x1004, 0x1100)),
+            (0x1008, bl(0x1008, 0x10c0)),
+            // Throws only when the branch is not taken.
+            (0x1040, 0xb400_0040), // cbz x0, 0x1048
+            (0x1044, bl(0x1044, 0x10c0)),
+            (0x1048, 0xd65f_03c0), // ret
+            // Returns in the skipped code.
+            (0x1080, 0x5400_0040), // b.eq 0x1088
+            (0x1084, 0xd65f_03c0), // ret
+            (0x1088, bl(0x1088, 0x10c0)),
+            (0x1100, 0xd65f_03c0), // ret
+            (0x11c0, bl(0x11c0, 0x1000)),
+            (0x11c4, bl(0x11c4, 0x1040)),
+            (0x11c8, bl(0x11c8, 0x1080)),
+        ]);
+        let proven = infer_noreturn(
+            |address| words.get(&address).copied(),
+            [(0x11c0, 4), (0x11c4, 4), (0x11c8, 4)],
+            &BTreeSet::from([0x1000, 0x1040, 0x1080, 0x1100]),
+            &BTreeSet::from([0x10c0]),
+            &std::iter::once(0x1000..0x1200).collect::<Vec<_>>(),
+        );
+        assert_eq!(proven, BTreeSet::from([0x1000, 0x10c0]));
     }
 }

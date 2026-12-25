@@ -72,7 +72,7 @@ Each of these comes from a fact checked against the binary. Where the check fail
 ### Limits
 
 - Android ARM64 (`lib/arm64-v8a/libil2cpp.so`), Android 32-bit ARM / Thumb-2 (`lib/armeabi-v7a/libil2cpp.so`, used automatically when `arm64-v8a` is absent or passed directly), and iOS ARM64 Mach-O (`UnityFramework` / thin or universal `.ipa` and `.app` bundles, including `LC_DYLD_CHAINED_FIXUPS` and `LC_DYLD_INFO_ONLY`). x86/x86_64 builds are rejected with a message that says so.
-- IL2CPP metadata versions 24 (24.0–24.5, Unity 2019–2020.1), 27 (27.0–27.2, Unity 2020.2–2021.1), 29 (29.0–29.1, Unity 2021.3–2022.2), 31 (Unity 2022.3 and 6000.0), and 39 (Unity 6000.1 and later). Other versions are rejected with their version number. On v24/v27, custom attributes are recovered from metadata attribute-type tables and ARM64 `customAttributeGenerators` callbacks (on `armeabi-v7a`, parameterless constructors are recovered from metadata). Inline pseudocode interface-call naming supports v29, v31, and v39 (plus v27 where layouts match).
+- IL2CPP metadata versions 24 (24.0–24.5, Unity 2019–2020.1), 27 (27.0–27.2, Unity 2020.2–2021.1), 29 (29.0–29.1, Unity 2021.3–2022.2), 31 (Unity 2022.3 and 6000.0), 39 (Unity 6000.1 and later), and 107 (Unity 6000.5, checked on one game). Other versions are rejected with their version number. On v24/v27, custom attributes are recovered from metadata attribute-type tables and ARM64 `customAttributeGenerators` callbacks (on `armeabi-v7a`, parameterless constructors are recovered from metadata). Inline pseudocode interface-call naming supports v29, v31, v39, and v107 (plus v27 where layouts match).
 - ELF relocations: `DT_RELA`, `DT_REL` (ARM32), `DT_RELR` / `DT_ANDROID_RELR` / `SHT_RELR`, and Android `APS2` packed relocations (`DT_ANDROID_RELA` / `DT_ANDROID_REL`).
 - An encrypted or obfuscated `global-metadata.dat` is not recovered.
 - Mono builds have no `libil2cpp.so` and are out of scope.
@@ -136,7 +136,7 @@ A lifter failure on one method, a panic included, affects only that method. If t
 
 ### Limits
 
-- Everything in the listing's Limits applies. The C# writer needs the same metadata versions, 31 and 39.
+- Everything in the listing's Limits applies. The C# writer needs the same metadata versions as the listing.
 - In builds protected by Google Play PairIP, the metadata usages a method reads (string literals, classes, fields) are encrypted on disk. Those methods are not lifted and show pseudocode with the usages unnamed. In the ten-game corpus this covers 3,559 methods in four games.
 - Lifting is the slow part. It runs in parallel on all cores, and which bodies lift is decided per worker thread, so a machine with a different core count can lift a different handful of methods.
 - Exception handlers are lifted to `try`/`catch`/`finally` only where their landing pads have a shape the lifter models. Other methods with handlers fall back to pseudocode (`exception handling not supported`).
