@@ -65,6 +65,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Sem::Addr(a) if a.index.is_none() && start.as_ref().is_none_or(|s| *s == a) => {
                         start = Some(a)
                     }
+                    // From the array itself: the pointer is behind its
+                    // element by what the accesses add.
+                    Sem::Value if matches!(self.ty(x), Ok(Some(Ty::SzArray(_)))) => {
+                        let a = Addr {
+                            base: Base::Object(self.root(x)),
+                            offset: 0,
+                            index: None,
+                        };
+                        if start.as_ref().is_some_and(|s| *s != a) {
+                            ok = false;
+                            break;
+                        }
+                        start = Some(a);
+                    }
                     _ => {
                         ok = false;
                         break;

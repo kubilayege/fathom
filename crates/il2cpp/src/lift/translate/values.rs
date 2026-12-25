@@ -30,6 +30,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         {
             return Ok(Sem::Value);
         }
+        // A stepped pointer read after its step: the counter has stepped too.
+        if let Some(h) = self.induction_step.get(&v)
+            && let Some(ind) = self.inductions.get(h)
+        {
+            return Ok(Sem::Addr(Addr {
+                base: ind.base.clone(),
+                offset: ind.offset,
+                index: Some((Index::Counter(*h), ind.step)),
+            }));
+        }
         let n = self.f.vn(v);
         if n.is_constant() {
             return Ok(Sem::Value);
@@ -1657,6 +1667,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let Some(have) = self.ty(v)? else {
             return Ok(());
         };
+        if let Some(want) = want
+            && is_ref(&have)
+            && is_ref(want)
+            && let Some(&class) = self.key(v).and_then(|h| self.as_casts.get(&h))
+        {
+            let class = self.rt.registration.ty(class);
+            if !self.assignable_ref(&have, want) && self.assignable_ref(&class, want) {
+                let token = self.e.type_def_or_ref(&class);
+                self.asm.isinst(token);
+                return Ok(());
+            }
+        }
         self.downcast_from(&have, want)
     }
 
@@ -2252,6 +2274,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if depth > 3 {
             return Ok(None);
         }
+        let mut tested = None;
         let mut members = self
             .key(v)
             .and_then(|h| self.members.get(&h).cloned())
@@ -2271,7 +2294,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             && op.get_in(1) == m
                             && let Some(t) = self.class_ty_of(op.get_in(2))?
                         {
-                            return Ok(Some(t));
+                            if self.castclass.contains(&use_op) {
+                                return Ok(Some(t));
+                            }
+                            // `x as T`: `x` may be anything.
+                            tested = Some(Ty::Primitive(kind::OBJECT));
+                            continue;
                         }
                         if let Some((method, types)) = self.call_params(op)?
                             && let Ok(slots) = self.arg_slots(use_op, &types)
@@ -2361,7 +2389,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
-        Ok(None)
+        Ok(tested)
     }
 }
 

@@ -657,6 +657,9 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     current: Option<OpId>,
     /// `IsInst` calls whose null result raises: casts.
     castclass: HashSet<OpId>,
+    /// Variables tested to be of a class, by the variable, where failing the
+    /// test raises NullReferenceException: the code used `x as K` unchecked.
+    as_casts: HashMap<u32, u32>,
     /// Blocks ending in an inlined type test whose failure raises
     /// InvalidCastException: (object, Il2CppType index of the class). The
     /// cast is written where the test is, before what follows it runs.
@@ -929,6 +932,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             block_guard: HashMap::default(),
             current: None,
             castclass: HashSet::default(),
+            as_casts: HashMap::default(),
             cast_checks: HashMap::default(),
             null_checks: HashMap::default(),
             null_check_ops: HashMap::default(),

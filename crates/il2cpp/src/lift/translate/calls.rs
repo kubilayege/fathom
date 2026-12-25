@@ -2014,6 +2014,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // reads it from is then nothing the call wrote.
         let float_result = matches!(ret_ty, Ty::Primitive(kind::R4 | kind::R8))
             && !op.get_out().is_some_and(|v| self.in_float_register(v));
+        // It took a `float` for the whole `d` register.
+        let wide_float = declared.contains(&Ty::Primitive(kind::R4))
+            && (1..op.num_input()).any(|i| {
+                let v = op.get_in(i);
+                self.f.vn(v).get_size() == 8 && self.in_float_register(v)
+            })
+            && !declared.contains(&Ty::Primitive(kind::R8));
         let arm32 = self.rt.arch.pointer_size() == 4
             && (declared.len() > 3
                 || declared.iter().chain([ret_ty]).any(|t| {
@@ -2021,6 +2028,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }));
         (is_rgctx_fn && op.num_input() < declared.len() as i32 + 2)
             || float_result
+            || wide_float
             || arm32
             || declared
                 .iter()

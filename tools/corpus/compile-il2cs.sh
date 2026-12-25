@@ -18,6 +18,8 @@ mkdir -p "$out/build"
     # OWN_ENGINE=1: the engine modules come from OUT_DIR/dll (a newer Unity
     # than the editor's), only the base library from the editor.
     for f in "$unity"/NetStandard/compat/2.1.0/shims/netfx/*.dll; do echo "-r:$f"; done
+    # In neither profile's reference assemblies, but some packages use it.
+    echo "-r:$unity/UnityReferenceAssemblies/unity-4.8-api/System.ComponentModel.DataAnnotations.dll"
     [ -z "${OWN_ENGINE:-}" ] && for f in "$unity"/Managed/UnityEngine/*.dll; do echo "-r:$f"; done
   fi
   for f in "$out"/dll/*.dll; do

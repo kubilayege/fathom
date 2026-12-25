@@ -6058,11 +6058,12 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
         }
         // `in` is only needed to choose between methods; a parameter of an
         // engine method is one in some versions of Unity and by value in
-        // others.
+        // others, or both, where the one by value only calls the other.
         if callee.modes.contains(&"in")
-            && self
-                .candidates(kind, &name, owner_sig.as_ref(), receiver)
-                .is_some_and(|(known, _)| known == 1)
+            && (self.is_engine_type(owner_sig.as_ref())
+                || self
+                    .candidates(kind, &name, owner_sig.as_ref(), receiver)
+                    .is_some_and(|(known, _)| known == 1))
         {
             for (text, mode) in texts.iter_mut().zip(&callee.modes) {
                 if *mode == "in"
@@ -6519,6 +6520,21 @@ impl<'c, 'u, 'a> BodyWriter<'c, 'u, 'a> {
             }
             _ => false,
         }
+    }
+
+    /// Whether `owner` is a class of the engine (`UnityEngine` and below).
+    fn is_engine_type(&self, owner: Option<&TypeSig>) -> bool {
+        let Some(TypeSig::Type(_, token)) = owner.map(unmodified) else {
+            return false;
+        };
+        self.universe
+            .resolve_type_token(self.cx.universe_module, *token)
+            .ok()
+            .and_then(|id| {
+                self.universe
+                    .full_name(id.module, Token::new(TableId::TypeDef, id.rid))
+            })
+            .is_some_and(|(ns, _)| ns == b"UnityEngine" || ns.starts_with(b"UnityEngine."))
     }
 
     /// The `UnityEngine.Mathf` methods [`crate::tidy::math_calls`] may

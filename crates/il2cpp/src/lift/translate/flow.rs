@@ -126,6 +126,42 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(true)
     }
 
+    /// Whether the edge from `slow` gives a merge in `keep` the address of
+    /// something else than the edge from `fast` does (`x ? ref a : ref T.b`,
+    /// whose second arm also initializes the class `T`).
+    fn brings_another_address(
+        &mut self,
+        keep: i32,
+        fast: i32,
+        slow: i32,
+        by_index: &HashMap<i32, BlockId>,
+        keep_ops: &[OpId],
+    ) -> bool {
+        let block = self.f.block(by_index[&keep]);
+        let from =
+            |pred: i32| (0..block.size_in()).find(|&i| self.block_index(block.get_in(i)) == pred);
+        let (Some(fast), Some(slow)) = (from(fast), from(slow)) else {
+            return false;
+        };
+        let merges: Vec<(VarnodeId, VarnodeId)> = keep_ops
+            .iter()
+            .map(|&o| self.op(o))
+            .filter(|op| {
+                op.code() == OpCode::Multiequal
+                    && op.get_out().is_some_and(|out| {
+                        self.space(out) != "ram" && !self.f.vn(out).descend().is_empty()
+                    })
+            })
+            .map(|op| (op.get_in(fast), op.get_in(slow)))
+            .collect();
+        merges
+            .into_iter()
+            .any(|(fast, slow)| match (self.sem(slow), self.sem(fast)) {
+                (Ok(slow @ (Sem::Statics(_) | Sem::Addr(_))), Ok(fast)) => slow != fast,
+                _ => false,
+            })
+    }
+
     /// Whether a block does nothing C# shows: metadata initialisation,
     /// class initialisation, flag updates (including a block whose trailing
     /// branch was already forced to skip an inner skippable init block).
@@ -1259,8 +1295,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         let fb = f.block(by_index[&drop]);
                         (fb.size_out() == 1).then(|| self.block_index(fb.get_out(0)))
                     });
-                    let skip_to_keep =
-                        drop_next == Some(keep) && self.skippable(&dropped, drop_forced)?;
+                    let skip_to_keep = drop_next == Some(keep)
+                        && self.skippable(&dropped, drop_forced)?
+                        && !self.brings_another_address(
+                            keep,
+                            index,
+                            drop,
+                            &by_index,
+                            by_block.get(&keep).unwrap_or(&empty),
+                        );
                     let drop_pure_trampoline = drop_next.is_some()
                         && dropped.iter().all(|&o| {
                             matches!(
@@ -1332,6 +1375,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             && let Some(cond) = self.def(f.op(last).get_in(1))
                             && matches!(cond.code(), OpCode::IntEqual | OpCode::IntNotequal)
                         {
+                            if let Some((object, class)) = self.type_test_read(cond)?
+                                && let Some(h) = self.key(self.root(object))
+                            {
+                                self.as_casts.insert(h, class);
+                            }
                             for (x, y) in [
                                 (cond.get_in(0), cond.get_in(1)),
                                 (cond.get_in(1), cond.get_in(0)),
@@ -1432,7 +1480,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             }
                         }
                     }
-                    if all_skippable && has_init {
+                    if all_skippable
+                        && has_init
+                        && !self.brings_another_address(
+                            keep,
+                            index,
+                            slow_pred,
+                            &by_index,
+                            by_block.get(&keep).unwrap_or(&empty),
+                        )
+                    {
                         forced.insert(index, keep);
                         init_forced.insert(index);
                         if let Some((_, ref eh_seed_lps, _, _)) = eh_detected {

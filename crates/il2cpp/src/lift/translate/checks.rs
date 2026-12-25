@@ -19,6 +19,14 @@ enum Step {
     Observable,
 }
 
+/// What becomes of a checked value's variable before the check is made.
+enum Stepped {
+    No,
+    /// It holds this value then: the checked one plus a constant.
+    By(VarnodeId, i64),
+    Unknown,
+}
+
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     fn same_value(&self, a: VarnodeId, b: VarnodeId) -> bool {
         let (ra, rb) = (self.root(a), self.root(b));
@@ -568,6 +576,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 {
                     carried.2.push(y);
                 }
+                if at.is_none()
+                    && let Some(&(array, ..)) = self.bounds_checks.get(&b)
+                    && self.is_x(array, &carried.0)
+                {
+                    continue;
+                }
                 for &(_, array, _, _) in self.bounds_checked.iter().filter(|c| c.0 == b) {
                     carried.3.push(array);
                 }
@@ -621,23 +635,49 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Whether nothing reads `v` but comparisons and branches: a field the
     /// C# only dereferences for a member it does not use. Its null check is
-    /// all that is left of it.
+    /// all that is left of it, and its bounds check when the member was an
+    /// element (`a[i];` compares the length and reads nothing).
     fn only_compared(&self, v: VarnodeId) -> bool {
         if self.space(v) == "ram" {
             return false;
         }
-        let (mut seen, mut work) = (HashSet::default(), vec![v]);
-        while let Some(v) = work.pop() {
-            if !seen.insert(v) {
+        let length = self.layout.array_length as u64;
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum Is {
+            Array,
+            LengthAt,
+            Length,
+        }
+        let (mut seen, mut work) = (HashSet::default(), vec![(v, Is::Array)]);
+        while let Some((v, is)) = work.pop() {
+            if !seen.insert((v, is)) {
                 continue;
             }
             for &o in self.f.vn(v).descend() {
                 let op = self.f.op(o);
-                match op.code() {
-                    OpCode::Copy | OpCode::Cast => work.extend(op.get_out()),
-                    OpCode::IntEqual | OpCode::IntNotequal | OpCode::Cbranch => {}
+                let next = match (op.code(), is) {
+                    (OpCode::Copy | OpCode::Cast, _) => is,
+                    (OpCode::IntEqual | OpCode::IntNotequal | OpCode::Cbranch, _) => continue,
+                    (OpCode::IntLess | OpCode::IntLessequal, Is::Length) => continue,
+                    (OpCode::IntZext | OpCode::IntSext, Is::Length) => is,
+                    (OpCode::IntAdd, Is::Array)
+                        if (0..2).any(|i| self.constant(op.get_in(i)) == Some(length)) =>
+                    {
+                        Is::LengthAt
+                    }
+                    (OpCode::Ptradd, Is::Array)
+                        if op.get_in(0) == v
+                            && self
+                                .constant(op.get_in(1))
+                                .zip(self.constant(op.get_in(2)))
+                                .is_some_and(|(n, size)| n.wrapping_mul(size) == length) =>
+                    {
+                        Is::LengthAt
+                    }
+                    (OpCode::Load, Is::LengthAt) => Is::Length,
                     _ => return false,
-                }
+                };
+                work.extend(op.get_out().map(|out| (out, next)));
             }
         }
         true
@@ -654,6 +694,42 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     ) -> R<Vec<VarnodeId>> {
         let mut kept = Vec::new();
         let empty = Vec::new();
+        // The bounds checks first: one that is kept reads the array, and so
+        // covers its null check.
+        for (b, array, at, adjust) in self.bounds_checked.clone() {
+            if self.bounds_checks.contains_key(&b)
+                || successors.get(&b).is_none_or(|next| next.len() != 1)
+                || !(self.is_needed(array) || self.only_compared(array))
+                || self.sem(array)? != Sem::Value
+                || self.sem(at)? != Sem::Value
+                || !matches!(self.ty(array)?, Some(Ty::SzArray(_)))
+            {
+                continue;
+            }
+            let ops = by_block.get(&b).unwrap_or(&empty);
+            if self.null_check_covered(
+                array,
+                Some((at, adjust)),
+                b,
+                ops.len(),
+                by_block,
+                by_index,
+                successors,
+            )? {
+                continue;
+            }
+            let (at, adjust) = match self.stepped_in_block(at, ops) {
+                Stepped::No => (at, adjust),
+                Stepped::By(next, added) => (next, adjust - added),
+                Stepped::Unknown => fail!("a checked index changed before the check"),
+            };
+            if !matches!(self.stepped_in_block(array, ops), Stepped::No) {
+                fail!("a checked array changed before the check");
+            }
+            self.bounds_checks.insert(b, (array, at, adjust));
+            kept.push(array);
+            kept.push(at);
+        }
         let checks = self.null_checked.clone();
         let mut done: HashSet<(i32, Option<OpId>)> = HashSet::default();
         for (b, call, x) in checks {
@@ -692,40 +768,62 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     self.null_check_ops.insert(c, x);
                 }
                 None => {
+                    if !matches!(self.stepped_in_block(x, ops), Stepped::No) {
+                        fail!("a checked reference changed before the check");
+                    }
                     self.null_checks.insert(b, x);
                 }
             }
             kept.push(x);
         }
-        for (b, array, at, adjust) in self.bounds_checked.clone() {
-            if self.bounds_checks.contains_key(&b)
-                || successors.get(&b).is_none_or(|next| next.len() != 1)
-                || !self.is_needed(array)
-                || self.sem(array)? != Sem::Value
-                || self.sem(at)? != Sem::Value
-                || !matches!(self.ty(array)?, Some(Ty::SzArray(_)))
-            {
-                continue;
-            }
-            let ops = by_block.get(&b).unwrap_or(&empty);
-            if self.null_check_covered(
-                array,
-                Some((at, adjust)),
-                b,
-                ops.len(),
-                by_block,
-                by_index,
-                successors,
-            )? {
-                continue;
-            }
-            self.bounds_checks.insert(b, (array, at, adjust));
-            kept.push(array);
-            kept.push(at);
-        }
         Ok(kept)
     }
 
+    /// Whether the variable of `x` takes another value in block `ops` after
+    /// `x` is compared there: the check at the block's end would read that
+    /// one (`cmp i, length; add i, i, #1; b.hs`).
+    fn stepped_in_block(&self, x: VarnodeId, ops: &[OpId]) -> Stepped {
+        let Some(h) = self.key(x) else {
+            return Stepped::No;
+        };
+        let def = self.f.vn(x).get_def();
+        let from = ops
+            .iter()
+            .position(|&o| Some(o) == def)
+            .map_or(0, |at| at + 1);
+        let mut stepped = Stepped::No;
+        for &o in &ops[from..] {
+            let op = self.op(o);
+            let Some(out) = op.get_out() else { continue };
+            if out == x || self.key(out) != Some(h) {
+                continue;
+            }
+            match op.code() {
+                // A merge comes before the block's other ops.
+                OpCode::Multiequal => continue,
+                OpCode::Indirect | OpCode::Copy | OpCode::Cast
+                    if self.root(op.get_in(0)) == self.root(x) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+            stepped = if matches!(stepped, Stepped::No)
+                && self.f.vn(out).get_size() == self.f.vn(x).get_size()
+                && op.code() == OpCode::IntAdd
+                && self.root(op.get_in(0)) == self.root(x)
+                && let Some(c) = self.constant(op.get_in(1))
+            {
+                let bits = 8 * self.f.vn(x).get_size().clamp(1, 8) as u32;
+                Stepped::By(out, ((c << (64 - bits)) as i64) >> (64 - bits))
+            } else {
+                Stepped::Unknown
+            };
+        }
+        stepped
+    }
+
+    /// `_ = array[index];`, or for an index computed in 64 bits
     /// `if ((uint)index >= (uint)array.Length) throw new IndexOutOfRangeException();`
     pub(super) fn emit_bounds_check(
         &mut self,
@@ -739,6 +837,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             .ok_or("IndexOutOfRangeException's constructor")?;
         let wide = self.f.vn(at).get_size() == 8;
         self.spill();
+        if !wide && let Some(Ty::SzArray(element)) = self.ty(array)? {
+            self.load(array, None)?;
+            self.load(at, Some(&Ty::Primitive(kind::I4)))?;
+            self.add_index_constant(adjust);
+            let token = self.e.type_def_or_ref(&element);
+            self.asm.ldelem(token);
+            self.asm.pop();
+            return Ok(());
+        }
         let index_ty = Ty::Primitive(if wide { kind::I8 } else { kind::I4 });
         self.load(at, Some(&index_ty))?;
         if adjust != 0 {

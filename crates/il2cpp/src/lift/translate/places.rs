@@ -1081,23 +1081,27 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 constant: (addr.offset - arr_elems) / scale,
                                 element: (**element).clone(),
                             })
-                        } else if addr.offset >= arr_elems {
+                        } else if addr.offset >= arr_elems
+                            || matches!(addr.index, Some((Index::Counter(_), _)))
+                        {
+                            // A pointer stepped from before the element
+                            // (from the array itself, say) counts from there.
                             let size = self.element_size(element);
                             let (index, scale) = match addr.index {
                                 Some((i, s)) => (Some(i), s),
                                 None => (None, size),
                             };
-                            if scale != size {
+                            if scale != size || size <= 0 {
                                 return Ok(None);
                             }
                             let element = (**element).clone();
                             let at = Place::Element {
                                 array: *o,
                                 index,
-                                constant: (addr.offset - arr_elems) / size,
+                                constant: (addr.offset - arr_elems).div_euclid(size),
                                 element: element.clone(),
                             };
-                            let rest = (addr.offset - arr_elems) % size;
+                            let rest = (addr.offset - arr_elems).rem_euclid(size);
                             if rest == 0 {
                                 Some(at)
                             } else if self.is_struct(&element) {

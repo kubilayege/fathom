@@ -128,6 +128,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if self.space(v) == "ram" {
                 return Ok(false);
             }
+            // Reads of the copy read the slot itself, so liveness does not
+            // show the copy is wanted.
+            self.snapshot_slot_struct(v, op)?;
             // A stack slot may be read through its address, which the
             // varnodes do not show: its writes stay. Otherwise a value no
             // op reads, or whose variable nothing needs, is dead.
@@ -262,7 +265,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             if self.folded_stack_store(op) {
                                 let want = self.ty(v)?;
                                 let local = self.merge_local(v, want.as_ref())?;
-                                if self.holder_of(holder).ok() != Some(Holder::Local(local)) {
+                                let of_struct = self
+                                    .local_types
+                                    .get(&local)
+                                    .filter(|t| self.is_struct(t))
+                                    .cloned();
+                                if self.holder_of(holder).ok() == Some(Holder::Local(local)) {
+                                } else if let Some(t) = of_struct {
+                                    self.build_struct(holder, &t)?;
+                                    self.asm.stloc(local);
+                                } else {
                                     self.load(holder, want.as_ref())?;
                                     self.asm.stloc(local);
                                 }
@@ -897,33 +909,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if self.is_struct(&pty) {
             return Ok(());
         }
-        // Collect live uses of `v` (walking through Copy/Cast and deferred ops).
-        let mut uses: Vec<OpId> = Vec::new();
-        let mut work = vec![v];
-        let mut seen = HashSet::default();
-        while let Some(cur) = work.pop() {
-            if !seen.insert(cur) || seen.len() > 64 {
-                continue;
-            }
-            for &u in self.f.vn(cur).descend() {
-                if self.dropped.contains(&u) {
-                    continue;
-                }
-                let uop = self.op(u);
-                if matches!(uop.code(), OpCode::Copy | OpCode::Cast) {
-                    if let Some(out) = uop.get_out() {
-                        work.push(out);
-                    }
-                    continue;
-                }
-                uses.push(u);
-                if let Some(out) = uop.get_out()
-                    && self.deferred_vn.get(&out) == Some(&u)
-                {
-                    work.push(out);
-                }
-            }
-        }
+        let uses = self.live_uses(v);
         if uses.is_empty()
             || !uses
                 .iter()
@@ -955,6 +941,110 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.snaps.insert(v, l);
         }
         Ok(())
+    }
+
+    /// The ops that read `v`, through copies and values computed where used.
+    fn live_uses(&self, v: VarnodeId) -> Vec<OpId> {
+        let mut uses: Vec<OpId> = Vec::new();
+        let mut work = vec![v];
+        let mut seen = HashSet::default();
+        while let Some(cur) = work.pop() {
+            if !seen.insert(cur) || seen.len() > 64 {
+                continue;
+            }
+            for &u in self.f.vn(cur).descend() {
+                if self.dropped.contains(&u) {
+                    continue;
+                }
+                let uop = self.op(u);
+                if matches!(uop.code(), OpCode::Copy | OpCode::Cast) {
+                    if let Some(out) = uop.get_out() {
+                        work.push(out);
+                    }
+                    continue;
+                }
+                uses.push(u);
+                if let Some(out) = uop.get_out()
+                    && self.deferred_vn.get(&out) == Some(&u)
+                {
+                    work.push(out);
+                }
+            }
+        }
+        uses
+    }
+
+    /// Copies a whole struct read from its stack slot into a local of its own
+    /// when the slot is written again before a use of the copy (a slot the
+    /// compiler reuses for the next `out` argument, say).
+    fn snapshot_slot_struct(&mut self, v: VarnodeId, op: &PcodeOp) -> R<()> {
+        if !matches!(op.code(), OpCode::Copy | OpCode::Cast) || self.space(v) == "stack" {
+            return Ok(());
+        }
+        let src = op.get_in(0);
+        if self.space(src) != "stack" {
+            return Ok(());
+        }
+        let Some((start, ty)) = self.struct_slot_for_vn(src) else {
+            return Ok(());
+        };
+        let size = i64::from(self.f.vn(v).get_size());
+        if self.f.vn(src).get_offset() != start || self.size_of(&ty) != size {
+            return Ok(());
+        }
+        let lo = start as i64;
+        let saved = self.current;
+        let mut clobbered = false;
+        for u in self.live_uses(v) {
+            let uop = self.op(u);
+            // What a merge takes is written to its variable by the copy.
+            if uop.code() == OpCode::Multiequal {
+                continue;
+            }
+            if matches!(uop.code(), OpCode::Call | OpCode::Callind)
+                && (1..uop.num_input())
+                    .all(|i| self.root(uop.get_in(i)) != src || self.dead_args.contains(&(u, i)))
+            {
+                continue;
+            }
+            self.current = Some(u);
+            let holds = self.slot_range_still_holds(
+                src,
+                lo,
+                lo.wrapping_add(size),
+                &mut HashSet::default(),
+            );
+            self.current = saved;
+            if !holds? {
+                clobbered = true;
+                break;
+            }
+        }
+        if clobbered {
+            let place = Place::Slot {
+                start,
+                ty: ty.clone(),
+            };
+            self.load_struct(&place, &ty)?;
+            let l = self.temp(&ty);
+            self.asm.stloc(l);
+            self.wide_structs.insert(v, (l, ty));
+        }
+        Ok(())
+    }
+
+    /// The local a struct `v` is a copy of was kept in, if any.
+    pub(super) fn kept_struct(&self, mut v: VarnodeId) -> Option<(u16, Ty)> {
+        for _ in 0..16 {
+            if let Some(kept) = self.wide_structs.get(&v) {
+                return Some(kept.clone());
+            }
+            match self.def(v) {
+                Some(d) if matches!(d.code(), OpCode::Copy | OpCode::Cast) => v = d.get_in(0),
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// Whether every field referenced along `p` is directly visible (not a
@@ -1193,7 +1283,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// Adds a constant to the index on the stack; a negative one (a header
     /// Clang folded into the index) as a subtraction.
-    fn add_index_constant(&mut self, constant: i64) {
+    pub(super) fn add_index_constant(&mut self, constant: i64) {
         match constant {
             0 => {}
             c if c < 0 => {

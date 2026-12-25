@@ -297,6 +297,12 @@ impl Translator<'_, '_, '_, '_> {
                 size,
             ));
         }
+        if let Some((local, st)) = self.kept_struct(v)
+            && !matches!(self.sem(v)?, Sem::Wide(_))
+        {
+            let ty = st.clone();
+            return Ok(self.leaf(Place::Local { local, ty }, &st, offset, size));
+        }
         match self.sem(v)? {
             Sem::Wide(a) => {
                 if let Some(&(local, ref st)) = self.wide_structs.get(&v) {
@@ -1585,13 +1591,10 @@ impl Translator<'_, '_, '_, '_> {
 
     /// Where the struct of type `ty` whose bytes `v` holds comes from.
     pub(super) fn struct_of(&mut self, v: VarnodeId, ty: &Ty) -> R<StructOf> {
-        if let Some(&(local, ref st)) = self.wide_structs.get(&v)
-            && st == ty
+        if let Some((local, st)) = self.kept_struct(v)
+            && &st == ty
         {
-            return Ok(StructOf::At(Place::Local {
-                local,
-                ty: st.clone(),
-            }));
+            return Ok(StructOf::At(Place::Local { local, ty: st }));
         }
         let sem_v = self.sem(v)?;
         if sem_v == Sem::Value {
