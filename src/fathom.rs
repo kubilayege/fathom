@@ -196,6 +196,12 @@ impl Selection {
             || self.methods.iter().any(|pattern| {
                 glob(pattern, &method.name)
                     || glob(pattern, &format!("{}.{}", info.full_name, method.name))
+                    // `Type.Method`, without the namespace.
+                    || info
+                        .full_name
+                        .strip_prefix(info.namespace.as_str())
+                        .and_then(|name| name.strip_prefix('.'))
+                        .is_some_and(|name| glob(pattern, &format!("{name}.{}", method.name)))
             })
     }
 }
@@ -704,6 +710,22 @@ mod tests {
         };
         assert_eq!(picked(&narrowed, &index), [false, true, false]);
         assert!(narrowed.method_selected(&index.types[0], &index.methods[0]));
+        for (pattern, expected) in [
+            ("Bee.Tick", true),
+            ("Bee.T*", true),
+            ("Game.Tick", false),
+            ("ee.Tick", false),
+        ] {
+            let named = Selection {
+                methods: vec![pattern.into()],
+                ..Selection::default()
+            };
+            assert_eq!(
+                named.method_selected(&index.types[0], &index.methods[0]),
+                expected,
+                "{pattern}"
+            );
+        }
         assert!(
             Selection {
                 methods: vec!["T*".into()],

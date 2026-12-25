@@ -397,14 +397,38 @@ impl<'a> Builder<'a> {
         Some(match self.metadata.constant(kind, offset)? {
             Constant::Null => "null".to_owned(),
             Constant::Bool(value) => value.to_string(),
-            Constant::Char(value) => format!("'{}'", char::from_u32(u32::from(value))?),
+            Constant::Char(value) => format!("'{}'", escaped(&[value], '\'')),
             Constant::Integer(value) => value.to_string(),
             Constant::Unsigned(value) => value.to_string(),
             Constant::Single(value) => value.to_string(),
             Constant::Double(value) => value.to_string(),
-            Constant::Text(value) => format!("\"{value}\""),
+            Constant::Text(value) => {
+                let units: Vec<u16> = value.encode_utf16().collect();
+                format!("\"{}\"", escaped(&units, '"'))
+            }
         })
     }
+}
+
+/// UTF-16 text as it stands between `quote`s in C#: on one line, with
+/// nothing in it a terminal or an editor would not show.
+fn escaped(units: &[u16], quote: char) -> String {
+    let mut text = String::new();
+    for unit in char::decode_utf16(units.iter().copied()) {
+        match unit {
+            Ok('\0') => text.push_str("\\0"),
+            Ok('\n') => text.push_str("\\n"),
+            Ok('\r') => text.push_str("\\r"),
+            Ok('\t') => text.push_str("\\t"),
+            Ok(c) if c == quote || c == '\\' => text.extend(['\\', c]),
+            Ok(c) if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+                text.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            Ok(c) => text.push(c),
+            Err(lone) => text.push_str(&format!("\\u{:04x}", lone.unpaired_surrogate())),
+        }
+    }
+    text
 }
 
 struct Registration {
@@ -1499,6 +1523,15 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+
+    #[test]
+    fn literals_stay_on_one_line() {
+        assert_eq!(escaped(&[0], '\''), "\\0");
+        assert_eq!(escaped(&[u16::from(b'\'')], '\''), "\\'");
+        assert_eq!(escaped(&[0xd800], '\''), "\\ud800");
+        let text: Vec<u16> = "a\"b\\c'\r\n\u{1b}é".encode_utf16().collect();
+        assert_eq!(escaped(&text, '"'), r#"a\"b\\c'\r\n\u001bé"#);
+    }
 
     #[test]
     fn length_runs_to_the_next_named_start_and_rejects_implausible_extents() {
