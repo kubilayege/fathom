@@ -55,7 +55,7 @@ PairIP'li oyunlarda oran, bilinçli olarak lift edilmeyen şifreli metotlar yüz
 | Color Grass (1), Mind Stack (1) | İki hata birden olduğunda farklı istisna önce fırlıyor |
 | Cat Block Jam (1) | Çağrılan metot her durumda istisna fırlatıyor |
 
-**Hız.** Lift artık çekirdekler arasında paralel hazırlanıyor. Korpus koşusunda (Apple M5) Bee Colony 44 sn, Pack Wars 96 sn sürdü.
+**Hız.** Lift artık çekirdekler arasında paralel hazırlanıyor. Korpus koşusunda (Apple M5) Bee Colony 43 sn, Pack Wars 94 sn sürdü.
 
 **İki sürümü karşılaştırma.** `fathom diff ESKI YENI`, iki build arasında değişen metotları C# farkı olarak gösterir (README'ye bakın).
 
