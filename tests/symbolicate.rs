@@ -540,3 +540,63 @@ fn cli_rejects_mismatched_build_malformed_addresses_and_corrupt_indexes() {
     );
     assert!(!future_out.status.success());
 }
+
+#[test]
+fn cli_return_addresses_resolve_the_call_not_the_next_method() {
+    let dir = TempDir::new("return-address");
+    let idx_path = dir.0.join("build.json");
+    let mut index = sample_android_index_json();
+    // The next method starts right where AdvancePhase ends.
+    let mut next = index["bodies"][0].clone();
+    next["address"] = json!("0x2cc87e0");
+    next["candidates"][0]["method"] = json!("Next");
+    index["bodies"].as_array_mut().unwrap().insert(1, next);
+    std::fs::write(&idx_path, serde_json::to_vec(&index).unwrap()).unwrap();
+    let idx_str = idx_path.to_str().unwrap();
+    let run = |args: &[&str], stdin: Option<Value>| -> Value {
+        let mut all = vec!["symbolicate", "--index", idx_str];
+        all.extend(args);
+        let bytes = stdin.map(|v| serde_json::to_vec(&v).unwrap());
+        let out = run_fathom(&all, bytes.as_deref());
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // A plain PC there is the next method, with a warning about the ambiguity.
+    let doc = run(&["--address", "0x2CC87E0"], None);
+    assert_eq!(doc["results"][0]["method"], "Next");
+    assert!(
+        doc["results"][0]["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("--return-address")
+    );
+
+    let doc = run(&["--return-address", "--address", "0x2CC87E0"], None);
+    assert_eq!(doc["results"][0]["method"], "AdvancePhase");
+    assert_eq!(doc["results"][0]["offset"], 0x3c);
+    assert_eq!(doc["results"][0]["input"]["returnAddress"], true);
+
+    // The envelope sets the default, a frame overrides it, and `moduleOffset`
+    // (the name results use) is accepted for `offset`.
+    let doc = run(
+        &["--frames", "-"],
+        Some(json!({
+            "returnAddress": true,
+            "frames": [
+                { "moduleOffset": "0x2cc87e0", "returnAddress": false },
+                { "moduleOffset": "0x2cc87e0" }
+            ]
+        })),
+    );
+    assert_eq!(doc["results"][0]["method"], "Next");
+    assert_eq!(doc["results"][1]["method"], "AdvancePhase");
+
+    // An unknown field is named in the error.
+    let out = run_fathom(
+        &["symbolicate", "--index", idx_str, "--frames", "-"],
+        Some(br#"{"frames":[{"modOffset":"0x10"}]}"#),
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("modOffset"));
+}

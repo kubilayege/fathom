@@ -63,6 +63,10 @@ Options:
       --uuid ID             Alias for --build-id
       --module NAME         Expected module name (e.g. libil2cpp.so or UnityFramework)
       --arch ARCH           Expected architecture or ABI (e.g. aarch64, arm64-v8a, arm, armeabi-v7a)
+      --return-address      The addresses are return addresses (every frame but the crashing one
+                            in iOS and Sentry reports): resolve the call before them.
+                            Android tombstones already point at the call. In --frames input,
+                            set returnAddress on a frame or on the envelope instead
       --frames FILE|-       JSON file (or '-' for stdin) with an array of frame requests or
                             an envelope object { buildId?, module?, arch?, loadAddress?, slide?, frames }
       --pretty              Pretty-print JSON output";
@@ -878,6 +882,8 @@ pub(crate) struct FrameRequest {
     pub(crate) kind: AddressKind,
     pub(crate) load_address: Option<String>,
     pub(crate) slide: Option<String>,
+    /// The address is where a call returns to, not where execution is.
+    pub(crate) return_address: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -920,6 +926,8 @@ pub(crate) struct FrameInputEcho {
     pub(crate) slide: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) thumb_bit_set: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) return_address: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1193,6 +1201,7 @@ impl LoadedSymbolIndex {
             load_address: load_addr_val.map(fmt_hex),
             slide: slide_val.map(fmt_hex),
             thumb_bit_set: None,
+            return_address: req.return_address,
         };
 
         let make_non_match = |status: FrameStatus,
@@ -1400,6 +1409,15 @@ impl LoadedSymbolIndex {
             }
             static_va
         };
+        // A return address is the instruction after the call. When the call is a
+        // method's last instruction (a throw helper), that is already the next
+        // method, so look up an address inside the call instead. Thumb calls can
+        // be 2 bytes long; 2 bytes back is inside every ARM32 call.
+        let lookup_va = if req.return_address {
+            lookup_va.saturating_sub(if is_arm32 { 2 } else { 4 })
+        } else {
+            lookup_va
+        };
 
         let resolved_addr = ResolvedAddress {
             static_va: Some(fmt_hex(lookup_va)),
@@ -1523,7 +1541,7 @@ impl LoadedSymbolIndex {
 
         // Step 5: Compute alignment notes, confidence, provenance, and ambiguity.
         if is_arm32 {
-            if !body.thumb && !lookup_va.is_multiple_of(4) {
+            if !req.return_address && !body.thumb && !lookup_va.is_multiple_of(4) {
                 warnings.push(format!(
                     "address {lookup_va:#x} is not 4-byte aligned for non-Thumb ARM method"
                 ));
@@ -1534,6 +1552,17 @@ impl LoadedSymbolIndex {
                         .to_owned(),
                 );
             }
+        }
+
+        if offset == 0
+            && !req.return_address
+            && let Some(previous) = idx.checked_sub(2).map(|i| &self.bodies[i])
+            && previous.length.is_some_and(|len| previous.address + len == lookup_va)
+        {
+            warnings.push(format!(
+                "{lookup_va:#x} is also the end of the preceding method at {:#x}; if this is a caller frame's return address, pass returnAddress (--return-address)",
+                previous.address
+            ));
         }
 
         let match_kind = if offset == 0 {
@@ -1770,7 +1799,7 @@ struct BatchFrameEntry {
     frame_index: Option<usize>,
     #[serde(default)]
     address: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "moduleOffset")]
     offset: Option<String>,
     #[serde(default)]
     runtime_pc: Option<String>,
@@ -1790,6 +1819,8 @@ struct BatchFrameEntry {
     module: Option<String>,
     #[serde(default)]
     arch: Option<String>,
+    #[serde(default)]
+    return_address: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1809,11 +1840,11 @@ struct BatchEnvelope {
     slide: Option<String>,
     #[serde(default)]
     address_kind: Option<String>,
+    #[serde(default)]
+    return_address: Option<bool>,
     frames: Vec<BatchFrameEntry>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
 enum BatchInput {
     Envelope(BatchEnvelope),
     List(Vec<BatchFrameEntry>),
@@ -1846,8 +1877,14 @@ fn read_frames_input(path: &str) -> Result<BatchInput> {
     if bytes.len() as u64 > MAX_FRAMES_INPUT_BYTES {
         return Err("frames input exceeded size limit".into());
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|e| format!("invalid --frames JSON input: {e}").into())
+    // Not an untagged enum: its error would hide which field is wrong.
+    let is_list = bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[');
+    if is_list {
+        serde_json::from_slice(&bytes).map(BatchInput::List)
+    } else {
+        serde_json::from_slice(&bytes).map(BatchInput::Envelope)
+    }
+    .map_err(|e| format!("invalid --frames JSON input: {e}").into())
 }
 
 // ---------------------------------------------------------------------------
@@ -1989,6 +2026,7 @@ pub(crate) fn symbolicate_command(
     let mut expected_module: Option<String> = None;
     let mut expected_arch: Option<String> = None;
     let mut frames_path: Option<String> = None;
+    let mut return_address = false;
     let mut pretty = false;
 
     let mut args = args;
@@ -2058,6 +2096,7 @@ pub(crate) fn symbolicate_command(
                 }
                 frames_path = Some(value(text)?);
             }
+            "--return-address" => return_address = true,
             "--pretty" => pretty = true,
             _ => {
                 return Err(format!(
@@ -2106,13 +2145,20 @@ pub(crate) fn symbolicate_command(
             kind,
             load_address: frame_load,
             slide: frame_slide,
+            return_address,
         });
     }
 
     // Optional batch JSON frames
     if let Some(path) = frames_path {
-        let (env_load, env_slide, env_kind, entries) = match read_frames_input(&path)? {
-            BatchInput::List(list) => (load_address.clone(), slide.clone(), default_kind, list),
+        let (env_load, env_slide, env_kind, env_return, entries) = match read_frames_input(&path)? {
+            BatchInput::List(list) => (
+                load_address.clone(),
+                slide.clone(),
+                default_kind,
+                return_address,
+                list,
+            ),
             BatchInput::Envelope(env) => {
                 if env.build_id.is_some() && env.uuid.is_some() {
                     return Err("frames envelope cannot set both buildId and uuid".into());
@@ -2133,6 +2179,7 @@ pub(crate) fn symbolicate_command(
                     env.load_address.or_else(|| load_address.clone()),
                     env.slide.or_else(|| slide.clone()),
                     env_kind,
+                    env.return_address.unwrap_or(return_address),
                     env.frames,
                 )
             }
@@ -2221,6 +2268,7 @@ pub(crate) fn symbolicate_command(
                 kind,
                 load_address: final_load,
                 slide: final_slide,
+                return_address: entry.return_address.unwrap_or(env_return),
             });
         }
     }
@@ -2500,6 +2548,7 @@ mod tests {
                     kind: AddressKind::StaticVa,
                     load_address: None,
                     slide: None,
+                    return_address: false,
                 })
                 .unwrap()
         };
@@ -2564,6 +2613,7 @@ mod tests {
                 kind: AddressKind::StaticVa,
                 load_address: None,
                 slide: None,
+                return_address: false,
             })
             .unwrap();
         assert_eq!(rg.status, FrameStatus::Ambiguous);
@@ -2609,6 +2659,7 @@ mod tests {
                 kind: AddressKind::StaticVa,
                 load_address: None,
                 slide: None,
+                return_address: false,
             })
             .unwrap();
         assert_eq!(rf.status, FrameStatus::Ambiguous);
@@ -2623,6 +2674,7 @@ mod tests {
                 kind: AddressKind::StaticVa,
                 load_address: None,
                 slide: None,
+                return_address: false,
             })
             .unwrap();
         assert_eq!(ro.status, FrameStatus::Resolved);
@@ -2682,6 +2734,7 @@ mod tests {
                 kind: AddressKind::RuntimePc,
                 load_address: Some("0x104abc000".to_owned()),
                 slide: None,
+                return_address: false,
             })
             .unwrap();
         assert_eq!(r.status, FrameStatus::Resolved);
@@ -2697,6 +2750,7 @@ mod tests {
                 kind: AddressKind::RuntimePc,
                 load_address: None,
                 slide: Some("0x4abc000".to_owned()),
+                return_address: false,
             })
             .unwrap();
         assert_eq!(r_slide.status, FrameStatus::Resolved);
@@ -2710,6 +2764,7 @@ mod tests {
                 kind: AddressKind::ModuleOffset,
                 load_address: None,
                 slide: None,
+                return_address: false,
             })
             .unwrap();
         assert_eq!(r_off.status, FrameStatus::Resolved);
@@ -2723,6 +2778,7 @@ mod tests {
                 kind: AddressKind::StaticVa,
                 load_address: None,
                 slide: None,
+                return_address: false,
             })
             .unwrap();
         assert_eq!(r_va.status, FrameStatus::OutOfRange);
@@ -2735,6 +2791,7 @@ mod tests {
                 kind: AddressKind::FileOffset,
                 load_address: None,
                 slide: None,
+                return_address: false,
             })
             .unwrap();
         assert_eq!(r_foff.status, FrameStatus::Resolved);
@@ -2749,6 +2806,7 @@ mod tests {
                     kind: AddressKind::RuntimePc,
                     load_address: None,
                     slide: None,
+                    return_address: false,
                 })
                 .is_err()
         );
@@ -2834,6 +2892,7 @@ mod tests {
                 kind: AddressKind::StaticVa,
                 load_address: None,
                 slide: None,
+                return_address: false,
             })
             .unwrap();
         assert_eq!(r.status, FrameStatus::Resolved);
@@ -2851,6 +2910,7 @@ mod tests {
                 kind: AddressKind::StaticVa,
                 load_address: None,
                 slide: None,
+                return_address: false,
             })
             .unwrap();
         assert_eq!(r2.status, FrameStatus::Resolved);
@@ -2865,6 +2925,7 @@ mod tests {
                 kind: AddressKind::StaticVa,
                 load_address: None,
                 slide: None,
+                return_address: false,
             })
             .unwrap();
         assert_eq!(r3.status, FrameStatus::OutOfRange);

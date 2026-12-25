@@ -174,6 +174,9 @@ fathom symbolicate --index build-ios.json \
   --module UnityFramework --arch arm64 \
   --load-address 0x104abc000 --address 0x1078dc790
 
+# Caller frames of an iOS or Sentry report hold return addresses
+fathom symbolicate --index build-ios.json --load-address 0x104abc000 --return-address --address 0x1078dc790
+
 # Multi-frame batch via stdin or JSON file
 fathom symbolicate --index build-arm64.json --frames frames.json
 ```
@@ -197,6 +200,10 @@ Addresses must be `0x`-prefixed hex or non-negative decimal integers. Bare hex w
 | `--runtime-pc ADDR` + `--load-address BASE` | Runtime PC with ASLR load base | `preferredImageBase + (ADDR - BASE)` |
 | `--runtime-pc ADDR` + `--slide SLIDE` | Runtime PC with ASLR slide / ELF load bias | `ADDR - SLIDE` |
 | `--file-offset ADDR` | Raw binary file offset | Mapped through `PT_LOAD` / `LC_SEGMENT_64` (`seg.vmaddr + (ADDR - seg.fileOffset)`) |
+
+In `--frames` input the fields are `address`, `offset` (or `moduleOffset`), `runtimePc` and `fileOffset`.
+
+A caller frame's address is a return address: the instruction after the call. When a method ends in a call that never returns (a null-reference or bounds-check throw), that is already the next method's first instruction. Pass `--return-address`, or set `returnAddress: true` on the frame or the envelope, for every frame except the crashing one in reports that hold raw return addresses (Apple crash reports, Sentry). Fathom then looks up the call itself, and `resolvedAddress` and `offset` describe that. Android tombstones already point at the call. Without the option, an address where one method ends and the next starts resolves to the next method, with a warning.
 
 On binaries with a non-zero `preferredImageBase` (such as static iOS executables at `0x100000000`), passing a small offset with `--address` (static VA) is reported as `out_of_range` instead of guessing it was a module offset. On ARM32 (`armeabi-v7a`), Thumb bit 0 is normalized for lookup and reported in `input.thumbBitSet` and `thumb`.
 

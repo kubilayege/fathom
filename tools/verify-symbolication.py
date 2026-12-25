@@ -116,7 +116,21 @@ def verify_android(args):
         # Extract unstripped .so from symbols.zip if a zip was supplied
         if str(args.symbols).endswith(".zip"):
             with zipfile.ZipFile(args.symbols) as z:
-                member = f"{args.abi}/libil2cpp.so"
+                names = set(z.namelist())
+                candidates = [
+                    f"{prefix}{args.abi}/{name}"
+                    for prefix in ("", "lib/")
+                    for name in (
+                        "libil2cpp.so",
+                        "libil2cpp.so.dbg",
+                        "libil2cpp.dbg.so",
+                        "libil2cpp.so.sym",
+                        "libil2cpp.sym.so",
+                    )
+                ]
+                member = next((c for c in candidates if c in names), None)
+                if member is None:
+                    sys.exit(f"{args.symbols}: no libil2cpp.so symbols for {args.abi}")
                 unstripped_so = tmp / "unstripped_libil2cpp.so"
                 with z.open(member) as src, open(unstripped_so, "wb") as dst:
                     while True:
@@ -252,6 +266,8 @@ def verify_android(args):
             start_probes = []
             interior_probes = []
             post_end_gap_probes = []
+            # 4. A return address one past the last instruction, where the next method starts
+            return_probes = []
 
             stride = max(1, len(bodies) // 4000)
             for i, b in enumerate(bodies):
@@ -267,6 +283,8 @@ def verify_android(args):
                     and post_addr not in indexed_addrs
                 ):
                     post_end_gap_probes.append((addr, post_addr))
+                if elf_sz >= 2 * step and post_addr in indexed_addrs:
+                    return_probes.append((addr, post_addr))
                 if i % stride != 0:
                     continue
                 start_probes.append((addr, addr))
@@ -308,6 +326,9 @@ def verify_android(args):
             for sym_addr, _, _ in native_sample:
                 all_frames.append({"runtimePc": hex(load_base + sym_addr)})
             n_native = len(native_sample)
+            return_sample = return_probes[:: max(1, len(return_probes) // 5000)]
+            for _, probe in return_sample:
+                all_frames.append({"runtimePc": hex(load_base + probe), "returnAddress": True})
 
             res_doc, sym_dt = symbolicate_batch(
                 args.fathom,
@@ -331,7 +352,14 @@ def verify_android(args):
             r_start = results[:n_start]
             r_interior = results[n_start : n_start + n_interior]
             r_gap = results[n_start + n_interior : n_start + n_interior + n_gap]
-            r_native = results[n_start + n_interior + n_gap :]
+            r_native = results[n_start + n_interior + n_gap :][:n_native]
+            r_return = results[n_start + n_interior + n_gap + n_native :]
+            return_ok = sum(
+                1
+                for (exp, _), r in zip(return_sample, r_return)
+                if r["status"] in ("resolved", "estimated", "ambiguous")
+                and int(r["startAddress"], 16) == exp
+            )
 
             start_ok = sum(
                 1
@@ -387,6 +415,10 @@ def verify_android(args):
                         "correct": interior_ok,
                         "statuses": dict(interior_statuses),
                         "confidences": dict(interior_conf),
+                    },
+                    "returnAddressAtNextStart": {
+                        "tested": len(return_sample),
+                        "correct": return_ok,
                     },
                     "postEndGapTotalInSection": len(post_end_gap_probes),
                     "postEndGap": {

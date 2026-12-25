@@ -1365,15 +1365,13 @@ fn resolve_debug_symbol_dir(dir: &Path, target: &BinaryMetadata) -> Result<PathB
         .into());
     }
     // 3. Directory holding `<abi>/libil2cpp.so` or `libil2cpp.so`
-    let elf_candidates = [
-        dir.join(&target.abi).join(&target.module),
-        dir.join(&target.abi).join("libil2cpp.so"),
-        dir.join(&target.module),
-        dir.join("libil2cpp.so"),
-    ];
-    for cand in elf_candidates {
-        if cand.is_file() {
-            return Ok(cand);
+    let names = debug_library_names(&target.module);
+    for parent in [dir.join(&target.abi), dir.to_path_buf()] {
+        for name in &names {
+            let cand = parent.join(name);
+            if cand.is_file() {
+                return Ok(cand);
+            }
         }
     }
     Err(format!(
@@ -1383,6 +1381,28 @@ fn resolve_debug_symbol_dir(dir: &Path, target: &BinaryMetadata) -> Result<PathB
         dir.display()
     )
     .into())
+}
+
+/// The file names an unstripped library goes by, fullest symbols first: Unity
+/// writes `libil2cpp.so`, `.dbg.so` or `.sym.so`, and the Android Gradle
+/// plugin (Unity 6) `.so.dbg` or `.so.sym`.
+fn debug_library_names(module: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for library in [module, "libil2cpp.so"] {
+        let stem = library.strip_suffix(".so").unwrap_or(library);
+        for name in [
+            library.to_owned(),
+            format!("{library}.dbg"),
+            format!("{stem}.dbg.so"),
+            format!("{library}.sym"),
+            format!("{stem}.sym.so"),
+        ] {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
 }
 
 fn find_dwarf_binary_in_dir(dwarf_dir: &Path, module: &str) -> Result<PathBuf> {
@@ -1423,13 +1443,11 @@ fn load_debug_symbols_from_zip(zip_path: &Path, target: &BinaryMetadata) -> Resu
         .filter_map(|n| Some(n.ok()?.into_owned()))
         .collect();
 
-    let preferred_members = [
-        format!("{}/{}", target.abi, target.module),
-        format!("{}/libil2cpp.so", target.abi),
-        format!("lib/{}/{}", target.abi, target.module),
-        format!("lib/{}/libil2cpp.so", target.abi),
-    ];
-    let member_name = preferred_members
+    let library_names = debug_library_names(&target.module);
+    let member_name = [target.abi.clone(), format!("lib/{}", target.abi)]
+        .iter()
+        .flat_map(|dir| library_names.iter().map(move |name| format!("{dir}/{name}")))
+        .collect::<Vec<_>>()
         .iter()
         .find(|cand| names.iter().any(|n| n == *cand))
         .cloned()
@@ -1437,7 +1455,8 @@ fn load_debug_symbols_from_zip(zip_path: &Path, target: &BinaryMetadata) -> Resu
             let matches: Vec<&String> = names
                 .iter()
                 .filter(|n| {
-                    n.ends_with("/libil2cpp.so") || *n == "libil2cpp.so"
+                    let base = n.rsplit('/').next().unwrap_or(n);
+                    library_names.iter().any(|name| name == base)
                 })
                 .collect();
             if matches.len() == 1 {
@@ -2110,6 +2129,21 @@ mod tests {
         buf[0x3c..0x3e].copy_from_slice(&5u16.to_le_bytes());
         buf[0x3e..0x40].copy_from_slice(&4u16.to_le_bytes());
         buf
+    }
+
+    #[test]
+    fn debug_library_names_cover_unity_and_gradle_spellings() {
+        let names = debug_library_names("libil2cpp.so");
+        assert_eq!(
+            names,
+            [
+                "libil2cpp.so",
+                "libil2cpp.so.dbg",
+                "libil2cpp.dbg.so",
+                "libil2cpp.so.sym",
+                "libil2cpp.sym.so"
+            ]
+        );
     }
 
     #[test]
