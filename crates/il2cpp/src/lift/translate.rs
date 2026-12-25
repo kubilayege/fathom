@@ -41,6 +41,13 @@ use ghidra_decompiler::varnode::VarnodeId;
 
 type R<T> = Result<T, String>;
 
+/// How many ops one translation may look at. What a value is follows from
+/// the ops behind it, and a query that asks again on every path takes longer
+/// than anyone waits: such a body is not lifted. Counted in ops, not time,
+/// so that every run lifts the same methods. The most any body of 18 games
+/// took is 149 million. `FATHOM_LIFT_MAX_STEPS` sets another limit.
+const MAX_STEPS: u64 = 400_000_000;
+
 macro_rules! fail {
     ($($t:tt)*) => { return Err(format!($($t)*)) };
 }
@@ -599,6 +606,9 @@ pub fn param_of_stack(
 
 pub struct Translator<'x, 'e, 'a, 'r> {
     f: &'x Funcdata,
+    /// Ops looked at so far, see [`MAX_STEPS`].
+    steps: std::cell::Cell<u64>,
+    max_steps: u64,
     arch: &'x Architecture,
     e: &'e mut Emitter<'a>,
     rt: &'x Runtime<'r>,
@@ -884,6 +894,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     ) -> Self {
         Self {
             f,
+            steps: std::cell::Cell::new(0),
+            max_steps: std::env::var("FATHOM_LIFT_MAX_STEPS")
+                .ok()
+                .and_then(|steps| steps.parse().ok())
+                .unwrap_or(MAX_STEPS),
             arch,
             e,
             rt,
@@ -1083,11 +1098,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     fn op(&self, id: OpId) -> &'x PcodeOp {
+        self.steps.set(self.steps.get() + 1);
         self.f.op(id)
     }
 
+    /// Fails once the translation has looked at [`MAX_STEPS`] ops.
+    fn within_budget(&self) -> R<()> {
+        if self.steps.get() > self.max_steps {
+            fail!("its values take too long to work out");
+        }
+        Ok(())
+    }
+
     fn def(&self, v: VarnodeId) -> Option<&'x PcodeOp> {
-        self.f.vn(v).get_def().map(|d| self.f.op(d))
+        self.f.vn(v).get_def().map(|d| self.op(d))
     }
 
     /// The address a direct call calls.

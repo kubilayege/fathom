@@ -1563,7 +1563,7 @@ impl Translator<'_, '_, '_, '_> {
                 }
                 if code == OpCode::Multiequal
                     || (code == OpCode::Indirect && !self.folded_stack_store(op))
-                    || self.is_effective_stack_self_view(o, &mut HashSet::default())?
+                    || self.is_effective_stack_self_view(o, &mut super::parts::Views::default())?
                 {
                     continue;
                 }

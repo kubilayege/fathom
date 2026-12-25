@@ -198,7 +198,7 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
                     token: request.token,
                 })
                 .collect();
-            fathom_decompile::set_pseudocode_timeout();
+            fathom_decompile::set_pseudocode_limits();
             fathom_decompile::pseudocode_in(game, &index, &requests).map_err(|e| e.to_string())
         },
     );

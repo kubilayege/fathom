@@ -44,6 +44,8 @@
 | **Can Knockdown 3** (`pl.idreams.CanKnockdown3`) | v39 (PairIP) | 1.765 / 2.836 | **%62,2** | 0 hata |
 | **Toplam** | | 115.401 / 125.942 | **%91,6** | |
 
+Korpus dışındaki 30 oyunda (her biri en çok 20.000 stüdyo metodu, `fathom decompile --csharp`, varsayılan seçim) hepsi tamamlandı: metotların %92,5'i (233.237 / 252.237), kod baytlarının %68,3'ü lift edildi. Uzun metotlar daha sık başarısız olduğu için bayt oranı daha düşük. Süre 13 sn – 6,6 dk (ortanca 140 sn), en yüksek bellek 8,1 GB.
+
 PairIP'li oyunlarda oran, bilinçli olarak lift edilmeyen şifreli metotlar yüzünden düşüktür.
 
 **Makine koduyla karşılaştırma (`tools/difftest`).** Lift edilen her metot, ARM64 koduyla aynı girdilerde (metot başına 4 deneme) çalıştırılıp çağrıları, belleği, sonucu ve istisnası karşılaştırıldı: 114.115 metottan **107.041'i aynı, 8'i farklı**, 7.066'i belirsiz (araç metodu çalıştıramadı ya da karşılaştıramadı). Kalan farklar:

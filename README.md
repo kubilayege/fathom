@@ -48,7 +48,7 @@ Without options, `decompile`, `methods` and `types` take the studio's own code. 
 | --- | --- |
 | `-a, --assembly NAME` | Only these assemblies, every type in them |
 | `-t, --type NAME` | Only these types by full name, such as `Game.Colony.Bee` |
-| `-m, --method NAME` | Only these methods, as `Method` or `Type.Method` |
+| `-m, --method NAME` | Only these methods, as `Method` or `Type.Method`, with or without the namespace |
 | `--all` | Every assembly and namespace |
 | `--raw` | Keep the unformatted pseudocode in `methods.jsonl` as `raw` |
 | `--evidence` | Keep line-to-instruction anchors, control flow and proven interface calls |
@@ -113,6 +113,10 @@ With `--csharp`, `decompile` rebuilds the build's .NET assemblies from `global-m
 A method the lifter does not model keeps its C# signature and gets a body of comments: `// fathom: not lifted: <reason>`, then its native pseudocode in a `/* ... */` block. That is the same text the pseudocode listing has for it. No body in the output is a `throw null` stub. Where lifted code needs a `throw` only to end a path after a call that never returns, the line reads `// fathom: not reached (the code before it never returns)`.
 
 It takes the same selection as the listing (default studio code, `-a`, `-t`, `-m`, `--all`). Lifting is per top-level type: every method of a selected type is lifted, nested types included, so a lambda, a local function or an async or iterator state machine is written back into the method it belongs to. With `-m`, only the types that hold a matching method are lifted. A single method therefore takes a few seconds, not the time of a whole assembly.
+
+Two limits keep one method from holding up a game, and neither depends on how fast the machine is, so a second run gives up on the same methods. A method whose values take more than 400 million steps to work out is not lifted (one method in the 30 games below). A body of more than 6,144 instructions (24 KB) gets neither C# nor pseudocode: the comment says so and names the methods it calls.
+
+30 games outside the 18 of [docs/LIFT_STATUS.md](docs/LIFT_STATUS.md), each with at most 20,000 studio methods, all finish: 13 seconds to 6.6 minutes, a median of 140 seconds, and at most 8.1 GB at the peak, on the M5 above. 92.5% of their 252,237 methods lift, which is 68.3% of the bytes of their code, since long methods fail more often.
 
 | Path | Contents |
 | --- | --- |

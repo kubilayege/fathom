@@ -145,7 +145,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if self.space(v) == "stack" {
                 let off = self.f.vn(v).get_offset();
                 if self.struct_slot_for_vn(v).is_some() {
-                    if self.is_effective_stack_self_view(o, &mut HashSet::default())? {
+                    if self.is_effective_stack_self_view(o, &mut super::parts::Views::default())? {
                         return Ok(false);
                     }
                     if let Some(zeroing) = self.current.and_then(|c| self.zeroings.get(&c)).cloned()
@@ -1012,7 +1012,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 src,
                 lo,
                 lo.wrapping_add(size),
-                &mut HashSet::default(),
+                &mut super::parts::Views::default(),
             );
             self.current = saved;
             if !holds? {

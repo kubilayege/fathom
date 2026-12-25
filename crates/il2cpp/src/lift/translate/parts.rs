@@ -68,6 +68,26 @@ pub(super) enum StructOf {
     Fields(Vec<Part>),
 }
 
+/// The ops one query has asked [`Translator::is_effective_stack_self_view`]
+/// about, with the answers. An answer depends on the ops between a copy and
+/// its use, so without them the work doubles with every view on the way.
+#[derive(Default)]
+pub(super) struct Views(HashMap<OpId, bool>);
+
+impl Views {
+    /// The answer about `o`, which `find` works out the first time. Asked
+    /// again while it does, `o` is not known to be a view.
+    fn ask(&mut self, o: OpId, find: impl FnOnce(&mut Self) -> R<bool>) -> R<bool> {
+        if let Some(&known) = self.0.get(&o) {
+            return Ok(known);
+        }
+        self.0.insert(o, false);
+        let found = find(self)?;
+        self.0.insert(o, found);
+        Ok(found)
+    }
+}
+
 impl Translator<'_, '_, '_, '_> {
     /// Whether `v` carries a struct's bytes: packed, a load of several
     /// fields, or a whole struct value.
@@ -221,6 +241,7 @@ impl Translator<'_, '_, '_, '_> {
         if let Some(cached) = memo.get(&key) {
             return Ok(cached.clone());
         }
+        self.within_budget()?;
         let mut sub_cycle = false;
         let result = self.part_inner(v, offset, size, memo, &mut sub_cycle)?;
         if !sub_cycle {
@@ -283,7 +304,7 @@ impl Translator<'_, '_, '_, '_> {
             // still be the ones `v` was when a copy of them is what is used.
             let read_lo = n.get_offset().wrapping_add(offset as u64) as i64;
             let read_hi = read_lo.wrapping_add(size);
-            if !self.slot_range_still_holds(v, read_lo, read_hi, &mut HashSet::default())? {
+            if !self.slot_range_still_holds(v, read_lo, read_hi, &mut Views::default())? {
                 return Ok(None);
             }
             let rel = (n.get_offset().wrapping_sub(start)) as i64 + offset;
@@ -515,7 +536,7 @@ impl Translator<'_, '_, '_, '_> {
         v: VarnodeId,
         lo: i64,
         hi: i64,
-        seen: &mut HashSet<OpId>,
+        seen: &mut Views,
     ) -> R<bool> {
         let Some(cur) = self.current else {
             return Ok(true);
@@ -595,11 +616,7 @@ impl Translator<'_, '_, '_, '_> {
     /// ([`Self::is_stack_self_view`]) or a `Subpiece`/`Copy`/`Cast` slicing a
     /// `unique` copy of the exact same unchanged stack bytes (how Ghidra
     /// re-slices SIMD register copies of a stack struct back onto its slot).
-    pub(super) fn is_effective_stack_self_view(
-        &mut self,
-        o: OpId,
-        seen: &mut HashSet<OpId>,
-    ) -> R<bool> {
+    pub(super) fn is_effective_stack_self_view(&mut self, o: OpId, seen: &mut Views) -> R<bool> {
         let op = self.op(o);
         if self.is_stack_self_view(op) {
             return Ok(true);
@@ -640,23 +657,22 @@ impl Translator<'_, '_, '_, '_> {
         {
             return Ok(false);
         }
-        if !seen.insert(o) {
-            return Ok(false);
-        }
-        let saved = self.current;
-        self.current = Some(o);
-        let lo = out_off as i64;
-        let res = self.slot_range_still_holds(base, lo, lo.wrapping_add(out_sz), seen);
-        self.current = saved;
-        seen.remove(&o);
-        res
+        seen.ask(o, |seen| {
+            let saved = self.current;
+            self.current = Some(o);
+            let lo = out_off as i64;
+            let holds = self.slot_range_still_holds(base, lo, lo.wrapping_add(out_sz), seen);
+            self.current = saved;
+            holds
+        })
     }
 
     /// Whether op `o` may write stack bytes `lo..hi`: its output is some of
     /// them (a merge is not a write, nor a call's pass-through unless the
     /// call may be what writes), it stores to them, or it is a call given
     /// their address.
-    fn may_write_stack(&mut self, o: OpId, lo: i64, hi: i64, seen: &mut HashSet<OpId>) -> R<bool> {
+    fn may_write_stack(&mut self, o: OpId, lo: i64, hi: i64, seen: &mut Views) -> R<bool> {
+        self.within_budget()?;
         let op = self.op(o);
         let code = op.code();
         let overlaps = |s: i64, e: i64| s < hi && lo < e;
@@ -2974,5 +2990,39 @@ impl Translator<'_, '_, '_, '_> {
             OpCode::Copy | OpCode::Cast | OpCode::Indirect => self.store_fields(&a, op.get_in(0)),
             _ => self.store_fields_of(&a, out, Some(op)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Copies of one stack range, one after the other: whether each is a
+    /// view depends on every copy before it.
+    fn is_view(op: u32, seen: &mut Views, asked: &mut u32) -> R<bool> {
+        seen.ask(OpId(op), |seen| {
+            *asked += 1;
+            for earlier in 0..op {
+                if !is_view(earlier, seen, asked)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+    }
+
+    #[test]
+    fn copies_that_depend_on_each_other_are_worked_out_once() {
+        let mut asked = 0;
+        assert_eq!(is_view(200, &mut Views::default(), &mut asked), Ok(true));
+        assert_eq!(asked, 201);
+    }
+
+    #[test]
+    fn a_copy_that_depends_on_itself_is_no_view() {
+        let mut seen = Views::default();
+        let op = OpId(1);
+        assert_eq!(seen.ask(op, |seen| seen.ask(op, |_| Ok(true))), Ok(false));
+        assert_eq!(seen.ask(op, |_| Ok(true)), Ok(false));
     }
 }

@@ -780,7 +780,7 @@ fn fallback_body(reason: &str, pseudocode: &std::result::Result<String, String>)
         Err(why) => {
             body.push_str(&format!(
                 "// fathom: no pseudocode: {}\n",
-                why.replace('\n', " ")
+                why.replace('\n', "\n// ")
             ));
         }
     }
@@ -1239,7 +1239,7 @@ mod tests {
         let body = fallback_body("a\nb", &Err("none\nhere".into()));
         assert_eq!(
             body,
-            "// fathom: not lifted: a b\n// fathom: no pseudocode: none here\n"
+            "// fathom: not lifted: a b\n// fathom: no pseudocode: none\n// here\n"
         );
     }
 

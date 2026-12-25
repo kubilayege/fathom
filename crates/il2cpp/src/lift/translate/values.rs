@@ -12,6 +12,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if let Some(s) = self.sem_memo.get(&v) {
             return Ok(s.clone());
         }
+        self.within_budget()?;
         if !self.in_progress.insert(v) {
             return Ok(Sem::Value);
         }
@@ -1837,6 +1838,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if let Some(t) = self.ty_memo.get(&v) {
             return Ok(t.clone());
         }
+        self.within_budget()?;
         if !self.ty_progress.insert(v) {
             return Ok(None);
         }

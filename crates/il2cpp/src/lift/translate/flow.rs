@@ -741,7 +741,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     pub fn run(mut self) -> R<Body> {
-        let body = self.translate();
+        // Some queries take a failed one for "not known": the budget is
+        // checked again at the end.
+        let body = self
+            .translate()
+            .and_then(|body| self.within_budget().map(|()| body));
+        if std::env::var_os("FATHOM_LIFT_TIMES").is_some() {
+            eprintln!("steps {}", self.steps.get());
+        }
         if let Err(reason) = &body
             && (reason.starts_with("NEEDCALLPROTO:") || reason.starts_with("NEEDCALLSPEC:"))
         {

@@ -48,8 +48,10 @@ struct EngineRow {
 struct EngineFlow {
     #[serde(default)]
     incomplete: bool,
+    #[serde(default)]
+    calls: Vec<EngineCall>,
     #[serde(default, rename = "unreachedCalls")]
-    unreached_calls: Vec<UnreachedCall>,
+    unreached_calls: Vec<EngineCall>,
     /// Calls and jumps out of unreached code that may reach managed code
     /// and that `unreached_calls` does not name.
     #[serde(default, rename = "unreachedOtherCalls")]
@@ -60,7 +62,7 @@ struct EngineFlow {
 }
 
 #[derive(Deserialize)]
-struct UnreachedCall {
+struct EngineCall {
     name: Option<String>,
 }
 
@@ -210,7 +212,7 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
                     out,
                     "// {}\n// not recovered: {}\n",
                     method.signature,
-                    error.as_deref().unwrap_or("no method body")
+                    commented(error.as_deref())
                 )?,
             }
         }
@@ -310,12 +312,17 @@ fn engine(
 
 /// How long [`pseudocode`] lets one body take, in seconds.
 const PSEUDOCODE_METHOD_SECONDS: u64 = 600;
+/// The most instructions a body [`pseudocode`] writes may have: 24 KB of
+/// ARM64, as much as the lifter takes on. Past it one body can take longer
+/// than the rest of the game, and nothing is written until all are done.
+const PSEUDOCODE_INSTRUCTIONS: u32 = (fathom_il2cpp::lift::MAX_CODE / 4) as u32;
 
-/// Lets every body [`pseudocode_in`] decompiles take as long as
-/// [`pseudocode`] does: however busy the machine is (the limit is
-/// wall-clock time), two runs write the same.
-pub(crate) fn set_pseudocode_timeout() {
+/// Limits every body [`pseudocode_in`] decompiles as [`pseudocode`] does:
+/// by its length, and by wall-clock time only as a last resort, so that two
+/// runs write the same however busy the machine is.
+pub(crate) fn set_pseudocode_limits() {
     crate::deep_pool::set_method_timeout(PSEUDOCODE_METHOD_SECONDS);
+    crate::deep::set_max_instructions(PSEUDOCODE_INSTRUCTIONS);
 }
 
 /// A managed method to write as pseudocode.
@@ -344,9 +351,7 @@ pub fn pseudocode(
     inputs: &[PathBuf],
     requests: &[PseudocodeRequest],
 ) -> std::result::Result<Vec<std::result::Result<String, String>>, Box<dyn std::error::Error>> {
-    // Every body gets its pseudocode however busy the machine is (the
-    // limit is wall-clock time), so two runs write the same.
-    set_pseudocode_timeout();
+    set_pseudocode_limits();
     let game = fathom_input::load(inputs)?;
     let index = Index::build(&game.library.bytes, &game.metadata.bytes)?;
     pseudocode_in(game, &index, requests)
@@ -354,7 +359,7 @@ pub fn pseudocode(
 
 /// [`pseudocode`] for a build already loaded and indexed. Each body may
 /// take up to [`PSEUDOCODE_METHOD_SECONDS`], when the caller set that
-/// limit (see [`set_pseudocode_timeout`]).
+/// limit (see [`set_pseudocode_limits`]).
 pub(crate) fn pseudocode_in(
     game: fathom_input::Game,
     index: &Index,
@@ -1007,6 +1012,10 @@ fn render_one(
         if options.raw {
             rendered.raw = Some(raw);
         }
+    } else if let Some(error) = &mut rendered.error
+        && let Some(flow) = &row.control_flow
+    {
+        error.push_str(&called(flow));
     }
     if options.evidence {
         let mut value: serde_json::Value = serde_json::from_slice(line)
@@ -1016,23 +1025,59 @@ fn render_one(
     Ok(rendered)
 }
 
+/// Why a method has no pseudocode, to stand after `// `.
+fn commented(error: Option<&str>) -> String {
+    error.unwrap_or("no method body").replace('\n', "\n// ")
+}
+
+/// Runtime functions every method calls, which say nothing about it.
+const PLUMBING: &[&str] = &[
+    "il2cpp_codegen_initialize_runtime_metadata",
+    "il2cpp_codegen_runtime_class_init",
+    "il2cpp_codegen_write_barrier",
+    "il2cpp_codegen_raise_",
+    "il2cpp_codegen_object_new",
+    "il2cpp_codegen_class_is_assignable_from",
+    "il2cpp_codegen_null_check",
+    "il2cpp_codegen_memory_barrier",
+    "il2cpp_codegen_initialize_method_rgctx",
+    "__cxa_",
+    "__stack_chk_fail",
+    "_Unwind_",
+];
+
+/// The names of `calls` in order, each once, without the runtime's own.
+fn managed_calls(calls: &[EngineCall]) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec::new();
+    for name in calls.iter().filter_map(|call| call.name.as_deref()) {
+        if !PLUMBING.iter().any(|prefix| name.starts_with(prefix)) && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// What a method without pseudocode calls: often enough to tell what it does.
+fn called(flow: &EngineFlow) -> String {
+    let names = managed_calls(&flow.calls);
+    if names.is_empty() {
+        return String::new();
+    }
+    let all = if flow.incomplete {
+        ", among others"
+    } else {
+        ""
+    };
+    let mut text = format!("\nIn address order it calls{all}:");
+    for name in names {
+        let _ = write!(text, "\n  {name}");
+    }
+    text
+}
+
 /// The pseudocode follows normal control flow, so a catch or finally handler is not in
 /// it. This names what such a handler calls, which is often the whole failure path.
 fn handler_note(flow: &EngineFlow) -> Option<String> {
-    const PLUMBING: &[&str] = &[
-        "il2cpp_codegen_initialize_runtime_metadata",
-        "il2cpp_codegen_runtime_class_init",
-        "il2cpp_codegen_write_barrier",
-        "il2cpp_codegen_raise_",
-        "il2cpp_codegen_object_new",
-        "il2cpp_codegen_class_is_assignable_from",
-        "il2cpp_codegen_null_check",
-        "il2cpp_codegen_memory_barrier",
-        "il2cpp_codegen_initialize_method_rgctx",
-        "__cxa_",
-        "__stack_chk_fail",
-        "_Unwind_",
-    ];
     let names: Vec<&str> = flow
         .unreached_calls
         .iter()
@@ -1044,12 +1089,7 @@ fn handler_note(flow: &EngineFlow) -> Option<String> {
         .filter(|name| name.starts_with("__cxa_begin_catch"))
         .count();
     let handler = handlers > 0;
-    let mut calls: Vec<&str> = Vec::new();
-    for name in names {
-        if !PLUMBING.iter().any(|prefix| name.starts_with(prefix)) && !calls.contains(&name) {
-            calls.push(name);
-        }
-    }
+    let calls = managed_calls(&flow.unreached_calls);
     if calls.is_empty() {
         // Handlers whose own code calls no managed method (a `catch` that
         // swallows the exception, the entry of a `finally`), when the
@@ -1257,7 +1297,7 @@ fn write_output(
                         text,
                         "// {}\n// not recovered: {}\n",
                         method.signature,
-                        row.error.as_deref().unwrap_or("no method body")
+                        commented(row.error.as_deref())
                     );
                 }
             }
@@ -1493,6 +1533,23 @@ mod tests {
         assert!(!supports_switch(&index, &shape("0x1030"), &calls, caller));
         // An arm without a proven call site cannot be written as a call.
         assert!(!supports_switch(&index, &shape("0x1040"), &calls, caller));
+    }
+
+    #[test]
+    fn a_method_without_pseudocode_names_what_it_calls() {
+        let flow = |json: &str| serde_json::from_str::<EngineFlow>(json).unwrap();
+        let calls = r#"[{"name": "Bee__Tick"}, {}, {"name": "__stack_chk_fail"},
+                        {"name": "Hive__Add"}, {"name": "Bee__Tick"}]"#;
+        let text = called(&flow(&format!(r#"{{"calls": {calls}}}"#)));
+        assert_eq!(
+            commented(Some(&format!("too long{text}"))),
+            "too long\n// In address order it calls:\n//   Bee__Tick\n//   Hive__Add"
+        );
+        let text = called(&flow(&format!(
+            r#"{{"incomplete": true, "calls": {calls}}}"#
+        )));
+        assert!(text.contains("it calls, among others:"), "{text}");
+        assert_eq!(called(&flow("{}")), "");
     }
 
     #[test]

@@ -27,6 +27,16 @@ const MAX_MAP_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_MAP_ROWS: usize = 1_000_000;
 const MAX_CODE_BYTES: usize = 512 * 1024;
 const MAX_INSTRUCTIONS: u32 = 32_768;
+/// The most instructions a method may have, see [`set_max_instructions`].
+static METHOD_INSTRUCTIONS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(MAX_INSTRUCTIONS);
+
+/// Gives up on methods of more than `count` instructions before the time
+/// limit does. What a method takes grows much faster than its code, and
+/// unlike a time limit this one gives the same output on every run.
+pub(crate) fn set_max_instructions(count: u32) {
+    METHOD_INSTRUCTIONS.store(count, std::sync::atomic::Ordering::Relaxed);
+}
 const DECOMPILER_PANIC: &str = "Internal decompiler error while processing the method range";
 
 struct CodeRange {
@@ -536,6 +546,8 @@ struct Precomputed {
     /// Addresses some method calls with `bl`. Each is a function start even when
     /// nothing names it, so a plain branch to one is a tail call, not a local jump.
     call_entries: BTreeSet<u64>,
+    /// See [`set_max_instructions`].
+    max_instructions: u32,
 }
 
 struct TempFileGuard(std::path::PathBuf);
@@ -669,6 +681,7 @@ fn compute_batch_facts(
             dispatch: BTreeMap::new(),
             noreturn,
             call_entries: BTreeSet::new(),
+            max_instructions: METHOD_INSTRUCTIONS.load(std::sync::atomic::Ordering::Relaxed),
         });
     }
     let mut observed_targets = BTreeSet::new();
@@ -786,6 +799,7 @@ fn compute_batch_facts(
         dispatch,
         noreturn,
         call_entries,
+        max_instructions: METHOD_INSTRUCTIONS.load(std::sync::atomic::Ordering::Relaxed),
     })
 }
 
@@ -854,6 +868,7 @@ pub fn decompile_worker(
         dispatch,
         noreturn,
         call_entries,
+        max_instructions,
     } = if let Some(precomputed_path) = precomputed_path {
         let file = File::open(precomputed_path)?;
         serde_json::from_reader(std::io::BufReader::new(file))?
@@ -878,6 +893,7 @@ pub fn decompile_worker(
         BTreeMap::new()
     };
     let mut program = named_program(input, arch, &methods, &plt_stubs, &helpers)?;
+    program.architecture().max_instructions = max_instructions;
     if !noreturn.is_empty() {
         crate::deep_flow::mark_noreturn(program.architecture(), &noreturn)?;
     }
@@ -894,6 +910,12 @@ pub fn decompile_worker(
     for request in requests.lines() {
         let index: usize = request?.parse()?;
         let method = targets.get(index).ok_or("Invalid method request index")?;
+        // How long each body takes, to choose the limits from.
+        let times = std::env::var_os("FATHOM_PSEUDOCODE_TIMES").is_some();
+        if times {
+            eprintln!("begin {} {}", method.length, method.name);
+        }
+        let started = std::time::Instant::now();
         let mut record = decompiled(
             &mut program,
             method.name,
@@ -907,6 +929,21 @@ pub fn decompile_worker(
                 executable_ranges: &executable_ranges,
             }),
         );
+        if times {
+            eprintln!(
+                "time {:.3} {} {} {}",
+                started.elapsed().as_secs_f64(),
+                method.length,
+                record.code.as_ref().map_or(0, String::len),
+                method.name,
+            );
+        }
+        if let Some(error) = &mut record.error
+            && error.contains("Flow exceeded maximum allowable instructions")
+        {
+            *error =
+                format!("it has more than {max_instructions} instructions, too many to decompile");
+        }
         if let Some(parameters) = &parameters {
             let captured = parameters.take();
             if record.code.is_some() {

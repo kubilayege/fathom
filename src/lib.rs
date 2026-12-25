@@ -252,6 +252,7 @@ fn binary_command(
             if action == "decompile-map" {
                 deep::decompile_map(input, binary, map, metadata, out)?;
             } else {
+                deep_pool::exit_with_parent()?;
                 deep::decompile_worker(input, map, metadata, precomputed, io::stdin().lock(), out)?;
             }
         }

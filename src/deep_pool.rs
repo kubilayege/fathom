@@ -24,6 +24,13 @@ pub(crate) fn set_method_timeout(seconds: u64) {
 }
 
 fn method_timeout() -> Duration {
+    // FATHOM_PSEUDOCODE_SECONDS: to see how long the slow ones take.
+    if let Some(seconds) = std::env::var("FATHOM_PSEUDOCODE_SECONDS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+    {
+        return Duration::from_secs(seconds);
+    }
     Duration::from_secs(METHOD_TIMEOUT_SECONDS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -113,6 +120,26 @@ impl Drop for Worker {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Ends this worker when the process that started it goes away without
+/// [`Worker`]'s `Drop` (killed, say). Reading a request notices that, but a
+/// worker deep in a long method would go on for minutes with nobody to
+/// read its answer.
+pub(crate) fn exit_with_parent() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = std::os::unix::process::parent_id();
+        thread::Builder::new()
+            .name("decompile-worker-parent".into())
+            .spawn(move || {
+                while std::os::unix::process::parent_id() == parent {
+                    thread::sleep(Duration::from_millis(500));
+                }
+                std::process::exit(1);
+            })?;
+    }
+    Ok(())
 }
 
 fn read_response(reader: &mut impl BufRead) -> Response {
