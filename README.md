@@ -76,7 +76,7 @@ Each of these comes from a fact checked against the binary. Where the check fail
 - ELF relocations: `DT_RELA`, `DT_REL` (ARM32), `DT_RELR` / `DT_ANDROID_RELR` / `SHT_RELR`, and Android `APS2` packed relocations (`DT_ANDROID_RELA` / `DT_ANDROID_REL`).
 - An encrypted or obfuscated `global-metadata.dat` is not recovered.
 - Mono builds have no `libil2cpp.so` and are out of scope.
-- The helper fingerprints were taken from Unity 6000.0.68f1. On other Unity versions a helper that does not match stays an unnamed `func_0x…` call.
+- Runtime helpers are named from code fingerprints and, failing that, through the exports of `libil2cpp` they are wrapped by. A helper neither finds stays an unnamed `func_0x…` call.
 
 ### Measured
 

@@ -412,6 +412,31 @@ fn code_word(image: &Image, address: u64) -> Option<u32> {
         .flatten()
 }
 
+/// `bti` landing pads and the return address signing `-mbranch-protection`
+/// adds (`paciasp` / `autiasp`, or the B key's). They compute nothing the
+/// code around them reads.
+fn is_protection_hint(word: u32) -> bool {
+    matches!(
+        word,
+        0xd503_241f
+            | 0xd503_245f
+            | 0xd503_249f
+            | 0xd503_24df
+            | 0xd503_233f
+            | 0xd503_237f
+            | 0xd503_23bf
+            | 0xd503_23ff
+    )
+}
+
+/// The first address from `address` on that is not a branch protection hint.
+fn skip_hints(image: &Image, mut address: u64) -> u64 {
+    while code_word(image, address).is_some_and(is_protection_hint) {
+        address += 4;
+    }
+    address
+}
+
 /// The target of `b imm26` or `bl imm26`.
 fn branch_target(word: u32, at: u64) -> u64 {
     let offset = ((word & 0x03ff_ffff) as i64) << 38 >> 36;
@@ -510,28 +535,29 @@ impl Arch for Arm64 {
     /// most two plain instructions (argument setup) before `bl X`.
     fn unwrap(&self, image: &Image, mut address: u64) -> u64 {
         'outer: for _ in 0..4 {
-            let Some(first) = code_word(image, address) else {
+            let entry = skip_hints(image, address);
+            let Some(first) = code_word(image, entry) else {
                 break;
             };
             if is_b(first) {
-                address = branch_target(first, address);
+                address = branch_target(first, entry);
                 continue;
             }
             // `mov w1, w1; b X` and the like: argument fixes, then a jump.
             for k in 1..=2u64 {
-                let Some(word) = code_word(image, address + 4 * k) else {
+                let Some(word) = code_word(image, entry + 4 * k) else {
                     break;
                 };
                 if is_b(word) {
                     let plain = (0..k).all(|j| {
-                        code_word(image, address + 4 * j).is_some_and(|w| {
+                        code_word(image, entry + 4 * j).is_some_and(|w| {
                             w & 0x7c00_0000 != 0x1400_0000
                                 && w & 0xfe00_0000 != 0xd600_0000
                                 && w != 0xf81f_0ffe
                         })
                     });
                     if plain {
-                        address = branch_target(word, address + 4 * k);
+                        address = branch_target(word, entry + 4 * k);
                         continue 'outer;
                     }
                     break;
@@ -539,7 +565,7 @@ impl Arch for Arm64 {
             }
             if first == 0xf81f_0ffe {
                 for k in 1..=3u64 {
-                    let at = address + 4 * k;
+                    let at = entry + 4 * k;
                     let Some(word) = code_word(image, at) else {
                         break 'outer;
                     };
@@ -566,17 +592,18 @@ impl Arch for Arm64 {
             // / `il2cpp_codegen_raise_exception`).
             if first == 0xa9bf_7bfd {
                 for k in 1..=3u64 {
-                    let at = address + 4 * k;
+                    let at = entry + 4 * k;
                     let Some(word) = code_word(image, at) else {
                         break 'outer;
                     };
                     if is_bl(word) {
                         let next = code_word(image, at + 4);
-                        let returns = next == Some(0xa8c1_7bfd)
-                            && code_word(image, at + 8) == Some(0xd65f_03c0);
+                        let returns_at =
+                            |at: u64| code_word(image, skip_hints(image, at)) == Some(0xd65f_03c0);
+                        let returns = next == Some(0xa8c1_7bfd) && returns_at(at + 8);
                         let barrier_returns = next.is_some_and(|w| w & 0xffff_f0ff == 0xd503_30bf)
                             && code_word(image, at + 8) == Some(0xa8c1_7bfd)
-                            && code_word(image, at + 12) == Some(0xd65f_03c0);
+                            && returns_at(at + 12);
                         let noreturn_end = !next.is_some_and(is_bl)
                             && (next.is_some_and(is_b)
                                 || image
@@ -601,6 +628,7 @@ impl Arch for Arm64 {
     /// The global a function returns the first word of: `adrp xN, page;
     /// add xN, xN, #lo; ldr x0, [xN]` or `adrp xN, page; ldr x0, [xN, #lo]`.
     fn global_read(&self, image: &Image, address: u64) -> Option<u64> {
+        let address = skip_hints(image, address);
         let adrp = code_word(image, address)?;
         if adrp & 0x9f00_0000 != 0x9000_0000 {
             return None;
@@ -627,6 +655,7 @@ impl Arch for Arm64 {
     /// `Class::IsAssignableFrom` (the function the exported
     /// `il2cpp_class_is_assignable_from` wraps) about it, near its start.
     fn is_isinst(&self, image: &Image, address: u64, assignable: u64) -> bool {
+        let address = skip_hints(image, address);
         let (mut null_return, mut class_load, mut asks) = (false, false, false);
         for i in 0..12u64 {
             let at = address + 4 * i;
@@ -662,6 +691,7 @@ impl Arch for Arm64 {
     /// 29-bit index via `& 0x1fff_ffff` / `ubfx #0, #29`, directly or through
     /// its first call `InitializeMethodMetadataRange`).
     fn is_metadata_init(&self, image: &Image, address: u64, pre_v27: bool) -> bool {
+        let address = skip_hints(image, address);
         let scan = |addr: u64, limit: u64| -> bool {
             let (mut kind_extract, mut index_extract) = (false, false);
             for i in 0..limit {
@@ -725,6 +755,7 @@ impl Arch for Arm64 {
     }
 
     fn is_void_metadata_init_wrapper(&self, image: &Image, address: u64) -> bool {
+        let address = skip_hints(image, address);
         // `str x30, [sp, #-16]!; bl target; dmb ish; ldr x30, [sp], #16; ret`
         // or frame-pointer form `stp x29, x30, [sp, #-16]!; mov x29, sp; bl target; dmb ish; ...`
         (code_word(image, address) == Some(0xf81f_0ffe)
@@ -737,6 +768,7 @@ impl Arch for Arm64 {
     }
 
     fn is_method_rgctx_init(&self, image: &Image, address: u64) -> bool {
+        let address = skip_hints(image, address);
         let check_body = |addr: u64| -> bool {
             let mut loaded_reg: Option<u32> = None;
             let mut saw_dmb = false;
@@ -795,6 +827,7 @@ impl Arch for Arm64 {
     }
 
     fn is_class_init_return(&self, image: &Image, address: u64, raise: u64) -> bool {
+        let address = skip_hints(image, address);
         let mut saved_reg: Option<u32> = None;
         let mut saw_call = false;
         let mut exc_reg: Option<u32> = None;
@@ -952,6 +985,7 @@ impl Arch for Arm64 {
     }
 
     fn is_compare_exchange64(&self, image: &Image, address: u64, cas8: Option<u64>) -> bool {
+        let address = skip_hints(image, address);
         let mut src = [0u32; 32];
         for (i, slot) in src.iter_mut().enumerate() {
             *slot = i as u32;
@@ -1046,10 +1080,12 @@ impl Arch for Arm64 {
     }
 
     fn is_null_check(&self, image: &Image, address: u64, is_raiser: &dyn Fn(u64) -> bool) -> bool {
+        let address = skip_hints(image, address);
         let Some(w0) = code_word(image, address) else {
             return false;
         };
         let raises_at = |at: u64| -> bool {
+            let at = skip_hints(image, at);
             let Some(w) = code_word(image, at) else {
                 return false;
             };
@@ -1090,6 +1126,7 @@ impl Arch for Arm64 {
     }
 
     fn is_memory_barrier(&self, image: &Image, address: u64) -> bool {
+        let address = skip_hints(image, address);
         code_word(image, address).is_some_and(|w| w & 0xffff_f0ff == 0xd503_30bf)
             && code_word(image, address + 4) == Some(0xd65f_03c0)
     }
@@ -1101,6 +1138,7 @@ impl Arch for Arm64 {
         is_isinst: &dyn Fn(u64) -> bool,
         is_mismatch: &dyn Fn(u64) -> bool,
     ) -> bool {
+        let address = skip_hints(image, address);
         let cb_target = |w: u32, pc: u64| -> u64 {
             let imm = (((w >> 5) & 0x7_ffff) as i32) << 13 >> 13;
             pc.wrapping_add_signed(i64::from(imm) * 4)
@@ -1201,6 +1239,7 @@ impl Arch for Arm64 {
         is_write_barrier: &dyn Fn(u64) -> bool,
         is_oob: &dyn Fn(u64) -> bool,
     ) -> bool {
+        let address = skip_hints(image, address);
         let Some(w0) = code_word(image, address) else {
             return false;
         };
@@ -1319,6 +1358,7 @@ impl Arch for Arm64 {
     }
 
     fn is_identity_ret(&self, image: &Image, address: u64) -> bool {
+        let address = skip_hints(image, address);
         let Some(w0) = code_word(image, address) else {
             return false;
         };
@@ -1328,10 +1368,8 @@ impl Arch for Arm64 {
         // Optional `bti c` (0xd503_245f) or `mov w0, w0` (0x2a00_03e0) or
         // `mov x0, x0` (0xaa00_03e0) or `fmov s0, s0` (0x1e20_4000) or
         // `fmov d0, d0` (0x1e60_4000) followed by `ret`.
-        matches!(
-            w0,
-            0xd503_245f | 0x2a00_03e0 | 0xaa00_03e0 | 0x1e20_4000 | 0x1e60_4000
-        ) && code_word(image, address + 4) == Some(0xd65f_03c0)
+        matches!(w0, 0x2a00_03e0 | 0xaa00_03e0 | 0x1e20_4000 | 0x1e60_4000)
+            && code_word(image, address + 4) == Some(0xd65f_03c0)
     }
 
     fn is_clang_terminate(
@@ -1341,6 +1379,7 @@ impl Arch for Arm64 {
         is_begin_catch: &dyn Fn(u64) -> bool,
         is_terminate: &dyn Fn(u64) -> bool,
     ) -> bool {
+        let address = skip_hints(image, address);
         let mut saw_begin = false;
         for i in 0..8u64 {
             let pc = address + i * 4;
@@ -1372,6 +1411,7 @@ impl Arch for Arm64 {
         address: u64,
         is_class_init: &dyn Fn(u64) -> bool,
     ) -> bool {
+        let address = skip_hints(image, address);
         // `ldr wR, [x0, #imm]` (unsigned offset 32-bit load, Rn = x0).
         let Some(w0) = code_word(image, address) else {
             return false;
@@ -1458,6 +1498,9 @@ impl Arch for Arm64 {
         for i in 0..28u64 {
             let at = address + 4 * i;
             let word = code_word(image, at)?;
+            if is_protection_hint(word) {
+                continue;
+            }
             if word == 0xd65f_03c0 {
                 return finish(stores);
             }
@@ -1764,6 +1807,9 @@ impl Arch for Arm64 {
         let mut base = true;
         for i in 0..6u64 {
             let word = code_word(image, address + 4 * i)?;
+            if is_protection_hint(word) {
+                continue;
+            }
             if word == 0xd65f_03c0 {
                 let mut out: Vec<(bool, u32, i64, i32)> = regs
                     .into_iter()
@@ -1887,6 +1933,9 @@ impl Arch for Arm64 {
         for i in 0..16u64 {
             let at = address + 4 * i;
             let word = code_word(image, at)?;
+            if is_protection_hint(word) {
+                continue;
+            }
             if word == 0xd65f_03c0 {
                 return finish(out);
             }
@@ -2083,6 +2132,10 @@ impl Arch for Arm64 {
             }
             let mut regs = merge(ways);
             let word = code_word(image, at)?;
+            if is_protection_hint(word) {
+                current = Some(regs);
+                continue;
+            }
             let rd = word & 0x1f;
             let rn = (word >> 5) & 0x1f;
             if word == 0xd65f_03c0 {
@@ -2340,6 +2393,7 @@ impl Arch for Arm64 {
     }
 
     fn static_fields_offset(&self, image: &Image, address: u64) -> Option<i64> {
+        let address = skip_hints(image, address);
         // `ldr x0, [x0, #static_fields]`.
         image
             .u32_at(address)
@@ -2831,6 +2885,63 @@ mod tests {
             data[off..off + 4].copy_from_slice(&w.to_le_bytes());
         }
         data
+    }
+
+    #[test]
+    fn reads_through_branch_protection_hints() {
+        let bl = |from: u64, to: u64| {
+            0x9400_0000 | (((to as i64 - from as i64) >> 2) as u32 & 0x03ff_ffff)
+        };
+        let b = |from: u64, to: u64| {
+            0x1400_0000 | (((to as i64 - from as i64) >> 2) as u32 & 0x03ff_ffff)
+        };
+        let mut words = vec![0xd503_201f_u32; 0x20]; // nop padding from 0x100
+        let mut put = |addr: u64, seq: &[u32]| {
+            let idx = ((addr - 0x100) / 4) as usize;
+            words[idx..idx + seq.len()].copy_from_slice(seq);
+        };
+        // An export that passes its last two arguments on:
+        // `bti c; mov x0, x1; mov x1, x2; b 0x160`.
+        put(
+            0x100,
+            &[0xd503_245f, 0xaa01_03e0, 0xaa02_03e1, b(0x10c, 0x160)],
+        );
+        // `paciasp; str x30, [sp, #-16]!; bl 0x160; ldr x30, [sp], #16; autiasp; ret`.
+        put(
+            0x110,
+            &[
+                0xd503_233f,
+                0xf81f_0ffe,
+                bl(0x118, 0x160),
+                0xf841_07fe,
+                0xd503_23bf,
+                0xd65f_03c0,
+            ],
+        );
+        // `bti c; cbz x0, +8; ret; paciasp; str x30, [sp, #-16]!; bl 0x160`.
+        put(
+            0x130,
+            &[
+                0xd503_245f,
+                0xb400_0040,
+                0xd65f_03c0,
+                0xd503_233f,
+                0xf81f_0ffe,
+                bl(0x144, 0x160),
+            ],
+        );
+        // `bti c; ldr x0, [x0, #0x10]; ret`: a property's getter.
+        put(0x150, &[0xd503_245f, 0xf940_0800, 0xd65f_03c0]);
+        put(0x160, &[0xd65f_03c0]);
+        let data = elf_with_code(&words);
+        let image = Image::parse(&data).expect("ELF parses");
+        assert_eq!(Arm64.unwrap(&image, 0x100), 0x160);
+        assert_eq!(Arm64.unwrap(&image, 0x110), 0x160);
+        assert!(Arm64.is_null_check(&image, 0x130, &|callee| callee == 0x160));
+        assert_eq!(
+            Arm64.getter_loads(&image, 0x150),
+            Some(vec![(false, 0, 0x10, 8)])
+        );
     }
 
     #[test]

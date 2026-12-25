@@ -698,12 +698,11 @@ fn compute_batch_facts(
     .into_iter()
     .map(|(addr, name)| (addr, name.to_owned()))
     .collect();
-    // The recognizer above knows the code the Android NDK compiles. Apple's
-    // clang writes these helpers differently, so ask the lifter, which finds
-    // them through the runtime's exports.
-    if elf.file.format() == BinaryFormat::MachO
-        && let Some(metadata) = metadata
-    {
+    // The recognizer above knows the code one Unity version and compiler
+    // write. Apple's clang, branch protection and other Unity versions change
+    // it, so ask the lifter, which finds the helpers through the runtime's
+    // exports.
+    if let Some(metadata) = metadata {
         let unknown = unnamed_targets
             .iter()
             .copied()
