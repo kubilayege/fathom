@@ -101,7 +101,7 @@ pub fn write_assemblies_lifting(
     // FATHOM_LIFT_SEQUENTIAL=1 lifts every body in order, without the
     // parallel pass: to compare with it.
     let ahead = if std::env::var_os("FATHOM_LIFT_SEQUENTIAL").is_some() {
-        Vec::new()
+        Ahead::default()
     } else {
         lift_ahead(
             library,
@@ -114,9 +114,7 @@ pub fn write_assemblies_lifting(
         )?
     };
     let mut lifter = lift::Lifter::new(library, &image, &metadata, &registration)?;
-    for (method, body) in ahead {
-        lifter.lifted_ahead(method, body);
-    }
+    ahead.give(&mut lifter);
     // What this build proves of UniTask, for the C# writer (written as
     // those methods' bodies in the otherwise body-less UniTask assembly).
     let proven = lifter.unitask_facts();
@@ -222,7 +220,7 @@ pub(crate) fn write_assemblies_lifting_closed(
         let lifted_vec: Vec<bool> = (0..parsed.method_count() as usize)
             .map(|m| method_in_tops(m as u32, tops))
             .collect();
-        for (m, body) in lift_ahead(
+        lift_ahead(
             library,
             &image,
             &parsed,
@@ -230,9 +228,8 @@ pub(crate) fn write_assemblies_lifting_closed(
             &layout,
             &chosen,
             &|m| lifted_vec[m as usize],
-        )? {
-            lifter.lifted_ahead(m, body);
-        }
+        )?
+        .give(&mut lifter);
     }
 
     let record_lift = |e: &mut assemblies::Emitter<'_>,
@@ -345,7 +342,7 @@ pub(crate) fn write_assemblies_lifting_closed(
             let new_methods: Vec<bool> = (0..parsed.method_count() as usize)
                 .map(|m| method_in_tops(m as u32, &newly_added_tops))
                 .collect();
-            for (m, body) in lift_ahead(
+            lift_ahead(
                 library,
                 &image,
                 &parsed,
@@ -353,9 +350,8 @@ pub(crate) fn write_assemblies_lifting_closed(
                 &layout,
                 &changed_images,
                 &|m| new_methods[m as usize],
-            )? {
-                lifter.lifted_ahead(m, body);
-            }
+            )?
+            .give(&mut lifter);
         }
         for &i in &changed_images {
             let Some(methods) = new_methods_by_image.get(&i) else {
@@ -443,8 +439,28 @@ fn cost(size: u64) -> u64 {
     256 + size + size * size / 256
 }
 
-/// A method's body lifted ahead of writing it, or why it does not lift.
-type Ahead = (u32, std::result::Result<replay::Recorded, String>);
+/// What lifting ahead of writing found.
+#[derive(Default)]
+struct Ahead {
+    /// Each method's body, or why it does not lift.
+    bodies: Vec<(u32, std::result::Result<replay::Recorded, String>)>,
+    /// Shared code some body named and another could not, with the method
+    /// it is ([`lift::Lifter::learn`]).
+    learned: std::collections::BTreeMap<u64, u32>,
+}
+
+impl Ahead {
+    /// Hands `lifter`, which writes the bodies, what was found.
+    fn give(self, lifter: &mut lift::Lifter<'_>) {
+        for (code, method) in self.learned {
+            // Without a prototype the code stays unknown.
+            let _ = lifter.learn(code, method);
+        }
+        for (method, body) in self.bodies {
+            lifter.lifted_ahead(method, body);
+        }
+    }
+}
 
 /// Lifts the bodies of the methods of images `chosen` by as many threads as
 /// the machine runs at once, to be written in order afterwards.
@@ -456,9 +472,9 @@ fn lift_ahead(
     layout: &Layout,
     chosen: &[u32],
     lift: &(dyn Fn(u32) -> bool + Sync),
-) -> Result<Vec<Ahead>> {
+) -> Result<Ahead> {
     if chosen.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Ahead::default());
     }
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
@@ -469,10 +485,10 @@ fn lift_ahead(
     // the same on every run (on the same machine). The shares are dealt by
     // how long the bodies take to analyse, roughly: longest first, each to
     // the thread with the least so far.
-    let results: Vec<Result<Vec<Ahead>>> = std::thread::scope(|scope| {
+    let results: Vec<Result<Ahead>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
             .map(|thread| {
-                scope.spawn(move || -> Result<Vec<Ahead>> {
+                scope.spawn(move || -> Result<Ahead> {
                     let started = std::time::Instant::now();
                     let mut lifter = lift::Lifter::new(library, image, metadata, registration)?;
                     let ready = started.elapsed();
@@ -486,7 +502,7 @@ fn lift_ahead(
                         })?;
                     }
                     let mine = share(&sizes, threads, thread);
-                    let mut done = Vec::new();
+                    let mut bodies = Vec::new();
                     let mut count = 0;
                     // Long bodies first, so none starts when the rest are done.
                     for big in [true, false] {
@@ -506,7 +522,7 @@ fn lift_ahead(
                                             result.as_ref().err()
                                         );
                                     }
-                                    done.push((m, result));
+                                    bodies.push((m, result));
                                 }
                                 None
                             })?;
@@ -518,7 +534,10 @@ fn lift_ahead(
                             started.elapsed()
                         );
                     }
-                    Ok(done)
+                    Ok(Ahead {
+                        bodies,
+                        learned: lifter.learned().clone(),
+                    })
                 })
             })
             .collect();
@@ -530,14 +549,35 @@ fn lift_ahead(
             })
             .collect()
     });
-    let mut done = Vec::new();
-    for r in results {
-        done.extend(r?);
+    let mut found = Ahead::default();
+    for thread in results {
+        let thread = thread?;
+        found.bodies.extend(thread.bodies);
+        for (code, method) in thread.learned {
+            // Threads may name one piece of shared code by different
+            // methods: the first in the metadata, whatever the thread.
+            let named = found.learned.entry(code).or_insert(method);
+            *named = method.min(*named);
+        }
     }
-    // What another body's analysis taught the decompiler first (a
-    // prototype for shared code) may make these lift: they are tried again.
-    done.retain(
-        |(_, body)| !matches!(body, Err(reason) if reason.starts_with("a call to unknown code")),
-    );
-    Ok(done)
+    // A body that calls shared code only another thread's body could name
+    // is tried again, told the name. The others would fail the same way.
+    let unnamed = |body: &std::result::Result<_, String>| {
+        let code = lift::unknown_code(body.as_ref().err()?)?;
+        found.learned.contains_key(&code).then_some(code)
+    };
+    let mut again = std::collections::BTreeSet::new();
+    let all = found.bodies.len();
+    found.bodies.retain(|(_, body)| match unnamed(body) {
+        Some(code) => {
+            again.insert(code);
+            false
+        }
+        None => true,
+    });
+    if std::env::var_os("FATHOM_LIFT_TIMES").is_some() {
+        eprintln!("tried again: {} bodies", all - found.bodies.len());
+    }
+    found.learned.retain(|code, _| again.contains(code));
+    Ok(found)
 }

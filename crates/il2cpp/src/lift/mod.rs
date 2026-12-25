@@ -52,6 +52,20 @@ pub struct Failure {
 /// generic definition never instantiated).
 pub const NO_CODE: &str = "no code: the build never compiled this generic definition";
 
+/// How the reason starts when a body calls code the lifter cannot name,
+/// before the code's address.
+const UNKNOWN_CODE: &str = "a call to unknown code at ";
+
+/// The address of the code a body failed with `reason` for, when it is one
+/// another body may name ([`Lifter::learn`]).
+pub fn unknown_code(reason: &str) -> Option<u64> {
+    let address = reason.strip_prefix(UNKNOWN_CODE)?.strip_prefix("0x")?;
+    let end = address
+        .find(|c: char| !c.is_ascii_hexdigit())
+        .unwrap_or(address.len());
+    u64::from_str_radix(&address[..end], 16).ok()
+}
+
 #[derive(Debug, Default)]
 pub struct Stats {
     pub lifted: usize,
@@ -79,6 +93,9 @@ pub struct Lifter<'a> {
     ext_templates: HashMap<u32, Vec<ext_templates::ExtTemplate>>,
     /// Shared generic code given the prototype of a method it is.
     shared: HashSet<u64>,
+    /// The methods whose prototypes shared code got, by its address: what
+    /// [`Self::learn`] tells another lifter.
+    learned: BTreeMap<u64, u32>,
     /// Bodies lifted ahead, or why they do not lift.
     ahead: HashMap<u32, Result<Recorded, String>>,
     /// Semantic signatures of canonical code (Tier-2 outlined copies).
@@ -282,6 +299,7 @@ impl<'a> Lifter<'a> {
             templates: HashMap::default(),
             ext_templates: HashMap::default(),
             shared: HashSet::default(),
+            learned: BTreeMap::new(),
             ahead: HashMap::default(),
             outlined_sigs: HashMap::default(),
             outlined_busy: false,
@@ -1056,15 +1074,28 @@ impl<'a> Lifter<'a> {
                         .next()
                         .and_then(leading_number)
                         .ok_or("shared code method")?;
-                    let proto = self.proto(callee).ok_or("prototype")?;
-                    self.session
-                        .define(target, &format!("shared{target:x}"), Some(&proto))?;
-                    self.shared.insert(target);
+                    self.learn(target, callee)?;
                 }
                 other => return other,
             }
         }
         Err("constructor templates did not settle".into())
+    }
+
+    /// Gives the shared code at `target` the prototype of `callee`, as a
+    /// body that says which method it calls there asked for.
+    pub fn learn(&mut self, target: u64, callee: u32) -> Result<(), String> {
+        let proto = self.proto(callee).ok_or("prototype")?;
+        self.session
+            .define(target, &format!("shared{target:x}"), Some(&proto))?;
+        self.shared.insert(target);
+        self.learned.insert(target, callee);
+        Ok(())
+    }
+
+    /// What this lifter's bodies taught it, see [`Self::learn`].
+    pub fn learned(&self) -> &BTreeMap<u64, u32> {
+        &self.learned
     }
 
     /// The prototype a virtual call asked for.

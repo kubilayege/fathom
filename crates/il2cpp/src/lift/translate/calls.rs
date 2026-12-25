@@ -4,6 +4,7 @@
 
 use super::parts::Part;
 use super::*;
+use crate::lift::UNKNOWN_CODE;
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// How a parameter of type `ty` travels in a call.
@@ -1223,13 +1224,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 {
                     let name = self.rt.metadata.method(spec.method).map_or("?", |m| m.name);
                     fail!(
-                        "a call to unknown code at {target:#x}: {name} {:?} {:?}",
+                        "{UNKNOWN_CODE}{target:#x}: {name} {:?} {:?}",
                         spec.class_args,
                         spec.method_args
                     )
                 }
             }
-            fail!("a call to unknown code at {target:#x}")
+            fail!("{UNKNOWN_CODE}{target:#x}")
         };
         let m = self.rt.metadata.method(callee.method).ok_or("method")?;
         let abi_method = self
