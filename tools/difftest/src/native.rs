@@ -57,6 +57,8 @@ pub struct Event {
     pub sp: u64,
     pub stack: Vec<u8>,
     pub state: BTreeMap<u64, u64>,
+    /// The arguments themselves, when it was IL that made the call.
+    pub args: Option<Vec<Vec<u8>>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,6 +68,8 @@ pub enum End {
     Throw(u64),
     /// One the runtime makes.
     Raise(String),
+    /// Followed only this far, and why.
+    Cut(String),
 }
 
 pub struct Outcome {
@@ -659,6 +663,7 @@ impl Machine {
             sp,
             stack: self.load(w, sp, top)?,
             state: Self::state(w),
+            args: None,
         };
         events.push(event);
         let Some(callee) = callee else {

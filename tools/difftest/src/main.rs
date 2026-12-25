@@ -3,15 +3,22 @@
 //!
 //!   difftest <libil2cpp.so> <global-metadata.dat> <dll dir> <assembly>
 //!            [--seeds N] [--only Type.Method] [--jobs N] [--verbose]
-//!            [--mutate]
+//!            [--mutate] [--recompiled <dll> [--iterators]]
 //!
 //! `--mutate` checks the check: it breaks one instruction in every body and
 //! counts how many of the methods that were the same are now found to differ.
 //!
+//! `--recompiled` takes the assembly a compiler made from the lifted C# and
+//! checks that one's IL. Its state machines are numbered its own way, so they
+//! cannot run beside the machine code: `--iterators` runs each against the
+//! lifted one instead.
+//!
 //! `UNICORN_LIB` names Unicorn's dynamic library.
 
 mod il;
+mod machines;
 mod native;
+mod recompiled;
 mod resolve;
 mod uc;
 mod world;
@@ -42,6 +49,8 @@ struct Args {
     jobs: usize,
     verbose: bool,
     mutate: bool,
+    recompiled: Option<String>,
+    iterators: bool,
 }
 
 fn main() -> Result<(), String> {
@@ -52,6 +61,8 @@ fn main() -> Result<(), String> {
         jobs: 4,
         verbose: false,
         mutate: false,
+        recompiled: None,
+        iterators: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
@@ -62,6 +73,8 @@ fn main() -> Result<(), String> {
             "--only" => a.only = Some(next()?),
             "--verbose" => a.verbose = true,
             "--mutate" => a.mutate = true,
+            "--recompiled" => a.recompiled = Some(next()?),
+            "--iterators" => a.iterators = true,
             _ => a.paths.push(s),
         }
     }
@@ -112,13 +125,40 @@ fn main() -> Result<(), String> {
         }
     }
     let world = (&image, &metadata, &registration, &rows);
-    let mut results = run_all(world, &assemblies, &todo, &a, &HashMap::new());
+    let mut compiled = assemblies.clone();
+    if let Some(path) = &a.recompiled {
+        compiled.insert(assembly.clone(), read(path)?);
+    }
+    let run =
+        |checked: &HashMap<String, Vec<u8>>, todo: &[u32], broken: &HashMap<u32, Mutation>| {
+            if a.iterators {
+                run_iterators(world, &assemblies, checked, assembly, todo, &a, broken)
+            } else {
+                let recompiled = a.recompiled.is_some().then_some(assembly.as_str());
+                run_all(world, checked, todo, &a, broken, recompiled)
+            }
+        };
+    if a.iterators && a.recompiled.is_none() {
+        return Err("--iterators needs --recompiled".into());
+    }
+    if a.recompiled.is_some() {
+        let r = Resolver::new(&metadata, &registration, &rows, &assemblies, None);
+        let machine = |m: u32| {
+            let t = rows.method_owner[m as usize];
+            metadata
+                .type_def(t)
+                .is_some_and(|d| d.name.starts_with('<') && d.name.contains(">d"))
+        };
+        todo.retain(|&m| machine(m) == a.iterators && r.body(m).is_some());
+    }
+    let mut results = run(&compiled, &todo, &HashMap::new());
     if a.mutate {
         let broken = {
-            let r = Resolver::new(&metadata, &registration, &rows, &assemblies);
-            mutations(&r, &assemblies, &todo)
+            let recompiled = a.recompiled.is_some().then_some(assembly.as_str());
+            let r = Resolver::new(&metadata, &registration, &rows, &compiled, recompiled);
+            mutations(&r, &compiled, &todo)
         };
-        let mut changed = assemblies.clone();
+        let mut changed = compiled.clone();
         for m in broken.values() {
             if let Some(bytes) = changed.get_mut(&m.assembly) {
                 bytes[m.at..m.at + m.to.len()].copy_from_slice(&m.to);
@@ -134,7 +174,7 @@ fn main() -> Result<(), String> {
             .filter(|m| same.contains(m) && broken.contains_key(m))
             .collect();
         let mut counts: BTreeMap<(&str, String), usize> = BTreeMap::new();
-        for (m, name, v, why) in run_all(world, &changed, &todo, &a, &broken) {
+        for (m, name, v, why) in run(&changed, &todo, &broken) {
             let what = &broken[&m];
             let missed = v == Verdict::Same && why != NOT_REACHED;
             let outcome = match v {
@@ -279,6 +319,7 @@ fn run_all(
     todo: &[u32],
     a: &Args,
     broken: &HashMap<u32, Mutation>,
+    recompiled: Option<&str>,
 ) -> Results {
     let next = AtomicUsize::new(0);
     let mut results: Results = Vec::new();
@@ -289,7 +330,7 @@ fn run_all(
                     .stack_size(64 << 20)
                     .spawn_scoped(s, || -> Result<Vec<_>, String> {
                         let rt = Runtime::new(image, metadata, registration);
-                        let r = Resolver::new(metadata, registration, rows, assemblies);
+                        let r = Resolver::new(metadata, registration, rows, assemblies, recompiled);
                         let mut w = World::new(rt, metadata, registration, rows);
                         let mut machine = Machine::new(&mut w, image)?;
                         let mut out = Vec::new();
@@ -334,6 +375,50 @@ fn run_all(
     results
 }
 
+/// Every iterator the C# has as `yield`, beside the lifted one.
+fn run_iterators(
+    (image, metadata, registration, rows): Game,
+    lifted: &HashMap<String, Vec<u8>>,
+    compiled: &HashMap<String, Vec<u8>>,
+    assembly: &str,
+    todo: &[u32],
+    a: &Args,
+    broken: &HashMap<u32, Mutation>,
+) -> Results {
+    let rt = Runtime::new(image, metadata, registration);
+    let mut w = World::new(rt, metadata, registration, rows);
+    let r = Resolver::new(metadata, registration, rows, lifted, None);
+    let c = Resolver::new(metadata, registration, rows, compiled, Some(assembly));
+    let mut out = Vec::new();
+    for &m in todo {
+        let t = rows.method_owner[m as usize];
+        let Some(it) = machines::iterator(metadata, t).filter(|it| it.move_next == m) else {
+            continue;
+        };
+        let generic = metadata
+            .type_def(t)
+            .is_none_or(|d| d.generic_container != NONE);
+        if generic || !c.made(t) || r.body(it.move_next).is_none() {
+            continue;
+        }
+        let outer = metadata
+            .type_def(rows.enclosing[t as usize])
+            .map_or("", |d| d.name);
+        let name = format!("{outer}.{}", metadata.type_def(t).map_or("", |d| d.name));
+        if a.only.as_ref().is_some_and(|o| !name.contains(o.as_str())) {
+            continue;
+        }
+        w.watch = broken.get(&m).map(|b| (m, b.il));
+        w.reached = false;
+        let (v, mut why) = over_seeds(a, |seed| machines::trial(&mut w, &r, &c, it, seed));
+        if w.watch.is_some() && !w.reached {
+            why = NOT_REACHED.into();
+        }
+        out.push((it.move_next, name, v, why));
+    }
+    out
+}
+
 /// Runs one method on every seed: it differs when one run does, and is the
 /// same when some run said so and none differed.
 fn check<'a>(
@@ -343,15 +428,20 @@ fn check<'a>(
     callee: &Callee,
     a: &Args,
 ) -> (Verdict, String) {
+    let at = w.rt.method_addresses.get(&callee.method).copied();
+    let (v, why) = over_seeds(a, |seed| trial(w, r, machine, callee, seed));
+    match v {
+        Verdict::Differs => (v, format!("{:#x} {why}", at.unwrap_or(0))),
+        _ => (v, why),
+    }
+}
+
+fn over_seeds(a: &Args, mut trial: impl FnMut(u64) -> Result<usize, Stop>) -> (Verdict, String) {
     let mut unclear = String::new();
     let mut same = 0;
-    let mut calls = HashSet::new();
     for seed in 0..a.seeds {
-        match trial(w, r, machine, callee, seed) {
-            Ok(n) => {
-                same += 1;
-                calls.insert(n);
-            }
+        match trial(seed) {
+            Ok(_) => same += 1,
             Err(Stop::Unclear(m)) => {
                 if a.verbose && a.only.is_some() {
                     println!("  seed {seed}: unclear: {m}");
@@ -359,11 +449,7 @@ fn check<'a>(
                 unclear = m;
             }
             Err(Stop::Wrong(m)) => {
-                let at = w.rt.method_addresses.get(&callee.method).copied();
-                return (
-                    Verdict::Differs,
-                    format!("{:#x} seed {seed}: {m}", at.unwrap_or(0)),
-                );
+                return (Verdict::Differs, format!("seed {seed}: {m}"));
             }
             Err(other) => return (Verdict::Differs, format!("seed {seed}: {other:?}")),
         }
@@ -402,7 +488,12 @@ fn trial<'a>(
             .enumerate()
             .map(|(i, p)| {
                 if p.by_ref {
-                    let v = w.make(&p.ty, 3, &mut rng, Arena::Test);
+                    let mut v = w.make(&p.ty, 3, &mut rng, Arena::Test);
+                    // C# has to set an `out` parameter before anything else
+                    // can happen; the machine code need not.
+                    if p.attrs & 3 == 2 {
+                        v.fill(0);
+                    }
                     return w.place(&v).to_le_bytes().to_vec();
                 }
                 if s.this && i == 0 {
@@ -453,41 +544,47 @@ fn trial<'a>(
             Err(Stop::End(e)) => Some(e),
             Err(other) => return Err(other),
         };
-        if i.calls_left() > 0 {
-            return Err(Stop::Wrong(format!(
-                "{}{}",
-                ended.map_or("returns".into(), |e| end_name(i.w, &e)),
-                pending(&i)
-            )));
-        }
-        if let Some(e) = ended {
-            match (&native.end, &e) {
-                (End::Raise(a), End::Raise(b)) if a == b => {}
-                // Written out as `throw new` where the runtime's raise
-                // shares its code with others.
-                (End::Raise(a), End::Throw(b)) | (End::Throw(b), End::Raise(a))
-                    if il::type_name_at(i.w, *b) == *a => {}
-                (End::Throw(a), End::Throw(b)) => {
-                    let u = plain(fathom_il2cpp::registration::Ty::Primitive(
-                        fathom_il2cpp::registration::kind::OBJECT,
-                    ));
-                    i.same_value(&a.to_le_bytes(), &b.to_le_bytes(), &u, None)
-                        .map_err(|m| Stop::Wrong(format!("thrown: {m}")))?;
-                }
-                _ => {
-                    return Err(Stop::Wrong(format!(
-                        "there {}, here {}",
-                        end_name(i.w, &native.end),
-                        end_name(i.w, &e)
-                    )));
-                }
-            }
-        }
-        i.same_state(None)
-            .map_err(|m| Stop::Wrong(format!("at the end: {m}")))?;
+        same_end(&mut i, &ended.unwrap_or(End::Return))?;
         return Ok(native.events.len());
     }
     Err(bad("too many hints".into()))
+}
+
+/// Whether a run that `ended` so did all the other one did.
+fn same_end(i: &mut Interp, ended: &End) -> Result<(), Stop> {
+    let there = &i.native.end;
+    if i.calls_left() > 0 {
+        return Err(Stop::Wrong(format!(
+            "{}{}",
+            end_name(i.w, ended),
+            pending(i)
+        )));
+    }
+    match (there, ended) {
+        (End::Return, End::Return) => {}
+        (End::Cut(why), _) => return Err(Stop::Unclear(why.clone())),
+        (End::Raise(a), End::Raise(b)) if a == b => {}
+        // Written out as `throw new` where the runtime's raise
+        // shares its code with others.
+        (End::Raise(a), End::Throw(b)) | (End::Throw(b), End::Raise(a))
+            if il::type_name_at(i.w, *b) == *a => {}
+        (End::Throw(a), End::Throw(b)) => {
+            let u = plain(fathom_il2cpp::registration::Ty::Primitive(
+                fathom_il2cpp::registration::kind::OBJECT,
+            ));
+            i.same_value(&a.to_le_bytes(), &b.to_le_bytes(), &u, None)
+                .map_err(|m| Stop::Wrong(format!("thrown: {m}")))?;
+        }
+        _ => {
+            return Err(Stop::Wrong(format!(
+                "there {}, here {}",
+                end_name(i.w, there),
+                end_name(i.w, ended)
+            )));
+        }
+    }
+    i.same_state(None)
+        .map_err(|m| Stop::Wrong(format!("at the end: {m}")))
 }
 
 fn pending(i: &Interp) -> String {
@@ -507,5 +604,6 @@ fn end_name(w: &World, e: &End) -> String {
             format!("it throws {}", t.unwrap_or_default())
         }
         End::Raise(n) => format!("it raises {n}"),
+        End::Cut(why) => format!("it was followed no further: {why}"),
     }
 }

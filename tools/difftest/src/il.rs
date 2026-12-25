@@ -12,7 +12,7 @@ use fathom_cil::sig;
 use fathom_cil::tables::{StandAloneSigRow, TableId, Token};
 use fathom_il2cpp::lift::dead::Use;
 use fathom_il2cpp::registration::{Ty, TypeUse, kind};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug)]
 pub enum V {
@@ -128,6 +128,11 @@ pub struct Interp<'w, 'a> {
     sizes: HashMap<u64, u64>,
     /// Bodies run because the machine code had them inlined.
     pub inlined: Vec<u32>,
+    /// For IL against IL: the first run writes its calls down here, to be
+    /// the `native` of the second.
+    pub log: Option<Vec<Event>>,
+    /// The state machine both run: its own methods run, the rest are calls.
+    pub machine: Option<u32>,
 }
 
 struct Frame<'m, 'a> {
@@ -155,7 +160,137 @@ impl<'w, 'a> Interp<'w, 'a> {
             pairs: HashMap::new(),
             back: HashMap::new(),
             inlined: Vec::new(),
+            log: None,
+            machine: None,
         }
+    }
+
+    // IL against IL.
+
+    /// What a call sees now, to compare another run's with.
+    fn seen(&self, callee: Option<Callee>, args: Vec<Vec<u8>>) -> Event {
+        let used = self.frame - FRAMES;
+        Event {
+            target: Target::Direct(0),
+            callee,
+            x: [0; 9],
+            q: [0; 8],
+            sp: FRAMES,
+            stack: self.w.read(FRAMES, used).unwrap_or(&[]).to_vec(),
+            state: self.state(),
+            args: Some(args),
+        }
+    }
+
+    /// Every word written so far, as it is now.
+    pub fn state(&self) -> BTreeMap<u64, u64> {
+        self.w
+            .touched
+            .keys()
+            .map(|&a| (a, self.w.word(a)))
+            .collect()
+    }
+
+    /// The next thing the first run did, when this run did `what`.
+    fn expect(&mut self, what: &str) -> R<usize> {
+        let k = self.next;
+        if k >= self.native.events.len() {
+            return Err(match &self.native.end {
+                End::Cut(why) => Stop::Unclear(why.clone()),
+                _ => Stop::Wrong(format!("{what}, there nothing more")),
+            });
+        }
+        self.next += 1;
+        Ok(k)
+    }
+
+    /// `MoveNext` returned `moved` with `current`.
+    pub fn moved(&mut self, moved: bool, current: Vec<u8>, u: &TypeUse) -> R<()> {
+        let args = vec![vec![u8::from(moved)], current];
+        if self.log.is_some() {
+            let e = self.seen(None, args);
+            self.log.get_or_insert_default().push(e);
+            return Ok(());
+        }
+        let k = self.expect("MoveNext returns")?;
+        let e = &self.native.events[k];
+        let there = e.args.as_ref().need("recorded")?;
+        if let Some(c) = &e.callee {
+            return Err(Stop::Wrong(format!(
+                "MoveNext returns {moved}, there it first calls {}",
+                method_name(self.w, c)
+            )));
+        }
+        if there[0] != args[0] {
+            return Err(Stop::Wrong(format!(
+                "MoveNext returns {moved}, there {}",
+                !moved
+            )));
+        }
+        if moved {
+            self.same_value(&there[1], &args[1], u, Some(e))
+                .map_err(|m| Stop::Wrong(format!("Current: {m}")))?;
+        }
+        self.same_state(Some(k))
+            .map_err(|m| Stop::Wrong(format!("when MoveNext returns: {m}")))
+    }
+
+    /// A call when both runs are IL: written down, or checked against that.
+    fn call_il(&mut self, callee: &Callee, s: &Shape, args: Vec<Vec<u8>>) -> R<Vec<u8>> {
+        // One operator stands for both, so that either form agrees.
+        if let Some(other) = self.r.opposite(callee.method)
+            && self
+                .w
+                .metadata
+                .method(callee.method)
+                .is_some_and(|m| m.name == "op_Inequality")
+        {
+            let other = Callee {
+                method: other,
+                ..callee.clone()
+            };
+            let v = self.call_il(&other, s, args)?;
+            return Ok(vec![u8::from(v == [0])]);
+        }
+        let name = method_name(self.w, callee);
+        let k = if let Some(log) = &self.log {
+            let k = log.len();
+            let e = self.seen(Some(callee.clone()), args.clone());
+            self.log.get_or_insert_default().push(e);
+            k
+        } else {
+            let k = self.expect(&format!("a call of {name}"))?;
+            let e = &self.native.events[k];
+            if e.callee.as_ref() != Some(callee) {
+                return Err(Stop::Wrong(format!(
+                    "a call of {name}, there {}",
+                    e.callee
+                        .as_ref()
+                        .map_or("MoveNext returns".into(), |c| method_name(self.w, c))
+                )));
+            }
+            let there = e.args.as_ref().need("recorded")?;
+            for (i, (n, h)) in there.iter().zip(&args).enumerate() {
+                self.same_value(n, h, &s.params[i], Some(e))
+                    .map_err(|m| Stop::Wrong(format!("call {k} of {name}, argument {i}: {m}")))?;
+            }
+            self.same_state(Some(k))
+                .map_err(|m| Stop::Wrong(format!("at call {k} of {name}: {m}")))?;
+            k
+        };
+        self.answer(k, callee, s, &args)
+    }
+
+    /// The made up result of the `k`th call, its `out` parameters written.
+    fn answer(&mut self, k: usize, callee: &Callee, s: &Shape, args: &[Vec<u8>]) -> R<Vec<u8>> {
+        let (value, outs) = effects(self.w, k, self.seed, callee, s, args);
+        for (i, b) in outs {
+            let p = u64::from_le_bytes(args[i][..8].try_into().expect("8"));
+            if p != 0 && !self.w.write(p, &b) {
+                return unclear("out parameter");
+            }
+        }
+        Ok(value)
     }
 
     pub fn calls_left(&self) -> usize {
@@ -339,6 +474,9 @@ impl<'w, 'a> Interp<'w, 'a> {
         if p == 0 {
             return "null".into();
         }
+        if let Some(m) = self.w.method_of.get(&p) {
+            return method_name(self.w, m);
+        }
         let class = self
             .w
             .class_of
@@ -369,7 +507,15 @@ impl<'w, 'a> Interp<'w, 'a> {
         let Some(&size) = self.sizes.get(&n) else {
             return Err("pointer into an object".into());
         };
-        if depth > 20 {
+        // A closure that keeps other variables than the build's is not
+        // comparable field by field.
+        let other = self
+            .w
+            .class_of
+            .get(&self.w.word(i))
+            .and_then(|t| self.w.def_and_args(t))
+            .is_some_and(|(def, _)| self.r.extra_size(def) > 0);
+        if depth > 20 || other {
             return Ok(());
         }
         for o in (0..size).step_by(8) {
@@ -579,8 +725,65 @@ impl<'w, 'a> Interp<'w, 'a> {
         if is_virtual && this == Some(0) {
             return raise("NullReferenceException");
         }
+        if let Some(machine) = self.machine {
+            // What only computes may come sooner or later in the C#.
+            if let Some(v) = self.engine(callee, &s, &args)? {
+                return Ok(v);
+            }
+            if let Some(v) = self.intrinsic(callee, &s, &args)? {
+                return Ok(v);
+            }
+            if this == Some(0) && !s.params[0].by_ref {
+                return raise("NullReferenceException");
+            }
+            let mut target = callee.clone();
+            if is_virtual
+                && let Some(t) = this.filter(|_| !s.params[0].by_ref)
+                && let Some(slot) = self.w.slot_of(self.w.word(t), callee)
+                && let Some(c) = self.w.slot_method(self.w.word(t), slot)
+            {
+                target = c;
+            }
+            let owner = self.w.rows.method_owner.get(target.method as usize);
+            // Closures and base calls through a stub are the compiler's own.
+            let closure = |t: &u32| {
+                self.w
+                    .metadata
+                    .type_def(*t)
+                    .is_some_and(|d| d.name.starts_with("<>c__DisplayClass"))
+            };
+            let own = self.w.metadata.method(target.method).is_some_and(|m| {
+                m.name.starts_with("<>n__") || (m.name == ".ctor" && owner.is_some_and(closure))
+            });
+            if owner == Some(&machine) || own {
+                return self.run(&target, args);
+            }
+            let s = shape(self.w, &target).need("shape of a call")?;
+            // Not what the first run called next: the build had it inlined,
+            // so the lifted IL has its body and the C# names it again.
+            let e = self.native.events.get(self.next);
+            let same =
+                |c: &Callee| c == &target || self.r.opposite(target.method) == Some(c.method);
+            if self.log.is_none() && !e.and_then(|e| e.callee.as_ref()).is_some_and(same) {
+                if self.r.body(target.method).is_some() && self.depth <= 12 {
+                    return self.run(&target, args);
+                }
+            }
+            return self.call_il(&target, &s, args);
+        }
         if self.is_next(callee, this.filter(|_| !s.params[0].by_ref), is_virtual) {
             return self.matched(callee, &s, args, &name);
+        }
+        // `!(a == b)` for `a != b` is the same test, by the other operator.
+        if let Some(other) = self.r.opposite(callee.method) {
+            let other = Callee {
+                method: other,
+                ..callee.clone()
+            };
+            if self.is_next(&other, None, false) {
+                let v = self.matched(&other, &s, args, &name)?;
+                return Ok(vec![u8::from(v == [0])]);
+            }
         }
         if let Some(v) = self.intrinsic(callee, &s, &args)? {
             return Ok(v);
@@ -597,6 +800,9 @@ impl<'w, 'a> Interp<'w, 'a> {
             && let Some(c) = self.w.slot_method(self.w.word(t), slot)
         {
             target = c;
+        }
+        if let Some(v) = self.engine(&target, &s, &args)? {
+            return Ok(v);
         }
         if self.r.body(target.method).is_none() || self.depth > 12 {
             let next = self
@@ -670,14 +876,105 @@ impl<'w, 'a> Interp<'w, 'a> {
         }
         self.same_state(Some(k))
             .map_err(|m| Stop::Wrong(format!("at call {k} of {name}: {m}")))?;
-        let (value, outs) = effects(self.w, k, self.seed, callee, s, &args);
-        for (i, b) in outs {
-            let p = u64::from_le_bytes(args[i][..8].try_into().expect("8"));
-            if p != 0 && !self.w.write(p, &b) {
-                return unclear("out parameter");
-            }
+        self.answer(k, callee, s, &args)
+    }
+
+    /// Small engine methods builds inline, for when their assembly was not
+    /// lifted: what `Mathf` works out, and a struct's fields one by one.
+    fn engine(&mut self, callee: &Callee, s: &Shape, args: &[Vec<u8>]) -> R<Option<Vec<u8>>> {
+        let m = self.w.metadata.method(callee.method).need("method")?;
+        let owner = self.w.rows.method_owner[callee.method as usize];
+        let d = self.w.metadata.type_def(owner).need("type")?;
+        if d.namespace != "UnityEngine" {
+            return Ok(None);
         }
-        Ok(value)
+        let floats: Option<Vec<f32>> = args
+            .iter()
+            .zip(&s.params)
+            .skip(usize::from(s.this))
+            .map(|(b, u)| match self.value(b, u) {
+                V::F4(x) => Some(x),
+                _ => None,
+            })
+            .collect();
+        if d.name == "Mathf" {
+            let ints: Option<Vec<i32>> = args
+                .iter()
+                .zip(&s.params)
+                .map(|(b, u)| match self.value(b, u) {
+                    V::I4(x) => Some(x),
+                    _ => None,
+                })
+                .collect();
+            let r = match (m.name, ints.as_deref()) {
+                ("Max", Some(&[a, b])) => Some(a.max(b)),
+                ("Min", Some(&[a, b])) => Some(a.min(b)),
+                ("Clamp", Some(&[x, a, b])) => Some(if x < a { a } else { x.min(b) }),
+                _ => None,
+            };
+            if let Some(r) = r {
+                return Ok(Some(r.to_le_bytes().to_vec()));
+            }
+            let r = match (m.name, floats.as_deref()) {
+                ("Max", Some(&[a, b])) => Some(if a > b { a } else { b }),
+                ("Min", Some(&[a, b])) => Some(if a < b { a } else { b }),
+                ("Clamp", Some(&[x, a, b])) => Some(if x < a {
+                    a
+                } else if x > b {
+                    b
+                } else {
+                    x
+                }),
+                ("Clamp01", Some(&[x])) => Some(if x < 0.0 {
+                    0.0
+                } else if x > 1.0 {
+                    1.0
+                } else {
+                    x
+                }),
+                _ => None,
+            };
+            return Ok(r.map(|r| r.to_le_bytes().to_vec()));
+        }
+        let fields = match d.name {
+            "Vector2" => 2,
+            "Vector3" => 3,
+            "Vector4" | "Quaternion" | "Color" => 4,
+            _ => return Ok(None),
+        };
+        // The machine code reads these from statics, which hold anything here.
+        let constant: Option<&[f32]> = match (d.name, m.name) {
+            (_, "get_zero") => Some(&[0.0; 4]),
+            ("Vector2" | "Vector3" | "Vector4", "get_one") => Some(&[1.0; 4]),
+            ("Vector2" | "Vector3", "get_up") => Some(&[0.0, 1.0, 0.0]),
+            ("Vector2" | "Vector3", "get_down") => Some(&[0.0, -1.0, 0.0]),
+            ("Vector2" | "Vector3", "get_right") => Some(&[1.0, 0.0, 0.0]),
+            ("Vector2" | "Vector3", "get_left") => Some(&[-1.0, 0.0, 0.0]),
+            ("Vector3", "get_forward") => Some(&[0.0, 0.0, 1.0]),
+            ("Vector3", "get_back") => Some(&[0.0, 0.0, -1.0]),
+            ("Quaternion", "get_identity") => Some(&[0.0, 0.0, 0.0, 1.0]),
+            ("Color", "get_white") => Some(&[1.0; 4]),
+            ("Color", "get_black") => Some(&[0.0, 0.0, 0.0, 1.0]),
+            ("Color", "get_clear") => Some(&[0.0; 4]),
+            _ => None,
+        };
+        if let Some(c) = constant.filter(|_| !s.this && self.machine.is_some()) {
+            return Ok(Some(
+                c[..fields].iter().flat_map(|x| x.to_le_bytes()).collect(),
+            ));
+        }
+        let (".ctor", Some(mut v)) = (m.name, floats) else {
+            return Ok(None);
+        };
+        while v.len() < fields {
+            // The color's own default is opaque.
+            v.push(if d.name == "Color" { 1.0 } else { 0.0 });
+        }
+        let at = u64::from_le_bytes(args[0][..8].try_into().expect("8"));
+        for (i, x) in v.iter().enumerate() {
+            self.w.write(at + 4 * i as u64, &x.to_le_bytes());
+        }
+        Ok(Some(Vec::new()))
     }
 
     /// Methods whose code the compiler or the runtime supplies.
@@ -736,6 +1033,33 @@ impl<'w, 'a> Interp<'w, 'a> {
                 };
                 let Some(r) = r else { return Ok(None) };
                 self.bytes(&V::F8(r), &s.ret)?
+            }
+            ("System.Collections.Generic", "List`1", "get_Count")
+            | ("System.Collections.Generic", "KeyValuePair`2", "get_Key" | "get_Value") => {
+                let p = pointer(0);
+                if p == 0 {
+                    return raise("NullReferenceException");
+                }
+                let field = match m.name {
+                    "get_Count" => "_size",
+                    "get_Key" => "key",
+                    _ => "value",
+                };
+                let ty = self.w.owner(callee).need("collection")?;
+                let l = self.w.layouts().of(&ty).need("collection")?;
+                let (_, o, t) = l
+                    .fields
+                    .iter()
+                    .find(|(n, _, _)| {
+                        self.w
+                            .metadata
+                            .field(d.field_start + n)
+                            .is_some_and(|f| f.name == field)
+                    })
+                    .need("collection")?;
+                let o = u64::from(*o) - if self.w.is_value(&ty) { 16 } else { 0 };
+                let n = self.w.size(t).need("collection")?;
+                self.w.read(p + o, n).need("collection")?.to_vec()
             }
             ("System.Threading", "Interlocked", "CompareExchange") if args.len() == 3 => {
                 let p = pointer(0);
@@ -876,7 +1200,12 @@ impl<'w, 'a> Interp<'w, 'a> {
                 .map_err(|e| e.to_string())
                 .need("locals")?
             {
-                let u = self.r.sig(module, &l).need("type of a local")?;
+                let u = self.r.sig(module, &l).ok_or_else(|| {
+                    Stop::Unclear(format!(
+                        "type of a local: {}",
+                        self.r.describe_sig(module, &l)
+                    ))
+                })?;
                 let u = TypeUse {
                     ty: self.put_in(&u.ty, &f),
                     ..u
@@ -906,13 +1235,23 @@ impl<'w, 'a> Interp<'w, 'a> {
         self.w.normal(&Resolver::inst(ty, &f.class, &f.method))
     }
 
+    fn unnamed(&self, what: &str, f: &Frame<'_, 'a>, t: Token) -> Stop {
+        Stop::Unclear(format!("{what} token: {}", self.r.describe(f.module, t)))
+    }
+
     fn ty(&self, f: &Frame<'_, 'a>, t: Token) -> R<Ty> {
-        let ty = self.r.ty(f.module, t).need("type token")?;
+        let ty = self
+            .r
+            .ty(f.module, t)
+            .ok_or_else(|| self.unnamed("type", f, t))?;
         Ok(self.put_in(&ty, f))
     }
 
     fn callee(&self, f: &Frame<'_, 'a>, t: Token) -> R<Callee> {
-        let c = self.r.callee(f.module, t).need("method token")?;
+        let c = self
+            .r
+            .callee(f.module, t)
+            .ok_or_else(|| self.unnamed("method", f, t))?;
         Ok(Callee {
             method: c.method,
             class_args: c.class_args.iter().map(|t| self.put_in(t, f)).collect(),
@@ -922,7 +1261,19 @@ impl<'w, 'a> Interp<'w, 'a> {
 
     /// A field's owner, its offset in an object (or value) and its type.
     fn field(&self, f: &Frame<'_, 'a>, t: Token) -> R<(Ty, u32, u64, Ty)> {
-        let (owner, n) = self.r.field(f.module, t).need("field token")?;
+        if let Some((def, past, ty)) = self.r.extra_field(f.module, t) {
+            let owner = self.r.def_ty(def);
+            if self.w.is_value(&owner) {
+                return unclear("a field only the recompiled struct has");
+            }
+            let l = self.w.layouts().of(&owner).need("layout")?;
+            let o = u64::from(l.size).div_ceil(16) * 16 + past;
+            return Ok((owner, u32::MAX, o, self.put_in(&ty, f)));
+        }
+        let (owner, n) = self
+            .r
+            .field(f.module, t)
+            .ok_or_else(|| self.unnamed("field", f, t))?;
         let owner = self.put_in(&owner, f);
         let l = self.w.layouts().of(&owner).need("layout")?;
         let (_, o, ty) = l
@@ -935,7 +1286,10 @@ impl<'w, 'a> Interp<'w, 'a> {
     }
 
     fn static_field(&mut self, f: &Frame<'_, 'a>, t: Token) -> R<(u64, TypeUse)> {
-        let (owner, n) = self.r.field(f.module, t).need("field token")?;
+        let (owner, n) = self
+            .r
+            .field(f.module, t)
+            .ok_or_else(|| self.unnamed("field", f, t))?;
         let owner = self.put_in(&owner, f);
         let (def, args) = self.w.def_and_args(&owner).need("field owner")?;
         let d = self.w.metadata.type_def(def).need("field owner")?;
@@ -1463,6 +1817,15 @@ impl<'w, 'a> Interp<'w, 'a> {
                     } else {
                         let k = self.w.class(&owner);
                         let size = u64::from(self.w.word32(k + class::INSTANCE_SIZE));
+                        let more = self
+                            .w
+                            .def_and_args(&owner)
+                            .map_or(0, |d| self.r.extra_size(d.0));
+                        let size = if more > 0 {
+                            size.div_ceil(16) * 16 + more
+                        } else {
+                            size
+                        };
                         let o = self.w.allocate(size);
                         self.w.write(o, &k.to_le_bytes());
                         o

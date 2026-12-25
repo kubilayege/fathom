@@ -737,7 +737,12 @@ impl<'a> World<'a> {
         self.put64(c + class::INTERFACE_OFFSETS, pairs);
         self.put16(c + self.late.offsets_count, all.len() as u16);
         // Static fields: made up once, so every test sees the same.
-        if let Ty::Def { def, .. } = ty
+        let def = match &ty {
+            Ty::Def { def, .. } => Some(*def),
+            Ty::Primitive(k) => self.rows.primitives.get(k).copied(),
+            _ => None,
+        };
+        if let Some(def) = def
             && let Some(d) = self.metadata.type_def(def)
         {
             let size = self
@@ -1148,8 +1153,10 @@ impl<'a> World<'a> {
 
     /// Where static field `field` (its number in the definition) of `owner` is.
     pub fn static_field(&mut self, owner: &Ty, field: u32) -> Option<u64> {
-        let Ty::Def { def, .. } = self.normal(owner) else {
-            return None;
+        let def = match self.normal(owner) {
+            Ty::Def { def, .. } => def,
+            Ty::Primitive(k) => *self.rows.primitives.get(&k)?,
+            _ => return None,
         };
         let (_, _, size, _) = self.registration.type_size(def)?;
         let o = self.registration.field_offset(def, field)?;
