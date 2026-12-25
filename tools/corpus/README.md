@@ -18,8 +18,15 @@ $FATHOM_CORPUS/<group>/<package>/in/
   assets/bin/Data/Managed/Metadata/global-metadata.dat
 ```
 
+`populate.sh APK_ROOT` writes these from downloaded APKs
+(`APK_ROOT/<package>/*.apk` or `APK_ROOT/<package>/apk/*.apk`).
+
 ## Scripts
 
+- `populate.sh APK_ROOT` — (re)builds the inputs above for the games in
+  `games.txt`. The APKs decide the game versions, so compare counts only
+  between runs whose `in/SHA256SUMS` match. Env vars: `FATHOM_CORPUS`,
+  `GAMES`, `FORCE=1` to replace existing files.
 - `games.txt` — canonical list of corpus games (`<group> <package>`).
 - `run.sh` — lifts `Assembly-CSharp` for every game in `games.txt` and compiles
   it with Roslyn via `compile-il2cs.sh`. `il2cs` runs with
@@ -82,6 +89,9 @@ $FATHOM_CORPUS/<group>/<package>/in/
 ## Quick start
 
 ```sh
+# Fill the corpus from downloaded APKs
+tools/corpus/populate.sh /path/to/games
+
 # Lift and compile one game
 IL2CS_BIN=./target/release/examples/il2cs GAMES=com.joygame.beecolony tools/corpus/run.sh
 
