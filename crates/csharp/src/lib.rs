@@ -21,6 +21,7 @@ pub mod names;
 pub mod naming;
 pub mod pinned;
 pub mod returns;
+pub(crate) mod specialise;
 pub mod statements;
 pub mod strings;
 pub mod structs;

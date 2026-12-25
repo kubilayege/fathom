@@ -398,7 +398,7 @@ fn run_iterators(
         let generic = metadata
             .type_def(t)
             .is_none_or(|d| d.generic_container != NONE);
-        if generic || !c.made(t) || r.body(it.move_next).is_none() {
+        if r.body(it.move_next).is_none() {
             continue;
         }
         let outer = metadata
@@ -406,6 +406,14 @@ fn run_iterators(
             .map_or("", |d| d.name);
         let name = format!("{outer}.{}", metadata.type_def(t).map_or("", |d| d.name));
         if a.only.as_ref().is_some_and(|o| !name.contains(o.as_str())) {
+            continue;
+        }
+        if generic || !c.made(t) {
+            // Written as the class it is, or not found again.
+            if a.verbose {
+                let why = if generic { "generic" } else { "not in the C#" };
+                eprintln!("left out {name}: {why}");
+            }
             continue;
         }
         w.watch = broken.get(&m).map(|b| (m, b.il));

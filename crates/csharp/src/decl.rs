@@ -3597,6 +3597,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 argument_fields.insert(field, argument);
             }
         }
+        let structs = self.copied_structs(kickoff, &fields);
+        argument_fields.extend(&structs);
         // Every other field the kickoff sets carries a value into MoveNext
         // that the rewrite would lose: it becomes a local of the method,
         // read before it is set. Only rewrite when each is accounted for.
@@ -3605,6 +3607,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             &|token| self.field_row(token),
             &fields,
             &argument_fields,
+            &structs,
         ) {
             return None;
         }
@@ -3782,6 +3785,14 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             };
             argument_fields.insert(field.rid, argument);
         }
+        let structs = self.copied_structs(kickoff, &fields);
+        for (rid, argument) in &structs {
+            let name = &fields.iter().find(|f| f.rid == *rid)?.name;
+            let target = name.strip_prefix("<>3__").unwrap_or(name);
+            if let Some(field) = fields.iter().find(|f| f.name == target) {
+                argument_fields.insert(field.rid, *argument);
+            }
+        }
         // `<>3__x` holds what `GetEnumerator` copies into `x`; every other
         // field the method sets must be accounted for (see `async_method`).
         let mut stored: HashMap<u32, u16> = argument_fields.clone();
@@ -3794,7 +3805,13 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 stored.insert(rid, argument);
             }
         }
-        if !kickoff_sets_only(kickoff, &|token| self.field_row(token), &fields, &stored) {
+        if !kickoff_sets_only(
+            kickoff,
+            &|token| self.field_row(token),
+            &fields,
+            &stored,
+            &structs,
+        ) {
             return None;
         }
         let move_next = metadata
@@ -3838,6 +3855,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             instance: context.arg_names.first().is_some_and(|n| n == "this"),
             method_name: &method_name,
             finally_methods,
+            struct_fields: &|sig| self.struct_field_count(sig),
         };
         let machine_name = self.string(TypeDefRow::read(self.tables(), machine).ok()?.name);
         self.dump_machine(&machine_name, &function);
@@ -3858,6 +3876,193 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             &self.method_as_machine(context, machine),
         ));
         Some((rewritten, cx, machine))
+    }
+
+    /// The field of any loaded assembly a token names.
+    fn field_id(&self, token: Token) -> Option<(ModuleId, u32)> {
+        match token.table_id()? {
+            TableId::Field => Some((self.module, token.rid())),
+            TableId::MemberRef => {
+                match self.universe.resolve_member_ref(self.module, token.rid()) {
+                    Ok(MemberTarget::Member(MemberDef::Field(f))) => Some((f.module, f.rid)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The fields of a state machine a kickoff method copies a whole struct
+    /// argument into member by member, as native code does, with that
+    /// argument.
+    fn copied_structs(
+        &self,
+        kickoff: &fathom_cil::ir::Function,
+        fields: &[crate::iterators::Field],
+    ) -> HashMap<u32, u16> {
+        use fathom_cil::ir::{Op, ValueDef, ValueId};
+        type Path = Vec<(ModuleId, u32)>;
+        let def = |v: ValueId| match kickoff.value(v).def {
+            ValueDef::Inst { block, index } => {
+                Some(&kickoff.blocks[block.0 as usize].insts[index as usize])
+            }
+            ValueDef::Param { .. } => None,
+        };
+        // The argument and the path of members a value is read from.
+        let origin = |mut v: ValueId| -> Option<(u16, Path)> {
+            let mut path = Path::new();
+            for _ in 0..8 {
+                if let Some(a) = kickoff_argument_read(kickoff, v, true) {
+                    path.reverse();
+                    return Some((a, path));
+                }
+                let inst = def(v)?;
+                v = match inst.op {
+                    Op::LdFld(t) | Op::LdFldA(t) => {
+                        path.push(self.field_id(t)?);
+                        inst.args[0]
+                    }
+                    Op::LdLoc(_) => kickoff_local(kickoff, v)?,
+                    _ => return None,
+                };
+            }
+            None
+        };
+        let mut copied: HashMap<u32, (Option<u16>, HashSet<Path>)> = HashMap::default();
+        for inst in kickoff.blocks.iter().flat_map(|b| &b.insts) {
+            let Op::StFld(token) = inst.op else { continue };
+            // The state machine's field the member is stored in.
+            let Some(member) = self.field_id(token) else {
+                continue;
+            };
+            let mut path = vec![member];
+            let mut at = inst.args[0];
+            let field = loop {
+                let Some(address) = def(at) else { break None };
+                let Op::LdFldA(t) = address.op else {
+                    break None;
+                };
+                if let Some(rid) = self.field_row(t)
+                    && fields.iter().any(|f| f.rid == rid)
+                {
+                    break Some(rid);
+                }
+                let Some(id) = self.field_id(t) else {
+                    break None;
+                };
+                path.push(id);
+                at = address.args[0];
+            };
+            let Some(field) = field else { continue };
+            path.reverse();
+            let from = origin(inst.args[1]).filter(|(_, p)| *p == path);
+            let entry = copied
+                .entry(field)
+                .or_insert_with(|| (from.as_ref().map(|f| f.0), HashSet::default()));
+            if from.is_none() || entry.0 != from.map(|f| f.0) {
+                entry.0 = None;
+            }
+            entry.1.insert(path);
+        }
+        // Addresses of the fields only used to store members.
+        for inst in kickoff.blocks.iter().flat_map(|b| &b.insts) {
+            for (i, arg) in inst.args.iter().enumerate() {
+                let mut at = *arg;
+                let store = i == 0 && matches!(inst.op, Op::StFld(_) | Op::LdFldA(_));
+                while let Some(address) = def(at)
+                    && let Op::LdFldA(t) = address.op
+                {
+                    if !store && let Some(rid) = self.field_row(t) {
+                        copied.remove(&rid);
+                    }
+                    at = address.args[0];
+                }
+            }
+        }
+        copied
+            .into_iter()
+            .filter_map(|(field, (argument, paths))| {
+                let argument = argument?;
+                let sig = fields.iter().find(|f| f.rid == field)?.ty.sig.as_ref()?;
+                self.whole_struct(self.module, sig, &mut Vec::new(), &paths)
+                    .then_some((field, argument))
+            })
+            .collect()
+    }
+
+    /// Whether `paths` name every member of struct `sig`, below `path`.
+    fn whole_struct(
+        &self,
+        module: ModuleId,
+        sig: &TypeSig,
+        path: &mut Vec<(ModuleId, u32)>,
+        paths: &HashSet<Vec<(ModuleId, u32)>>,
+    ) -> bool {
+        let sig = match unmodified(sig) {
+            TypeSig::GenericInst(base, _) => unmodified(base),
+            sig => sig,
+        };
+        let TypeSig::Type(_, token) = sig else {
+            return false;
+        };
+        let Ok(id) = self.universe.resolve_type_token(module, *token) else {
+            return false;
+        };
+        if !self.universe.is_value_type(id).unwrap_or(false) || path.len() > 4 {
+            return false;
+        }
+        let source = self.universe.module(id.module).metadata();
+        let members = source.type_fields(id.rid).unwrap_or_default();
+        let mut any = false;
+        for rid in members {
+            let Ok(row) = FieldRow::read(&source.tables, rid) else {
+                return false;
+            };
+            if row.flags & 0x10 != 0 {
+                continue;
+            }
+            any = true;
+            path.push((id.module, rid));
+            let whole = paths.contains(path)
+                || source
+                    .blobs
+                    .get(row.signature.0)
+                    .ok()
+                    .and_then(|blob| sig::field(blob).ok())
+                    .is_some_and(|sig| self.whole_struct(id.module, &sig, path, paths));
+            path.pop();
+            if !whole {
+                return false;
+            }
+        }
+        any
+    }
+
+    /// How many instance fields a struct has, unless its layout is explicit
+    /// and they may overlap.
+    fn struct_field_count(&self, sig: &TypeSig) -> Option<usize> {
+        let token = match unmodified(sig) {
+            TypeSig::Type(_, token) => *token,
+            TypeSig::GenericInst(base, _) => match unmodified(base) {
+                TypeSig::Type(_, token) => *token,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let id = self.universe.resolve_type_token(self.module, token).ok()?;
+        if !self.universe.is_value_type(id).ok()? {
+            return None;
+        }
+        let metadata = self.universe.module(id.module).metadata();
+        let tables = &metadata.tables;
+        if TypeDefRow::read(tables, id.rid).ok()?.flags & 0x18 == 0x10 {
+            return None;
+        }
+        let mut count = 0;
+        for field in metadata.type_fields(id.rid).ok()? {
+            count += usize::from(FieldRow::read(tables, field).ok()?.flags & 0x10 == 0);
+        }
+        Some(count)
     }
 
     /// The method's own type parameters as the state machine names them:
@@ -5912,6 +6117,66 @@ fn kickoff_argument(
     kickoff: &fathom_cil::ir::Function,
     value: fathom_cil::ir::ValueId,
 ) -> Option<u16> {
+    kickoff_argument_read(kickoff, value, false)
+}
+
+/// The argument `value` is, or with `members` also the address of one that
+/// is only taken to read its members.
+fn kickoff_argument_read(
+    kickoff: &fathom_cil::ir::Function,
+    value: fathom_cil::ir::ValueId,
+    members: bool,
+) -> Option<u16> {
+    use fathom_cil::ir::{Op, ValueDef};
+    let insts = || kickoff.blocks.iter().flat_map(|b| &b.insts);
+    let mut value = value;
+    for _ in 0..4 {
+        let ValueDef::Inst { block, index } = kickoff.value(value).def else {
+            return None;
+        };
+        match kickoff.blocks[block.0 as usize].insts[index as usize].op {
+            Op::LdArg(a) | Op::LdArgA(a) => {
+                let address = matches!(
+                    kickoff.blocks[block.0 as usize].insts[index as usize].op,
+                    Op::LdArgA(_)
+                );
+                let written = insts().any(|i| match i.op {
+                    Op::StArg(b) => a == b,
+                    Op::LdArgA(b) => a == b && !i.result.is_some_and(|r| members_read(kickoff, r)),
+                    _ => false,
+                });
+                return (!written && (members || !address)).then_some(a);
+            }
+            Op::LdLoc(_) => value = kickoff_local(kickoff, value)?,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether an address is only used to read members of the struct there.
+fn members_read(kickoff: &fathom_cil::ir::Function, address: fathom_cil::ir::ValueId) -> bool {
+    use fathom_cil::ir::Op;
+    kickoff.blocks.iter().all(|block| {
+        !block.terminator.operands().contains(&address)
+            && block
+                .insts
+                .iter()
+                .filter(|i| i.args.contains(&address))
+                .all(|i| match i.op {
+                    Op::LdFld(_) => true,
+                    Op::LdFldA(_) => i.result.is_some_and(|r| members_read(kickoff, r)),
+                    _ => false,
+                })
+    })
+}
+
+/// What a local read as `value` was set to: the kickoff runs straight
+/// through, sets it once before and never takes its address.
+fn kickoff_local(
+    kickoff: &fathom_cil::ir::Function,
+    value: fathom_cil::ir::ValueId,
+) -> Option<fathom_cil::ir::ValueId> {
     use fathom_cil::ir::{Op, Terminator, ValueDef};
     let straight = kickoff
         .blocks
@@ -5922,51 +6187,37 @@ fn kickoff_argument(
             Terminator::Return(_) => true,
             _ => false,
         });
-    let insts = || kickoff.blocks.iter().flat_map(|b| &b.insts);
-    let position = |v: fathom_cil::ir::ValueId| match kickoff.value(v).def {
-        ValueDef::Inst { block, index } => Some((block.0, index)),
-        ValueDef::Param { .. } => None,
+    let ValueDef::Inst { block, index } = kickoff.value(value).def else {
+        return None;
     };
-    let mut value = value;
-    for _ in 0..4 {
-        let (block, index) = position(value)?;
-        match kickoff.blocks[block as usize].insts[index as usize].op {
-            Op::LdArg(a) => {
-                let written =
-                    insts().any(|i| matches!(i.op, Op::StArg(b) | Op::LdArgA(b) if b == a));
-                return (!written).then_some(a);
-            }
-            Op::LdLoc(n) if straight => {
-                if insts().any(|i| matches!(i.op, Op::LdLocA(m) if m == n)) {
-                    return None;
-                }
-                let mut stores = kickoff.blocks.iter().enumerate().flat_map(|(bi, b)| {
-                    b.insts
-                        .iter()
-                        .enumerate()
-                        .filter(move |(_, i)| matches!(i.op, Op::StLoc(m) if m == n))
-                        .map(move |(ii, i)| ((bi as u32, ii as u32), i.args[0]))
-                });
-                let (at, stored) = stores.next()?;
-                if stores.next().is_some() || at >= (block, index) {
-                    return None;
-                }
-                value = stored;
-            }
-            _ => return None,
-        }
+    let Op::LdLoc(n) = kickoff.blocks[block.0 as usize].insts[index as usize].op else {
+        return None;
+    };
+    let insts = || kickoff.blocks.iter().flat_map(|b| &b.insts);
+    if !straight || insts().any(|i| matches!(i.op, Op::LdLocA(m) if m == n)) {
+        return None;
     }
-    None
+    let mut stores = kickoff.blocks.iter().enumerate().flat_map(|(bi, b)| {
+        b.insts
+            .iter()
+            .enumerate()
+            .filter(move |(_, i)| matches!(i.op, Op::StLoc(m) if m == n))
+            .map(move |(ii, i)| ((bi as u32, ii as u32), i.args[0]))
+    });
+    let (at, stored) = stores.next()?;
+    (stores.next().is_none() && at < (block.0, index)).then_some(stored)
 }
 
 /// Whether every field of the state machine `fields` that `kickoff` sets
-/// is its state, builder or `this`, or one of `arguments`, and no other
-/// field's address is taken (which could set it).
+/// is its state, builder or `this`, one of `arguments` or of `structs` (copied
+/// member by member), and no other field's address is taken (which could
+/// set it).
 fn kickoff_sets_only(
     kickoff: &fathom_cil::ir::Function,
     field_row: &dyn Fn(Token) -> Option<u32>,
     fields: &[crate::iterators::Field],
     arguments: &HashMap<u32, u16>,
+    structs: &HashMap<u32, u16>,
 ) -> bool {
     use fathom_cil::ir::Op;
     kickoff.blocks.iter().flat_map(|b| &b.insts).all(|inst| {
@@ -5984,6 +6235,7 @@ fn kickoff_sets_only(
             field.name.as_str(),
             "<>1__state" | "<>t__builder" | "<>4__this" | "<>2__current" | "<>l__initialThreadId"
         ) || (matches!(inst.op, Op::StFld(_)) && arguments.contains_key(&rid))
+            || (matches!(inst.op, Op::LdFldA(_)) && structs.contains_key(&rid))
     })
 }
 

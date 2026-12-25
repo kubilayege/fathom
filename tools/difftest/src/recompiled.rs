@@ -43,7 +43,7 @@ fn spelled(raw: &str) -> String {
 
 /// A generated name as the member it was made for, what it is, and its
 /// numbers: `<Run>d__12` is (`Run`, `d`, [12]).
-fn generated(name: &str) -> Option<(&str, String, Vec<u32>)> {
+fn generated(name: &str) -> Option<(String, String, Vec<u32>)> {
     let rest = name.strip_prefix('<')?;
     let mut depth = 1;
     let end = rest.char_indices().find(|&(_, c)| {
@@ -53,11 +53,19 @@ fn generated(name: &str) -> Option<(&str, String, Vec<u32>)> {
     let (of, tail) = (&rest[..end.0], &rest[end.0 + 1..]);
     let (what, numbers) = tail.split_once("__").unwrap_or((tail, ""));
     let word: String = numbers.chars().filter(|c| c.is_alphabetic()).collect();
-    let numbers = numbers
-        .split(|c: char| !c.is_ascii_digit())
-        .filter_map(|n| n.parse().ok())
-        .collect();
-    Some((of, format!("{what}__{word}"), numbers))
+    let digits = |text: &str| -> Vec<u32> {
+        text.split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse().ok())
+            .collect()
+    };
+    // The machine of a local function, `<<Run>g__Step|12_0>d`, or a lambda,
+    // `<<Run>b__3_1>d`, has the numbers in the name it is made for.
+    let (of, mut all) = match of.split_once('|').or_else(|| of.split_once("b__")) {
+        Some((name, numbers)) => (name, digits(numbers)),
+        None => (of, Vec::new()),
+    };
+    all.extend(digits(numbers));
+    Some((of.into(), format!("{what}__{word}"), all))
 }
 
 /// The build's method, type or field for each of `here`, both given as
@@ -68,7 +76,7 @@ fn by_place(here: &[(u32, String)], there: &[(u32, String)]) -> HashMap<u32, u32
     for (side, list) in [here, there].into_iter().enumerate() {
         for (id, name) in list {
             if let Some((of, what, numbers)) = generated(name) {
-                groups.entry((of.into(), what)).or_default()[side].push((numbers, *id));
+                groups.entry((of, what)).or_default()[side].push((numbers, *id));
             }
         }
     }
@@ -338,11 +346,15 @@ mod tests {
     fn generated_names_by_what_they_are_for() {
         assert_eq!(
             generated("<Run>d__12"),
-            Some(("Run", "d__".into(), vec![12]))
+            Some(("Run".into(), "d__".into(), vec![12]))
         );
         assert_eq!(
             generated("<<Run>b__3_1>d"),
-            Some(("<Run>b__3_1", "d__".into(), vec![]))
+            Some(("<Run>".into(), "d__".into(), vec![3, 1]))
+        );
+        assert_eq!(
+            generated("<<Run>g__Step|12_0>d"),
+            Some(("<Run>g__Step".into(), "d__".into(), vec![12, 0]))
         );
         let list = |v: &[(u32, &str)]| -> Vec<(u32, String)> {
             v.iter().map(|(n, s)| (*n, s.to_string())).collect()

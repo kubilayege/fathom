@@ -47,6 +47,8 @@ pub struct Setup<'a> {
     pub method_name: &'a dyn Fn(Token) -> Option<String>,
     /// The state machine's `<>m__FinallyN` methods, by N.
     pub finally_methods: Vec<(u32, Function)>,
+    /// How many fields a struct has, unless they overlap.
+    pub struct_fields: &'a dyn Fn(&TypeSig) -> Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -70,7 +72,6 @@ pub fn rewrite(
 ) -> Result<Function, String> {
     let mut f = move_next.clone();
     strip_fault(&mut f);
-    return_flags(&mut f);
     // Roles of the fields; hoisted locals get new locals.
     let mut roles: HashMap<u32, Role> = HashMap::default();
     let mut hoisted: HashSet<u16> = HashSet::default();
@@ -111,93 +112,23 @@ pub fn rewrite(
         }
     }
     let role_of = |token: Token| field_of(token).and_then(|rid| roles.get(&rid).copied());
-    return_state_tests(&mut f, &|t| role_of(t) == Some(Role::State));
-
-    // The resume point of each state: where the dispatch leads.
-    let mut states: Vec<i64> = vec![0];
-    for block in &f.blocks {
-        for (index, inst) in block.insts.iter().enumerate() {
-            if let Op::StFld(token) = inst.op
-                && role_of(token) == Some(Role::State)
-                && let Some(k) = constant(&f, inst.args[1])
-                && k >= 0
-                && !states.contains(&k)
-            {
-                let _ = index;
-                states.push(k);
-            }
-        }
-    }
-    let mut resume: HashMap<i64, BlockId> = HashMap::default();
-    for &state in &states {
-        let target = dispatch(&f, state, &|t| role_of(t) == Some(Role::State))
-            .ok_or("dispatch on the state that could not be followed")?;
-        resume.insert(state, target);
-    }
-    let entry_target = resume[&0];
-    if entry_target == BlockId(0) {
-        return Err("no dispatch before the body".into());
-    }
-    let distinct: HashSet<BlockId> = resume.values().copied().collect();
-    if distinct.len() != resume.len() {
-        return Err("two states resume at one place".into());
-    }
-    if resume.values().any(|b| !f.block(*b).params.is_empty()) {
-        return Err("resume point with values on the stack".into());
-    }
-
-    // Yields and returns.
-    for b in 0..f.blocks.len() {
-        let Terminator::Return(Some(value)) = f.blocks[b].terminator else {
-            continue;
-        };
-        match constant(&f, value) {
-            Some(0) => f.blocks[b].terminator = Terminator::Return(None),
-            Some(1) => {
-                let block = &f.blocks[b];
-                let current = block.insts.iter().rposition(
-                    |i| matches!(i.op, Op::StFld(t) if role_of(t) == Some(Role::Current)),
-                );
-                let state = block
-                    .insts
-                    .iter()
-                    .rposition(|i| matches!(i.op, Op::StFld(t) if role_of(t) == Some(Role::State)));
-                let (Some(current), Some(state)) = (current, state) else {
-                    return Err("return true without a yield".into());
-                };
-                let next = constant(&f, block.insts[state].args[1])
-                    .ok_or("state set to a computed value")?;
-                let target = *resume.get(&next).ok_or("yield to an unknown state")?;
-                let yielded = block.insts[current].args[1];
-                let inst = &mut f.blocks[b].insts[current];
-                inst.op = Op::Yield;
-                inst.args = vec![yielded];
-                f.blocks[b].terminator = Terminator::Jump(Edge {
-                    target,
-                    args: Vec::new(),
-                });
-            }
-            _ => return Err("MoveNext returns a computed value".into()),
-        }
-    }
-    // The entry goes straight to the start of the body.
-    f.blocks[0].terminator = Terminator::Jump(Edge {
-        target: entry_target,
-        args: Vec::new(),
-    });
-    redefine(&mut f);
     let finally_number = |token: Token| {
         (setup.method_name)(token)?
             .strip_prefix("<>m__Finally")?
             .parse::<u32>()
             .ok()
     };
-    rebuild_finally(
+    let is_state = |t: Token| role_of(t) == Some(Role::State);
+    let mut f = specialised(f, setup, &role_of, &finally_number)?;
+    crate::specialise::reset_locals(
         &mut f,
-        &|t| role_of(t) == Some(Role::State),
-        &finally_number,
-        &setup.finally_methods,
+        move_next.locals.len(),
+        setup.struct_fields,
+        setup.method_name,
     )?;
+    // Locals the state machine is kept in, then those `this` is.
+    forward_this(&mut f);
+    rebuild_finally(&mut f, &is_state, &finally_number, &setup.finally_methods)?;
     // What the dispatch and the try/fault ran no longer runs.
     let live = reachable(&f);
     for (index, block) in f.blocks.iter_mut().enumerate() {
@@ -277,6 +208,10 @@ pub fn rewrite(
     // The state machine itself must not be used otherwise.
     for block in &f.blocks {
         for inst in &block.insts {
+            if matches!(inst.op, Op::LdFld(t) | Op::LdFldA(t) | Op::StFld(t) if role_of(t).is_some())
+            {
+                return Err("another state machine's field".into());
+            }
             if inst.args.iter().any(|a| removed.contains(a)) {
                 return Err("state machine used as a value".into());
             }
@@ -335,14 +270,67 @@ pub fn rewrite(
     Ok(f)
 }
 
-/// Removes the try/fault around `MoveNext` that disposes the iterator when
-/// the body throws; the rebuilt finally blocks do that now.
-fn strip_fault(f: &mut Function) {
-    let Some(fault) = f
-        .regions
+/// `MoveNext` as one body, by what each state runs, with the current value
+/// in a local of its own.
+fn specialised(
+    mut f: Function,
+    setup: &Setup,
+    role_of: &dyn Fn(Token) -> Option<Role>,
+    finally_number: &dyn Fn(Token) -> Option<u32>,
+) -> Result<Function, String> {
+    let current = setup
+        .fields
         .iter()
-        .position(|r| r.kind == RegionKind::Fault && r.parent.is_none() && r.clauses.len() == 1)
-    else {
+        .find(|f| f.name == "<>2__current")
+        .ok_or("no current value")?;
+    f.locals.push(current.ty.clone());
+    // The state each finally method goes back to.
+    let is_state = |t: Token| role_of(t) == Some(Role::State);
+    let back: HashMap<u32, i64> = setup
+        .finally_methods
+        .iter()
+        .filter_map(|(n, body)| Some((*n, state_set(body, &is_state)?)))
+        .collect();
+    crate::specialise::specialise(
+        &f,
+        &crate::specialise::Machine {
+            is_state: &is_state,
+            is_current: &|t| role_of(t) == Some(Role::Current),
+            finally_state: &|t| back.get(&finally_number(t)?).copied(),
+            has_finally: !setup.finally_methods.is_empty(),
+        },
+    )
+}
+
+/// The state a finally method sets.
+fn state_set(body: &Function, is_state: &dyn Fn(Token) -> bool) -> Option<i64> {
+    body.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find_map(|i| match i.op {
+            Op::StFld(t) if is_state(t) => constant(body, i.args[1]),
+            _ => None,
+        })
+}
+
+/// Removes the try/fault around `MoveNext` that disposes the iterator when
+/// the body throws; the rebuilt finally blocks do that now. Lifted code may
+/// have a finally there that does nothing, its `Dispose` being the native
+/// code's own.
+fn strip_fault(f: &mut Function) {
+    let empty = |region: usize| {
+        let mut blocks = f
+            .blocks
+            .iter()
+            .filter(|b| b.region == Some(RegionId(region as u32)));
+        blocks.clone().next().is_some()
+            && blocks.all(|b| b.insts.is_empty() && b.terminator == Terminator::EndFinally)
+    };
+    let Some(fault) = f.regions.iter().enumerate().position(|(index, r)| {
+        (r.kind == RegionKind::Fault || r.kind == RegionKind::Finally && empty(index))
+            && r.parent.is_none()
+            && r.clauses.len() == 1
+    }) else {
         return;
     };
     let Some(protected) = f.regions.iter().position(|r| {
@@ -362,422 +350,6 @@ fn strip_fault(f: &mut Function) {
         }
     }
     remove_regions(f, &removed);
-}
-
-/// `MoveNext` that returns from inside a try region sets a local and
-/// leaves to a `return flag`: each block leaving there with the flag known
-/// returns that value itself.
-fn return_flags(f: &mut Function) {
-    let follow = |f: &Function, mut b: BlockId| -> BlockId {
-        for _ in 0..16 {
-            let block = f.block(b);
-            if !block.insts.is_empty() || !block.params.is_empty() {
-                break;
-            }
-            match &block.terminator {
-                Terminator::Jump(e) if e.args.is_empty() => b = e.target,
-                Terminator::Leave(t) => b = *t,
-                _ => break,
-            }
-        }
-        b
-    };
-    let exit = |f: &Function, b: usize| -> Option<u16> {
-        let target = match &f.blocks[b].terminator {
-            Terminator::Jump(e) if e.args.is_empty() => e.target,
-            Terminator::Leave(t) => *t,
-            _ => return None,
-        };
-        let ret = f.block(follow(f, target));
-        let [load] = ret.insts.as_slice() else {
-            return None;
-        };
-        let Op::LdLoc(flag) = load.op else {
-            return None;
-        };
-        (ret.params.is_empty() && ret.terminator == Terminator::Return(load.result)).then_some(flag)
-    };
-    let flags: HashSet<u16> = (0..f.blocks.len()).filter_map(|b| exit(f, b)).collect();
-    for flag in flags {
-        // Read only by the return.
-        let reads = f
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter(|i| matches!(i.op, Op::LdLoc(n) | Op::LdLocA(n) if n == flag))
-            .count();
-        if reads != 1 {
-            continue;
-        }
-        // The flag's constant value at the end of each block.
-        let count = f.blocks.len();
-        let mut at_start: Vec<Option<Option<i64>>> = vec![None; count];
-        let mut work = vec![0usize];
-        at_start[0] = Some(None);
-        for region in &f.regions {
-            if region.kind != RegionKind::Try
-                && let Some(b) = f.blocks.iter().position(|b| b.il_start == region.start)
-            {
-                at_start[b] = Some(None);
-                work.push(b);
-            }
-        }
-        let mut at_end: Vec<Option<i64>> = vec![None; count];
-        while let Some(b) = work.pop() {
-            let mut value = at_start[b].flatten();
-            for inst in &f.blocks[b].insts {
-                if let Op::StLoc(n) = inst.op
-                    && n == flag
-                {
-                    value = constant(f, inst.args[0]);
-                }
-            }
-            at_end[b] = value;
-            for s in f.blocks[b].terminator.successors() {
-                let s = s.0 as usize;
-                let merged = match at_start[s] {
-                    None => Some(value),
-                    Some(known) if known == value => continue,
-                    Some(_) => Some(None),
-                };
-                if at_start[s] != merged {
-                    at_start[s] = merged;
-                    work.push(s);
-                }
-            }
-        }
-        let leaving: Vec<usize> = (0..count)
-            .filter(|&b| at_start[b].is_some() && exit(f, b) == Some(flag))
-            .collect();
-        if leaving.iter().any(|&b| at_end[b].is_none()) {
-            continue;
-        }
-        for b in leaving {
-            let value = ValueId(f.values.len() as u32);
-            f.values.push(Value {
-                ty: Ty::exact(
-                    StackKind::I4,
-                    TypeSig::Primitive(fathom_cil::sig::Primitive::I4),
-                ),
-                def: ValueDef::Inst {
-                    block: BlockId(b as u32),
-                    index: f.blocks[b].insts.len() as u32,
-                },
-            });
-            let il_offset = f.blocks[b].il_end;
-            f.blocks[b].insts.push(Inst {
-                il_offset,
-                op: Op::Const(Constant::I4(at_end[b].expect("known") as i32)),
-                args: Vec::new(),
-                result: Some(value),
-                prefixes: Default::default(),
-            });
-            f.blocks[b].terminator = Terminator::Return(Some(value));
-        }
-        for block in &mut f.blocks {
-            block
-                .insts
-                .retain(|i| !matches!(i.op, Op::StLoc(n) if n == flag));
-            // The return of the flag, now reached by nothing.
-            if block.insts.len() == 1 && matches!(block.insts[0].op, Op::LdLoc(n) if n == flag) {
-                block.insts.clear();
-                block.terminator = Terminator::Return(None);
-            }
-        }
-    }
-    redefine(f);
-}
-
-/// Lifted code returns `num == c` for the state `num` MoveNext started in
-/// (true for the yields, which only the first state's path makes, false
-/// for the ends): each block jumping to that return returns the
-/// comparison's value instead where the dispatch's tests of `num` on the
-/// way decide it.
-fn return_state_tests(f: &mut Function, is_state: &dyn Fn(Token) -> bool) {
-    fn def(f: &Function, v: ValueId) -> Option<&Inst> {
-        match f.value(v).def {
-            ValueDef::Inst { block, index } => Some(&f.block(block).insts[index as usize]),
-            ValueDef::Param { .. } => None,
-        }
-    }
-    // The state local: set once, from the state field.
-    let stores: Vec<(u16, bool)> = f
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .filter_map(|i| match i.op {
-            Op::StLoc(n) => Some((
-                n,
-                def(f, i.args[0]).is_some_and(|d| matches!(d.op, Op::LdFld(t) if is_state(t))),
-            )),
-            _ => None,
-        })
-        .collect();
-    let set_from_state: Vec<u16> = stores.iter().filter(|s| s.1).map(|s| s.0).collect();
-    let [num] = set_from_state.as_slice() else {
-        return;
-    };
-    let num = *num;
-    if stores.iter().filter(|s| s.0 == num).count() != 1
-        || f.blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .any(|i| matches!(i.op, Op::LdLocA(n) if n == num))
-    {
-        return;
-    }
-    // `num == k`: k.
-    let tests = |f: &Function, v: ValueId| -> Option<i64> {
-        let compare = def(f, v)?;
-        if compare.op != Op::Compare(CompareOp::Eq) {
-            return None;
-        }
-        let load = def(f, compare.args[0])?;
-        (load.op == Op::LdLoc(num)).then_some(())?;
-        constant(f, compare.args[1])
-    };
-    for r in 0..f.blocks.len() {
-        let Terminator::Return(Some(value)) = f.blocks[r].terminator else {
-            continue;
-        };
-        let Some(c) = tests(f, value) else { continue };
-        let block = &f.blocks[r];
-        if block.insts.len() != 3 || !block.params.is_empty() {
-            continue;
-        }
-        // A block only setting the state (or locals) on the way to the
-        // return goes into the blocks jumping to it (where what the state
-        // is set to may be known).
-        for t in 0..f.blocks.len() {
-            let simple = t != r
-                && t != 0
-                && f.blocks[t].params.is_empty()
-                && matches!(&f.blocks[t].terminator, Terminator::Jump(e) if e.target.0 as usize == r && e.args.is_empty())
-                && f.blocks[t].insts.iter().all(|i| match i.op {
-                    Op::LdArg(0) | Op::LdLoc(_) | Op::Const(_) => true,
-                    Op::StFld(token) => is_state(token),
-                    _ => false,
-                })
-                && f.regions.iter().all(|g| g.start != f.blocks[t].il_start);
-            if !simple {
-                continue;
-            }
-            let preds: Vec<usize> = (0..f.blocks.len())
-                .filter(|&p| {
-                    f.blocks[p]
-                        .terminator
-                        .successors()
-                        .contains(&BlockId(t as u32))
-                })
-                .collect();
-            if preds.len() < 2
-                || preds.iter().any(|&p| {
-                    !matches!(&f.blocks[p].terminator, Terminator::Jump(e) if e.args.is_empty())
-                        || f.blocks[p].region != f.blocks[t].region
-                })
-            {
-                continue;
-            }
-            for p in preds {
-                inline_tail(f, p, t);
-            }
-            // Reached by nothing now.
-            f.blocks[t].insts.clear();
-            f.blocks[t].terminator = Terminator::Return(None);
-        }
-        // Whether `num == c` at the end of each block: Some(known).
-        let count = f.blocks.len();
-        let mut at_start: Vec<Option<Option<bool>>> = vec![None; count];
-        let mut at_end: Vec<Option<bool>> = vec![None; count];
-        at_start[0] = Some(None);
-        let mut work = vec![0usize];
-        for region in &f.regions {
-            if region.kind != RegionKind::Try
-                && let Some(b) = f.blocks.iter().position(|b| b.il_start == region.start)
-            {
-                at_start[b] = Some(None);
-                work.push(b);
-            }
-        }
-        // The successors of `b` with whether `num == c` on the way, given
-        // whether it holds at the end of `b`.
-        let edges = |f: &Function, b: usize, known: Option<bool>| -> Vec<(usize, Option<bool>)> {
-            if let Terminator::Branch {
-                condition: condition @ (Condition::True | Condition::False),
-                operands,
-                taken,
-                fallthrough,
-            } = &f.blocks[b].terminator
-                && let [tested] = operands.as_slice()
-                && let Some(k) = tests(f, *tested)
-            {
-                // Where `num == k` holds, and where it does not (taken
-                // first, as successors() lists them).
-                let equal = Some(k == c);
-                let unequal = if k == c { Some(false) } else { known };
-                let (on_taken, on_fallthrough) = match condition {
-                    Condition::True => (equal, unequal),
-                    _ => (unequal, equal),
-                };
-                return vec![
-                    (taken.target.0 as usize, on_taken),
-                    (fallthrough.target.0 as usize, on_fallthrough),
-                ];
-            }
-            f.blocks[b]
-                .terminator
-                .successors()
-                .iter()
-                .map(|s| (s.0 as usize, known))
-                .collect()
-        };
-        while let Some(b) = work.pop() {
-            let known = at_start[b].flatten();
-            at_end[b] = known;
-            for (s, value) in edges(f, b, known) {
-                let merged = match at_start[s] {
-                    None => Some(value),
-                    Some(old) if old == value => continue,
-                    Some(_) => Some(None),
-                };
-                if at_start[s] != merged {
-                    at_start[s] = merged;
-                    work.push(s);
-                }
-            }
-        }
-        // Each way into the return returns the value known there.
-        let mut returns: [Option<BlockId>; 2] = [None, None];
-        for p in 0..count {
-            if at_start[p].is_none() {
-                continue;
-            }
-            let into: Vec<(usize, bool)> = edges(f, p, at_end[p])
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, (s, v))| (s == r).then_some((i, v?)))
-                .collect();
-            for (i, known) in into {
-                let value = ValueId(f.values.len() as u32);
-                f.values.push(Value {
-                    ty: Ty::exact(
-                        StackKind::I4,
-                        TypeSig::Primitive(fathom_cil::sig::Primitive::I4),
-                    ),
-                    def: ValueDef::Inst {
-                        block: BlockId(p as u32),
-                        index: f.blocks[p].insts.len() as u32,
-                    },
-                });
-                let constant = Inst {
-                    il_offset: f.blocks[r].il_start,
-                    op: Op::Const(Constant::I4(known as i32)),
-                    args: Vec::new(),
-                    result: Some(value),
-                    prefixes: Default::default(),
-                };
-                match &mut f.blocks[p].terminator {
-                    Terminator::Jump(edge) if edge.args.is_empty() => {
-                        f.blocks[p].insts.push(constant);
-                        f.blocks[p].terminator = Terminator::Return(Some(value));
-                    }
-                    Terminator::Branch {
-                        taken, fallthrough, ..
-                    } if taken.args.is_empty() && fallthrough.args.is_empty() => {
-                        // A block returning the value (one per value).
-                        let id = match returns[known as usize] {
-                            Some(id) => {
-                                f.values.pop();
-                                id
-                            }
-                            None => {
-                                let id = BlockId(f.blocks.len() as u32);
-                                f.values[value.0 as usize].def = ValueDef::Inst {
-                                    block: id,
-                                    index: 0,
-                                };
-                                f.blocks.push(Block {
-                                    il_start: f.blocks[r].il_start,
-                                    il_end: f.blocks[r].il_start,
-                                    region: f.blocks[r].region,
-                                    params: Vec::new(),
-                                    insts: vec![constant],
-                                    terminator: Terminator::Return(Some(value)),
-                                });
-                                returns[known as usize] = Some(id);
-                                id
-                            }
-                        };
-                        let Terminator::Branch {
-                            taken, fallthrough, ..
-                        } = &mut f.blocks[p].terminator
-                        else {
-                            unreachable!()
-                        };
-                        if i == 0 && taken.target.0 as usize == r {
-                            taken.target = id;
-                        } else {
-                            fallthrough.target = id;
-                        }
-                    }
-                    _ => {
-                        f.values.pop();
-                    }
-                }
-            }
-        }
-        // The return, now reached by nothing.
-        if f.blocks
-            .iter()
-            .all(|b| !b.terminator.successors().contains(&BlockId(r as u32)))
-        {
-            f.blocks[r].insts.clear();
-            f.blocks[r].terminator = Terminator::Return(None);
-        }
-    }
-    redefine(f);
-}
-
-/// Copies block `t`'s instructions into `p`, which jumps to it, and makes
-/// `p` go where `t` goes. A local `t` reads that `p` sets to a constant
-/// reads as that constant.
-fn inline_tail(f: &mut Function, p: usize, t: usize) {
-    let mut renamed: HashMap<ValueId, ValueId> = HashMap::default();
-    let copied = f.blocks[t].insts.clone();
-    for inst in copied {
-        let mut inst = inst;
-        if let Op::LdLoc(n) = inst.op
-            && let Some(set) = f.blocks[p]
-                .insts
-                .iter()
-                .rev()
-                .find(|i| matches!(i.op, Op::StLoc(m) | Op::LdLocA(m) if m == n))
-            && matches!(set.op, Op::StLoc(_))
-            && let Some(k) = constant(f, set.args[0])
-        {
-            inst.op = Op::Const(Constant::I4(k as i32));
-        }
-        inst.args = inst
-            .args
-            .iter()
-            .map(|a| *renamed.get(a).unwrap_or(a))
-            .collect();
-        if let Some(result) = inst.result {
-            let value = ValueId(f.values.len() as u32);
-            let ty = f.value(result).ty.clone();
-            f.values.push(Value {
-                ty,
-                def: ValueDef::Inst {
-                    block: BlockId(p as u32),
-                    index: f.blocks[p].insts.len() as u32,
-                },
-            });
-            renamed.insert(result, value);
-            inst.result = Some(value);
-        }
-        f.blocks[p].insts.push(inst);
-    }
-    f.blocks[p].terminator = f.blocks[t].terminator.clone();
 }
 
 /// The try/finally statements around yields, rebuilt from the states that
@@ -1228,7 +800,7 @@ fn rebuild_finally(
 }
 
 /// A terminator with its values and blocks renamed.
-fn map_terminator(
+pub(crate) fn map_terminator(
     t: &Terminator,
     value: &dyn Fn(ValueId) -> ValueId,
     block: &dyn Fn(BlockId) -> BlockId,
@@ -1666,23 +1238,29 @@ pub(crate) fn redefine(f: &mut Function) {
     }
 }
 
-/// A local set once to `this` (the compiler's copy of `<>4__this`) reads
-/// as `this`.
+/// A local only ever set to `this` (the compiler's copy of `<>4__this`)
+/// reads as `this`.
 pub(crate) fn forward_this(f: &mut Function) {
+    // A copy of a copy is one once the first reads as `this`.
+    while forward_copies(f) {}
+}
+
+fn forward_copies(f: &mut Function) -> bool {
     let is_this = |f: &Function, value: ValueId| {
         matches!(f.value(value).def, ValueDef::Inst { block, index }
             if matches!(f.block(block).insts[index as usize].op, Op::LdArg(0)))
     };
-    let mut stores: HashMap<u16, usize> = HashMap::default();
+    let mut from_other: HashSet<u16> = HashSet::default();
     let mut from_this: HashSet<u16> = HashSet::default();
     let mut addressed: HashSet<u16> = HashSet::default();
     for block in &f.blocks {
         for inst in &block.insts {
             match inst.op {
                 Op::StLoc(n) => {
-                    *stores.entry(n).or_default() += 1;
                     if is_this(f, inst.args[0]) {
                         from_this.insert(n);
+                    } else {
+                        from_other.insert(n);
                     }
                 }
                 Op::LdLocA(n) => {
@@ -1694,10 +1272,10 @@ pub(crate) fn forward_this(f: &mut Function) {
     }
     let copies: HashSet<u16> = from_this
         .into_iter()
-        .filter(|n| stores.get(n) == Some(&1) && !addressed.contains(n))
+        .filter(|n| !from_other.contains(n) && !addressed.contains(n))
         .collect();
     if copies.is_empty() {
-        return;
+        return false;
     }
     for block in &mut f.blocks {
         block
@@ -1711,6 +1289,8 @@ pub(crate) fn forward_this(f: &mut Function) {
             }
         }
     }
+    redefine(f);
+    true
 }
 
 /// Removes loads and constants nothing uses (what fed the dispatch).
