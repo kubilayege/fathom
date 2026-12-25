@@ -1,6 +1,6 @@
 # Fathom — IL2CPP Lift Durumu, Proje Matrisi, Kalan Eksikler ve Alternatif Karşılaştırması
 
-> **Son güncelleme:** 2026-12-08 · **Commit:** `e141a95` (`main`) · **Workspace testleri:** `252/252` geçti, `0` yeni uyarı
+> **Son güncelleme:** 2026-12-25 · **Workspace testleri:** `279/279` geçti
 
 ---
 
@@ -9,7 +9,7 @@
 | Boyut | Mevcut Durum | Doğrulama |
 | --- | --- | --- |
 | **Metadata sürümleri** | **v24 (24.0–24.5), v27 (27.0–27.2), v29 (29.0–29.1), v31, v39, v107** | Tamamı gerçek Android oyunlarda canlı doğrulandı; v107 (Unity 6000.5) tek oyunda: `Assembly-CSharp`'ta pseudocode 7.151 / 7.151, C# lift 6.573 / 7.151 (%91,9), Roslyn'de 6 hata |
-| **Android ARM64 (`arm64-v8a`)** | Tam destek (`info`, `methods`, `types`, pseudocode, `--csharp` C# lifter) | **17 gerçek build** (%85–97,6 lift, korpusta 0 Roslyn hatası) |
+| **Android ARM64 (`arm64-v8a`)** | Tam destek (`info`, `methods`, `types`, pseudocode, `--csharp` C# lifter) | **24 gerçek build** (korpusta 18 oyunun 17'si 0 Roslyn hatası) |
 | **Android ARM32 (`armeabi-v7a`)** | Tam destek (`info`, `methods`, `types`, pseudocode, `--csharp` AAPCS32 softfp lifter) | **3 gerçek build** (%99,5–100 pseudocode, **%67,6–77,7** C# lift, Vita Mahjong'da **0 Roslyn hatası**) |
 | **iOS ARM64 (`Mach-O` / `UnityFramework`)** | Tam loader + `.ipa`/`.app` keşfi (`LC_DYLD_CHAINED_FIXUPS`, `LC_DYLD_INFO_ONLY`, fat slicing, `LC_SYMTAB`, `__eh_frame`) | Gerçek bir `.xcarchive` ile doğrulandı (2026-12-25, metadata v31, 128.662 metot): `Assembly-CSharp`'ta pseudocode 7.027 / 7.027, C# lift 5.859 / 6.814 (%86,0). Pseudocode'da interface çağrıları henüz adlandırılmıyor |
 | **ELF Relocations** | `DT_RELA`, `DT_REL` (ARM32), `DT_RELR` / `DT_ANDROID_RELR` / `SHT_RELR`, Android `APS2` (`DT_ANDROID_RELA`/`DT_ANDROID_REL`) | Birim + end-to-end `deep_il2cpp_metadata` testleri |
@@ -20,23 +20,46 @@
 
 ## 2. Proje Bazlı Lift & Derleme Sonuçları
 
-### A. Android ARM64 — Metadata v31 & v39 Korpusu (`Assembly-CSharp`)
+### A. Android ARM64 — Metadata v31 & v39 Korpusu (`Assembly-CSharp`, 18 oyun)
 
-| Oyun | Metadata | Lift Edilen / Toplam | Ham Lift % | PairIP Hariç % | Roslyn Derleme |
-| --- | --- | ---: | ---: | ---: | --- |
-| **Cat Block Jam** (`com.grandgames.catblockjam`) | v31 | 31.449 / 32.534 | **%96,7** | %96,7 | 0 hata |
-| **Pack Wars** (`com.joygame.packwars`) | v31 | **10.143 / 10.830** | **%93,7** | %93,7 | **0 hata**, **0 unsupported** |
-| **Gift Sort** (`com.nar.giftsort`) | v31 | 8.329 / 8.940 | **%93,2** | %93,2 | 0 hata |
-| **Bee Colony** (`com.joygame.beecolony`) | v31 | **4.635 / 5.007** | **%92,6** | %92,6 | **0 hata** |
-| **Tap Arrow** (`com.tripledot.taparrow`) | v31 | 216 / 237 | **%91,1** | %91,1 | 0 hata |
-| **Color Grass** (`com.wind.colorgrass`) | v31 (PairIP) | 13.807 / 16.143 | %85,5 | **%92,6** *(1.226 PairIP)* | 0 hata |
-| **Block Order** (`com.tripledot.blockorder`) | v39 | 52 / 54 | **%96,3** | %96,3 | 0 hata |
-| **Cube Blast** (`com.rotatelab.cubeblast`) | v39 | 5.879 / 6.333 | **%92,8** | %92,8 | 0 hata |
-| **Tidy Up** (`com.tidyup.game`) | v39 (PairIP) | 592 / 724 | %81,8 | **%91,4** *(76 PairIP)* | 0 hata |
-| **Pile Pop** (`com.pile.pop`) | v39 (PairIP) | 3.029 / 4.638 | %65,3 | **%91,3** *(1.320 PairIP)* | 2 `CS1615` *(ref sürüm farkı)* |
-| **Can Knockdown 3** (`pl.idreams.CanKnockdown3`) | v39 (PairIP) | 1.761 / 2.836 | %62,1 | **%92,8** *(938 PairIP)* | 0 hata |
+| Oyun | Metadata | Lift Edilen / Toplam | Lift % | Roslyn Derleme |
+| --- | --- | ---: | ---: | --- |
+| **Cat Block Jam** (`com.grandgames.catblockjam`) | v31 | 31.680 / 32.534 | **%97,4** | 0 hata |
+| **Royal Smash** (`com.cyphergames.royalsmash`) | v31 | 792 / 849 | **%93,3** | 0 hata |
+| **Voxaboom** (`com.beecomgames.voxaboom`) | v31 | 1.789 / 1.880 | **%95,2** | 0 hata |
+| **Gift Sort** (`com.nar.giftsort`) | v31 | 8.355 / 8.940 | **%93,5** | 0 hata |
+| **Pack Wars** (`com.joygame.packwars`) | v31 | 10.086 / 10.760 | **%93,7** | 0 hata |
+| **Tap Arrow** (`com.tripledot.taparrow`) | v31 | 222 / 237 | **%93,7** | 0 hata |
+| **Mind Stack** (`com.unicostudio.mindstackcard`) | v31 | 2.645 / 2.825 | **%93,6** | 0 hata |
+| **Bee Colony** (`com.joygame.beecolony`) | v31 | 4.655 / 5.022 | **%92,7** | 0 hata |
+| **Whack Stack** (`com.peb.whackstack`) | v31 | 9.974 / 10.908 | **%91,4** | 1 `CS0619` *(Unity 6'da adı değişen `PhysicMaterial`)* |
+| **Loop Defense** (`com.Garawell.LoopDefense`) | v31 | 7.112 / 7.872 | **%90,3** | 0 hata |
+| **Color Grass** (`com.wind.colorgrass`) | v31 (PairIP) | 13.897 / 16.143 | **%86,1** | 0 hata |
+| **Block Order** (`com.tripledot.blockorder`) | v39 | 54 / 54 | **%100,0** | 0 hata |
+| **Ant Flow** (`com.vs.antflow`) | v39 | 12.425 / 12.992 | **%95,6** | 0 hata |
+| **Ninja Sort** (`com.mbs.ninjasort`) | v39 | 373 / 395 | **%94,4** | 0 hata |
+| **Cube Blast** (`com.rotatelab.cubeblast`) | v39 | 5.923 / 6.333 | **%93,5** | 0 hata |
+| **Tidy Up** (`com.tidyup.game`) | v39 (PairIP) | 603 / 724 | **%83,3** | 0 hata |
+| **Pile Pop** (`com.pile.pop`) | v39 (PairIP) | 3.051 / 4.638 | **%65,8** | 0 hata |
+| **Can Knockdown 3** (`pl.idreams.CanKnockdown3`) | v39 (PairIP) | 1.765 / 2.836 | **%62,2** | 0 hata |
+| **Toplam** | | 115.401 / 125.942 | **%91,6** | |
 
-> **Kaynak-kod eşleşme (Fidelity) ölçümleri:**
+PairIP'li oyunlarda oran, bilinçli olarak lift edilmeyen şifreli metotlar yüzünden düşüktür.
+
+**Makine koduyla karşılaştırma (`tools/difftest`).** Lift edilen her metot, ARM64 koduyla aynı girdilerde (metot başına 4 deneme) çalıştırılıp çağrıları, belleği, sonucu ve istisnası karşılaştırıldı: 114.115 metottan **107.041'i aynı, 8'i farklı**, 7.066'i belirsiz (araç metodu çalıştıramadı ya da karşılaştıramadı). Kalan farklar:
+
+| Oyun (metot sayısı) | Durum |
+| --- | --- |
+| Ant Flow (1) | Araçtan kaynaklı: çağrılan metot `this`'i okumuyor (doğrulandı) |
+| Ant Flow (1), Loop Defense (3) | Büyük olasılıkla araçtan kaynaklı (okunmayan float argüman, metodun kendi girişine dönen döngü); kanıtlanmadı |
+| Color Grass (1), Mind Stack (1) | İki hata birden olduğunda farklı istisna önce fırlıyor |
+| Cat Block Jam (1) | Çağrılan metot her durumda istisna fırlatıyor |
+
+**Hız.** Lift artık çekirdekler arasında paralel hazırlanıyor. Korpus koşusunda (Apple M5) Bee Colony 44 sn, Pack Wars 96 sn sürdü.
+
+**İki sürümü karşılaştırma.** `fathom diff ESKI YENI`, iki build arasında değişen metotları C# farkı olarak gösterir (README'ye bakın).
+
+> **Kaynak-kod eşleşme (Fidelity) ölçümleri (2026-12-08):**
 > - **Pack Wars** (`pack-wars-io@5e603f07`): **`10.143 / 10.830` (%93,7)** lift (`+223` metot, `910 → 687` stub), **0 Roslyn hatası**, **0 C# writer unsupported**; eşleşen lift edilmiş metodların **%54,1'i (`5.486` metod, `+445` birebir eşleşme)** orijinal kaynak kodun decompile çıktısıyla karakteri karakterine birebir aynı (`identical`), eksik metod **0**.
 > - **Bee Colony** (`1.0.4`): **`4.635 / 5.007` (%92,6)** lift (`+69` metot), **0 Roslyn hatası**; 44/44 end-to-end C# round-trip programı orijinalle birebir aynı çıktıyı üretiyor.
 

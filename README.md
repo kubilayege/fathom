@@ -125,6 +125,8 @@ A lambda, local function or state machine method that lifted is written inside t
 
 The files of an assembly compile together once each not-lifted body gets a `throw null;` back. `tools/corpus/compile-cli-cs.sh` does that and runs Roslyn against Unity 6000.0's reference assemblies and the build's other assemblies. Bee Colony's `Assembly-CSharp` (680 files) compiles with no errors.
 
+Compiling does not show that the code is right, so [tools/difftest](tools/difftest/README.md) runs a method's ARM64 code and its lifted code on the same inputs and compares the calls, memory, results and exceptions. Over `Assembly-CSharp` of the 18 corpus games (December 25, 2026, four runs per method), 107,041 of 114,115 methods behaved the same, 8 differed and 7,066 could not be compared. [docs/LIFT_STATUS.md](docs/LIFT_STATUS.md) lists the 8.
+
 ### What "not lifted" means
 
 The lifter reads a method's ARM64 code back as typed IL. Where it meets something it does not model, it stops for that method instead of guessing, and the method falls back to pseudocode. The reason is in the comment, in `methods.jsonl` and, counted, in `summary.json`. The most common reasons are inlined base-library code that uses private fields of another assembly, loads and stores through addresses the lifter cannot type, structs whose bytes are merged or packed, and exception handlers. Three other cases say so in their reason:
@@ -138,7 +140,7 @@ A lifter failure on one method, a panic included, affects only that method. If t
 ### Limits
 
 - Everything in the listing's Limits applies. The C# writer needs the same metadata versions as the listing.
-- In builds protected by Google Play PairIP, the metadata usages a method reads (string literals, classes, fields) are encrypted on disk. Those methods are not lifted and show pseudocode with the usages unnamed. In the ten-game corpus this covers 3,559 methods in four games.
+- In builds protected by Google Play PairIP, the metadata usages a method reads (string literals, classes, fields) are encrypted on disk. Those methods are not lifted and show pseudocode with the usages unnamed. In the first ten games of the corpus this covers 3,559 methods in four games.
 - Lifting is the slow part. It runs in parallel on all cores, and which bodies lift is decided per worker thread, so a machine with a different core count can lift a different handful of methods.
 - Exception handlers are lifted to `try`/`catch`/`finally` only where their landing pads have a shape the lifter models. Other methods with handlers fall back to pseudocode (`exception handling not supported`).
 
