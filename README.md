@@ -18,13 +18,15 @@ fathom decompile INPUT... -m Bee.Tick      # print the matching methods instead
 fathom decompile INPUT... --csharp -o out  # C#, one file per type (see "C# output")
 fathom methods INPUT... [--json]           # address, length, type, method and signature
 fathom types INPUT... --json               # fields with offsets, enum values, base class
+fathom symbol-index INPUT... -o build.json # reusable versioned method index for crash symbolication
+fathom symbolicate --index build.json --address 0x2CC87A0
 ```
 
 `INPUT` is any of:
 
-- an Android APK, or the base APK plus the `arm64-v8a` / `armeabi-v7a` split of a split install
+- an Android APK, an Android App Bundle (`.aab`), or the base APK plus the `arm64-v8a` / `armeabi-v7a` split of a split install
 - a folder that holds those APKs, or an XAPK or APKS bundle of them
-- an iOS `.ipa` archive, an extracted `.app` bundle, or `UnityFramework` together with `global-metadata.dat`
+- an iOS `.ipa` archive, an `.xcarchive`, an extracted `.app` bundle, or `UnityFramework` together with `global-metadata.dat`
 - `libil2cpp.so` (ARM64 or `armeabi-v7a`) together with its `global-metadata.dat`, or a folder with both
 
 `decompile` writes into the output folder (`<input name>.fathom` when `-o` is absent):
@@ -152,6 +154,72 @@ On an Apple M5 with 24 GiB (10 cores), December 5, 2026, from the extracted APKs
 Lifting takes most of the time: 43 s of Bee Colony's 53 s, and 471 s of Cat Block Jam's 508 s. Writing the C# takes 2 to 10 s and the pseudocode for the methods that do not lift 8 to 29 s. Bee Colony's default selection includes PrimeTween, whose struct-heavy code accounts for 750 of its 1,260 methods that do not lift. Its `Assembly-CSharp` alone (`-a Assembly-CSharp`) lifts 4,549 of 5,007 methods (90.9%).
 
 A single method (`-m`) takes 2.9 s for `Game.Colony.Simulation.Bee.AdvancePhase` in Bee Colony, and 1.7 s and 3.6 s for one method each in Gift Sort and Cat Block Jam. Two runs write byte-identical `cs` folders and `methods.jsonl`: checked for Bee Colony's default selection, and for the `Assembly-CSharp` of Bee Colony and Pile Pop. For `Assembly-CSharp`, the lifter's counts equal those of `tools/corpus/run.sh` on the same game. `FATHOM_GAME=... cargo test --release --test game -- --ignored` checks this, and passes on Bee Colony (version 31) and Pile Pop (version 39, PairIP).
+
+## Crash symbolication
+
+Build a reusable, versioned (`schemaVersion: 1`) IL2CPP method index once at build time, then resolve single or batched crash addresses deterministically without re-parsing the binary:
+
+```sh
+# Build once at build time (Android APK/AAB or iOS IPA/.app/.xcarchive)
+fathom symbol-index game.aab -o build-arm64.json --symbols game-IL2CPP.symbols.zip
+fathom symbol-index game.aab --abi armeabi-v7a -o build-arm32.json --symbols game-IL2CPP.symbols.zip
+fathom symbol-index Game.app -o build-ios.json --symbols UnityFramework.framework.dSYM
+
+# Single static virtual address (or module offset when preferredImageBase is 0x0)
+fathom symbolicate --index build-arm64.json --address 0x2CC87A0
+
+# Runtime PC with ASLR load address (or --slide) and Build ID / UUID verification
+fathom symbolicate --index build-ios.json \
+  --uuid D40A1B24-21B8-3538-AF58-5A827B4244F4 \
+  --module UnityFramework --arch arm64 \
+  --load-address 0x104abc000 --address 0x1078dc790
+
+# Multi-frame batch via stdin or JSON file
+fathom symbolicate --index build-arm64.json --frames frames.json
+```
+
+### Build identity and verification
+
+Each index records the binary's format (`elf` / `mach-o`), architecture and ABI (`aarch64`/`arm64-v8a`, `arm`/`armeabi-v7a`, `aarch64`/`arm64`), module name (`DT_SONAME` / `LC_ID_DYLIB`), GNU Build ID (`NT_GNU_BUILD_ID`) or Mach-O `LC_UUID`, preferred image base, load segments, and executable code sections.
+
+- Passing `--build-id` (or `--uuid`), `--module`, or `--arch` to `symbolicate` rejects mismatched or unverifiable indexes with a non-zero exit code instead of silently resolving against the wrong build.
+- Passing `--symbols` to `symbol-index` verifies the Build ID / UUID match between the binary and the debug symbols before using them.
+- If a binary has no GNU Build ID or `LC_UUID`, the index sets `buildId: null`, `buildIdKind: "missing"`, and adds an explicit warning.
+
+### Supported address formats and conversions
+
+Addresses must be `0x`-prefixed hex or non-negative decimal integers. Bare hex without `0x`, negative values, trailing characters, overflow, and conflicting flags (`--load-address` with `--slide`, `--runtime-pc` without an ASLR base/slide, `--offset` with `--slide`) are rejected rather than guessed.
+
+| Input form | Meaning | Conversion to `staticVa` |
+| --- | --- | --- |
+| `--address ADDR` (default) | Static virtual address (or runtime PC when paired with `--load-address` / `--slide`) | `ADDR` (or ASLR conversion) |
+| `--offset ADDR` / `--address-kind module-offset` | Module-relative offset from loaded image base (`imageOffset` / `rel_pc`) | `preferredImageBase + ADDR` |
+| `--runtime-pc ADDR` + `--load-address BASE` | Runtime PC with ASLR load base | `preferredImageBase + (ADDR - BASE)` |
+| `--runtime-pc ADDR` + `--slide SLIDE` | Runtime PC with ASLR slide / ELF load bias | `ADDR - SLIDE` |
+| `--file-offset ADDR` | Raw binary file offset | Mapped through `PT_LOAD` / `LC_SEGMENT_64` (`seg.vmaddr + (ADDR - seg.fileOffset)`) |
+
+On binaries with a non-zero `preferredImageBase` (such as static iOS executables at `0x100000000`), passing a small offset with `--address` (static VA) is reported as `out_of_range` instead of guessing it was a module offset. On ARM32 (`armeabi-v7a`), Thumb bit 0 is normalized for lookup and reported in `input.thumbBitSet` and `thumb`.
+
+### Provenance, bounds, confidence, and generic sharing
+
+Every frame result reports `status` (`resolved`, `estimated`, `ambiguous`, `unknown`, `out_of_range`), `matchKind` (`exact_start`, `in_method`, `none`), `confidence` (`exact`, `high`, `medium`, `low`, `ambiguous`, `none`), `estimated`, `evidenceSource`, `boundsSource`, `resolvedAddress`, and `candidates`.
+
+- **Exact bounds (`debug_symbol`)**: When matched ELF `.symtab` `STT_FUNC` sizes are provided via `--symbols`, interior offsets inside `[start, start + st_size)` report `status: "resolved"`, `confidence: "high"`, `estimated: false`; addresses past `start + st_size` fall cleanly into `unknown` gaps.
+- **Estimated bounds**: Without exact ELF symbol sizes, `symbol-index` tightens ranges with binary-internal tables where available (`elf_eh_frame` on stripped Android ARM64, `macho_function_starts` on stripped iOS ARM64, `arm_exidx` on stripped Android ARM32, or `dsym_symtab` when a Mach-O `.dSYM` is supplied) before falling back to `il2cpp_next_start_estimate` (the next registered IL2CPP method start). Interior matches using non-exact bounds are always marked `status: "estimated"`, `estimated: true` (`confidence: "medium"` for unwind/function-start/dSYM tables, `"low"` for raw next-IL2CPP-start estimates). Fathom never presents heuristic bounds or decompiled lines as C# source lines.
+- **Shared bodies and generics**: Multiple methods sharing an address (ICF), multiple `MethodSpec` instantiations sharing a body (`sharedGenericInstances`), and Unity Full Generic Sharing placeholder bodies (`__Il2CppFullySharedGenericType` / `__Il2CppFullySharedGenericStructType`) report `status: "ambiguous"`, `confidence: "ambiguous"`, and `genericSharing`. Canonical `Object` reference-type generic bodies include `genericSharing: "canonical_object"` with an explicit warning.
+- **Limits**: OS/system library symbols (Android `libc`/`libart`, Apple `UIKit`/`Foundation`), inlined C++/managed callees within a function body, C# source file/line mapping, and encrypted `global-metadata.dat` builds are out of scope. On stripped ARM32 builds without `--symbols`, `.ARM.exidx` omits small leaf/veneer functions so post-end gap misattribution remains possible (all such interior hits stay marked `estimated`).
+
+### Independent validation harness
+
+`tools/verify-symbolication.py` cross-checks `fathom symbol-index` and `fathom symbolicate` against independent toolchain symbols (`llvm-nm -S`, `llvm-readelf`, `nm`, `dwarfdump`) across start addresses, interior offsets, post-end gaps, and non-managed native functions inside the `il2cpp` section:
+
+```sh
+python3 tools/verify-symbolication.py --fathom ./target/release/fathom android \
+  --input /path/to/app.aab --symbols /path/to/IL2CPP.symbols.zip --abi arm64-v8a
+
+python3 tools/verify-symbolication.py --fathom ./target/release/fathom ios \
+  --input /path/to/App.app --dsym /path/to/UnityFramework.framework.dSYM
+```
 
 ## Binary-level commands
 

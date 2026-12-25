@@ -153,6 +153,8 @@ pub(crate) struct Instance {
     pub(crate) address: u64,
     /// The type arguments it was compiled for.
     pub(crate) arguments: String,
+    /// Other type argument lists that IL2CPP compiled to the exact same native body address.
+    pub(crate) shared_arguments: Vec<String>,
     /// The struct it returns, when the declared return type is a type argument.
     pub(crate) return_type_def: Option<u32>,
 }
@@ -1067,7 +1069,7 @@ impl Index {
         let (table, table_count) = registration.generic_table;
         let (specs, spec_count) = registration.method_specs;
         let (instances, instance_count) = registration.generic_instances;
-        let mut seen: HashSet<(u32, u64)> = HashSet::new();
+        let mut seen: HashMap<(u32, u64), usize> = HashMap::new();
         let stride = registration.generic_table_stride;
         for row in 0..table_count {
             let (Some(spec), Some(pointer_index)) = (
@@ -1097,7 +1099,7 @@ impl Index {
             let Some(method) = methods.get_mut(definition as usize) else {
                 continue;
             };
-            if method.address.is_some() || !seen.insert((definition, address)) {
+            if method.address.is_some() {
                 continue;
             }
             let [class_arguments, method_arguments] =
@@ -1115,6 +1117,16 @@ impl Index {
                 .chain(&method_arguments)
                 .map(|&argument| builder.type_name(argument, false, 0))
                 .collect();
+            let arguments_text = arguments.join(", ");
+            if let Some(&existing_idx) = seen.get(&(definition, address)) {
+                let existing = &mut method.instances[existing_idx];
+                if existing.arguments != arguments_text
+                    && !existing.shared_arguments.iter().any(|a| a == &arguments_text)
+                {
+                    existing.shared_arguments.push(arguments_text);
+                }
+                continue;
+            }
             let return_type_def = method.return_parameter.and_then(|(of_method, position)| {
                 let list = if of_method {
                     &method_arguments
@@ -1126,14 +1138,21 @@ impl Index {
                     .then(|| u32::try_from(signature.data).ok())
                     .flatten()
             });
+            let idx = method.instances.len();
+            seen.insert((definition, address), idx);
             method.instances.push(Instance {
                 address,
-                arguments: arguments.join(", "),
+                arguments: arguments_text,
+                shared_arguments: Vec::new(),
                 return_type_def,
             });
         }
         for method in &mut methods {
             method.instances.sort_by_key(|instance| instance.address);
+            for instance in &mut method.instances {
+                instance.shared_arguments.sort();
+                instance.shared_arguments.dedup();
+            }
         }
 
         starts.sort_unstable();
@@ -1199,6 +1218,10 @@ impl Index {
 
     pub(crate) fn is_thumb(&self, address: u64) -> bool {
         self.is_32bit() && self.thumb_entries.contains(&(address & !1))
+    }
+
+    pub(crate) fn starts(&self) -> &[u64] {
+        &self.starts
     }
 
     pub(crate) fn file_offset(&self, address: u64) -> Option<u64> {

@@ -1,5 +1,5 @@
 //! Finds the IL2CPP library and its metadata in whatever the user points at:
-//! Android APKs/XAPKs/APKS, iOS IPAs/`.app` bundles, a folder of them, or the two files.
+//! Android APKs/AABs/XAPKs/APKS, iOS IPAs/`.app`/`.xcarchive` bundles, a folder of them, or the two files.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -13,10 +13,21 @@ use crate::inspect::Result;
 const LIBRARY_MEMBER: &str = "lib/arm64-v8a/libil2cpp.so";
 const ARM32_LIBRARY_MEMBER: &str = "lib/armeabi-v7a/libil2cpp.so";
 const METADATA_MEMBER: &str = "assets/bin/Data/Managed/Metadata/global-metadata.dat";
+const AAB_LIBRARY_MEMBER: &str = "base/lib/arm64-v8a/libil2cpp.so";
+const AAB_ARM32_LIBRARY_MEMBER: &str = "base/lib/armeabi-v7a/libil2cpp.so";
+const AAB_METADATA_MEMBER: &str = "base/assets/bin/Data/Managed/Metadata/global-metadata.dat";
 const IOS_FRAMEWORK_MEMBER: &str = "Frameworks/UnityFramework.framework/UnityFramework";
 const IOS_METADATA_MEMBER: &str = "Data/Managed/Metadata/global-metadata.dat";
 const IOS_FRAMEWORK_METADATA_MEMBER: &str =
     "Frameworks/UnityFramework.framework/Data/Managed/Metadata/global-metadata.dat";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum AbiPreference {
+    #[default]
+    Auto,
+    Arm64,
+    Arm32,
+}
 const MAX_LIBRARY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_METADATA_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_NESTED_APK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -181,9 +192,13 @@ fn normalize_library_part(mut part: Part) -> Result<Part> {
 }
 
 pub(crate) fn load(inputs: &[PathBuf]) -> Result<Game> {
+    load_with_abi(inputs, AbiPreference::Auto)
+}
+
+pub(crate) fn load_with_abi(inputs: &[PathBuf], abi: AbiPreference) -> Result<Game> {
     if inputs.is_empty() {
         return Err(
-            "Give an APK/IPA, an .app bundle, a folder of split APKs, or libil2cpp.so/UnityFramework with global-metadata.dat"
+            "Give an APK/AAB/IPA, an .app/.xcarchive bundle, a folder of split APKs, or libil2cpp.so/UnityFramework with global-metadata.dat"
                 .into(),
         );
     }
@@ -203,18 +218,39 @@ pub(crate) fn load(inputs: &[PathBuf]) -> Result<Game> {
                     push_candidate(&mut files, path.clone(), false);
                 }
             }
-            // An unpacked APK keeps the two files at their package paths.
-            for (member, trusted) in [(LIBRARY_MEMBER, true), (METADATA_MEMBER, false)] {
-                let path = input.join(member);
-                if path.is_file() {
-                    push_candidate(&mut files, path, trusted);
+            // An unpacked APK or AAB keeps the two files at their package paths.
+            for (arm64_member, arm32_member, meta_member) in [
+                (LIBRARY_MEMBER, ARM32_LIBRARY_MEMBER, METADATA_MEMBER),
+                (AAB_LIBRARY_MEMBER, AAB_ARM32_LIBRARY_MEMBER, AAB_METADATA_MEMBER),
+            ] {
+                let meta_path = input.join(meta_member);
+                if meta_path.is_file() {
+                    push_candidate(&mut files, meta_path, false);
+                }
+                let arm64_path = input.join(arm64_member);
+                let arm32_path = input.join(arm32_member);
+                match abi {
+                    AbiPreference::Auto => {
+                        if arm64_path.is_file() {
+                            push_candidate(&mut files, arm64_path, true);
+                        }
+                        if arm32_path.is_file() && !fallback_files.contains(&arm32_path) {
+                            fallback_files.push(arm32_path);
+                        }
+                    }
+                    AbiPreference::Arm64 => {
+                        if arm64_path.is_file() {
+                            push_candidate(&mut files, arm64_path, true);
+                        }
+                    }
+                    AbiPreference::Arm32 => {
+                        if arm32_path.is_file() {
+                            push_candidate(&mut files, arm32_path, true);
+                        }
+                    }
                 }
             }
-            let arm32_path = input.join(ARM32_LIBRARY_MEMBER);
-            if arm32_path.is_file() && !fallback_files.contains(&arm32_path) {
-                fallback_files.push(arm32_path);
-            }
-            // Extracted `.app` bundle, Xcode export folder, or unpacked `.ipa` (`Payload/*.app`).
+            // Extracted `.app` bundle, Xcode export folder, `.xcarchive`, or unpacked `.ipa` (`Payload/*.app`).
             discover_app_dir(input, &mut files);
             for path in &inside {
                 if path.is_dir()
@@ -225,22 +261,23 @@ pub(crate) fn load(inputs: &[PathBuf]) -> Result<Game> {
                     discover_app_dir(path, &mut files);
                 }
             }
-            let payload_dir = input.join("Payload");
-            if payload_dir.is_dir()
-                && let Ok(entries) = std::fs::read_dir(&payload_dir)
-            {
-                let mut apps: Vec<PathBuf> = entries
-                    .filter_map(|entry| Some(entry.ok()?.path()))
-                    .filter(|path| {
-                        path.is_dir()
-                            && path
-                                .extension()
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-                    })
-                    .collect();
-                apps.sort();
-                for app in apps {
-                    discover_app_dir(&app, &mut files);
+            for apps_parent in [input.join("Payload"), input.join("Products/Applications")] {
+                if apps_parent.is_dir()
+                    && let Ok(entries) = std::fs::read_dir(&apps_parent)
+                {
+                    let mut apps: Vec<PathBuf> = entries
+                        .filter_map(|entry| Some(entry.ok()?.path()))
+                        .filter(|path| {
+                            path.is_dir()
+                                && path
+                                    .extension()
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+                        })
+                        .collect();
+                    apps.sort();
+                    for app in apps {
+                        discover_app_dir(&app, &mut files);
+                    }
                 }
             }
         } else {
@@ -260,10 +297,26 @@ pub(crate) fn load(inputs: &[PathBuf]) -> Result<Game> {
                     .file_name()
                     .is_some_and(|name| name.to_string_lossy().contains("il2cpp"));
                 if *trusted || named || inputs.iter().any(|input| input == path) {
-                    found.library.push(read_file(path, MAX_LIBRARY_BYTES)?);
+                    let part = read_file(path, MAX_LIBRARY_BYTES)?;
+                    let class = part.bytes.get(4).copied();
+                    let matches_abi = match abi {
+                        AbiPreference::Auto => true,
+                        AbiPreference::Arm64 => class == Some(2),
+                        AbiPreference::Arm32 => class == Some(1),
+                    };
+                    if matches_abi {
+                        found.library.push(part);
+                    } else if let Some(c) = class {
+                        let label = if c == 2 { "arm64-v8a" } else { "armeabi-v7a" };
+                        found.other_abis.push(label.to_owned());
+                    }
                 }
             }
             magic if is_macho_magic(magic) => {
+                if abi == AbiPreference::Arm32 {
+                    found.other_abis.push("arm64".to_owned());
+                    continue;
+                }
                 let named = path.file_name().is_some_and(|name| {
                     let s = name.to_string_lossy();
                     s == "UnityFramework" || s.contains("il2cpp")
@@ -277,13 +330,13 @@ pub(crate) fn load(inputs: &[PathBuf]) -> Result<Game> {
             [b'P', b'K', 3, 4] => {
                 let archive = ZipArchive::new(File::open(path)?)
                     .map_err(|error| format!("{}: {error}", path.display()))?;
-                scan_archive(archive, &path.display().to_string(), true, &mut found)?;
+                scan_archive(archive, &path.display().to_string(), true, abi, &mut found)?;
             }
             _ => {}
         }
     }
 
-    if found.library.is_empty() {
+    if abi == AbiPreference::Auto && found.library.is_empty() {
         for path in &fallback_files {
             if files.iter().any(|(existing, _)| existing == path) {
                 continue;
@@ -298,16 +351,31 @@ pub(crate) fn load(inputs: &[PathBuf]) -> Result<Game> {
 
     let libraries = if !found.library.is_empty() {
         found.library
-    } else {
+    } else if abi == AbiPreference::Auto {
         found.fallback_library
+    } else {
+        Vec::new()
     };
     let library =
         single(libraries, "IL2CPP library (libil2cpp.so or UnityFramework)").map_err(|error| {
             if !found.other_abis.is_empty() {
-                format!(
-                    "The input has libil2cpp.so only for {}; this build supports arm64-v8a and armeabi-v7a",
-                    found.other_abis.join(", ")
-                )
+                let mut abis: Vec<String> = found.other_abis.clone();
+                abis.sort();
+                abis.dedup();
+                match abi {
+                    AbiPreference::Auto => format!(
+                        "The input has libil2cpp.so only for {}; this build supports arm64-v8a and armeabi-v7a",
+                        abis.join(", ")
+                    ),
+                    AbiPreference::Arm64 => format!(
+                        "Requested ABI arm64-v8a was not found; input has {}",
+                        abis.join(", ")
+                    ),
+                    AbiPreference::Arm32 => format!(
+                        "Requested ABI armeabi-v7a was not found; input has {}",
+                        abis.join(", ")
+                    ),
+                }
             } else if found.mono {
                 "This is a Mono build (managed DLLs, no IL2CPP library); use a .NET decompiler for it"
                     .to_owned()
@@ -392,6 +460,7 @@ fn scan_archive<R: Read + Seek>(
     mut archive: ZipArchive<R>,
     origin: &str,
     outer: bool,
+    abi: AbiPreference,
     found: &mut Found,
 ) -> Result<()> {
     let names: Vec<String> = archive
@@ -442,7 +511,9 @@ fn scan_archive<R: Read + Seek>(
         }
     }
 
-    let has_arm64 = names.iter().any(|name| name == LIBRARY_MEMBER);
+    let has_arm64 = names
+        .iter()
+        .any(|name| name == LIBRARY_MEMBER || name == AAB_LIBRARY_MEMBER);
     for name in names {
         enum Kind {
             Library,
@@ -451,18 +522,44 @@ fn scan_archive<R: Read + Seek>(
             NestedApk,
         }
         let (kind, limit) = match name.as_str() {
-            LIBRARY_MEMBER => (Kind::Library, MAX_LIBRARY_BYTES),
-            ARM32_LIBRARY_MEMBER if !has_arm64 => (Kind::FallbackLibrary, MAX_LIBRARY_BYTES),
-            ARM32_LIBRARY_MEMBER => continue,
-            METADATA_MEMBER => (Kind::Metadata, MAX_METADATA_BYTES),
-            _ if ipa_libraries.contains(&name) => (Kind::Library, MAX_LIBRARY_BYTES),
+            LIBRARY_MEMBER | AAB_LIBRARY_MEMBER => match abi {
+                AbiPreference::Auto | AbiPreference::Arm64 => (Kind::Library, MAX_LIBRARY_BYTES),
+                AbiPreference::Arm32 => {
+                    found.other_abis.push("arm64-v8a".to_owned());
+                    continue;
+                }
+            },
+            ARM32_LIBRARY_MEMBER | AAB_ARM32_LIBRARY_MEMBER => match abi {
+                AbiPreference::Auto if !has_arm64 => (Kind::FallbackLibrary, MAX_LIBRARY_BYTES),
+                AbiPreference::Auto => continue,
+                AbiPreference::Arm32 => (Kind::Library, MAX_LIBRARY_BYTES),
+                AbiPreference::Arm64 => {
+                    found.other_abis.push("armeabi-v7a".to_owned());
+                    continue;
+                }
+            },
+            METADATA_MEMBER | AAB_METADATA_MEMBER => (Kind::Metadata, MAX_METADATA_BYTES),
+            _ if ipa_libraries.contains(&name) => {
+                if abi == AbiPreference::Arm32 {
+                    found.other_abis.push("arm64".to_owned());
+                    continue;
+                }
+                (Kind::Library, MAX_LIBRARY_BYTES)
+            }
             _ if ipa_metadata.contains(&name) => (Kind::Metadata, MAX_METADATA_BYTES),
             // XAPK and APKS bundles carry the APKs as members.
             _ if outer && name.ends_with(".apk") => (Kind::NestedApk, MAX_NESTED_APK_BYTES),
             _ => {
-                if name.starts_with("lib/") && name.ends_with("/libil2cpp.so") {
-                    found.other_abis.push(name[4..name.len() - 13].to_owned());
-                } else if name.starts_with("assets/bin/Data/Managed/") && name.ends_with(".dll") {
+                if let Some(abi_name) = name
+                    .strip_prefix("lib/")
+                    .or_else(|| name.strip_prefix("base/lib/"))
+                    .and_then(|rest| rest.strip_suffix("/libil2cpp.so"))
+                {
+                    found.other_abis.push(abi_name.to_owned());
+                } else if (name.starts_with("assets/bin/Data/Managed/")
+                    || name.starts_with("base/assets/bin/Data/Managed/"))
+                    && name.ends_with(".dll")
+                {
                     found.mono = true;
                 }
                 continue;
@@ -488,7 +585,7 @@ fn scan_archive<R: Read + Seek>(
             }),
             Kind::NestedApk => {
                 if let Ok(nested) = ZipArchive::new(Cursor::new(bytes)) {
-                    scan_archive(nested, &part_origin, false, found)?;
+                    scan_archive(nested, &part_origin, false, abi, found)?;
                 }
             }
         }
@@ -601,7 +698,7 @@ mod tests {
         // Verify in-memory scan_archive directly
         let mut found = Found::default();
         let archive = ZipArchive::new(Cursor::new(&ipa_bytes)).unwrap();
-        scan_archive(archive, "Game.ipa", true, &mut found).unwrap();
+        scan_archive(archive, "Game.ipa", true, AbiPreference::Auto, &mut found).unwrap();
         assert_eq!(found.library.len(), 1);
         assert_eq!(found.library[0].bytes, framework);
         assert!(found.library[0].origin.ends_with("UnityFramework"));
@@ -783,5 +880,49 @@ mod tests {
         .unwrap();
         let game = load(&[splits_dir]).unwrap();
         assert_eq!(game.library.bytes, arm64);
+    }
+
+    #[test]
+    fn aab_and_xcarchive_discovery_and_abi_selection() {
+        let arm64 = minimal_elf(2, b"AAB_ARM64");
+        let arm32 = minimal_elf(1, b"AAB_ARM32");
+        let metadata = minimal_metadata();
+
+        let dir = TempDir::new("aab-xcarchive");
+        let aab_path = dir.0.join("game.aab");
+        std::fs::write(
+            &aab_path,
+            build_zip(&[
+                (AAB_LIBRARY_MEMBER, &arm64),
+                (AAB_ARM32_LIBRARY_MEMBER, &arm32),
+                (AAB_METADATA_MEMBER, &metadata),
+            ]),
+        )
+        .unwrap();
+
+        let auto_game = load(&[aab_path.clone()]).unwrap();
+        assert_eq!(auto_game.library.bytes, arm64);
+        assert!(auto_game.library.origin.ends_with(AAB_LIBRARY_MEMBER));
+        assert_eq!(auto_game.metadata.bytes, metadata);
+
+        let arm32_game = load_with_abi(&[aab_path.clone()], AbiPreference::Arm32).unwrap();
+        assert_eq!(arm32_game.library.bytes, arm32);
+        assert!(arm32_game.library.origin.ends_with(AAB_ARM32_LIBRARY_MEMBER));
+
+        // `.xcarchive` with Products/Applications/Game.app
+        const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+        let framework = minimal_thin_macho(CPU_TYPE_ARM64, b"XCARCHIVE_FW");
+        let xcarchive = dir.0.join("Build.xcarchive");
+        let app = xcarchive.join("Products/Applications/Game.app");
+        let fw_dir = app.join("Frameworks/UnityFramework.framework");
+        let meta_dir = app.join("Data/Managed/Metadata");
+        std::fs::create_dir_all(&fw_dir).unwrap();
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        std::fs::write(fw_dir.join("UnityFramework"), &framework).unwrap();
+        std::fs::write(meta_dir.join("global-metadata.dat"), &metadata).unwrap();
+
+        let ios_game = load(&[xcarchive]).unwrap();
+        assert_eq!(ios_game.library.bytes, framework);
+        assert_eq!(ios_game.metadata.bytes, metadata);
     }
 }

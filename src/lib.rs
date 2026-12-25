@@ -19,6 +19,8 @@ mod fathom_cs;
 mod fathom_decompile;
 pub use fathom_decompile::{PseudocodeRequest, pseudocode};
 mod fathom_input;
+mod symbol_binary;
+mod symbolicate;
 
 use std::env;
 use std::fs::File;
@@ -32,10 +34,14 @@ const GAME_HELP: &str = "Usage:
   PROGRAM info INPUT... [options]
   PROGRAM methods INPUT... [options]
   PROGRAM types INPUT... [options]
+  PROGRAM symbol-index INPUT... [-o FILE] [options]
+  PROGRAM symbolicate --index FILE --address ADDR [options]
 
-Decompile a Unity IL2CPP game to readable pseudocode, or list what it holds.
-INPUT is an APK (the base plus its arm64 split), a folder or XAPK/APKS bundle of
-them, or libil2cpp.so together with its global-metadata.dat.
+Decompile a Unity IL2CPP game to readable pseudocode, list what it holds, or
+build a reusable method index to symbolicate IL2CPP crash addresses.
+INPUT is an APK (the base plus its arm64 split), an AAB, a folder or XAPK/APKS
+bundle of them, an iOS IPA/.app/.xcarchive, or libil2cpp.so/UnityFramework
+together with its global-metadata.dat.
 
 decompile writes one listing per type under DIR/code, every method as a row of
 DIR/methods.jsonl and a DIR/summary.json. With --csharp it writes C# instead,
@@ -44,6 +50,9 @@ pseudocode in a comment where it does not lift. With --type or --method and no
 -o it prints the selected methods instead. Without options it takes the
 studio's own code: every assembly except the runtime and the engine, minus
 bundled libraries.
+
+Use `PROGRAM symbol-index --help` and `PROGRAM symbolicate --help` for crash
+symbolication options.
 ";
 
 const BINARY_HELP: &str = "
@@ -122,6 +131,10 @@ fn run(program: &'static str, out: &mut impl Write) -> inspect::Result<()> {
         Some("info") => game(|options, out| fathom::info(options, out), out),
         Some("methods") => game(|options, out| fathom::methods(options, out), out),
         Some("types") => game(|options, out| fathom::types(options, out), out),
+        Some("symbol-index") => symbolicate::index_command(program, args[1..].iter().cloned(), out),
+        Some("symbolicate") => {
+            symbolicate::symbolicate_command(program, args[1..].iter().cloned(), out)
+        }
         _ => binary_command(program, args.into_iter(), out),
     }
 }
