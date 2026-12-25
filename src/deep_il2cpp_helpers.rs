@@ -30,6 +30,70 @@ pub(crate) fn recognize_helpers(
     helpers
 }
 
+/// The names of the runtime helpers among `candidates` that the C# lifter
+/// recognizes, or none when it cannot read the build.
+pub(crate) fn lifter_helpers(
+    library: &[u8],
+    metadata: &[u8],
+    candidates: impl IntoIterator<Item = u64>,
+) -> BTreeMap<u64, String> {
+    use fathom_il2cpp::{image::Image, lift::runtime::Runtime, metadata::Metadata};
+    let Ok(image) = Image::parse(library) else {
+        return BTreeMap::new();
+    };
+    let Ok(metadata) = Metadata::parse(metadata) else {
+        return BTreeMap::new();
+    };
+    let Ok(registration) = fathom_il2cpp::registration::Registration::find(&image, &metadata)
+    else {
+        return BTreeMap::new();
+    };
+    let runtime = Runtime::new(&image, &metadata, &registration);
+    candidates
+        .into_iter()
+        .filter_map(|address| Some((address, lifter_helper_name(runtime.helper(address)?)?)))
+        .collect()
+}
+
+fn lifter_helper_name(helper: fathom_il2cpp::lift::runtime::Helper) -> Option<String> {
+    use fathom_il2cpp::lift::runtime::Helper;
+    let name = match helper {
+        Helper::ObjectNew => "object_new",
+        Helper::Box => "box",
+        Helper::Unbox => "unbox",
+        Helper::NewArray => "array_new",
+        Helper::ClassInit | Helper::ClassInitReturn => "runtime_class_init",
+        Helper::Raise => "raise_exception",
+        Helper::WriteBarrier => "write_barrier",
+        Helper::IsInst => "is_inst",
+        Helper::MetadataInit => "initialize_runtime_metadata",
+        Helper::MetadataInitInline => "initialize_runtime_metadata_inline",
+        Helper::MethodRgctxInit => "initialize_method_rgctx",
+        Helper::GetGenericVirtualMethod => "get_generic_virtual_method",
+        Helper::InterfaceInvokeSlowPath => "get_interface_method",
+        Helper::NullCheck => "null_check",
+        Helper::MemoryBarrier => "memory_barrier",
+        Helper::CompareExchange64 => "atomic_compare_exchange_pointer",
+        Helper::IsAssignableFrom => "class_is_assignable_from",
+        Helper::ArrayElementTypeCheck => "array_element_type_check",
+        Helper::ArraySetAt => "array_set_at",
+        Helper::RaiseNamed(exception) => {
+            // NullReferenceException -> raise_null_reference_exception
+            let mut name = "il2cpp_codegen_raise".to_owned();
+            for c in exception.chars() {
+                if c.is_ascii_uppercase() {
+                    name.push('_');
+                }
+                name.push(c.to_ascii_lowercase());
+            }
+            return Some(name);
+        }
+        // Imports, which the stub table names.
+        _ => return None,
+    };
+    Some(format!("il2cpp_codegen_{name}"))
+}
+
 fn identify(
     file: &object::File<'_>,
     address: u64,
@@ -330,10 +394,7 @@ fn executable_words(file: &object::File<'_>, address: u64, count: usize) -> Opti
         return None;
     }
     for section in file.sections() {
-        let SectionFlags::Elf { sh_flags, .. } = section.flags() else {
-            continue;
-        };
-        if !sh_flags.contains(object::elf::SHF_EXECINSTR) {
+        if !crate::inspect::is_executable(section.flags()) {
             continue;
         }
         if let Ok(Some(bytes)) = section.data_range(address, (count * 4) as u64)
@@ -352,13 +413,20 @@ fn executable_words(file: &object::File<'_>, address: u64, count: usize) -> Opti
 
 fn read_rodata_cstr(file: &object::File<'_>, address: u64) -> Option<String> {
     for section in file.sections() {
-        let SectionFlags::Elf { sh_flags, .. } = section.flags() else {
-            continue;
+        let read_only = match section.flags() {
+            SectionFlags::Elf { sh_flags, .. } => {
+                sh_flags.contains(object::elf::SHF_ALLOC)
+                    && !sh_flags.contains(object::elf::SHF_WRITE)
+                    && !sh_flags.contains(object::elf::SHF_EXECINSTR)
+            }
+            SectionFlags::MachO { flags, .. } => {
+                section.segment_name().ok().flatten() == Some("__TEXT")
+                    && !crate::inspect::is_executable(section.flags())
+                    && !matches!(flags.0 & 0xff, 0x01 | 0x0c)
+            }
+            _ => false,
         };
-        if !sh_flags.contains(object::elf::SHF_ALLOC)
-            || sh_flags.contains(object::elf::SHF_WRITE)
-            || sh_flags.contains(object::elf::SHF_EXECINSTR)
-        {
+        if !read_only {
             continue;
         }
         let start = section.address();

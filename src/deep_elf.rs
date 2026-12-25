@@ -30,8 +30,22 @@ fn verified_plt_stubs(file: &object::File<'_>) -> Option<BTreeMap<u64, String>> 
     match (file, file.architecture()) {
         (object::File::Elf64(image), Architecture::Aarch64) => verified_arm64_plt_stubs(image),
         (object::File::Elf32(image), Architecture::Arm) => verified_arm32_plt_stubs(image),
+        (object::File::MachO64(image), Architecture::Aarch64) => macho_stubs(image.data()),
         _ => None,
     }
+}
+
+/// The import stubs in a Mach-O image's `__stubs`, which its indirect symbol
+/// table names. They get the names an ELF PLT gives the same imports.
+fn macho_stubs(data: &[u8]) -> Option<BTreeMap<u64, String>> {
+    let image = fathom_il2cpp::image::Image::parse(data).ok()?;
+    Some(
+        image
+            .plt_symbols()
+            .into_iter()
+            .map(|(name, address)| (address, format!("{name}@plt")))
+            .collect(),
+    )
 }
 
 fn verified_arm64_plt_stubs(

@@ -10,8 +10,7 @@ use ghidra_decompiler::database::{Database, SymbolId};
 use ghidra_decompiler::flow::{ERROR_BADDATA, ERROR_OUTOFBOUNDS, ERROR_UNIMPLEMENTED};
 use ghidra_decompiler::program::Program;
 use object::{
-    Architecture, BinaryFormat, Object, ObjectKind, ObjectSection, ObjectSymbol, SectionFlags,
-    SymbolKind,
+    Architecture, BinaryFormat, Object, ObjectKind, ObjectSection, ObjectSymbol, SymbolKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -20,7 +19,7 @@ use crate::deep_il2cpp_dispatch::{DispatchResolution, ResolvedCall, ResolvedSwit
 use crate::deep_parameters::{self, RegisterParameters};
 use crate::deep_print::{self, CodeAnchor, PrintOutput};
 use crate::deep_types::HfaReturn;
-use crate::inspect::Result;
+use crate::inspect::{Result, is_executable};
 
 const MAX_SYMBOLS: usize = 20_000;
 const MAX_NAME_BYTES: usize = 512;
@@ -127,21 +126,24 @@ impl<'data> Elf<'data> {
             Architecture::Arm => !file.is_64(),
             _ => false,
         };
-        if file.format() != BinaryFormat::Elf
+        let known_format = match file.format() {
+            BinaryFormat::Elf => true,
+            // An iOS build's UnityFramework.
+            BinaryFormat::MachO => arch == Architecture::Aarch64,
+            _ => false,
+        };
+        if !known_format
             || !supported
             || !matches!(file.kind(), ObjectKind::Dynamic | ObjectKind::Executable)
             || !file.is_little_endian()
         {
-            return Err("Deep decompile expects a little-endian ARM64 or ARM32 ELF library".into());
+            return Err("Deep decompile expects a little-endian ARM64 or ARM32 ELF library, or an ARM64 Mach-O one".into());
         }
         let min_size = if arch == Architecture::Arm { 2 } else { 4 };
         let code: BTreeMap<_, _> = file
             .sections()
             .filter_map(|section| {
-                let SectionFlags::Elf { sh_flags, .. } = section.flags() else {
-                    return None;
-                };
-                if !sh_flags.contains(object::elf::SHF_EXECINSTR) {
+                if !is_executable(section.flags()) {
                     return None;
                 }
                 let (offset, file_size) = section.file_range()?;
@@ -688,7 +690,7 @@ fn compute_batch_facts(
         .copied()
         .filter(|addr| !known_method_addrs.contains(addr))
         .collect();
-    let helpers: BTreeMap<u64, String> = crate::deep_il2cpp_helpers::recognize_helpers(
+    let mut helpers: BTreeMap<u64, String> = crate::deep_il2cpp_helpers::recognize_helpers(
         &elf.file,
         unnamed_targets.iter().copied(),
         &plt_stubs,
@@ -696,6 +698,23 @@ fn compute_batch_facts(
     .into_iter()
     .map(|(addr, name)| (addr, name.to_owned()))
     .collect();
+    // The recognizer above knows the code the Android NDK compiles. Apple's
+    // clang writes these helpers differently, so ask the lifter, which finds
+    // them through the runtime's exports.
+    if elf.file.format() == BinaryFormat::MachO
+        && let Some(metadata) = metadata
+    {
+        let unknown = unnamed_targets
+            .iter()
+            .copied()
+            .filter(|address| !helpers.contains_key(address) && !plt_stubs.contains_key(address));
+        let found = crate::deep_il2cpp_helpers::lifter_helpers(
+            input,
+            &std::fs::read(metadata)?,
+            unknown,
+        );
+        helpers.extend(found);
+    }
     let dispatch = if let Some(metadata) = metadata {
         let regions = targets.iter().map(|method| {
             let address = method.address?;
@@ -1406,6 +1425,79 @@ fn write_json(out: &mut impl Write, record: &impl Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An ARM64 dylib with `__text`, `il2cpp` and one import stub.
+    fn macho_library() -> Vec<u8> {
+        fn name16(name: &str) -> [u8; 16] {
+            let mut bytes = [0; 16];
+            bytes[..name.len()].copy_from_slice(name.as_bytes());
+            bytes
+        }
+        let sections: [(&str, u64, u64, u32, u32); 3] = [
+            ("__text", 0x400, 0x10, 0x8000_0400, 0),
+            ("il2cpp", 0x410, 0x10, 0x8000_0400, 0),
+            ("__stubs", 0x420, 12, 0x8000_0408, 12),
+        ];
+        let segment_size = 72 + 80 * sections.len() as u32;
+        let mut out = Vec::new();
+        let words = |out: &mut Vec<u8>, words: &[u32]| {
+            out.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+        };
+        // MH_MAGIC_64, ARM64, MH_DYLIB, 3 commands
+        words(&mut out, &[0xfeed_facf, 0x0100_000c, 0, 6, 3, segment_size + 24 + 80, 0, 0]);
+        words(&mut out, &[0x19, segment_size]);
+        out.extend(name16("__TEXT"));
+        for value in [0u64, 0x1000, 0, 0x600] {
+            out.extend(value.to_le_bytes());
+        }
+        words(&mut out, &[5, 5, sections.len() as u32, 0]);
+        for (name, address, size, flags, stub_size) in sections {
+            out.extend(name16(name));
+            out.extend(name16("__TEXT"));
+            out.extend(address.to_le_bytes());
+            out.extend(size.to_le_bytes());
+            words(&mut out, &[address as u32, 2, 0, 0, flags, 0, stub_size, 0]);
+        }
+        // LC_SYMTAB: one undefined symbol; LC_DYSYMTAB: one indirect entry
+        words(&mut out, &[0x2, 24, 0x500, 1, 0x520, 14]);
+        let mut dysymtab = [0u32; 20];
+        dysymtab[..2].copy_from_slice(&[0xb, 80]);
+        dysymtab[14..16].copy_from_slice(&[0x540, 1]);
+        words(&mut out, &dysymtab);
+        out.resize(0x400, 0);
+        // `return field` in il2cpp; everything else returns
+        for _ in 0..4 {
+            words(&mut out, &[0xd65f_03c0]);
+        }
+        words(&mut out, &[0xb940_1000, 0xd65f_03c0, 0xd503_201f, 0xd503_201f]);
+        words(&mut out, &[0xd503_201f, 0xd503_201f, 0xd65f_03c0]);
+        out.resize(0x500, 0);
+        words(&mut out, &[1]);
+        out.extend([0x01, 0, 0, 0]);
+        out.extend(0u64.to_le_bytes());
+        out.resize(0x520, 0);
+        out.extend(b"\0___cxa_throw\0");
+        out.resize(0x540, 0);
+        words(&mut out, &[0]);
+        out.resize(0x600, 0);
+        out
+    }
+
+    #[test]
+    fn reads_an_ios_library() {
+        let input = macho_library();
+        let elf = Elf::parse(&input).unwrap();
+        assert_eq!(elf.address_at(0x410, 8), Some(0x410));
+        assert_eq!(managed_code(&elf.file), Some(0x410..0x420));
+        assert_eq!(
+            crate::deep_elf::terminal_import_stubs(&elf.file),
+            BTreeSet::from([0x420])
+        );
+        let mut out = Vec::new();
+        decompile(input, 0x410, &mut out).unwrap();
+        let row: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(row["code"].as_str().unwrap().contains("0x10"), "{row}");
+    }
 
     #[test]
     fn interactive_parameters_use_register_storage_instead_of_print_order() {

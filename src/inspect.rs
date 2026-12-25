@@ -138,7 +138,7 @@ impl<'data> Binary<'data> {
     }
 }
 
-fn is_executable(flags: SectionFlags) -> bool {
+pub(crate) fn is_executable(flags: SectionFlags) -> bool {
     match flags {
         SectionFlags::Elf { sh_flags, .. } => sh_flags.contains(object::elf::SHF_EXECINSTR),
         SectionFlags::MachO { flags, .. } => flags.intersects(
