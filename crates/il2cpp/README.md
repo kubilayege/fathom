@@ -471,8 +471,9 @@ Status on December 5, 2026:
   (`List<T>` code as games write it, sharing values with the code around it)
   and **`AwaitedStructs.cs`** (`await` on a task struct of another assembly,
   such as UniTask's; `tests/lib` holds the small library it uses). 46 of
-  the 50 recompiled programs print the same as the originals. In the
-  other four some methods do not lift yet, each with a reason:
+  the 51 recompiled programs print the same as the originals. In the
+  other five some methods do not lift, each with a reason:
+  **`CalledTwice.cs`** (one null test before several inlined calls),
   **`AwaitInTry.cs`** (one `await` in nested `try` blocks),
   **`EmptyStructs.cs`** (an empty struct used as a value),
   **`AwaitedValues.cs`** (awaited task structs whose result is used

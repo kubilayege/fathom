@@ -7,6 +7,7 @@
 //! effects (stores, calls, branches, exception paths); partial or ambiguous
 //! matches fail closed.
 
+use super::same_code::Code;
 use super::shared_dispatch::LiveFlow;
 use super::*;
 use crate::lift::ext_templates::{
@@ -2988,10 +2989,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 continue;
                             }
                             // The arm that calls and the one that does not both go on
-                            // with the code after the inlined method: whole in either,
-                            // as `head` tests a field no other code sees. So nothing
-                            // says that the arms meet again.
+                            // with the code after the inlined method, but they need not
+                            // meet again: each may have a copy of its own.
                             let join = null_out;
+                            let code = Code {
+                                by_block,
+                                succs: &live_succs,
+                            };
+                            if !self.null_arm_goes_on_alike(ci_op_id, join, &[], &code) {
+                                continue;
+                            }
                             // Guard against live non-ram `Multiequal` values at `join` depending on `arm_chain`.
                             let arm_set: HashSet<i32> = arm_chain.iter().copied().collect();
                             if self.arm_value_needed(join, &arm_set, None, by_block) {
@@ -3936,7 +3943,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         break;
                     }
                 }
-                if let Some((call, loads)) = fallback.filter(|_| !matched) {
+                let code = Code {
+                    by_block,
+                    succs: &live_succs,
+                };
+                if let Some((call, loads)) = fallback.filter(|_| !matched)
+                    && self.null_arm_goes_on_alike(ci_op_id, null_out, &[], &code)
+                {
                     self.dropped.insert(cmp_id);
                     self.dropped.insert(ci_op_id);
                     let reads = self.made_by_reads(&call.results);

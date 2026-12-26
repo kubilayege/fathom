@@ -128,7 +128,7 @@ PairIP'li oyunlarda oran, bilinçli olarak lift edilmeyen şifreli metotlar yüz
 | **Metadata Sürümleri** | **v24, v27, v29, v31, v39** (Unity 2019 – 6000.1+) | v16 – v31 (v39 topluluk fork'ları) | v24 – v31+ (v39 geriden gelir) | Dumper'a bağımlı | v16 – v29 (eski) |
 | **Custom Attributes** | v29+ tam + **v24/v27 ARM64 & ARM32/Thumb-2 generator decode** | v29+ (v24/v27 yalnızca tip/boş) | v29+ + kısmi pre-v29 | Yok | Kısmi |
 | **Platform / Mimari** | Android **ARM64 + ARM32**, iOS **Mach-O ARM64** | Android, iOS, Windows, Switch (x86/x64/ARM) | Android, iOS, Windows, Switch (x86/x64/ARM) | Tüm mimariler | Android, iOS, Windows |
-| **Kaynak Kod Doğruluğu** | 50 round-trip (46'sı geçiyor) + 2 gerçek oyun kaynak-kod fidelity harness | Uygulanamaz | Test edilmiyor | Manuel | Uygulanamaz |
+| **Kaynak Kod Doğruluğu** | 51 round-trip (46'sı geçiyor) + 2 gerçek oyun kaynak-kod fidelity harness | Uygulanamaz | Test edilmiyor | Manuel | Uygulanamaz |
 
 ### Özet Konumlandırma
 - **Kod okuma & C# geri kazanım kalitesinde** Fathom şu an açık kaynak alternatiflerin belirgin biçimde **önünde**: Il2CppDumper ve Il2CppInspector hiç gövde üretmezken, Ghidra/IDA ham C pseudocode verirken ve Cpp2IL'in C# çıktısı derlenemez/ham kalırken; Fathom **Unity 2019'dan Unity 6000.1+ (v24–v39)** kadar gerçek oyunların **%85–97,6'sını Roslyn ile 0 hatayla derlenen, `UniTask`/`async`/coroutine/closure geri sarılmış C#'a** çeviriyor.

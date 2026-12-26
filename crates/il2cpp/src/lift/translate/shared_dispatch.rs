@@ -8,6 +8,7 @@
 //! call, and reads every merge the way control comes from that test.
 
 use super::inlined_ext::{ExtArg, ExtCall};
+use super::same_code::Code;
 use super::*;
 use crate::lift::ext_templates::{ExtBody, resolve_iface_def};
 use std::collections::BTreeMap;
@@ -358,6 +359,8 @@ impl Translator<'_, '_, '_, '_> {
                     .into_iter()
                     .collect();
                 let mut results = Vec::new();
+                // The method's own store in the arm without a call.
+                let mut own = Vec::new();
                 match (null_store, null_ret_field_path) {
                     (None, None) if is_void => {
                         if self.arm_value_needed(null_out, &region.blocks, None, flow.by_block) {
@@ -373,7 +376,8 @@ impl Translator<'_, '_, '_, '_> {
                         else {
                             continue;
                         };
-                        dropped.extend(store);
+                        dropped.extend(&store);
+                        own = store;
                     }
                     (None, Some(path)) if !is_void && !returns_bool_ne_zero => {
                         let class_args: &[Ty] = match owner_ty {
@@ -401,6 +405,13 @@ impl Translator<'_, '_, '_, '_> {
                         results = found;
                     }
                     _ => continue,
+                }
+                let code = Code {
+                    by_block: flow.by_block,
+                    succs: flow.succs,
+                };
+                if !self.null_arm_goes_on_alike(called, null_out, &own, &code) {
+                    continue;
                 }
                 let call = ExtCall {
                     method: template.method,

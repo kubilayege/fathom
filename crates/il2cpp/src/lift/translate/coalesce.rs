@@ -1258,29 +1258,49 @@ impl Translator<'_, '_, '_, '_> {
         if self.sig.params[usize::from(arg)].ty.by_ref {
             return Ok(false);
         }
-        let mut work: Vec<VarnodeId> = (0..op.num_input()).map(|i| op.get_in(i)).collect();
+        let given: Vec<VarnodeId> = (0..op.num_input()).map(|i| op.get_in(i)).collect();
+        let mut work = Vec::new();
+        let index = self.block_ops();
+        for &o in index.by_block.values().flatten() {
+            let user = self.op(o);
+            for v in (0..user.num_input()).map(|i| user.get_in(i)) {
+                if self.f.vn(v).is_input()
+                    && !work.contains(&v)
+                    && matches!(self.input_arg(v), Ok(Some(a)) if a == arg)
+                {
+                    work.push(v);
+                }
+            }
+        }
+        if work.is_empty() {
+            return Ok(false);
+        }
+        // Everywhere the address goes: not to the call, nor into memory.
         let mut seen: HashSet<VarnodeId> = HashSet::default();
         while let Some(v) = work.pop() {
             if !seen.insert(v) {
                 continue;
             }
-            if self.f.vn(v).is_input() && self.input_arg(v)? == Some(arg) {
+            if given.contains(&v) || matches!(self.space(v).as_str(), "stack" | "ram") {
                 return Ok(false);
             }
-            let Some(d) = self.def(v) else { continue };
-            if matches!(
-                d.code(),
-                OpCode::Copy
+            for &u in self.f.vn(v).descend() {
+                let user = self.op(u);
+                match user.code() {
+                    OpCode::Load | OpCode::IntEqual | OpCode::IntNotequal => {}
+                    OpCode::Store if user.get_in(2) != v => {}
+                    // A callee cannot keep it.
+                    OpCode::Call | OpCode::Callind => {}
+                    OpCode::Copy
                     | OpCode::Cast
                     | OpCode::Multiequal
                     | OpCode::Indirect
                     | OpCode::Ptrsub
                     | OpCode::Ptradd
                     | OpCode::IntAdd
-                    | OpCode::IntSub
-                    | OpCode::Piece
-            ) {
-                work.extend((0..d.num_input()).map(|i| d.get_in(i)));
+                    | OpCode::IntSub => work.extend(user.get_out()),
+                    _ => return Ok(false),
+                }
             }
         }
         Ok(true)

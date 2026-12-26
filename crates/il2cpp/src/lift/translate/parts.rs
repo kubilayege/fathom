@@ -13,7 +13,7 @@ use super::*;
 /// The function's alive ops by block, in order, where each op is, and each
 /// block's predecessors.
 pub(super) struct BlockOps {
-    by_block: std::collections::BTreeMap<i32, Vec<OpId>>,
+    pub(super) by_block: std::collections::BTreeMap<i32, Vec<OpId>>,
     at: HashMap<OpId, (i32, usize)>,
     preds: HashMap<i32, Vec<i32>>,
     entry: i32,
