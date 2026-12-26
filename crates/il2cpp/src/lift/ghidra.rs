@@ -234,6 +234,19 @@ fn stop_before_dead_code(architecture: &mut Architecture) -> Result<()> {
         .ok_or_else(|| "no dead code pass to stop at".to_string().into())
 }
 
+/// Turns off the rules that make a computation of doubles one of floats when
+/// its result is stored as a float, and that drop a rounding to float: the
+/// numbers they give differ in the last bits.
+fn keep_float_widths(architecture: &mut Architecture) -> Result<()> {
+    let off = architecture
+        .with_current_action(|action, _| {
+            Ok(action.disable_rule("subfloat_convert") && action.disable_rule("floatcast"))
+        })
+        .map_err(err)?;
+    off.then_some(())
+        .ok_or_else(|| "no float rules to turn off".to_string().into())
+}
+
 /// Runs the current action to its end.
 fn run_action(
     function: &mut Funcdata,
@@ -331,6 +344,7 @@ impl Session {
             install_arm64_model(program.architecture())?;
         }
         stop_before_dead_code(program.architecture())?;
+        keep_float_widths(program.architecture())?;
         Ok(Self {
             program,
             is_32bit,
@@ -936,4 +950,93 @@ fn follow_flow_with_eh(
         function.flags |= Funcdata::BADDATA_PRESENT;
     }
     Ok(edge_count > 0)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Where [`elf_of`] puts the code.
+    pub(crate) const AT: usize = 0x200;
+
+    /// An ARM64 library with `code` alone in it.
+    pub(crate) fn elf_of(code: &[u32]) -> Vec<u8> {
+        let mut elf = vec![0u8; 0x1000];
+        let mut put = |at: usize, bytes: &[u8]| elf[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, &[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+        put(16, &3u16.to_le_bytes()); // ET_DYN
+        put(18, &183u16.to_le_bytes()); // EM_AARCH64
+        put(20, &1u32.to_le_bytes());
+        put(0x20, &0x40u64.to_le_bytes()); // program headers
+        put(0x34, &0x40u16.to_le_bytes());
+        put(0x36, &56u16.to_le_bytes());
+        put(0x38, &1u16.to_le_bytes());
+        put(0x40, &1u32.to_le_bytes()); // PT_LOAD
+        put(0x44, &5u32.to_le_bytes()); // R | X
+        put(0x60, &0x1000u64.to_le_bytes()); // size in the file
+        put(0x68, &0x1000u64.to_le_bytes()); // and in memory
+        put(0x70, &0x1000u64.to_le_bytes());
+        // Ghidra reads the sections: the code, and their names.
+        put(0x28, &0x100u64.to_le_bytes());
+        put(0x3a, &64u16.to_le_bytes());
+        put(0x3c, &3u16.to_le_bytes());
+        put(0x3e, &2u16.to_le_bytes());
+        put(0x1c0, b"\0.text\0.shstrtab\0");
+        for (at, name, kind, flags, start, size) in [
+            (0x140, 1u32, 1u32, 6u64, AT as u64, 0xe00u64),
+            (0x180, 7, 3, 0, 0x1c0, 17),
+        ] {
+            put(at, &name.to_le_bytes());
+            put(at + 4, &kind.to_le_bytes());
+            put(at + 8, &flags.to_le_bytes());
+            put(at + 16, &start.to_le_bytes());
+            put(at + 24, &start.to_le_bytes());
+            put(at + 32, &size.to_le_bytes());
+            put(at + 48, &1u64.to_le_bytes());
+        }
+        for (i, word) in code.iter().enumerate() {
+            put(AT + 4 * i, &word.to_le_bytes());
+        }
+        elf
+    }
+
+    /// Analyses `code`, one function.
+    pub(crate) fn analyzed<R>(code: &[u32], proto: &Proto, read: impl FnOnce(&Funcdata) -> R) -> R {
+        let mut session = Session::new(elf_of(code)).unwrap();
+        session.define(AT as u64, "f", Some(proto)).unwrap();
+        let length = 4 * code.len() as u64;
+        session
+            .analyze(AT as u64, length, false, &[], &[], |f, _, _| read(f))
+            .unwrap()
+    }
+
+    /// `(float)(x * (double)n + (double)n)`: computed in double, then rounded.
+    #[test]
+    fn arithmetic_of_doubles_is_not_narrowed_to_float() {
+        let code = [
+            0x1e22_c000, // fcvt d0, s0
+            0x9e62_0001, // scvtf d1, x0
+            0x1e61_0800, // fmul d0, d0, d1
+            0x1e61_2800, // fadd d0, d0, d1
+            0x1e62_4000, // fcvt s0, d0
+            0xd65f_03c0, // ret
+        ];
+        let proto = Proto {
+            ret: Slot::Float(4),
+            params: vec![Slot::Float(4), Slot::Int(8)],
+        };
+        let widths = analyzed(&code, &proto, |f| {
+            let mut widths = Vec::new();
+            let mut id = f.begin_op_alive();
+            while let Some(o) = id {
+                let op = f.op(o);
+                if matches!(op.code(), OpCode::FloatMult | OpCode::FloatAdd) {
+                    widths.push(f.vn(op.get_out().unwrap()).get_size());
+                }
+                id = f.obank.next_in_list(o, PcodeOp::INSERT_LIST);
+            }
+            widths
+        });
+        assert_eq!(widths, [8, 8]);
+    }
 }

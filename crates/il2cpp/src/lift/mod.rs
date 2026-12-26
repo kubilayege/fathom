@@ -934,6 +934,7 @@ impl<'a> Lifter<'a> {
             .define(address, &format!("m{method}"), Some(&proto))?;
         self.defined.insert(address);
         let length = self.runtime.extent(address);
+        let mut kept_slots = HashSet::default();
         for _ in 0..16 {
             let fixed = self.session.fixed_calls(address);
             let runtime = &self.runtime;
@@ -982,6 +983,7 @@ impl<'a> Lifter<'a> {
                         &mut call_proto_req,
                     )
                     .with_unwind_only(&eh_unwind_only)
+                    .with_kept_slots(&kept_slots)
                     .run()
                 },
             )?;
@@ -991,6 +993,7 @@ impl<'a> Lifter<'a> {
                 Err(r) if r.starts_with("NEEDCALLPROTO:") || r.starts_with("NEEDCALLSPEC:") => {
                     "asked for a virtual call's prototype"
                 }
+                Err(r) if r.starts_with("NEEDSLOT:") => "asked to keep stack values",
                 Err(r) if r.starts_with("NEEDPROTO:") => "asked for shared code's prototype",
                 Ok(_) => "lifted",
                 Err(_) => "failed",
@@ -1053,6 +1056,7 @@ impl<'a> Lifter<'a> {
                         );
                     }
                     self.session.call_proto(address, callpoint, &proto);
+                    kept_slots.clear();
                     // The other calls that would ask next. What goes wrong
                     // with one is for the call to say when it does.
                     for request in &call_proto_req {
@@ -1062,6 +1066,12 @@ impl<'a> Lifter<'a> {
                         {
                             self.session.call_proto(address, request.callpoint, &proto);
                         }
+                    }
+                }
+                Err(reason) if reason.starts_with("NEEDSLOT:") => {
+                    for v in reason["NEEDSLOT:".len()..].split(',') {
+                        let v = v.parse().map_err(|_| "stack value")?;
+                        kept_slots.insert(ghidra_decompiler::varnode::VarnodeId(v));
                     }
                 }
                 Err(reason) if reason.starts_with("NEEDPROTO:") => {
@@ -1075,6 +1085,7 @@ impl<'a> Lifter<'a> {
                         .and_then(leading_number)
                         .ok_or("shared code method")?;
                     self.learn(target, callee)?;
+                    kept_slots.clear();
                 }
                 other => return other,
             }

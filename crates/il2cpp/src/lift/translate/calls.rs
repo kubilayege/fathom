@@ -1030,6 +1030,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     self.asm.throw();
                     Ok(())
                 }
+                // One the C# does not throw by itself (`raise_implied`).
+                Helper::RaiseNamed(name @ ("NullReferenceException" | "OverflowException")) => {
+                    let ctor = self
+                        .rt
+                        .library_ctor(name)
+                        .ok_or("an exception's constructor")?;
+                    let token = self.e.method_ref(ctor, None);
+                    self.asm.newobj(token, 0);
+                    self.asm.throw();
+                    Ok(())
+                }
                 Helper::NewArray => {
                     let element = match self.class_ty_of(op.get_in(1))? {
                         Some(Ty::SzArray(element)) => *element,
@@ -1672,6 +1683,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 continue;
             }
+            if want.is_none() && k == 0 && !callee.is_static && !value_receiver {
+                let class = callee.spec.as_ref().map_or(&[][..], |s| &s.class_args);
+                let owner = self.owner_ty(m.declaring_type, class);
+                self.load_receiver(arg, owner.as_ref())?;
+                continue;
+            }
             self.load(arg, want.as_ref())?;
         }
         if let Some(cty) = constrained_ty {
@@ -2271,7 +2288,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 {
                     fail!("a managed address used as an object reference");
                 }
-                self.load(args[0], None)?;
+                let owner = self.owner_ty(method.declaring_type, &class_args);
+                self.load_receiver(args[0], owner.as_ref())?;
             }
         }
         for p in 0..u32::from(method.parameter_count) {

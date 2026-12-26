@@ -726,6 +726,14 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     /// whole-struct copy, or leaf-constructor construction): the last op in
     /// the run emits `Some(...)`, earlier ops in the run emit nothing (`None`).
     struct_writes: HashMap<OpId, Option<coalesce::CoalescedWrite>>,
+    /// Stack values to copy where they are made.
+    kept_slots: Option<&'x HashSet<VarnodeId>>,
+    /// The copies made so far of [`Self::kept_slots`].
+    kept_slot_locals: HashMap<VarnodeId, u16>,
+    /// Stack values read once their slot may hold others, and the local
+    /// nothing sets that is read instead: a body that still reads one is not
+    /// used, and the next attempt keeps the value.
+    late_slot_locals: HashMap<VarnodeId, u16>,
     /// The op each coalesced write's ops are written at (its last op).
     struct_write_at: HashMap<OpId, OpId>,
     /// While [`Self::find_struct_writes`] runs: the ops of the runs still
@@ -866,6 +874,13 @@ pub(super) fn is_ref(ty: &Ty) -> bool {
 }
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
+    /// Stack values an earlier attempt found read after their slot was
+    /// written again: each is copied where it is made.
+    pub fn with_kept_slots(mut self, slots: &'x HashSet<VarnodeId>) -> Self {
+        self.kept_slots = Some(slots);
+        self
+    }
+
     /// The call-site ranges with no landing pad of the method.
     pub fn with_unwind_only(mut self, ranges: &'x [(u64, u64)]) -> Self {
         self.eh_unwind_only = ranges;
@@ -939,6 +954,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             zeroings: HashMap::default(),
             struct_writes: HashMap::default(),
             struct_write_at: HashMap::default(),
+            kept_slots: None,
+            kept_slot_locals: HashMap::default(),
+            late_slot_locals: HashMap::default(),
             open_run_ops: HashSet::default(),
             open_run_reads: Vec::new(),
             coalesced_dead: HashSet::default(),

@@ -3161,4 +3161,21 @@ mod tests {
         assert!(Arm64.is_memory_barrier(&image, 0x1cc));
         assert!(!Arm64.is_memory_barrier(&image, 0x144));
     }
+
+    #[test]
+    fn a_constructor_stores_a_zero_made_by_fmov() {
+        // fmov d0, xzr; str d0, [x0, #8]; ret, then with fmov s0, wzr.
+        for (code, size) in [
+            ([0x9e67_03e0u32, 0xfd00_0400, 0xd65f_03c0], 8),
+            ([0x1e27_03e0, 0xbd00_0800, 0xd65f_03c0], 4),
+        ] {
+            let elf = crate::lift::ghidra::tests::elf_of(&code);
+            let image = Image::parse(&elf).unwrap();
+            let at = crate::lift::ghidra::tests::AT as u64;
+            assert_eq!(
+                Arm64.struct_ctor_stores(&image, at, &|_| false),
+                Some(vec![(8, size, CtorSource::Const(0))])
+            );
+        }
+    }
 }

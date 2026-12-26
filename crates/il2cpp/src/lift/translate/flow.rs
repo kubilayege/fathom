@@ -3,6 +3,21 @@
 
 use super::*;
 
+/// Whether `condition` compares a value as wide as a reference, `pointer`
+/// bytes, for equality.
+fn tests_a_reference(f: &Funcdata, mut condition: VarnodeId, pointer: i32) -> bool {
+    while let Some(op) = f.vn(condition).get_def().map(|d| f.op(d)) {
+        match op.code() {
+            OpCode::Copy | OpCode::BoolNegate => condition = op.get_in(0),
+            OpCode::IntEqual | OpCode::IntNotequal => {
+                return f.vn(op.get_in(0)).get_size() >= pointer;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     pub(super) fn block_index(&self, b: BlockId) -> i32 {
         self.f.block(b).get_index()
@@ -613,6 +628,78 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         })
     }
 
+    /// The calls of `ops` that are of methods, not of the runtime.
+    fn method_calls<'o>(
+        &self,
+        ops: &'o [OpId],
+    ) -> impl Iterator<Item = &'x PcodeOp> + use<'_, 'o, 'x, 'e, 'a, 'r> {
+        ops.iter()
+            .map(|&o| self.op(o))
+            .filter(|op| match op.code() {
+                OpCode::Call => self.rt.helper(self.target(op)).is_none(),
+                OpCode::Callind => true,
+                _ => false,
+            })
+    }
+
+    /// Whether `ops` call a method, not only the runtime.
+    fn calls_a_method(&self, ops: &[OpId]) -> bool {
+        self.method_calls(ops).next().is_some()
+    }
+
+    /// Whether `kept` makes the calls of the null raise `raise`, then one on
+    /// the null value: `x.M(y.P)` reads `y.P` before it throws for `x`, as
+    /// the C# does.
+    fn raises_after_the_arguments(&self, x: VarnodeId, raise: &[OpId], kept: &[OpId]) -> bool {
+        let mut kept = self.method_calls(kept);
+        let same = self.method_calls(raise).all(|r| {
+            kept.next().is_some_and(|k| {
+                r.code() == OpCode::Call
+                    && k.code() == OpCode::Call
+                    && self.target(r) == self.target(k)
+            })
+        });
+        same && kept
+            .next()
+            .is_some_and(|k| k.num_input() > 1 && self.root(k.get_in(1)) == self.root(x))
+    }
+
+    /// Whether the C# throws what block `raise` does without being told,
+    /// when the branch that ends `from` goes there: a null check compares
+    /// a reference (see `checks.rs`), an array store or a cast makes its
+    /// own test. Not an overflow, and not a null reference by some other
+    /// condition: the compiler knew the value to be null on that path, and
+    /// left nothing of the dereference but the exception.
+    fn raise_implied(&mut self, from: &[OpId], raise: &[OpId], kept: &[OpId]) -> bool {
+        if self.raises_named(raise, "OverflowException") {
+            return false;
+        }
+        if !self.raises_named(raise, "NullReferenceException") {
+            return true;
+        }
+        let Some(&last) = from.last() else {
+            return true;
+        };
+        let pointer = self.rt.arch.pointer_size() as i32;
+        let condition = self.f.op(last).get_in(1);
+        tests_a_reference(self.f, condition, pointer)
+            && (!self.calls_a_method(raise)
+                || self
+                    .null_tested(condition)
+                    .is_none_or(|x| self.raises_after_the_arguments(x, raise, kept)))
+    }
+
+    /// The value `condition` compares with null.
+    fn null_tested(&self, condition: VarnodeId) -> Option<VarnodeId> {
+        let op = self.def(condition)?;
+        let (a, b) = (op.get_in(0), (op.num_input() > 1).then(|| op.get_in(1))?);
+        match (self.constant(a), self.constant(b)) {
+            (None, Some(0)) => Some(a),
+            (Some(0), None) => Some(b),
+            _ => None,
+        }
+    }
+
     pub(super) fn raises_named(&mut self, ops: &[OpId], name: &str) -> bool {
         ops.iter().any(|&o| {
             let op = self.op(o);
@@ -755,6 +842,32 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.ask_for_other_call_protos();
         }
         body
+    }
+
+    /// Fails with the stack values `code` reads too late, if any.
+    fn ask_to_keep_slots(&self, code: &[u8]) -> R<()> {
+        if self.late_slot_locals.is_empty() {
+            return Ok(());
+        }
+        let (_, read) = crate::lift::il::locals_used(code);
+        let mut late: Vec<VarnodeId> = self
+            .late_slot_locals
+            .iter()
+            .filter(|(_, l)| read.contains(l))
+            .map(|(&v, _)| v)
+            .collect();
+        if late.is_empty() {
+            return Ok(());
+        }
+        if late
+            .iter()
+            .any(|v| self.kept_slots.is_some_and(|k| k.contains(v)))
+        {
+            fail!("a stack value read after its slot is written again");
+        }
+        late.sort_unstable_by_key(|v| v.0);
+        let late: Vec<String> = late.iter().map(|v| v.0.to_string()).collect();
+        fail!("NEEDSLOT:{}", late.join(","));
     }
 
     /// Fails with the classes a pass wanted the templates of, if any.
@@ -1297,6 +1410,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let empty = Vec::new();
                 for (keep, drop) in [(outs[0], outs[1]), (outs[1], outs[0])] {
                     let dropped = by_block.get(&drop).unwrap_or(&empty).clone();
+                    // Both raise, one after a call the other does not make
+                    // (`a.M(b.P)` with `a` null still reads `b.P`).
+                    let kept = by_block.get(&keep).unwrap_or(&empty);
+                    if self.raises(&dropped)
+                        && self.raises(kept)
+                        && self.calls_a_method(&dropped)
+                        && !self.calls_a_method(kept)
+                    {
+                        continue;
+                    }
                     let drop_forced = forced.get(&drop).copied();
                     let drop_next = drop_forced.or_else(|| {
                         let fb = f.block(by_index[&drop]);
@@ -1331,6 +1454,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         Some(dn)
                     } else {
                         None
+                    };
+                    let raise_block = match raise_block {
+                        Some(rb)
+                            if self.raise_implied(
+                                by_block.get(&index).unwrap_or(&empty),
+                                by_block.get(&rb).unwrap_or(&empty),
+                                kept,
+                            ) =>
+                        {
+                            Some(rb)
+                        }
+                        // The C# throws it, as the native code does.
+                        Some(_) => continue,
+                        None => None,
                     };
                     if raise_block.is_some() || skip_to_keep {
                         forced.insert(index, keep);
@@ -1395,7 +1532,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                     && self.f.vn(y).get_offset() == 0
                                     && !self.f.vn(x).is_constant()
                                 {
-                                    self.null_checked.push((index, None, x));
+                                    // One that raises after calls is left
+                                    // to the C# (`raises_after_the_arguments`).
+                                    let raise = raise_block.and_then(|rb| by_block.get(&rb));
+                                    if !raise.is_some_and(|r| self.calls_a_method(r)) {
+                                        self.null_checked.push((index, None, x));
+                                    }
                                 }
                             }
                         }
@@ -2038,6 +2180,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if ended {
                     break;
                 }
+                self.keep_slot_values(o)?;
             }
             self.spill();
             if !ended {
@@ -2111,10 +2254,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         let max_stack = self.asm.max_depth;
-        let (code, _, clauses) = std::mem::take(&mut self.asm).finish()?;
+        let (mut code, _, clauses) = std::mem::take(&mut self.asm).finish()?;
+        self.ask_to_keep_slots(&code)?;
         if crate::lift::il::unset_local_read(&code).is_some() {
             fail!("a local that nothing sets");
         }
+        crate::lift::il::drop_unset_copies(&mut code);
         let locals = if self.locals.is_empty() {
             0
         } else {
@@ -2127,5 +2272,44 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             init_locals: true,
             clauses,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lift::ghidra::tests::analyzed;
+    use crate::lift::ghidra::{Proto, Slot};
+
+    /// Whether the one branch of `code` tests a reference.
+    fn branch_tests_a_reference(code: &[u32]) -> bool {
+        let proto = Proto {
+            ret: Slot::Int(4),
+            params: vec![Slot::Pointer, Slot::Int(4)],
+        };
+        analyzed(code, &proto, |f| {
+            let mut found = Vec::new();
+            let mut id = f.begin_op_alive();
+            while let Some(o) = id {
+                if f.op(o).code() == OpCode::Cbranch {
+                    found.push(tests_a_reference(f, f.op(o).get_in(1), 8));
+                }
+                id = f.obank.next_in_list(o, PcodeOp::INSERT_LIST);
+            }
+            assert_eq!(found.len(), 1);
+            found[0]
+        })
+    }
+
+    /// A null raise behind a branch on something else than a reference is not
+    /// what the C# throws by itself: it has to be written.
+    #[test]
+    fn only_a_test_of_a_reference_implies_a_null_raise() {
+        // cbz x0, +12; str w1, [x0]; ret; str w1, [x1]; ret
+        let tail = [0xb900_0001, 0xd65f_03c0, 0xb900_0021, 0xd65f_03c0];
+        let with = |branch: u32| [&[branch][..], &tail].concat();
+        assert!(branch_tests_a_reference(&with(0xb400_0060)));
+        // cbz w1, +12
+        assert!(!branch_tests_a_reference(&with(0x3400_0061)));
     }
 }

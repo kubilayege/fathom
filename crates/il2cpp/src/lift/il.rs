@@ -3,6 +3,7 @@
 
 use fathom_cil::Token;
 use fathom_cil::write::Clause;
+use std::collections::{BTreeSet, HashSet};
 
 /// An exception clause recorded by label indices and resolved in [`Asm::finish`].
 #[derive(Clone, Copy, Debug)]
@@ -441,8 +442,15 @@ impl Asm {
 /// filled it in a way the lifter did not see, and the IL would go on with
 /// zeros. Copies into locals that are themselves never read do not count.
 pub fn unset_local_read(code: &[u8]) -> Option<u16> {
+    let (set, read) = locals_used(code);
+    read.into_iter().find(|n| !set.contains(n))
+}
+
+/// The locals `code` sets, and those it reads for more than a copy into a
+/// local that is itself never read.
+pub fn locals_used(code: &[u8]) -> (HashSet<u16>, BTreeSet<u16>) {
     use fathom_cil::opcodes::{Operand, decode};
-    let insts = decode(code).ok()?;
+    let insts = decode(code).unwrap_or_default();
     let local = |i: usize| -> Option<(u16, u16)> {
         let inst = insts.get(i)?;
         match (inst.opcode.value, &inst.operand) {
@@ -450,8 +458,8 @@ pub fn unset_local_read(code: &[u8]) -> Option<u16> {
             _ => None,
         }
     };
-    let mut set = std::collections::HashSet::new();
-    let mut read = std::collections::BTreeSet::new();
+    let mut set = HashSet::new();
+    let mut read = BTreeSet::new();
     // Plain copies: (from, to).
     let mut copies = Vec::new();
     for i in 0..insts.len() {
@@ -494,7 +502,37 @@ pub fn unset_local_read(code: &[u8]) -> Option<u16> {
             break;
         }
     }
-    read.into_iter().find(|n| !set.contains(n))
+    (set, read)
+}
+
+/// Overwrites with `nop`s the copies of locals `code` never sets, once
+/// [`unset_local_read`] found that all of them go into locals never read. One
+/// whose address is taken may be read there: its copies stay.
+pub fn drop_unset_copies(code: &mut [u8]) {
+    use fathom_cil::opcodes::{Operand, decode};
+    let (set, read) = locals_used(code);
+    let insts = decode(code).unwrap_or_default();
+    let addressed: HashSet<u16> = insts
+        .iter()
+        .filter_map(|i| match (i.opcode.value, &i.operand) {
+            (0xfe0d, Operand::Var(n)) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    for pair in insts.windows(2) {
+        let (Operand::Var(from), Operand::Var(to)) = (&pair[0].operand, &pair[1].operand) else {
+            continue;
+        };
+        if (pair[0].opcode.value, pair[1].opcode.value) == (0xfe0c, 0xfe0e)
+            && !set.contains(from)
+            && !read.contains(to)
+            && !addressed.contains(to)
+        {
+            // Two bytes of opcode and two of operand each.
+            let at = pair[0].offset as usize;
+            code[at..at + 8].fill(0);
+        }
+    }
 }
 
 /// Drops the cast checks at `checks` (each `ldloc|ldarg x; castclass K;
@@ -606,6 +644,30 @@ mod tests {
             a.stloc(2);
         });
         assert_eq!(unset_local_read(&c), None);
+        // Such a copy goes; that of a local that is set stays.
+        let mut c = code(|a| {
+            a.ldloca(3);
+            a.initobj(Token(0x0200_0001));
+            a.ldloc(3);
+            a.stloc(4);
+            a.ldloc(1);
+            a.stloc(2);
+        });
+        let before = c.clone();
+        drop_unset_copies(&mut c);
+        let kept = before.len() - 8;
+        assert_eq!(c[..kept], before[..kept]);
+        assert_eq!(c[kept..], [0; 8]);
+        // One whose address is taken may be read through it.
+        let mut c = code(|a| {
+            a.ldloc(1);
+            a.stloc(2);
+            a.ldloca(2);
+            a.call(Token(0x0600_0001), false, 1, false);
+        });
+        let before = c.clone();
+        drop_unset_copies(&mut c);
+        assert_eq!(c, before);
         let c = code(|a| {
             a.ldloc(1);
             a.stloc(2);

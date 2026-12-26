@@ -1665,22 +1665,52 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// such an object (it read a field or called a method of `want`
     /// through it), so the cast never fails.
     pub(super) fn downcast(&mut self, v: VarnodeId, want: Option<&Ty>) -> R<()> {
-        let Some(have) = self.ty(v)? else {
+        match self.ty(v)? {
+            Some(have) => self.downcast_held(v, &have, want),
+            None => Ok(()),
+        }
+    }
+
+    /// Pushes the receiver of a call of a method of `owner` (the C# casts it
+    /// to that): `null` where a failed type test of it raises a null
+    /// reference, `(x as C).M()`. A variable tested for several classes has
+    /// the test of one: it counts only for the methods of that class.
+    pub(super) fn load_receiver(&mut self, v: VarnodeId, owner: Option<&Ty>) -> R<()> {
+        self.load(v, None)?;
+        let v = self.root(v);
+        let Some(&class) = self.key(v).and_then(|h| self.as_casts.get(&h)) else {
             return Ok(());
         };
-        if let Some(want) = want
+        let class = self.rt.registration.ty(class);
+        if let Some(have) = self.ty(v)?
+            && let Some(owner) = owner
             && is_ref(&have)
+            && !self.assignable_ref(&have, owner)
+            && self.assignable_ref(&class, owner)
+        {
+            let token = self.e.type_def_or_ref(&class);
+            self.asm.isinst(token);
+        }
+        Ok(())
+    }
+
+    /// [`Self::downcast`] of `v` from a variable of type `have`. Where a
+    /// failed type test of `v` raises a null reference (`(x as C).M()`), the
+    /// cast gives null, not an invalid cast.
+    pub(super) fn downcast_held(&mut self, v: VarnodeId, have: &Ty, want: Option<&Ty>) -> R<()> {
+        if let Some(want) = want
+            && is_ref(have)
             && is_ref(want)
             && let Some(&class) = self.key(v).and_then(|h| self.as_casts.get(&h))
         {
             let class = self.rt.registration.ty(class);
-            if !self.assignable_ref(&have, want) && self.assignable_ref(&class, want) {
+            if !self.assignable_ref(have, want) && self.assignable_ref(&class, want) {
                 let token = self.e.type_def_or_ref(&class);
                 self.asm.isinst(token);
                 return Ok(());
             }
         }
-        self.downcast_from(&have, want)
+        self.downcast_from(have, want)
     }
 
     /// `i * s + c` (or with `i << k`) as ((i, s), c).

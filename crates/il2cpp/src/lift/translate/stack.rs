@@ -246,6 +246,183 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(false)
     }
 
+    /// What stack value `v` is some bytes of, and from which byte, when no
+    /// code writes the variable of `v`: Ghidra cuts the bytes of one slot
+    /// into others (`stack[s]:4 = Subpiece stack[s]:8`), which is no write
+    /// (see [`Self::emit`]), so the bytes are only in the variable of the
+    /// wider value.
+    fn view_no_code_makes(&self, v: VarnodeId) -> Option<(VarnodeId, i64)> {
+        let d = self.def(v)?;
+        let n = self.f.vn(v);
+        if d.code() != OpCode::Subpiece
+            || !self.is_stack_self_view(d)
+            || self.packed_merge_stores.contains_key(&v)
+            || self.stack_range_has_types(n.get_offset(), n.get_size())
+            || self.key(v) == self.key(d.get_in(0))
+        {
+            return None;
+        }
+        let (src, offset) = (d.get_in(0), self.constant(d.get_in(1))? as i64);
+        (!self.pieces_in_variable_of(src, v)).then_some((src, offset))
+    }
+
+    /// Whether every store that made `src` wrote it piece by piece, one of
+    /// them to the variable of `v`: `v` is read there.
+    fn pieces_in_variable_of(&self, src: VarnodeId, v: VarnodeId) -> bool {
+        let n = self.f.vn(v);
+        self.makers(src).is_some_and(|makers| {
+            makers.iter().all(|&d| {
+                d.code() == OpCode::Piece
+                    && self.is_stack_self_view(d)
+                    && (0..2).map(|i| d.get_in(i)).any(|x| {
+                        let x_n = self.f.vn(x);
+                        self.key(x) == self.key(v)
+                            && x_n.get_offset() == n.get_offset()
+                            && x_n.get_size() == n.get_size()
+                    })
+            })
+        })
+    }
+
+    /// The ops that made stack value `v`, through merges and calls that leave
+    /// its slot alone; none when the method was entered with it.
+    fn makers(&self, v: VarnodeId) -> Option<Vec<&'x PcodeOp>> {
+        let mut found = Vec::new();
+        let mut work = vec![v];
+        let mut seen = HashSet::default();
+        while let Some(x) = work.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            let d = self.def(x)?;
+            match d.code() {
+                OpCode::Multiequal => work.extend((0..d.num_input()).map(|i| d.get_in(i))),
+                OpCode::Indirect if !self.folded_stack_store(d) => work.push(d.get_in(0)),
+                _ => found.push(d),
+            }
+        }
+        Some(found)
+    }
+
+    /// The one value stores made stack value `v` with.
+    fn stored_in(&self, v: VarnodeId) -> Option<VarnodeId> {
+        let makers = self.makers(v)?;
+        let value = makers.first()?.get_in(0);
+        makers
+            .iter()
+            .all(|d| matches!(d.code(), OpCode::Indirect | OpCode::Copy) && d.get_in(0) == value)
+            .then_some(value)
+    }
+
+    /// Pushes bytes `offset..offset + size` of `src`, a stack value.
+    fn load_view(&mut self, src: VarnodeId, offset: i64, size: i64, want: Option<&Ty>) -> R<()> {
+        let at = self.f.vn(src).get_offset();
+        let lo = at as i64 + offset;
+        if !self.slot_range_still_holds(src, lo, lo + size, &mut super::parts::Views::default())? {
+            fail!("some bytes of a stack value read after its slot is written again");
+        }
+        // The one store that wrote the slot: that part of what it stored.
+        let src = match self.stored_in(src) {
+            Some(value) if self.struct_slot_for_vn(src).is_none() => value,
+            _ => src,
+        };
+        let part = self
+            .part(src, offset, size)?
+            .ok_or("some bytes of a stack value")?;
+        self.emit_part(&part, want)
+    }
+
+    /// The field of the struct slot at `start` that stack varnode `v` is.
+    fn slot_leaf(&self, v: VarnodeId, start: u64, ty: &Ty) -> Option<super::parts::Part> {
+        let n = self.f.vn(v);
+        self.leaf(
+            Place::Slot {
+                start,
+                ty: ty.clone(),
+            },
+            ty,
+            n.get_offset().wrapping_sub(start) as i64,
+            i64::from(n.get_size()),
+        )
+    }
+
+    /// Reads `v`, of type `ty`, where its slot may hold another value: from a
+    /// local nothing sets (see [`Self::late_slot_locals`]).
+    fn load_late(&mut self, v: VarnodeId, ty: &Ty, want: Option<&Ty>) -> R<()> {
+        let l = match self.late_slot_locals.get(&v) {
+            Some(&l) => l,
+            None => {
+                let l = self.temp(ty);
+                self.late_slot_locals.insert(v, l);
+                l
+            }
+        };
+        self.asm.ldloc(l);
+        self.downcast_from(ty, want)
+    }
+
+    /// Copies the stack values made by `o` that are read after their slot
+    /// holds others (one `out` variable passed to several calls, say).
+    pub(super) fn keep_slot_values(&mut self, o: OpId) -> R<()> {
+        let Some(slots) = self.kept_slots.filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let mut made: Vec<VarnodeId> = Vec::new();
+        for &v in slots {
+            let Some(mut d) = self.f.vn(v).get_def() else {
+                continue;
+            };
+            // A call's results are there after the call.
+            let dop = self.op(d);
+            if dop.code() == OpCode::Indirect && self.space(dop.get_in(1)) == "iop" {
+                d = PcodeOp::get_op_from_const(self.f.vn(dop.get_in(1)).get_addr());
+            }
+            if d == o {
+                made.push(v);
+            }
+        }
+        made.sort_unstable_by_key(|v| v.0);
+        for v in made {
+            let written_elsewhere = |o: OpId| {
+                self.dropped.contains(&o)
+                    || self.inline_skip.contains(&o)
+                    || self.struct_writes.contains_key(&o)
+                    || self.zeroings.contains_key(&o)
+            };
+            if written_elsewhere(o) || self.f.vn(v).get_def().is_some_and(written_elsewhere) {
+                continue;
+            }
+            let t = match self.struct_slot_for_vn(v) {
+                Some((start, ty)) => {
+                    let Some(p) = self.slot_leaf(v, start, &ty) else {
+                        continue;
+                    };
+                    let Some(t) = self.part_ty(&p)? else {
+                        continue;
+                    };
+                    self.spill();
+                    self.emit_part(&p, Some(&t))?;
+                    t
+                }
+                None => {
+                    self.spill();
+                    let Holder::Local(l) = self.slot_of(v)? else {
+                        continue;
+                    };
+                    let Some(t) = self.local_types.get(&l).cloned() else {
+                        continue;
+                    };
+                    self.asm.ldloc(l);
+                    t
+                }
+            };
+            let l = self.temp(&t);
+            self.asm.stloc(l);
+            self.kept_slot_locals.insert(v, l);
+        }
+        Ok(())
+    }
+
     fn load_value(&mut self, v: VarnodeId, want: Option<&Ty>) -> R<()> {
         let v = self.resolve_alias(v);
         if !self.f.vn(v).is_input()
@@ -296,17 +473,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             && let Some((start, ty)) = self.struct_slot_for_vn(v)
             && (n.get_offset() != start || i64::from(n.get_size()) != self.size_of(&ty))
         {
-            let rel = n.get_offset().wrapping_sub(start) as i64;
-            let size = i64::from(n.get_size());
-            if let Some(p) = self.leaf(
-                Place::Slot {
-                    start,
-                    ty: ty.clone(),
-                },
-                &ty,
-                rel,
-                size,
-            ) {
+            if let Some(p) = self.slot_leaf(v, start, &ty) {
+                if let Some(&l) = self.kept_slot_locals.get(&v) {
+                    self.asm.ldloc(l);
+                    return match self.local_types.get(&l).cloned() {
+                        Some(t) => self.downcast_from(&t, want),
+                        None => Ok(()),
+                    };
+                }
+                let lo = n.get_offset() as i64;
+                let hi = lo.wrapping_add(i64::from(n.get_size()));
+                if !self.slot_range_still_holds(v, lo, hi, &mut super::parts::Views::default())? {
+                    let t = self.part_ty(&p)?.ok_or("a stack value of no known type")?;
+                    return self.load_late(v, &t, want);
+                }
                 return self.emit_part(&p, want);
             }
         }
@@ -616,6 +796,27 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             return self.downcast(v, want);
         }
+        if self.space(v) == "stack"
+            && let Some((src, offset)) = self.view_no_code_makes(v)
+        {
+            return self.load_view(src, offset, i64::from(n.get_size()), want);
+        }
+        if self.space(v) == "stack" {
+            if let Some(&l) = self.kept_slot_locals.get(&v) {
+                self.asm.ldloc(l);
+                return self.downcast(v, want);
+            }
+            let lo = n.get_offset() as i64;
+            let hi = lo.wrapping_add(i64::from(n.get_size()));
+            if !self.slot_range_still_holds(v, lo, hi, &mut super::parts::Views::default())? {
+                let Holder::Local(l) = self.slot_of(v)? else {
+                    fail!("a stack value read after its slot is written again");
+                };
+                let t = self.local_types.get(&l).cloned();
+                let t = t.ok_or("a stack value of no known type")?;
+                return self.load_late(v, &t, want);
+            }
+        }
         match self.slot_of(v)? {
             Holder::Arg(a) => {
                 if self.load_byref_arg(a, want)? {
@@ -623,7 +824,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 self.asm.ldarg(a);
                 let p = self.sig.params[usize::from(a)].ty.ty.clone();
-                self.downcast_from(&p, want)
+                self.downcast_held(v, &p, want)
             }
             Holder::Local(l) => {
                 if want.is_some_and(is_ref)
@@ -636,7 +837,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 self.asm.ldloc(l);
                 if let Some(lt) = self.local_types.get(&l).cloned() {
-                    self.downcast_from(&lt, want)
+                    self.downcast_held(v, &lt, want)
                 } else {
                     self.downcast(v, want)
                 }
