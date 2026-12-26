@@ -7,8 +7,7 @@
             Machine code has no such loads: the value was used and the use
             went somewhere else.
 
-Neither is always a bug (a state machine's selectors are set on no path
-that reads them, a pair of registers loads a field nobody wants), so compare
+Neither is always a bug (a copy of a struct nothing reads, a pair of registers loads a field nobody wants), so compare
 the counts, or with --list the methods, of two runs: they must not rise.
 
   lostvalues.py OUT_ROOT [--list] [--cildump PATH]
@@ -26,10 +25,49 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 ENDS = ("ret", "throw", "rethrow", "endfinally", "endfilter")
 
 
+def selectors(ins):
+    """The locals only ever set to constants or to one another."""
+    given, passed = collections.defaultdict(list), set()
+    for i, (_, op, arg) in enumerate(ins):
+        if op.startswith("ldloca"):
+            passed.add(arg)
+        elif op.startswith("stloc"):
+            before = ins[i - 1]
+            number = before[1].startswith("ldc.i4")
+            copied = before[1].startswith("ldloc") and not before[1].startswith("ldloca")
+            given[arg].append("" if number else before[2] if copied else None)
+    found = {x for x in given if x not in passed and None not in given[x]}
+    while bad := {x for x in found if any(g and g not in found for g in given[x])}:
+        found -= bad
+    return found
+
+
+def tested(ins, first, last, value):
+    """What the branch at `last` tests, from the selectors' values."""
+
+    def pushed(i):
+        if i < first:
+            return None
+        op, arg = ins[i][1:]
+        if op.startswith("ldc.i4"):
+            return int(arg) if re.fullmatch(r"-?\d+", arg) else None
+        plain = op.startswith("ldloc") and not op.startswith("ldloca")
+        return value.get(arg) if plain else None
+
+    if ins[last - 1][1] == "ceq":
+        a, b = pushed(last - 3), pushed(last - 2)
+        return None if a is None or b is None else int(a == b)
+    return pushed(last - 1)
+
+
 def unset_locals(ins, clauses):
-    """The locals `ins` may read before anything set them."""
+    """The locals `ins` may read before anything set them.
+
+    `clauses` are (try start, try end, handler, whether it is a finally).
+    A branch on a selector goes only where the value it was given leads.
+    """
     at = {o: i for i, (o, _, _) in enumerate(ins)}
-    leaders, after = {0}, {}
+    leaders, after, falls = {0}, {}, {}
     for i, (_, op, arg) in enumerate(ins):
         if op == "switch":
             targets = [int(x) for x in re.findall(r"\d+", arg)]
@@ -39,45 +77,97 @@ def unset_locals(ins, clauses):
             targets = []
         else:
             continue
-        nexts = [at[t] for t in targets if t in at]
-        falls = op not in ("br", "br.s", *ENDS) and not op.startswith("leave")
-        if falls and i + 1 < len(ins):
-            nexts.append(i + 1)
-        after[i] = nexts
-        leaders.update(nexts)
+        on = op not in ("br", "br.s", *ENDS) and not op.startswith("leave")
+        after[i] = [at[t] for t in targets if t in at]
+        falls[i] = [i + 1] if on and i + 1 < len(ins) else []
+        leaders.update(after[i])
         if i + 1 < len(ins):
             leaders.add(i + 1)
     for clause in clauses:
-        leaders.update(at[x] for x in clause if x in at)
+        leaders.update(at[x] for x in clause[:3] if x in at)
     blocks = sorted(leaders)
     end = dict(zip(blocks, blocks[1:] + [len(ins)]))
-    sets, reads = {}, {}
-    for b in blocks:
-        s, r = set(), set()
+    tracked = selectors(ins)
+
+    def sets(b, stop=None):
+        ops = ins[b : stop or end[b]]
+        return {arg for _, op, arg in ops if op.startswith(("stloc", "ldloca"))}
+
+    def always(handler):
+        """What every way through a finally sets."""
+        known, work, left = {}, [(handler, frozenset())], None
+        while work:
+            b, have = work.pop()
+            have = known.get(b, have) & have
+            if known.get(b) == have:
+                continue
+            known[b] = have
+            last = end[b] - 1
+            if ins[last][1] != "endfinally":
+                on = [end[b]] if end[b] < len(ins) else []
+                for n in after.get(last, []) + falls.get(last, on):
+                    work.append((n, have | sets(b)))
+        for b, have in known.items():
+            if ins[end[b] - 1][1] == "endfinally":
+                have = have | sets(b)
+                left = have if left is None else left & have
+        return left or frozenset()
+
+    # What is surely set where a block starts, for each set of selector values.
+    known, work = {}, []
+
+    def reach(b, have, value):
+        key = (b, tuple(sorted(value.items())))
+        have = known.get(key, have) & have
+        if known.get(key) != have:
+            known[key] = have
+            work.append(key)
+
+    reach(0, frozenset(), {})
+    unset = set()
+    while work:
+        key = work.pop()
+        b, value, have = key[0], dict(key[1]), known[key]
+        states = [dict(value)]
+        for i in range(b, end[b]):
+            _, op, arg = ins[i]
+            if op.startswith("stloc") and arg in tracked:
+                got = tested(ins, b, i, value)
+                value.pop(arg, None)
+                if got is not None:
+                    value[arg] = got
+                states.append(dict(value))
+        for start, stop, handler, _ in clauses:
+            if start <= ins[b][0] < stop and handler in at:
+                inside = [sets(x) for x in blocks if start <= ins[x][0] < stop]
+                for state in states:
+                    reach(at[handler], have.union(*inside), state)
+        have = have | sets(b)
+        last = end[b] - 1
+        op = ins[last][1]
+        nexts = after.get(last, []) + falls.get(last, [end[b]] if end[b] < len(ins) else [])
+        if op.startswith("leave"):
+            for start, stop, handler, is_finally in clauses:
+                leaves = nexts and not start <= ins[nexts[0]][0] < stop
+                if is_finally and start <= ins[last][0] < stop and leaves and handler in at:
+                    have = have | always(at[handler])
+        elif op == "switch" or op.startswith(("brtrue", "brfalse")):
+            got = tested(ins, b, last, value)
+            if got is not None and op == "switch":
+                way = after[last][got : got + 1] if got >= 0 else []
+                nexts = way or falls[last]
+            elif got is not None:
+                nexts = after[last] if bool(got) == op.startswith("brtrue") else falls[last]
+        for n in nexts:
+            reach(n, have, value)
+    for (b, _), have in known.items():
+        have = set(have)
         for _, op, arg in ins[b : end[b]]:
             if op.startswith(("stloc", "ldloca")):
-                s.add(arg)
-            elif op.startswith("ldloc") and arg not in s:
-                r.add(arg)
-        sets[b], reads[b] = s, r
-    known, work = {0: frozenset()}, [0]
-
-    def reach(block, have):
-        new = have if block not in known else known[block] & have
-        if known.get(block) != new:
-            known[block] = frozenset(new)
-            work.append(block)
-
-    while work:
-        b = work.pop()
-        for start, stop, handler in clauses:
-            if start <= ins[b][0] < stop and handler in at:
-                inside = (sets[x] for x in blocks if start <= ins[x][0] < stop)
-                reach(at[handler], known[b].union(*inside))
-        fall = [end[b]] if end[b] < len(ins) else []
-        for n in after.get(end[b] - 1, fall):
-            reach(n, known[b] | sets[b])
-    return sorted(set().union(*(reads[b] - known[b] for b in known)))
+                have.add(arg)
+            elif op.startswith("ldloc") and arg not in have:
+                unset.add(arg)
+    return sorted(unset)
 
 
 def unset(dll, cildump):
@@ -99,7 +189,7 @@ def unset(dll, cildump):
             ins.append((int(part[0][3:], 16), part[1], part[2] if len(part) > 2 else ""))
         elif m := re.search(r"try=(\d+)\+(\d+) handler=(\d+)\+", line):
             start, size, handler = map(int, m.groups())
-            clauses.append((start, start + size, handler))
+            clauses.append((start, start + size, handler, "kind=2" in line))
     flush()
     return found
 
