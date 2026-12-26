@@ -224,6 +224,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// Pushes the value of `v`, as type `want` when known.
     pub(super) fn load(&mut self, v: VarnodeId, want: Option<&Ty>) -> R<()> {
+        if let Some(&l) = self.ext_results.get(&v) {
+            self.asm.ldloc(l);
+            return self.downcast(v, want);
+        }
         self.load_value(v, want)
     }
 

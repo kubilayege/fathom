@@ -72,6 +72,7 @@ mod list_clear;
 mod merged_places;
 mod parts;
 mod places;
+mod shared_dispatch;
 mod stack;
 mod stack_cleanup;
 mod tables;
@@ -680,6 +681,9 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     null_check_ops: HashMap<OpId, VarnodeId>,
     /// Bounds checks whose raiser was dropped: (block, array, index).
     bounds_checked: Vec<(i32, VarnodeId, VarnodeId, i64)>,
+    /// The same for the checks of [`Self::rewritten_bounds_test`], which only
+    /// count where nothing after them uses an element of the array.
+    rewritten_bounds: Vec<(i32, VarnodeId, VarnodeId, i64)>,
     /// Bounds checks no element access covers, kept at the end of these
     /// blocks: (array, index).
     bounds_checks: HashMap<i32, (VarnodeId, VarnodeId, i64)>,
@@ -730,6 +734,8 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     kept_slots: Option<&'x HashSet<VarnodeId>>,
     /// The copies made so far of [`Self::kept_slots`].
     kept_slot_locals: HashMap<VarnodeId, u16>,
+    /// Values that are what a recovered call returned, and where it is.
+    ext_results: HashMap<VarnodeId, u16>,
     /// Stack values read once their slot may hold others, and the local
     /// nothing sets that is read instead: a body that still reads one is not
     /// used, and the next attempt keeps the value.
@@ -956,6 +962,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             struct_write_at: HashMap::default(),
             kept_slots: None,
             kept_slot_locals: HashMap::default(),
+            ext_results: HashMap::default(),
             late_slot_locals: HashMap::default(),
             open_run_ops: HashSet::default(),
             open_run_reads: Vec::new(),
@@ -970,6 +977,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             null_checks: HashMap::default(),
             null_check_ops: HashMap::default(),
             bounds_checked: Vec::new(),
+            rewritten_bounds: Vec::new(),
             bounds_checks: HashMap::default(),
             tests: HashMap::default(),
             null_checked: Vec::new(),

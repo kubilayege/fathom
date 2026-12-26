@@ -1549,10 +1549,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             )
                         }) && let Some(&last) = by_block.get(&index).and_then(|ops| ops.last())
                             && f.op(last).code() == OpCode::Cbranch
-                            && let Some((array, at, adjust)) =
-                                self.bounds_test(f.op(last).get_in(1))?
                         {
-                            self.bounds_checked.push((index, array, at, adjust));
+                            let test = f.op(last).get_in(1);
+                            if let Some((array, at, adjust)) = self.bounds_test(test)? {
+                                self.bounds_checked.push((index, array, at, adjust));
+                            } else if let Some((array, at, adjust)) =
+                                self.rewritten_bounds_test(test)?
+                            {
+                                self.rewritten_bounds.push((index, array, at, adjust));
+                            }
                         }
                         break;
                     }
@@ -1680,7 +1685,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.recover_list_adds(
             &blocks,
             &by_block,
-            &by_index,
             &mut forced,
             eh_detected.as_ref().map(|(_, seeds, _, _)| seeds),
             &mut transferred_eh_seeds,
@@ -1778,6 +1782,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.drop_dead_stack_writes(&order, &by_block, &by_index, &successors)?;
         self.propagate_spilled_stack_addrs(&by_block)?;
         self.find_zeroings(&order, &by_block);
+        self.coalesce_edge_struct_copies(&order, &by_block, &by_index, &successors)?;
         self.find_struct_writes(&order, &by_block)?;
         self.coalesce_edge_struct_loads(&order, &by_block, &by_index, &successors)?;
         if !self.struct_writes.is_empty() {
@@ -1787,17 +1792,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.coalesced_write_inputs(cw, &mut tmp);
                 cw_used.extend(tmp);
             }
-            for &b in &order {
-                for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+            // Read only by such writes, or by copies only they read: those come
+            // after what they copy, so from the last to the first.
+            for &b in order.iter().rev() {
+                for &o in by_block.get(&b).map_or(&[][..], Vec::as_slice).iter().rev() {
                     if let Some(v) = f.op(o).get_out()
                         && self.space(v) != "stack"
                         && self.space(v) != "ram"
                         && !cw_used.contains(&v)
                         && !f.vn(v).descend().is_empty()
-                        && f.vn(v)
-                            .descend()
-                            .iter()
-                            .all(|u| self.struct_writes.contains_key(u))
+                        && f.vn(v).descend().iter().all(|&u| {
+                            self.struct_writes.contains_key(&u)
+                                || matches!(
+                                    self.op(u).code(),
+                                    OpCode::Copy | OpCode::Cast | OpCode::Piece | OpCode::Subpiece
+                                ) && (self.op(u).get_out())
+                                    .is_some_and(|out| self.coalesced_dead.contains(&out))
+                        })
                     {
                         self.coalesced_dead.insert(v);
                     }

@@ -464,10 +464,20 @@ Status on December 5, 2026:
   covers, in a loop with an inner `try`), **`SingleMath.cs`** (single-precision libm calls)
   and **`BitCasts.cs`** (bit casts both ways, 32 and 64 bit, from
   parameters, locals, fields, array elements, a union and a pointer, and
-  integer tests of a float's bits) and **`StructMergeShifts.cs`** (an
+  integer tests of a float's bits), **`StructMergeShifts.cs`** (an
   `int?`, a pair of ints and a pair of floats merged across branches and
-  read field by field): all 44 recompiled programs print the same as the
-  originals.
+  read field by field), **`LostValues.cs`** and **`LateSlots.cs`** (values
+  and call results read long after they were made), **`ListIdioms.cs`**
+  (`List<T>` code as games write it, sharing values with the code around it)
+  and **`AwaitedStructs.cs`** (`await` on a task struct of another assembly,
+  such as UniTask's; `tests/lib` holds the small library it uses). 46 of
+  the 50 recompiled programs print the same as the originals. In the
+  other four some methods do not lift yet, each with a reason:
+  **`AwaitInTry.cs`** (one `await` in nested `try` blocks),
+  **`EmptyStructs.cs`** (an empty struct used as a value),
+  **`AwaitedValues.cs`** (awaited task structs whose result is used
+  after the method resumes) and **`NotYet.cs`** (single shapes taken
+  from the other tests).
 - **`Assembly-CSharp` of ten games** (five version 31, five version 39;
   `tools/corpus` lifts and checks them): the lifted C# compiles with Roslyn
   against Unity 6000.0's reference assemblies. The one exception is 2

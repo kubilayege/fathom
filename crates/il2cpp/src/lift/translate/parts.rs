@@ -671,7 +671,13 @@ impl Translator<'_, '_, '_, '_> {
     /// them (a merge is not a write, nor a call's pass-through unless the
     /// call may be what writes), it stores to them, or it is a call given
     /// their address.
-    fn may_write_stack(&mut self, o: OpId, lo: i64, hi: i64, seen: &mut Views) -> R<bool> {
+    pub(super) fn may_write_stack(
+        &mut self,
+        o: OpId,
+        lo: i64,
+        hi: i64,
+        seen: &mut Views,
+    ) -> R<bool> {
         self.within_budget()?;
         let op = self.op(o);
         let code = op.code();
@@ -795,6 +801,43 @@ impl Translator<'_, '_, '_, '_> {
         Ok(false)
     }
 
+    /// The field of a struct on the stack that ends in `low` and goes on in
+    /// `high`, the bytes right after it.
+    fn split_field(
+        &mut self,
+        low: VarnodeId,
+        high: VarnodeId,
+        offset: i64,
+        size: i64,
+    ) -> R<Option<Part>> {
+        let at = self.f.vn(low).get_offset();
+        let next = at.wrapping_add(self.f.vn(low).get_size() as u64);
+        if self.space(low) != "stack"
+            || self.space(high) != "stack"
+            || self.f.vn(high).get_offset() != next
+        {
+            return Ok(None);
+        }
+        let slot = self.struct_slot_for_vn(low);
+        let Some((start, ty)) = slot.filter(|s| self.struct_slot_for_vn(high).as_ref() == Some(s))
+        else {
+            return Ok(None);
+        };
+        let from = at as i64 + offset;
+        let views = &mut Views::default();
+        if !self.slot_range_still_holds(low, from, next as i64, views)?
+            || !self.slot_range_still_holds(high, next as i64, from + size, views)?
+        {
+            return Ok(None);
+        }
+        let rel = at.wrapping_sub(start) as i64 + offset;
+        let outer = Place::Slot {
+            start,
+            ty: ty.clone(),
+        };
+        Ok(self.leaf(outer, &ty, rel, size))
+    }
+
     /// What bytes `offset..offset + size` of what `op` computes are.
     pub(super) fn part_of_op(&mut self, op: &PcodeOp, offset: i64, size: i64) -> R<Option<Part>> {
         let mut memo = HashMap::default();
@@ -840,7 +883,7 @@ impl Translator<'_, '_, '_, '_> {
                 } else if offset >= low_width {
                     self.part_rec(a, offset - low_width, size, memo, hit_cycle)?
                 } else {
-                    None
+                    self.split_field(low, a, offset, size)?
                 }
             }
             OpCode::IntZext => {
@@ -972,15 +1015,18 @@ impl Translator<'_, '_, '_, '_> {
                             return Err(e);
                         }
                     };
-                    match (&agreed, p) {
-                        (_, Some(p @ Part::Const(..))) => match &agreed {
-                            None => agreed = Some(p),
-                            Some(prev) if *prev == p => {}
-                            _ => {
-                                ok = false;
-                                break;
-                            }
-                        },
+                    // A constant, or bytes a struct on the stack still has
+                    // at the current op, whichever way control came.
+                    let same = p.filter(|p| match p {
+                        Part::Const(..) => true,
+                        Part::Place(at) => {
+                            self.current.is_some() && self.place_stack_range(at).is_some()
+                        }
+                        _ => false,
+                    });
+                    match (&agreed, same) {
+                        (None, Some(p)) => agreed = Some(p),
+                        (Some(prev), Some(p)) if *prev == p => {}
                         _ => {
                             ok = false;
                             break;
@@ -1291,6 +1337,10 @@ impl Translator<'_, '_, '_, '_> {
                 || self.sem(m)? != Sem::Value
                 || self.struct_variable(m)?.is_some()
             {
+                continue;
+            }
+            // Its variable may hold more, but this value is read by nothing.
+            if self.only_read_by_gone(m, |u| !live_ops.contains(&u)) {
                 continue;
             }
             let Some(h) = self.key(m) else { continue };

@@ -284,6 +284,138 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(None)
     }
 
+    /// A bounds check in a form Ghidra or the compiler gives the comparison
+    /// when it knows more of the length: (array, index, a constant to add).
+    /// `length & !(2^k - 1) == 0` checks index `2^k - 1`; `length == i` index
+    /// `i`, where the length is known to be no smaller; and the length may be
+    /// one of several loads of it.
+    pub(super) fn rewritten_bounds_test(
+        &mut self,
+        cond: VarnodeId,
+    ) -> R<Option<(VarnodeId, VarnodeId, i64)>> {
+        let mut c = cond;
+        while let Some(op) = self.def(c)
+            && matches!(op.code(), OpCode::BoolNegate | OpCode::Copy)
+        {
+            c = op.get_in(0);
+        }
+        let Some(op) = self.def(c) else {
+            return Ok(None);
+        };
+        let strict = match op.code() {
+            OpCode::IntEqual | OpCode::IntNotequal => {
+                for (x, y) in [(op.get_in(0), op.get_in(1)), (op.get_in(1), op.get_in(0))] {
+                    if self.constant(y) != Some(0) {
+                        if let Some(array) = self.length_of(x, 0)? {
+                            return Ok(Some((array, y, 0)));
+                        }
+                    } else if let Some(and) = self.def(self.strip_ext(x))
+                        && and.code() == OpCode::IntAnd
+                        && let Some(mask) = self.constant(and.get_in(1))
+                        && let index = u64::from(!(mask as u32))
+                        && (index + 1).is_power_of_two()
+                        && let Some(array) = self.length_of(and.get_in(0), 0)?
+                    {
+                        let at = and.get_in(1);
+                        let bits = 64 - 8 * self.f.vn(at).get_size().clamp(1, 8) as u32;
+                        let mask = ((mask << bits) as i64) >> bits;
+                        return Ok(Some((array, at, index as i64 - mask)));
+                    }
+                }
+                return Ok(None);
+            }
+            OpCode::IntLess | OpCode::IntSless => true,
+            OpCode::IntLessequal | OpCode::IntSlessequal => false,
+            _ => return Ok(None),
+        };
+        for first in [true, false] {
+            let (len, at) = (op.get_in(i32::from(!first)), op.get_in(i32::from(first)));
+            if let Some(array) = self.length_of(len, 0)? {
+                return Ok(Some((array, at, -i64::from(strict == first))));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The array `v` is the length of, through merges of loads of it.
+    fn length_of(&mut self, v: VarnodeId, depth: u32) -> R<Option<VarnodeId>> {
+        let v = self.strip_ext(v);
+        let Some(op) = self.def(v).filter(|_| depth < 6) else {
+            return Ok(None);
+        };
+        Ok(match op.code() {
+            OpCode::Load => match self.address(op.get_in(1))? {
+                Some(Addr {
+                    base: Base::Object(array),
+                    offset,
+                    index: None,
+                }) if offset == self.layout.array_length => Some(array),
+                _ => None,
+            },
+            OpCode::IntAnd if self.constant(op.get_in(1)) == Some(0xffff_ffff) => {
+                self.length_of(op.get_in(0), depth + 1)?
+            }
+            OpCode::Multiequal => {
+                let mut found = None;
+                for x in (0..op.num_input()).map(|i| op.get_in(i)) {
+                    if x == v {
+                        continue;
+                    }
+                    match (self.length_of(x, depth + 1)?, found) {
+                        (Some(a), None) => found = Some(a),
+                        (Some(a), Some(b)) if self.same_value(a, b) => {}
+                        _ => return Ok(None),
+                    }
+                }
+                found
+            }
+            _ => None,
+        })
+    }
+
+    /// Whether code after block `block` still reads or writes an element of
+    /// `array`: it makes its own bounds check.
+    fn element_used_after(
+        &mut self,
+        array: VarnodeId,
+        block: i32,
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        successors: &HashMap<i32, Vec<i32>>,
+    ) -> R<bool> {
+        let mut seen = HashSet::default();
+        let mut work = successors.get(&block).cloned().unwrap_or_default();
+        while let Some(b) = work.pop() {
+            if !seen.insert(b) {
+                continue;
+            }
+            for &o in by_block.get(&b).into_iter().flatten() {
+                let op = self.op(o);
+                let kept = match op.code() {
+                    OpCode::Load => op.get_out().is_some_and(|v| self.read_by_kept_code(v)),
+                    OpCode::Store | OpCode::Call | OpCode::Callind => true,
+                    _ => false,
+                };
+                if !kept || self.dropped.contains(&o) {
+                    continue;
+                }
+                for v in (1..op.num_input()).map(|i| op.get_in(i)) {
+                    if let Some(Addr {
+                        base: Base::Object(x),
+                        offset,
+                        index,
+                    }) = self.address(v)?
+                        && (index.is_some() || offset >= self.layout.array_elements)
+                        && self.same_value(x, array)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            work.extend(successors.get(&b).into_iter().flatten());
+        }
+        Ok(false)
+    }
+
     /// Whether code the lift writes reads `v`: a kept variable, or a value
     /// a kept op other than a comparison takes (a struct read whole).
     fn read_by_kept_code(&self, v: VarnodeId) -> bool {
@@ -696,7 +828,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let empty = Vec::new();
         // The bounds checks first: one that is kept reads the array, and so
         // covers its null check.
-        for (b, array, at, adjust) in self.bounds_checked.clone() {
+        let mut checked = self.bounds_checked.clone();
+        for test in self.rewritten_bounds.clone() {
+            if !self.element_used_after(test.1, test.0, by_block, successors)? {
+                checked.push(test);
+            }
+        }
+        for (b, array, at, adjust) in checked {
             if self.bounds_checks.contains_key(&b)
                 || successors.get(&b).is_none_or(|next| next.len() != 1)
                 || !(self.is_needed(array) || self.only_compared(array))

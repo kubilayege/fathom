@@ -725,7 +725,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let width = i64::from(self.f.vn(out).get_size());
                 let src_off = match op.code() {
                     OpCode::Copy | OpCode::Cast => {
-                        let inp = op.get_in(0);
+                        // Through a register it may wait in.
+                        let mut inp = op.get_in(0);
+                        while self.space(inp) != "stack"
+                            && let Some(d) = self
+                                .def(inp)
+                                .filter(|d| matches!(d.code(), OpCode::Copy | OpCode::Cast))
+                        {
+                            inp = d.get_in(0);
+                        }
                         (self.space(inp) == "stack"
                             && i64::from(self.f.vn(inp).get_size()) == width)
                             .then(|| self.f.vn(inp).get_offset())
@@ -2257,7 +2265,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// Whether the code a call runs reads parameter `k` (`this` first).
-    fn argument_use(&mut self, op: &PcodeOp, k: usize) -> R<Use> {
+    pub(super) fn argument_use(&mut self, op: &PcodeOp, k: usize) -> R<Use> {
         if op.code() != OpCode::Call || self.rt.image.is_32bit() {
             return Ok(Use::Unknown);
         }

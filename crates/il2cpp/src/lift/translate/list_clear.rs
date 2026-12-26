@@ -6,6 +6,7 @@
 //! managed references).
 
 use super::*;
+use crate::lift::dead::Use;
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Extracts a `size > 0` check `(size_vn, true_out_is_gt_zero, cond_ops)`
@@ -92,7 +93,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// void call's `Indirect #0`) that only flows into `Multiequal`/packing ops
     /// whose sole consumers are dropped ops or noreturn runtime `RaiseNamed`
     /// helpers that ignore register inputs.
-    fn is_dead_clobber_use(&self, out: VarnodeId, ignore_ops: &HashSet<OpId>) -> bool {
+    fn is_dead_clobber_use(&mut self, out: VarnodeId, ignore_ops: &HashSet<OpId>) -> bool {
         let mut work = vec![out];
         let mut seen = HashSet::default();
         while let Some(v) = work.pop() {
@@ -125,6 +126,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         match self.rt.helper(target) {
                             Some(Helper::RaiseNamed(_)) => {}
                             Some(Helper::NullCheck) if uop.get_in(1) != v => {}
+                            // A register the callee does not read.
+                            None if self.unread_argument(u, v) => {}
                             _ => return false,
                         }
                     }
@@ -133,6 +136,100 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         true
+    }
+
+    /// `v` through copies, casts and what calls may have overwritten.
+    fn past_clobbers(&self, mut v: VarnodeId) -> VarnodeId {
+        for _ in 0..8 {
+            match self.def(v) {
+                Some(d) if matches!(d.code(), OpCode::Copy | OpCode::Cast | OpCode::Indirect) => {
+                    v = d.get_in(0);
+                }
+                _ => break,
+            }
+        }
+        v
+    }
+
+    /// `v == 0` or `v != 0` (`flip`ped): `v`, and whether true means null.
+    pub(super) fn null_test(
+        &self,
+        mut cond: VarnodeId,
+        mut flip: bool,
+    ) -> Option<(VarnodeId, bool)> {
+        for _ in 0..4 {
+            let d = self.def(cond)?;
+            match d.code() {
+                OpCode::Copy | OpCode::Cast => cond = d.get_in(0),
+                OpCode::BoolNegate => {
+                    flip = !flip;
+                    cond = d.get_in(0);
+                }
+                OpCode::IntEqual | OpCode::IntNotequal => {
+                    let (a, b) = (d.get_in(0), d.get_in(1));
+                    let v = if self.constant(b) == Some(0) {
+                        a
+                    } else if self.constant(a) == Some(0) {
+                        b
+                    } else {
+                        return None;
+                    };
+                    return Some((v, (d.code() == OpCode::IntEqual) ^ flip));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether `a` (a merge: each value it merges) and `b` are loads of the
+    /// same place.
+    fn loads_same_place(&mut self, a: VarnodeId, b: VarnodeId) -> bool {
+        let b = self.past_clobbers(b);
+        let Some(second) = self.def(b).filter(|d| d.code() == OpCode::Load) else {
+            return false;
+        };
+        let Ok(Some(second)) = self.place_of(second.get_in(1)) else {
+            return false;
+        };
+        let mut work = vec![a];
+        let mut seen = HashSet::default();
+        while let Some(v) = work.pop() {
+            let v = self.past_clobbers(v);
+            if !seen.insert(v) {
+                continue;
+            }
+            match self.def(v) {
+                Some(d) if d.code() == OpCode::Load => match self.place_of(d.get_in(1)) {
+                    Ok(Some(first)) if self.same_place(&first, &second) => {}
+                    _ => return false,
+                },
+                Some(d) if d.code() == OpCode::Multiequal && seen.len() < 16 => {
+                    work.extend((0..d.num_input()).map(|i| d.get_in(i)));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether call `o` has `v` only in registers its callee does not read:
+    /// after its parameters (the hidden `MethodInfo`, or no argument at all),
+    /// or a parameter its code ignores.
+    fn unread_argument(&mut self, o: OpId, v: VarnodeId) -> bool {
+        let op = self.op(o);
+        let Ok(Some((_, types))) = self.call_params(op) else {
+            return false;
+        };
+        let Ok(slots) = self.arg_slots(o, &types) else {
+            return false;
+        };
+        !types.iter().any(|t| self.is_struct(t))
+            && slots.iter().enumerate().all(|(k, &slot)| {
+                slot >= op.num_input()
+                    || op.get_in(slot) != v
+                    || matches!(self.argument_use(op, k), Ok(Use::Ignored))
+            })
     }
 
     /// Extracts a `RuntimeHelpers.IsReferenceOrContainsReferences<T>()` boolean
@@ -318,16 +415,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let mut pre_chain = vec![head];
                 let mut cur = head;
                 for _ in 0..6 {
-                    let Some(preds) = live_preds.get(&cur) else {
+                    let Some(pred) =
+                        self.only_way_in(cur, by_block, &live_succs, &live_preds, None)
+                    else {
                         break;
                     };
-                    if preds.len() != 1 {
-                        break;
-                    }
-                    let pred = preds[0];
-                    if pre_chain.contains(&pred)
-                        || live_succs.get(&pred).map(Vec::as_slice) != Some(&[cur])
-                    {
+                    if pre_chain.contains(&pred) {
                         break;
                     }
                     pre_chain.push(pred);
@@ -371,7 +464,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     match op.code() {
                         OpCode::Indirect | OpCode::Multiequal | OpCode::Branch => {}
                         OpCode::Copy => {
-                            if op.get_out().is_some_and(|v| self.space(v) == "ram") {
+                            // A global that keeps its value is no write.
+                            let src = op.get_in(0);
+                            if op.get_out().is_some_and(|out| {
+                                self.space(out) == "ram"
+                                    && (self.space(src) != "ram"
+                                        || self.f.vn(out).get_offset()
+                                            != self.f.vn(src).get_offset())
+                            }) {
                                 val_ok = false;
                                 break;
                             }
@@ -750,17 +850,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         if diamond_ops.contains(&u) {
                             return false;
                         }
-                        if matches!(op.code(), OpCode::Copy | OpCode::Cast)
-                            && self.f.vn(op.get_in(0)).get_def().is_some_and(|d| {
-                                diamond_ops.contains(&d)
-                                    && self.op(d).code() == OpCode::Indirect
-                                    && !self.folded_stack_store(self.op(d))
-                            })
-                            && self.is_dead_clobber_use(out, &diamond_ops)
-                        {
-                            return false;
-                        }
-                        true
+                        !self.is_dead_clobber_use(out, &diamond_ops)
                     })
                 });
                 if arm_escapes {
@@ -904,16 +994,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let mut pre_chain = vec![head];
                 let mut cur = head;
                 for _ in 0..6 {
-                    let Some(preds) = live_preds.get(&cur) else {
+                    let Some(pred) =
+                        self.only_way_in(cur, by_block, &live_succs, &live_preds, None)
+                    else {
                         break;
                     };
-                    if preds.len() != 1 {
-                        break;
-                    }
-                    let pred = preds[0];
-                    if pre_chain.contains(&pred)
-                        || live_succs.get(&pred).map(Vec::as_slice) != Some(&[cur])
-                    {
+                    if pre_chain.contains(&pred) {
                         break;
                     }
                     pre_chain.push(pred);
@@ -1031,9 +1117,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 && (self.same_vn(cv, jv)
                                     || matches!((cp, jp), (Some(a), Some(b)) if self.same_place(&a, &b)))
                         });
-                if !tail_return_clear && !hoisted_join_branch && clear_succs != vec![join] {
-                    continue;
-                }
 
                 // Match `old_size = list._size`. It may live in `pre_chain` or in a
                 // dominating block (e.g. a `for (i < list.Count)` loop header right
@@ -1059,6 +1142,31 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     continue;
                 };
                 if size_owner != info.def || size_field != info.size_field {
+                    continue;
+                }
+                // The null check of what is read again after `Array.Clear`: the list,
+                // which is not null.
+                let rechecks_list = clear_succs.len() == 2
+                    && clear_succs.contains(&join)
+                    && !forced.contains_key(&clear_tail)
+                    && by_block
+                        .get(&clear_tail)
+                        .and_then(|ops| ops.last())
+                        .is_some_and(|&cb| {
+                            let op = self.op(cb);
+                            let taken = by_index
+                                .get(&clear_tail)
+                                .map(|&t| self.block_index(self.f.block(t).get_out(1)));
+                            op.code() == OpCode::Cbranch
+                                && self
+                                    .null_test(op.get_in(1), op.is_boolean_flip())
+                                    .is_some_and(|(v, true_is_null)| {
+                                        (taken == Some(join)) != true_is_null
+                                            && self.loads_same_place(list_vn, v)
+                                    })
+                        });
+                let hoisted_join_branch = hoisted_join_branch || rechecks_list;
+                if !tail_return_clear && !hoisted_join_branch && clear_succs != vec![join] {
                     continue;
                 }
 
@@ -1293,20 +1401,48 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         (0..jb.size_in()).find(|&i| self.block_index(jb.get_in(i)) == head)? as i32;
                     Some((ci, hi))
                 });
-                let unwrap_ssa = |mut v: VarnodeId| -> VarnodeId {
-                    for _ in 0..8 {
-                        let Some(d) = self.def(v) else { break };
-                        if matches!(d.code(), OpCode::Copy | OpCode::Cast | OpCode::Indirect) {
-                            v = d.get_in(0);
-                        } else {
-                            break;
-                        }
+                // `this.items` read again after `Array.Clear` is the value read before
+                // it: `Clear` writes nothing but the list and its array. So is a class
+                // read again because the call overwrote its register.
+                let mut reloads: HashSet<OpId> = HashSet::default();
+                for &o in &clear_ops_all {
+                    let op = self.op(o);
+                    let (Some(out), Some((ci, hi))) = (op.get_out(), join_pred_indices) else {
+                        continue;
+                    };
+                    if !matches!(op.code(), OpCode::Load | OpCode::Copy | OpCode::Cast) {
+                        continue;
                     }
-                    v
-                };
+                    let is_load = op.code() == OpCode::Load;
+                    let mut same = true;
+                    for &u in self.f.vn(out).descend() {
+                        if clear_op_set.contains(&u) {
+                            continue;
+                        }
+                        let uop = self.op(u);
+                        if uop.code() != OpCode::Multiequal
+                            || uop.get_parent().map(|b| self.block_index(b)) != Some(join)
+                            || uop.get_in(ci) != out
+                        {
+                            same = same && self.is_dead_clobber_use(out, &clear_op_set);
+                            continue;
+                        }
+                        let before = self.past_clobbers(uop.get_in(hi));
+                        // Metadata: a class, or where its static fields are.
+                        match (self.sem(before), self.sem(out)) {
+                            (Ok(Sem::Statics(a)), Ok(Sem::Statics(b))) if a == b => continue,
+                            (Ok(Sem::Usage(a)), Ok(Sem::Usage(b))) if a == b => continue,
+                            _ => {}
+                        }
+                        same = same && is_load && self.loads_same_place(before, out);
+                    }
+                    if same {
+                        reloads.insert(o);
+                    }
+                }
                 let clear_escapes = clear_ops_all.iter().any(|&o| {
                     let op = self.op(o);
-                    if op.code() == OpCode::Indirect {
+                    if op.code() == OpCode::Indirect || reloads.contains(&o) {
                         return false;
                     }
                     let Some(out) = op.get_out() else {
@@ -1319,14 +1455,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         if clear_op_set.contains(&u) {
                             return false;
                         }
-                        if matches!(op.code(), OpCode::Copy | OpCode::Cast)
-                            && self.f.vn(op.get_in(0)).get_def().is_some_and(|d| {
-                                clear_op_set.contains(&d)
-                                    && self.op(d).code() == OpCode::Indirect
-                                    && !self.folded_stack_store(self.op(d))
-                            })
-                            && self.is_dead_clobber_use(out, &clear_op_set)
-                        {
+                        if self.is_dead_clobber_use(out, &clear_op_set) {
                             return false;
                         }
                         if matches!(op.code(), OpCode::Copy | OpCode::Cast)
@@ -1337,14 +1466,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 && uop.get_parent().map(|b| self.block_index(b)) == Some(join)
                                 && uop.get_in(ci) == out
                             {
-                                let src = unwrap_ssa(op.get_in(0));
+                                let src = self.past_clobbers(op.get_in(0));
                                 let defined_in_clear = self
                                     .f
                                     .vn(src)
                                     .get_def()
                                     .is_some_and(|d| clear_op_set.contains(&d));
                                 if !defined_in_clear {
-                                    let head_src = unwrap_ssa(uop.get_in(hi));
+                                    let head_src = self.past_clobbers(uop.get_in(hi));
                                     if self.same_vn(src, head_src)
                                         || (self.constant(src).is_some()
                                             && self.constant(src) == self.constant(head_src))

@@ -162,6 +162,104 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
 
+        // The same byte by byte along the paths: what each op reads of the
+        // stack, then what it overwrites.
+        let mut effects: HashMap<i32, Vec<StackEffect>> = HashMap::default();
+        for &b in order {
+            let ops = by_block.get(&b).unwrap_or(&empty_ops).clone();
+            for (pos, &o) in ops.iter().enumerate() {
+                let op = self.op(o);
+                if self.dropped.contains(&o)
+                    || op.code() == OpCode::Multiequal
+                    || op.code() == OpCode::Indirect && !self.folded_stack_store(op)
+                {
+                    continue;
+                }
+                let mut effect = StackEffect {
+                    pos,
+                    reads: Vec::new(),
+                    writes: Vec::new(),
+                };
+                for list in reads_by_block.get(&b).into_iter().flatten() {
+                    if list.0 == pos {
+                        effect
+                            .reads
+                            .push((list.1, if list.2 == 0 { i64::MAX } else { list.2 }));
+                    }
+                }
+                for v in (0..op.num_input()).map(|i| op.get_in(i)) {
+                    if let Some(r) = self.stack_bytes(v)
+                        && !self.only_put_back(o, r)
+                    {
+                        effect.reads.push(r);
+                    }
+                }
+                if op.code() == OpCode::Call {
+                    if let (Some(slot), _, _, Some(size)) = self.call_ret_slots(op)
+                        && slot < op.num_input()
+                        && let Ok(Some(Addr {
+                            base: Base::Stack(at),
+                            offset,
+                            index: None,
+                        })) = self.addr_of(op.get_in(slot))
+                    {
+                        let at = (at as i64).saturating_add(offset);
+                        effect.writes.push((at, at.saturating_add(size)));
+                    }
+                } else if op.code() != OpCode::Indirect
+                    && let Some(w) = op.get_out().and_then(|v| self.stack_bytes(v))
+                {
+                    let kept = self.put_back(op);
+                    let mut from = w.0;
+                    for k in kept {
+                        effect.writes.push((from, k.0));
+                        from = k.1;
+                    }
+                    effect.writes.push((from, w.1));
+                }
+                effect.writes.retain(|w| w.0 < w.1);
+                if !effect.reads.is_empty() || !effect.writes.is_empty() {
+                    effects.entry(b).or_default().push(effect);
+                }
+            }
+        }
+        // A merge into something else reads at the end of the blocks before it.
+        for &b in order {
+            for &o in by_block.get(&b).unwrap_or(&empty_ops) {
+                let op = self.op(o);
+                if op.code() != OpCode::Multiequal || self.dropped.contains(&o) {
+                    continue;
+                }
+                let (Some(parent), Some(out)) = (op.get_parent(), op.get_out()) else {
+                    continue;
+                };
+                for i in 0..op.num_input() {
+                    let Some(r) = self.stack_bytes(op.get_in(i)) else {
+                        continue;
+                    };
+                    if self.stack_bytes(out) != Some(r) {
+                        let pred = self.block_index(self.f.block(parent).get_in(i as _));
+                        effects.entry(pred).or_default().push(StackEffect {
+                            pos: usize::MAX,
+                            reads: vec![r],
+                            writes: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        // A handler is entered from anywhere in its `try`.
+        let mut handlers: HashMap<i32, Vec<i32>> = HashMap::default();
+        for region in self.eh.iter().flat_map(|eh| &eh.regions) {
+            let entries: Vec<i32> = match &region.handler {
+                eh::HandlerKind::Catches(arms) => arms.iter().map(|a| a.entry).collect(),
+                eh::HandlerKind::Finally(fin) => vec![fin.entry],
+            };
+            for &b in &region.try_blocks {
+                handlers.entry(b).or_default().extend(&entries);
+            }
+        }
+
         // Reachability helper: blocks reachable from `b`'s outgoing edges.
         let mut reachable_after: HashMap<i32, HashSet<i32>> = HashMap::default();
         for &b in order {
@@ -211,6 +309,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         continue;
                     }
                     let wb = wa.saturating_add(i64::from(self.f.vn(out).get_size()));
+                    if !stack_read_later((b, pos), (wa, wb), &effects, successors, &handlers) {
+                        self.dropped.insert(o);
+                        dropped_any = true;
+                        continue;
+                    }
 
                     // Condition 1: zero live non-SSA readers of `out` (transitively
                     // through `Multiequal` and non-folded `Indirect`).
@@ -399,6 +502,86 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return false;
         }
         true
+    }
+
+    /// The bytes of the frame `v` stands for.
+    fn stack_bytes(&self, v: VarnodeId) -> Option<(i64, i64)> {
+        let n = self.f.vn(v);
+        let at = n.get_offset() as i64;
+        (self.space(v) == "stack" && at < 0).then(|| (at, at + i64::from(n.get_size())))
+    }
+
+    /// The bytes a stack write puts back as they were, in order: Ghidra
+    /// writes a whole variable where the code writes a part of it.
+    fn put_back(&self, op: &PcodeOp) -> Vec<(i64, i64)> {
+        let mut found = Vec::new();
+        let Some(out) = op.get_out().and_then(|v| self.stack_bytes(v)) else {
+            return found;
+        };
+        if op.code() == OpCode::Subpiece {
+            if let Some(from) = self.stack_bytes(op.get_in(0))
+                && let Some(c) = self.constant(op.get_in(1))
+                && from.0 + c as i64 == out.0
+            {
+                found.push(out);
+            }
+            return found;
+        }
+        // (value, where its first byte goes)
+        let mut work: Vec<(VarnodeId, i64)> = match op.code() {
+            OpCode::Copy | OpCode::Cast => vec![(op.get_in(0), out.0)],
+            OpCode::Piece => {
+                let low = i64::from(self.f.vn(op.get_in(1)).get_size());
+                vec![(op.get_in(1), out.0), (op.get_in(0), out.0 + low)]
+            }
+            _ => Vec::new(),
+        };
+        for _ in 0..16 {
+            let Some((v, at)) = work.pop() else { break };
+            if let Some(r) = self.stack_bytes(v) {
+                if r.0 == at {
+                    found.push(r);
+                }
+                continue;
+            }
+            match self.def(v) {
+                Some(d) if matches!(d.code(), OpCode::Copy | OpCode::Cast) => {
+                    work.push((d.get_in(0), at));
+                }
+                Some(d) if d.code() == OpCode::Piece => {
+                    let low = i64::from(self.f.vn(d.get_in(1)).get_size());
+                    work.push((d.get_in(1), at));
+                    work.push((d.get_in(0), at + low));
+                }
+                _ => {}
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// Whether `o` reads the stack bytes `r` only for writes that put them
+    /// back.
+    fn only_put_back(&self, o: OpId, r: (i64, i64)) -> bool {
+        let mut work = vec![o];
+        for _ in 0..16 {
+            let Some(o) = work.pop() else { return true };
+            let op = self.op(o);
+            let Some(out) = op.get_out() else {
+                return false;
+            };
+            if self.space(out) == "stack" {
+                if !self.put_back(op).contains(&r) {
+                    return false;
+                }
+                continue;
+            }
+            if !matches!(op.code(), OpCode::Copy | OpCode::Cast | OpCode::Piece) {
+                return false;
+            }
+            work.extend(self.f.vn(out).descend());
+        }
+        false
     }
 
     fn is_byref_like_def(&self, td: u32) -> bool {
@@ -757,4 +940,61 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.ty_memo.clear();
         Ok(())
     }
+}
+
+/// The bytes of the frame an op reads, and those it overwrites after that.
+struct StackEffect {
+    pos: usize,
+    reads: Vec<(i64, i64)>,
+    writes: Vec<(i64, i64)>,
+}
+
+/// Whether a path from the op at `at` reads any of the bytes `range` it wrote
+/// before writing them again.
+fn stack_read_later(
+    at: (i32, usize),
+    range: (i64, i64),
+    effects: &HashMap<i32, Vec<StackEffect>>,
+    successors: &HashMap<i32, Vec<i32>>,
+    handlers: &HashMap<i32, Vec<i32>>,
+) -> bool {
+    let bits = |(a, e): (i64, i64)| -> u64 {
+        (range.0..range.1.min(range.0 + 64))
+            .enumerate()
+            .filter(|&(_, x)| a <= x && x < e)
+            .fold(0, |m, (i, _)| m | 1 << i)
+    };
+    if range.1 - range.0 > 64 {
+        return true;
+    }
+    let mut seen: HashMap<i32, u64> = HashMap::default();
+    let mut work = vec![(at.0, at.1 + 1, bits(range))];
+    while let Some((b, from, mut live)) = work.pop() {
+        for &h in handlers.get(&b).into_iter().flatten() {
+            work.extend(enter(&mut seen, h, live));
+        }
+        for e in effects.get(&b).into_iter().flatten() {
+            if e.pos < from {
+                continue;
+            }
+            if e.reads.iter().any(|&r| bits(r) & live != 0) {
+                return true;
+            }
+            for &w in &e.writes {
+                live &= !bits(w);
+            }
+        }
+        for &s in successors.get(&b).into_iter().flatten() {
+            work.extend(enter(&mut seen, s, live));
+        }
+    }
+    false
+}
+
+/// Block `b` with the bytes `live` it has not been entered with yet.
+fn enter(seen: &mut HashMap<i32, u64>, b: i32, live: u64) -> Option<(i32, usize, u64)> {
+    let known = seen.entry(b).or_default();
+    let new = live & !*known;
+    *known |= live;
+    (new != 0).then_some((b, 0, new))
 }

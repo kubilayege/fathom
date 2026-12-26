@@ -223,6 +223,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     // So `a <u b` takes `false_out` when `flip == false`.
                     return Some((op.get_in(1), op.get_in(0), flip, ops));
                 }
+                // `0 <u n`, where the size is known to be zero.
+                OpCode::IntEqual | OpCode::IntNotequal => {
+                    let (a, b) = (op.get_in(0), op.get_in(1));
+                    let (n, zero) = match (self.constant(a), self.constant(b)) {
+                        (None, Some(0)) => (a, b),
+                        (Some(0), None) => (b, a),
+                        _ => return None,
+                    };
+                    ops.push(def_id);
+                    return Some((zero, n, flip == (op.code() == OpCode::IntEqual), ops));
+                }
                 _ => return None,
             }
         }
@@ -254,25 +265,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.is_metadata_init(op).unwrap_or(false)
     }
 
-    /// Checks whether `val_vn` is `base_vn + 1` (returning the `IntAdd` op and
-    /// any intermediate copy/cast ops).
-    fn is_plus_one(&self, val_vn: VarnodeId, base_vn: VarnodeId) -> Option<OpId> {
-        let v = self.peel_int(val_vn);
-        let def_id = self.f.vn(v).get_def()?;
-        let op = self.op(def_id);
-        if op.code() != OpCode::IntAdd {
-            return None;
+    /// Whether `val` is `base + 1` along `path`.
+    fn is_plus_one(&self, val: VarnodeId, base: VarnodeId, path: &[i32]) -> bool {
+        let val = self.path_value(val, path);
+        if let (Some(v), Some(b)) = (self.constant(val), self.constant(base)) {
+            return v == b + 1;
         }
-        let a = op.get_in(0);
-        let b = op.get_in(1);
-        let matches_pair = |x: VarnodeId, y: VarnodeId| -> bool {
-            self.constant(y) == Some(1) && self.same_vn(self.peel_int(x), self.peel_int(base_vn))
+        let Some(op) = self.def(val) else {
+            return false;
         };
-        if matches_pair(a, b) || matches_pair(b, a) {
-            Some(def_id)
-        } else {
-            None
-        }
+        let (a, b) = (op.get_in(0), op.get_in(op.num_input() - 1));
+        op.code() == OpCode::IntAdd
+            && [(a, b), (b, a)].into_iter().any(|(x, y)| {
+                self.constant(y) == Some(1)
+                    && self.same_vn(self.path_value(x, path), self.peel_int(base))
+            })
     }
 
     /// Whether `call_op` invokes `info.add_with_resize_method` (direct concrete
@@ -326,6 +333,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if !self.same_vn(arr, items_vn) {
             return Ok(false);
         }
+        if addr.index.is_none()
+            && let Some(size) = self.constant(size_vn)
+        {
+            let start = self.layout.array_elements + size as i64 * elem_size;
+            return Ok(addr.offset >= start && addr.offset + store_size <= start + elem_size);
+        }
         let Some((Index::Value(idx), scale)) = addr.index else {
             return Ok(false);
         };
@@ -367,18 +380,209 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ok(false)
     }
 
+    /// The blocks reached from the entry and from the landing `pads` (and from
+    /// blocks nothing jumps to) over `succs`, `head` going only to `to`.
+    fn reached(
+        &self,
+        blocks: &[BlockId],
+        pads: &[i32],
+        succs: &HashMap<i32, Vec<i32>>,
+        head_to: Option<(i32, i32)>,
+    ) -> HashSet<i32> {
+        let mut work: Vec<i32> = blocks
+            .iter()
+            .enumerate()
+            .filter(|&(i, &b)| i == 0 || self.f.block(b).size_in() == 0)
+            .map(|(_, &b)| self.block_index(b))
+            .chain(pads.iter().copied())
+            .collect();
+        let mut seen = HashSet::default();
+        while let Some(b) = work.pop() {
+            if !seen.insert(b) {
+                continue;
+            }
+            match head_to {
+                Some((head, to)) if head == b => work.push(to),
+                _ => work.extend(succs.get(&b).into_iter().flatten()),
+            }
+        }
+        seen
+    }
+
+    /// `v` through copies, casts, integer extensions and merges only one live
+    /// edge leads to.
+    fn live_value(
+        &self,
+        v: VarnodeId,
+        succs: &HashMap<i32, Vec<i32>>,
+        reached: &HashSet<i32>,
+    ) -> VarnodeId {
+        let mut v = self.peel_int(v);
+        for _ in 0..16 {
+            let Some(op) = self.def(v).filter(|d| d.code() == OpCode::Multiequal) else {
+                break;
+            };
+            let Some(parent) = op.get_parent() else { break };
+            let (at, block) = (self.block_index(parent), self.f.block(parent));
+            let mut live = (0..op.num_input()).filter(|&i| {
+                let pred = self.block_index(block.get_in(i as _));
+                reached.contains(&pred) && succs.get(&pred).is_some_and(|s| s.contains(&at))
+            });
+            let (Some(only), None) = (live.next(), live.next()) else {
+                break;
+            };
+            v = self.peel_int(op.get_in(only));
+        }
+        v
+    }
+
+    /// `v` where control comes along `path`: a merge at the start of one of
+    /// its blocks has the value of the block before.
+    fn path_value(&self, v: VarnodeId, path: &[i32]) -> VarnodeId {
+        let mut v = self.peel_int(v);
+        for _ in 0..16 {
+            let Some(op) = self.def(v).filter(|d| d.code() == OpCode::Multiequal) else {
+                break;
+            };
+            let Some(parent) = op.get_parent() else { break };
+            let at = self.block_index(parent);
+            let Some(k) = path.iter().position(|&b| b == at).filter(|&k| k > 0) else {
+                break;
+            };
+            let block = self.f.block(parent);
+            let mut from = (0..op.num_input())
+                .filter(|&i| self.block_index(block.get_in(i as _)) == path[k - 1]);
+            let (Some(only), None) = (from.next(), from.next()) else {
+                break;
+            };
+            v = self.peel_int(op.get_in(only));
+        }
+        v
+    }
+
+    /// The blocks from `first` on that nothing but a jump ends, and the one
+    /// after them, `head` in front.
+    fn straight(&self, head: i32, first: i32, succs: &HashMap<i32, Vec<i32>>) -> Vec<i32> {
+        let mut path = vec![head, first];
+        while let Some([next]) = succs.get(path.last().unwrap()).map(Vec::as_slice)
+            && path.len() < 8
+            && !path.contains(next)
+        {
+            path.push(*next);
+        }
+        path
+    }
+
+    /// The block control always comes from into `b` without doing anything in
+    /// between: its one predecessor, which goes nowhere else, or the block a
+    /// conditional select into `b` starts in.
+    pub(super) fn only_way_in(
+        &self,
+        b: i32,
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        succs: &HashMap<i32, Vec<i32>>,
+        preds: &HashMap<i32, Vec<i32>>,
+        reached: Option<&HashSet<i32>>,
+    ) -> Option<i32> {
+        let into = |b: i32| -> Vec<i32> {
+            (preds.get(&b).into_iter().flatten().copied())
+                .filter(|p| reached.is_none_or(|r| r.contains(p)))
+                .collect()
+        };
+        let to = |b: i32| succs.get(&b).map_or(&[][..], Vec::as_slice);
+        let from = into(b);
+        if let [pred] = from[..] {
+            return (to(pred) == [b]).then_some(pred);
+        }
+        let [x, y] = from[..] else { return None };
+        // An arm of the select: it only computes.
+        let arm = |a: i32| -> Option<i32> {
+            let quiet = by_block.get(&a).into_iter().flatten().all(|&o| {
+                self.dropped.contains(&o)
+                    || !matches!(
+                        self.op(o).code(),
+                        OpCode::Store
+                            | OpCode::Load
+                            | OpCode::Call
+                            | OpCode::Callind
+                            | OpCode::Callother
+                            | OpCode::Return
+                            | OpCode::Cbranch
+                            | OpCode::Branchind
+                    )
+            });
+            match into(a)[..] {
+                [head] if quiet && to(a) == [b] => Some(head),
+                _ => None,
+            }
+        };
+        let head = match (arm(x), arm(y)) {
+            (Some(h), _) if h == y => y,
+            (_, Some(h)) if h == x => x,
+            (Some(h), Some(k)) if h == k => h,
+            _ => return None,
+        };
+        let only_arms = to(head).iter().all(|&s| s == b || s == x || s == y);
+        (only_arms && head != b).then_some(head)
+    }
+
+    /// Whether an op the lift keeps reads `v`: one outside `gone`, in a block
+    /// still reached, and for a merge over an edge still taken into a merge
+    /// that is itself read.
+    fn read_live(
+        &self,
+        v: VarnodeId,
+        succs: &HashMap<i32, Vec<i32>>,
+        reached: &HashSet<i32>,
+        gone: &dyn Fn(OpId) -> bool,
+    ) -> bool {
+        let mut work = vec![v];
+        let mut seen = HashSet::default();
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            for &u in self.f.vn(v).descend() {
+                let op = self.op(u);
+                let Some(parent) = op.get_parent() else {
+                    continue;
+                };
+                let at = self.block_index(parent);
+                if gone(u) || !reached.contains(&at) {
+                    continue;
+                }
+                if op.code() != OpCode::Multiequal {
+                    return true;
+                }
+                let block = self.f.block(parent);
+                let taken = (0..op.num_input()).any(|i| {
+                    let pred = self.block_index(block.get_in(i as _));
+                    op.get_in(i) == v
+                        && reached.contains(&pred)
+                        && succs.get(&pred).is_some_and(|s| s.contains(&at))
+                });
+                if taken && let Some(out) = op.get_out() {
+                    work.push(out);
+                }
+            }
+        }
+        false
+    }
+
     /// Recovers inlined `List<T>.Add(item)` diamonds across the function before
     /// `successors` and `order` are finalized.
     pub(super) fn recover_list_adds(
         &mut self,
         blocks: &[BlockId],
         by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
-        by_index: &HashMap<i32, BlockId>,
         forced: &mut HashMap<i32, i32>,
         eh_seed_lps: Option<&HashMap<i32, i32>>,
         transferred_eh_seeds: &mut HashMap<i32, i32>,
     ) -> R<()> {
         let empty = Vec::new();
+        let pads: Vec<i32> = (eh_seed_lps.into_iter())
+            .flat_map(|lps| lps.values().copied())
+            .collect();
         // Live CFG edges reflecting already-folded `forced` branches.
         let build_edges = |f: &Funcdata, forced: &HashMap<i32, i32>| {
             let mut live_succs: HashMap<i32, Vec<i32>> = HashMap::default();
@@ -405,6 +609,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         while changed {
             changed = false;
             let (live_succs, live_preds) = build_edges(self.f, forced);
+            let reached = self.reached(blocks, &pads, &live_succs, None);
             for &b in blocks {
                 let head = self.block_index(b);
                 if forced.contains_key(&head) {
@@ -431,16 +636,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let mut pre_chain = vec![head];
                 let mut cur = head;
                 for _ in 0..12 {
-                    let Some(preds) = live_preds.get(&cur) else {
+                    let Some(pred) =
+                        self.only_way_in(cur, by_block, &live_succs, &live_preds, Some(&reached))
+                    else {
                         break;
                     };
-                    if preds.len() != 1 {
-                        break;
-                    }
-                    let pred = preds[0];
-                    if pre_chain.contains(&pred)
-                        || live_succs.get(&pred).map(Vec::as_slice) != Some(&[cur])
-                    {
+                    if pre_chain.contains(&pred) {
                         break;
                     }
                     pre_chain.push(pred);
@@ -465,41 +666,22 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     continue;
                 }
                 // Both arms must be private to this diamond (single live pred `head`).
-                if live_preds.get(&fast_arm).map(Vec::as_slice) != Some(&[head])
+                if !reached.contains(&head)
+                    || live_preds.get(&fast_arm).map(Vec::as_slice) != Some(&[head])
                     || live_preds.get(&slow_arm).map(Vec::as_slice) != Some(&[head])
                 {
                     continue;
                 }
 
-                // Match `lhs_vn = list._size` and `rhs_vn = items.Length` where `items = list._items`.
+                // Match `rhs_vn = items.Length` where `items = list._items`. `lhs_vn`
+                // is the size, which the fast arm proves below: it may be an earlier
+                // `Count` the compiler reuses.
                 let size_vn = self.peel_int(lhs_vn);
-                let Some(size_load_op) = self.f.vn(size_vn).get_def() else {
-                    continue;
-                };
-                if self.op(size_load_op).code() != OpCode::Load
-                    || !self
-                        .op(size_load_op)
-                        .get_parent()
-                        .is_some_and(|p| pre_set.contains(&self.block_index(p)))
-                {
-                    continue;
-                }
-                let Ok(Some(Place::Field {
-                    owner: size_owner,
-                    field: size_field,
-                    owner_ty: list_ty,
-                    object: list_vn,
-                    ..
-                })) = self.place_of(self.op(size_load_op).get_in(1))
-                else {
-                    continue;
-                };
-                let Some(info) = self.list_info(&list_ty) else {
-                    continue;
-                };
-                if size_owner != info.def || size_field != info.size_field {
-                    continue;
-                }
+                let size_load_op = self
+                    .f
+                    .vn(size_vn)
+                    .get_def()
+                    .filter(|&o| self.op(o).code() == OpCode::Load);
 
                 let len_vn = self.peel_int(rhs_vn);
                 let Some(len_load_op) = self.f.vn(len_vn).get_def() else {
@@ -518,7 +700,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 else {
                     continue;
                 };
-                let items_vn = self.peel_copy_cast(items_vn_raw);
+                let items_vn = self.live_value(items_vn_raw, &live_succs, &reached);
                 let Some(items_load_op) = self.f.vn(items_vn).get_def() else {
                     continue;
                 };
@@ -533,16 +715,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let Ok(Some(Place::Field {
                     owner: items_owner,
                     field: items_field,
-                    object: items_list_vn,
+                    owner_ty: list_ty,
+                    object: list_vn,
                     ..
                 })) = self.place_of(self.op(items_load_op).get_in(1))
                 else {
                     continue;
                 };
-                if items_owner != info.def
-                    || items_field != info.items_field
-                    || !self.same_vn(items_list_vn, list_vn)
-                {
+                let Some(info) = self.list_info(&list_ty) else {
+                    continue;
+                };
+                if items_owner != info.def || items_field != info.items_field {
                     continue;
                 }
 
@@ -559,18 +742,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                 }
                 let pos_of = |target_op: OpId| pre_ops.iter().position(|&o| o == target_op);
-                let (Some(items_pos), Some(size_pos), Some(len_pos)) = (
-                    pos_of(items_load_op),
-                    pos_of(size_load_op),
-                    pos_of(len_load_op),
-                ) else {
+                let (Some(items_pos), Some(len_pos)) = (pos_of(items_load_op), pos_of(len_load_op))
+                else {
                     continue;
                 };
 
                 // Find `list._version = list._version + 1` in `pre_ops` with no
                 // intervening observable calls between the version/items/size
                 // accesses and `cb_op`.
-                let mut ver_match: Option<(usize, OpId, OpId, OpId)> = None;
+                let mut ver_match: Option<(usize, OpId, OpId, OpId, bool)> = None;
                 let mut blocked = false;
                 for (i, &o) in pre_ops.iter().enumerate().rev() {
                     let op = self.op(o);
@@ -600,9 +780,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 {
                                     let a = self.op(add_op).get_in(0);
                                     let b = self.op(add_op).get_in(1);
-                                    let base = if self.constant(b) == Some(1) {
+                                    // `Clear()` right before the `Add` joins its own
+                                    // `_version++` to this one.
+                                    let merged_clear =
+                                        [a, b].into_iter().any(|x| self.constant(x) == Some(2));
+                                    let step = 1 + u64::from(merged_clear);
+                                    let base = if self.constant(b) == Some(step) {
                                         Some(self.peel_int(a))
-                                    } else if self.constant(a) == Some(1) {
+                                    } else if self.constant(a) == Some(step) {
                                         Some(self.peel_int(b))
                                     } else {
                                         None
@@ -622,7 +807,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                         && lf == info.version_field
                                         && self.same_vn(lobj, list_vn)
                                     {
-                                        ver_match = Some((ver_load_pos, ver_load_op, add_op, o));
+                                        ver_match = Some((
+                                            ver_load_pos,
+                                            ver_load_op,
+                                            add_op,
+                                            o,
+                                            merged_clear,
+                                        ));
                                         break;
                                     }
                                 }
@@ -634,11 +825,43 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if blocked {
                     continue;
                 }
-                let Some((ver_load_pos, ver_load_op, ver_add_op, ver_store_op)) = ver_match else {
+                let Some((ver_load_pos, ver_load_op, ver_add_op, ver_store_op, merged_clear)) =
+                    ver_match
+                else {
                     continue;
                 };
+                // The `_size = 0` of a merged `Clear`, which must be all of it: a list
+                // of references also clears its array.
+                let mut clear_store = None;
+                if merged_clear {
+                    if self.constant(size_vn) != Some(0)
+                        || self.type_contains_references(&info.elem_ty, 0)
+                    {
+                        continue;
+                    }
+                    for &o in &pre_ops {
+                        let op = self.op(o);
+                        if op.code() == OpCode::Store
+                            && self.constant(self.peel_int(op.get_in(2))) == Some(0)
+                            && let Ok(Some(Place::Field {
+                                owner,
+                                field,
+                                object,
+                                ..
+                            })) = self.place_of(op.get_in(1))
+                            && owner == info.def
+                            && field == info.size_field
+                            && self.same_vn(object, list_vn)
+                        {
+                            clear_store = Some(o);
+                        }
+                    }
+                    if clear_store.is_none() {
+                        continue;
+                    }
+                }
                 // No non-init calls between the earliest List.Add op and `cb_op`.
-                let earliest = ver_load_pos.min(items_pos).min(size_pos).min(len_pos);
+                let earliest = ver_load_pos.min(items_pos).min(len_pos);
                 let has_intervening_call = pre_ops[earliest..].iter().any(|&o| {
                     let op = self.op(o);
                     op.code() == OpCode::Callind
@@ -648,36 +871,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     continue;
                 }
 
-                // Walk `slow_chain` (`slow_arm` plus any single-pred/single-succ
-                // forced init blocks leading to `AddWithResize`).
-                let mut slow_chain = vec![slow_arm];
-                let mut slow_cur = slow_arm;
-                for _ in 0..4 {
-                    if !forced.contains_key(&slow_cur) {
-                        break;
-                    }
-                    let Some(&next) = live_succs.get(&slow_cur).and_then(|s| s.first()) else {
-                        break;
-                    };
-                    if slow_chain.contains(&next)
-                        || next == head
-                        || next == fast_arm
-                        || live_preds.get(&next).map(Vec::as_slice) != Some(&[slow_cur])
-                    {
-                        break;
-                    }
-                    slow_chain.push(next);
-                    slow_cur = next;
-                }
-                let slow_tail = *slow_chain.last().unwrap();
+                // The arms, each up to a branch. Two `Add`s may share the end of theirs.
+                let slow_chain = self.straight(head, slow_arm, &live_succs);
+                let fast_chain = self.straight(head, fast_arm, &live_succs);
 
-                // Verify `slow_chain`: single managed call to `List<T>.AddWithResize(list, item, mi)`
-                // with no other observable side effects, exiting to `join` or void `Return`.
-                let slow_succs = live_succs.get(&slow_tail).cloned().unwrap_or_default();
+                // Verify `slow_chain`: it starts with `List<T>.AddWithResize(list, item, mi)`.
+                // Only `List<T>.Add` calls that private method, so this is an inlined `Add`,
+                // and what follows is the code after it. The compiler may copy that code
+                // into both arms, so nothing says that the arms meet again.
                 let mut add_resize_call: Option<OpId> = None;
                 let mut slow_ok = true;
-                let mut slow_void_ret = false;
-                for &sb in &slow_chain {
+                'slow: for &sb in &slow_chain[1..] {
                     let sops = by_block.get(&sb).unwrap_or(&empty);
                     for &o in sops {
                         if self.dropped.contains(&o) {
@@ -687,12 +891,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         match op.code() {
                             OpCode::Indirect | OpCode::Multiequal | OpCode::Branch => {}
                             OpCode::Return => {
-                                if sb == slow_tail && op.num_input() <= 1 {
-                                    slow_void_ret = true;
-                                } else {
-                                    slow_ok = false;
-                                    break;
-                                }
+                                slow_ok = false;
+                                break;
                             }
                             OpCode::Cbranch => {
                                 if !forced.contains_key(&sb) {
@@ -704,10 +904,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 if let Ok(Sem::RgctxFn(spec)) = self.sem(op.get_in(0))
                                     && spec.method == info.add_with_resize_method
                                 {
-                                    if add_resize_call.is_some() {
-                                        slow_ok = false;
-                                        break;
-                                    }
                                     let callpoint = op.get_addr().get_offset();
                                     let fixed = self.fixed_calls.contains(&callpoint);
                                     if !fixed
@@ -725,11 +921,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                             info.add_with_resize_method
                                         );
                                     }
-                                    if op.num_input() != 4 || !self.same_vn(op.get_in(1), list_vn) {
+                                    if op.num_input() != 4
+                                        || !self.same_vn(
+                                            self.path_value(op.get_in(1), &slow_chain),
+                                            list_vn,
+                                        )
+                                    {
                                         slow_ok = false;
                                         break;
                                     }
                                     add_resize_call = Some(o);
+                                    break 'slow;
                                 } else {
                                     slow_ok = false;
                                     break;
@@ -738,15 +940,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             OpCode::Store => {
                                 // Only stack-slot stores preparing an indirect struct argument
                                 // for `AddWithResize` are permitted before the call.
-                                if add_resize_call.is_some()
-                                    || !matches!(
-                                        self.addr_of(op.get_in(1))?,
-                                        Some(Addr {
-                                            base: Base::Stack(_),
-                                            ..
-                                        })
-                                    )
-                                {
+                                if !matches!(
+                                    self.addr_of(op.get_in(1))?,
+                                    Some(Addr {
+                                        base: Base::Stack(_),
+                                        ..
+                                    })
+                                ) {
                                     slow_ok = false;
                                     break;
                                 }
@@ -755,17 +955,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 if self.is_pure_runtime_init_call(op) {
                                     continue;
                                 }
-                                if add_resize_call.is_some()
-                                    || !self.is_add_with_resize_call(op, &info)
+                                if !self.is_add_with_resize_call(op, &info) {
+                                    slow_ok = false;
+                                    break;
+                                }
+                                if op.num_input() != 4
+                                    || !self.same_vn(
+                                        self.path_value(op.get_in(1), &slow_chain),
+                                        list_vn,
+                                    )
                                 {
                                     slow_ok = false;
                                     break;
                                 }
-                                if op.num_input() != 4 || !self.same_vn(op.get_in(1), list_vn) {
-                                    slow_ok = false;
-                                    break;
-                                }
                                 add_resize_call = Some(o);
+                                break 'slow;
                             }
                             _ => {}
                         }
@@ -780,47 +984,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if !slow_ok {
                     continue;
                 }
-                let slow_exit: Option<i32> = if slow_void_ret && slow_succs.is_empty() {
-                    None
-                } else if !slow_void_ret && slow_succs.len() == 1 {
-                    Some(slow_succs[0])
-                } else {
-                    continue;
-                };
-
-                // Verify `fast_arm`: exits to the exact same `join` (or void `Return`),
-                // performs `list._size = size + 1` and stores `item` into `items[size]`
-                // (+ optional `WriteBarrier`), with no other observable side effects.
-                let fast_ops = by_block.get(&fast_arm).unwrap_or(&empty);
-                let fast_succs = live_succs.get(&fast_arm).cloned().unwrap_or_default();
-                let mut fast_void_ret = false;
+                // Verify `fast_arm`: it starts with `list._size = size + 1` and the store of
+                // `item` into `items[size]` (+ optional `WriteBarrier`), and has no other
+                // observable side effect before both are done.
+                let fast_ops: Vec<OpId> = (fast_chain[1..].iter())
+                    .flat_map(|b| by_block.get(b).unwrap_or(&empty))
+                    .copied()
+                    .collect();
                 let mut size_store_seen = false;
                 let mut elem_stores: Vec<OpId> = Vec::new();
                 let mut fast_ok = true;
                 let elem_size = self.element_size(&info.elem_ty);
-                for &o in fast_ops {
+                for &o in &fast_ops {
                     if self.dropped.contains(&o) {
                         continue;
                     }
                     let op = self.op(o);
+                    let done = size_store_seen && !elem_stores.is_empty();
                     match op.code() {
-                        OpCode::Indirect | OpCode::Multiequal | OpCode::Branch => {}
-                        OpCode::Return => {
-                            if op.num_input() <= 1 {
-                                fast_void_ret = true;
-                            } else {
-                                fast_ok = false;
-                                break;
-                            }
-                        }
-                        OpCode::Cbranch => {
-                            if !forced.contains_key(&fast_arm) {
-                                fast_ok = false;
-                                break;
-                            }
-                        }
-                        OpCode::Callind => {
-                            fast_ok = false;
+                        OpCode::Return | OpCode::Cbranch | OpCode::Callind => {
+                            fast_ok = done;
                             break;
                         }
                         OpCode::Call => {
@@ -830,7 +1013,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             {
                                 continue;
                             }
-                            fast_ok = false;
+                            fast_ok = done;
                             break;
                         }
                         OpCode::Store => {
@@ -842,11 +1025,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             })) = self.place_of(op.get_in(1))
                                 && owner == info.def
                                 && field == info.size_field
-                                && self.same_vn(object, list_vn)
-                                && self.is_plus_one(op.get_in(2), size_vn).is_some()
+                                && self.same_vn(self.path_value(object, &fast_chain), list_vn)
+                                && self.is_plus_one(op.get_in(2), size_vn, &fast_chain)
                             {
                                 if size_store_seen {
-                                    fast_ok = false;
+                                    fast_ok = done;
                                     break;
                                 }
                                 size_store_seen = true;
@@ -854,16 +1037,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             }
                             let store_size = i64::from(self.f.vn(op.get_in(2)).get_size());
                             if self.is_list_elem_addr(
-                                op.get_in(1),
+                                self.path_value(op.get_in(1), &fast_chain),
                                 store_size,
-                                items_vn,
+                                items_vn_raw,
                                 size_vn,
                                 elem_size,
                             )? {
                                 elem_stores.push(o);
                                 continue;
                             }
-                            fast_ok = false;
+                            fast_ok = done;
                             break;
                         }
                         _ => {}
@@ -872,17 +1055,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if !fast_ok || !size_store_seen || elem_stores.is_empty() {
                     continue;
                 }
-                let fast_exit: Option<i32> = if fast_void_ret && fast_succs.is_empty() {
-                    None
-                } else if !fast_void_ret && fast_succs.len() == 1 {
-                    Some(fast_succs[0])
-                } else {
-                    continue;
-                };
-                if fast_exit != slow_exit {
-                    continue;
-                }
-
                 // Soundness check: verify the scalar/reference item stored in `fast_arm`
                 // matches the item passed to `AddWithResize` in `slow_arm`.
                 let item_arg = self.op(add_resize_call).get_in(2);
@@ -896,8 +1068,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if !self.is_struct(&info.elem_ty) {
                     if elem_stores.len() != 1
                         || !self.same_item_scalar(
-                            self.op(elem_stores[0]).get_in(2),
-                            item_arg,
+                            self.path_value(self.op(elem_stores[0]).get_in(2), &fast_chain),
+                            self.path_value(item_arg, &slow_chain),
                             shared_item,
                         )?
                     {
@@ -905,80 +1077,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                 }
 
-                // Ensure no non-ram value computed in `fast_arm` escapes outside `fast_arm`.
-                // `Indirect` ops only thread existing stack/register variables across
-                // `WriteBarrier` calls into `join`'s `Multiequal`s and emit no IL.
-                // Likewise, edge `Copy`/`Cast` ops of a pre-diamond value (or constant)
-                // feeding only `Multiequal`s in `join` whose `slow_tail` edge carries the
-                // exact same value (peeling `Indirect`/`Copy`/`Cast`) are pure SSA copies.
-                let fast_op_set: HashSet<OpId> = fast_ops.iter().copied().collect();
-                let join_pred_indices = fast_exit.and_then(|join| {
-                    let jb = self.f.block(*by_index.get(&join)?);
-                    let fi = (0..jb.size_in())
-                        .find(|&i| self.block_index(jb.get_in(i)) == fast_arm)?
-                        as i32;
-                    let si = (0..jb.size_in())
-                        .find(|&i| self.block_index(jb.get_in(i)) == slow_tail)?
-                        as i32;
-                    Some((join, fi, si))
-                });
-                let unwrap_ssa = |mut v: VarnodeId| -> VarnodeId {
-                    for _ in 0..8 {
-                        let Some(d) = self.def(v) else { break };
-                        if matches!(d.code(), OpCode::Copy | OpCode::Cast | OpCode::Indirect) {
-                            v = d.get_in(0);
-                        } else {
-                            break;
-                        }
-                    }
-                    v
-                };
-                let fast_escapes = fast_ops.iter().any(|&o| {
-                    let op = self.op(o);
-                    if op.code() == OpCode::Indirect {
-                        return false;
-                    }
-                    let Some(out) = op.get_out() else {
-                        return false;
-                    };
-                    if self.space(out) == "ram" {
-                        return false;
-                    }
-                    self.f.vn(out).descend().iter().any(|&u| {
-                        if fast_op_set.contains(&u) {
-                            return false;
-                        }
-                        if matches!(op.code(), OpCode::Copy | OpCode::Cast)
-                            && let Some((join, fi, si)) = join_pred_indices
-                        {
-                            let uop = self.op(u);
-                            if uop.code() == OpCode::Multiequal
-                                && uop.get_parent().map(|b| self.block_index(b)) == Some(join)
-                                && uop.get_in(fi) == out
-                            {
-                                let src = unwrap_ssa(op.get_in(0));
-                                let defined_in_fast = self
-                                    .f
-                                    .vn(src)
-                                    .get_def()
-                                    .is_some_and(|d| fast_op_set.contains(&d));
-                                if !defined_in_fast {
-                                    let slow_src = unwrap_ssa(uop.get_in(si));
-                                    if self.same_vn(src, slow_src)
-                                        || (self.constant(src).is_some()
-                                            && self.constant(src) == self.constant(slow_src))
-                                    {
-                                        return false;
-                                    }
-                                }
-                            }
-                        }
-                        true
-                    })
-                });
-                if fast_escapes {
-                    continue;
-                }
+                // The blocks left once `head` goes to `slow_arm`. A value of the fast arm
+                // reaches them only over the edges that go away with it.
+                let left = self.reached(blocks, &pads, &live_succs, Some((head, slow_arm)));
 
                 // Collect ops to drop in `pre_chain` (including trivial single-purpose
                 // casts/extensions like `x10 = IntSext(Cast(size))` that only fed `fast_arm`
@@ -1018,7 +1119,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let mut drop_set: HashSet<OpId> = HashSet::default();
                 drop_set.insert(ver_load_op);
                 drop_set.insert(ver_add_op);
-                drop_set.insert(ver_store_op);
+                // Where a `Clear` goes too, its call takes the place of the store.
+                drop_set.insert(clear_store.unwrap_or(ver_store_op));
                 drop_set.insert(items_load_op);
                 drop_set.insert(len_load_op);
                 drop_set.extend(cond_ops.iter().copied());
@@ -1047,16 +1149,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             if t.space(out) == "ram" {
                                 continue;
                             }
-                            let uses = t.f.vn(out).descend();
-                            if !uses.is_empty()
-                                && uses.iter().all(|u| {
-                                    drop_set.contains(u)
-                                        || fast_op_set.contains(u)
-                                        || forced_null_ops.contains(u)
-                                        || *u == cb_op
-                                })
-                                && drop_set.insert(o)
-                            {
+                            let unread = !t.f.vn(out).descend().is_empty()
+                                && !t.read_live(out, &live_succs, &left, &|u| {
+                                    drop_set.contains(&u)
+                                        || forced_null_ops.contains(&u)
+                                        || u == cb_op
+                                });
+                            if unread && drop_set.insert(o) {
                                 grew = true;
                             }
                         }
@@ -1069,12 +1168,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 // `list._size` is publicly readable as `list.Count`; drop `size_load_op`
                 // only when no code outside the diamond reads it (otherwise leave it
                 // alive so `int n = list.Count; list.Add(x);` lifts cleanly).
-                if let Some(size_out) = self.op(size_load_op).get_out()
-                    && self.f.vn(size_out).descend().iter().all(|u| {
-                        drop_set.contains(u)
-                            || fast_op_set.contains(u)
-                            || forced_null_ops.contains(u)
-                            || *u == cb_op
+                if let Some(size_load_op) = size_load_op.filter(|o| pre_ops.contains(o))
+                    && let Some(size_out) = self.op(size_load_op).get_out()
+                    && !self.read_live(size_out, &live_succs, &left, &|u| {
+                        drop_set.contains(&u) || forced_null_ops.contains(&u) || u == cb_op
                     })
                 {
                     drop_set.insert(size_load_op);
@@ -1088,11 +1185,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     if self.space(out) == "ram" {
                         return false;
                     }
-                    self.f.vn(out).descend().iter().any(|u| {
-                        !drop_set.contains(u)
-                            && !fast_op_set.contains(u)
-                            && !forced_null_ops.contains(u)
-                            && *u != cb_op
+                    self.read_live(out, &live_succs, &left, &|u| {
+                        drop_set.contains(&u)
+                            || forced_null_ops.contains(&u)
+                            || u == cb_op
+                            || u == ver_store_op
                     })
                 });
                 if dropped_escapes {
@@ -1108,6 +1205,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     transferred_eh_seeds.entry(slow_arm).or_insert(lp);
                 }
                 self.dropped.extend(drop_set);
+                if clear_store.is_some() {
+                    let clear = Callee {
+                        method: info.clear_method,
+                        spec: Some(crate::registration::MethodSpec {
+                            method: info.clear_method,
+                            class_args: vec![info.elem_ty.clone()],
+                            method_args: Vec::new(),
+                        }),
+                        ret: Ty::Primitive(kind::VOID),
+                        is_static: false,
+                    };
+                    self.synthetic_calls.insert(ver_store_op, (clear, list_vn));
+                }
                 let add_callee = Callee {
                     method: info.add_method,
                     spec: Some(crate::registration::MethodSpec {

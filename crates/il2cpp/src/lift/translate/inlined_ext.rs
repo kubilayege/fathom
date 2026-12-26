@@ -7,6 +7,7 @@
 //! effects (stores, calls, branches, exception paths); partial or ambiguous
 //! matches fail closed.
 
+use super::shared_dispatch::LiveFlow;
 use super::*;
 use crate::lift::ext_templates::{
     ClampCmpKind, ExtBody, ExtParamTransform, ExtTemplate, FieldPath, float_struct_lane_count,
@@ -49,6 +50,9 @@ pub(super) struct ExtCall {
     /// emitting the `bool`-returning call and branching directly on its result
     /// (`brtrue true_dst; br false_dst`), ending the block.
     pub branch_on_ret: Option<(i32, i32)>,
+    /// Values that are what the call returns: the caller read them from the
+    /// receiver, as the inlined method would.
+    pub results: Vec<VarnodeId>,
 }
 
 /// Inverts `c = orig * k` for finite `f32` constants, failing closed unless
@@ -86,13 +90,13 @@ fn invert_f32_scale(c_bits: u32, k_bits: u32) -> Option<u32> {
 /// Where a matched template lane reads its receiver bytes: a `Load` op, or
 /// an SSA version of a Ghidra-promoted `stack` varnode.
 #[derive(Clone, Copy)]
-enum LaneSrc {
+pub(super) enum LaneSrc {
     Load(OpId),
     Stack(VarnodeId),
 }
 
 impl LaneSrc {
-    fn load(self) -> Option<OpId> {
+    pub(super) fn load(self) -> Option<OpId> {
         match self {
             LaneSrc::Load(o) => Some(o),
             LaneSrc::Stack(_) => None,
@@ -134,8 +138,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// into `(place, optional_load_op_id)`, supporting both explicit `Load(ptr)` ops and
     /// Ghidra-promoted `stack`-space varnodes (e.g. `UniTask.Awaiter` stack locals,
     /// including masked sub-word reads like `IntAnd(stack[-0x58], 0xffff)` for `short token`).
-    fn place_of_field_vn(&mut self, v: VarnodeId, allow_mask: bool) -> Option<(Place, LaneSrc)> {
+    pub(super) fn place_of_field_vn(
+        &mut self,
+        v: VarnodeId,
+        allow_mask: bool,
+    ) -> Option<(Place, LaneSrc)> {
         let mut cur = self.peel_copy_cast(v);
+        // How many low bytes a shift right cut off.
+        let mut cut = 0u64;
         if allow_mask {
             for _ in 0..4 {
                 let Some(d) = self.f.vn(cur).get_def() else {
@@ -157,19 +167,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     {
                         cur = op.get_in(0);
                     }
+                    // The field at the upper end of a packed register.
+                    OpCode::IntRight
+                        if let Some(k @ (8 | 16 | 32 | 48)) = self.constant(op.get_in(1)) =>
+                    {
+                        cur = op.get_in(0);
+                        cut = k / 8;
+                        break;
+                    }
                     _ => break,
                 }
             }
         }
         cur = self.peel_copy_cast(cur);
-        if let Some(load_id) = self.f.vn(cur).get_def()
+        if cut == 0
+            && let Some(load_id) = self.f.vn(cur).get_def()
             && self.op(load_id).code() == OpCode::Load
             && let Ok(Some(p)) = self.place_of(self.op(load_id).get_in(1))
         {
             return Some((p, LaneSrc::Load(load_id)));
         }
         if self.space(cur) == "stack" {
-            let off = self.f.vn(cur).get_offset();
+            let off = self.f.vn(cur).get_offset().wrapping_add(cut);
             if let Ok(Some(p)) = self.place_at(Addr {
                 base: Base::Stack(off),
                 offset: 0,
@@ -178,7 +197,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 return Some((p, LaneSrc::Stack(cur)));
             }
         }
-        if let Some(sp_id) = self.f.vn(cur).get_def()
+        if cut == 0
+            && let Some(sp_id) = self.f.vn(cur).get_def()
             && self.op(sp_id).code() == OpCode::Subpiece
             && let Some(sub_off) = self.constant(self.op(sp_id).get_in(1))
         {
@@ -363,7 +383,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.emit_trampolines(&trampolines)?;
             return Ok(true);
         }
-        if ec.returns {
+        if !ec.results.is_empty() {
+            let ty = subst(&self.rt.registration.ty(m.return_type), class_args, &[]);
+            let l = self.temp(&ty);
+            self.asm.stloc(l);
+            for &v in &ec.results {
+                self.ext_results.insert(v, l);
+            }
+        } else if ec.returns {
             match ec.out_vn {
                 Some(v) if self.is_needed(v) => {
                     self.store(v)?;
@@ -401,7 +428,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// in the lane's own block run in parallel with a `Multiequal` lane and
     /// are skipped.
     #[allow(clippy::too_many_arguments)]
-    fn lane_unclobbered_to_anchor(
+    pub(super) fn lane_unclobbered_to_anchor(
         &mut self,
         whole: &Place,
         src: LaneSrc,
@@ -690,7 +717,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// Walks up a `Place::Inner` chain returning `(enclosing_place, owner_def, owner_ty, field_path)`
     /// for every external-assembly value-type ancestor, innermost-first.
-    fn external_struct_ancestors(&self, p: &Place) -> Vec<(Place, u32, Ty, FieldPath)> {
+    pub(super) fn external_struct_ancestors(&self, p: &Place) -> Vec<(Place, u32, Ty, FieldPath)> {
         let mut out = Vec::new();
         let mut path_rev: Vec<(u32, u32)> = Vec::new();
         let mut cur = p;
@@ -1270,7 +1297,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// Whether every op in `ab` (except `ci_op_id`) is pure dispatch/init boilerplate.
-    fn is_clean_iface_arm_block(
+    pub(super) fn is_clean_iface_arm_block(
         &mut self,
         ab: i32,
         ci_op_id: OpId,
@@ -1280,7 +1307,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return true;
         };
         for &ao in ops {
-            if ao == ci_op_id || self.dropped.contains(&ao) {
+            // What follows the call is the code after the inlined method.
+            if ao == ci_op_id {
+                break;
+            }
+            if self.dropped.contains(&ao) {
                 continue;
             }
             let aop = self.op(ao);
@@ -1447,7 +1478,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Whether `v` only flows into `Multiequal` / `Indirect` bookkeeping ops
     /// or an unused trailing `MethodInfo*` input of a non-generic managed `Call`
     /// (never consumed by any real operation, return, managed call arg, store, or branch).
-    fn is_dead_phi_value(&mut self, v: VarnodeId) -> bool {
+    pub(super) fn is_dead_phi_value(&mut self, v: VarnodeId) -> bool {
         let mut work = vec![v];
         let mut seen: HashSet<VarnodeId> = HashSet::default();
         while let Some(cur) = work.pop() {
@@ -1603,6 +1634,261 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         true
+    }
+
+    /// `v` before copies, casts and cuts to its low bytes.
+    fn low_part_of(&self, v: VarnodeId) -> VarnodeId {
+        let mut v = self.peel_copy_cast(v);
+        while let Some(d) = self.def(v).filter(|d| {
+            d.code() == OpCode::Subpiece
+                && self.constant(d.get_in(1)) == Some(0)
+                && self.f.vn(v).get_size() >= 4
+        }) {
+            v = self.peel_copy_cast(d.get_in(0));
+        }
+        v
+    }
+
+    /// Whether nothing but `reader` reads `v`, itself or through a copy or its
+    /// low bytes. A merge nothing reads does not count.
+    fn only_read_by(&mut self, v: VarnodeId, reader: OpId, depth: u32) -> bool {
+        self.f.vn(v).descend().iter().all(|&u| {
+            if u == reader || self.dropped.contains(&u) {
+                return true;
+            }
+            let op = self.op(u);
+            let Some(out) = op.get_out() else {
+                return false;
+            };
+            match op.code() {
+                OpCode::Multiequal => self.is_dead_phi_value(out),
+                OpCode::Copy | OpCode::Cast | OpCode::Subpiece => {
+                    depth > 0 && self.only_read_by(out, reader, depth - 1)
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// Whether every op that reads `v`, itself or through copies and merges,
+    /// is `gone` or dropped, and there is one.
+    pub(super) fn only_read_by_gone(&self, v: VarnodeId, gone: impl Fn(OpId) -> bool) -> bool {
+        let mut work = vec![v];
+        let mut seen: HashSet<VarnodeId> = HashSet::default();
+        let mut read = false;
+        while let Some(cur) = work.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            let given = self.ext_calls.values().any(|c| {
+                c.out_vn == Some(cur)
+                    || c.results.contains(&cur)
+                    || c.args
+                        .iter()
+                        .any(|a| !matches!(a, ExtArg::Vn(x) if *x != cur))
+            });
+            if given {
+                return false;
+            }
+            for &u in self.f.vn(cur).descend() {
+                let op = self.op(u);
+                if self.dropped.contains(&u) || gone(u) {
+                    read = true;
+                    continue;
+                }
+                match (op.code(), op.get_out()) {
+                    (OpCode::Multiequal | OpCode::Copy | OpCode::Cast, Some(out))
+                        if self.space(out) != "stack" =>
+                    {
+                        work.push(out);
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        read
+    }
+
+    /// The ops that read `results` from where the inlined method had them, not
+    /// one made before (a merge the call's receiver has too).
+    pub(super) fn made_by_reads(&self, results: &[VarnodeId]) -> Vec<OpId> {
+        (results.iter())
+            .filter_map(|&v| self.f.vn(v).get_def())
+            .filter(|&d| matches!(self.op(d).code(), OpCode::Load | OpCode::Subpiece))
+            .collect()
+    }
+
+    /// The values the code after an inlined method reads from field
+    /// `returned.2` of its receiver, as the method itself would return it:
+    /// `head` ends in the test for the call, `null_out` is where there is
+    /// none. `None` when one of them is not surely what the method returns.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inlined_results(
+        &mut self,
+        returned: (&Place, u32, &FieldPath),
+        ret_ty: &Ty,
+        (head, null_out): (i32, i32),
+        arm: &[i32],
+        by_block: &BTreeMap<i32, Vec<OpId>>,
+        (succs, preds): (&HashMap<i32, Vec<i32>>, &HashMap<i32, Vec<i32>>),
+        reached: &HashSet<i32>,
+    ) -> R<Option<Vec<VarnodeId>>> {
+        if self.is_struct(ret_ty) || matches!(ret_ty, Ty::Var(_) | Ty::MVar(_)) {
+            return Ok(None);
+        }
+        let (receiver, owner, path) = returned;
+        let size = self.size_of(ret_ty);
+        // The blocks control reaches without passing `head`.
+        let mut without: HashSet<i32> = HashSet::default();
+        let mut work: Vec<i32> = (reached.iter().copied())
+            .filter(|b| preds.get(b).is_none_or(Vec::is_empty))
+            .chain(by_block.keys().next().copied())
+            .collect();
+        while let Some(b) = work.pop() {
+            if b != head && without.insert(b) {
+                work.extend(succs.get(&b).into_iter().flatten());
+            }
+        }
+        let is_result = |t: &mut Self, v: VarnodeId| -> Option<LaneSrc> {
+            let (p, src) = t.place_of_field_vn(v, false)?;
+            (i64::from(t.f.vn(v).get_size()) == size
+                && t.external_struct_ancestors(&p)
+                    .iter()
+                    .any(|(p, od, _, fp)| *od == owner && fp == path && t.same_place(p, receiver)))
+            .then_some(src)
+        };
+        let mut found: Vec<(VarnodeId, LaneSrc)> = Vec::new();
+        for (&b, ops) in by_block {
+            if without.contains(&b) || arm.contains(&b) || !reached.contains(&b) {
+                continue;
+            }
+            for &o in ops {
+                let op = self.op(o);
+                if self.dropped.contains(&o) || op.code() == OpCode::Indirect {
+                    continue;
+                }
+                if matches!(op.code(), OpCode::Load | OpCode::Subpiece)
+                    && let Some(out) = op.get_out()
+                {
+                    if let Some(src) = is_result(self, out) {
+                        found.push((out, src));
+                    }
+                    continue;
+                }
+                if op.code() == OpCode::Multiequal && b != null_out {
+                    continue;
+                }
+                for v in (0..op.num_input()).map(|i| op.get_in(i)) {
+                    if self.space(v) == "stack"
+                        && op.get_out().is_none_or(|out| self.space(out) != "stack")
+                        && let Some(src) = is_result(self, v)
+                    {
+                        found.push((v, src));
+                    }
+                }
+            }
+        }
+        let mut values: Vec<VarnodeId> = Vec::new();
+        for (v, src) in found {
+            if values.contains(&v) {
+                continue;
+            }
+            if !self.lane_unclobbered_to_anchor(
+                receiver,
+                src,
+                head,
+                &[null_out],
+                by_block,
+                preds,
+            )? {
+                return Ok(None);
+            }
+            // Read only where the call has been made.
+            for &u in self.f.vn(v).descend() {
+                let op = self.op(u);
+                let Some(parent) = op.get_parent() else {
+                    continue;
+                };
+                let at = self.block_index(parent);
+                if self.dropped.contains(&u) || !reached.contains(&at) || arm.contains(&at) {
+                    continue;
+                }
+                let early = if op.code() == OpCode::Multiequal {
+                    (0..op.num_input()).any(|i| {
+                        let pred = self.block_index(self.f.block(parent).get_in(i as _));
+                        op.get_in(i) == v && without.contains(&pred) && reached.contains(&pred)
+                    })
+                } else {
+                    // `head` itself comes before the call.
+                    without.contains(&at) || at == head
+                };
+                if early {
+                    return Ok(None);
+                }
+            }
+            values.push(v);
+        }
+        Ok(Some(values))
+    }
+
+    /// Whether a merge at the start of `join` that something reads takes a
+    /// value from the blocks `arm` it does not also get from elsewhere.
+    /// `result`: what the call in `arm` returns, and the values that are the
+    /// same on the other way.
+    pub(super) fn arm_value_needed(
+        &mut self,
+        join: i32,
+        arm: &HashSet<i32>,
+        result: Option<(VarnodeId, &[VarnodeId])>,
+        by_block: &BTreeMap<i32, Vec<OpId>>,
+    ) -> bool {
+        for &jo in by_block.get(&join).into_iter().flatten() {
+            let jop = self.op(jo);
+            if jop.code() != OpCode::Multiequal {
+                continue;
+            }
+            let Some(jout) = jop.get_out() else {
+                continue;
+            };
+            if self.space(jout) == "ram"
+                || self.f.vn(jout).descend().is_empty()
+                || self.is_dead_phi_value(jout)
+            {
+                continue;
+            }
+            let jop = self.op(jo);
+            let is_stack_phi = self.space(jout) == "stack";
+            let needed = (0..jop.num_input()).any(|i| {
+                let iv = self.peel_copy_cast(jop.get_in(i));
+                let Some(dop) = self.def(iv) else {
+                    return false;
+                };
+                if dop.code() == OpCode::Indirect
+                    && ((is_stack_phi || self.space(iv) == "stack")
+                        && !self.folded_stack_store(dop)
+                        // What a call left in a register nothing reads.
+                        || self.constant(dop.get_in(0)) == Some(0))
+                {
+                    return false;
+                }
+                if let Some((returned, same)) = result
+                    && self.same_vn(iv, returned)
+                    && (0..jop.num_input()).any(|k| {
+                        let other = jop.get_in(k);
+                        same.contains(&other) || same.contains(&self.peel_copy_cast(other))
+                    })
+                {
+                    return false;
+                }
+                dop.get_parent()
+                    .is_some_and(|p| arm.contains(&self.block_index(p)))
+                    && !self.arm_phi_is_passthrough(iv, jop, arm)
+            });
+            if needed {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether every non-dropped use of `v` flows solely (through optional
@@ -1855,6 +2141,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let mut reached: HashSet<i32> = HashSet::default();
         if let Some(&entry_b) = blocks.first() {
             let mut stack = vec![self.block_index(entry_b)];
+            // `SetException` is inlined into the `catch` of an async method.
+            stack.extend(eh_seed_lps.into_iter().flat_map(|lps| lps.values()));
             while let Some(b) = stack.pop() {
                 if reached.insert(b)
                     && let Some(ss) = live_succs.get(&b)
@@ -2158,6 +2446,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             store_to_local: false,
                             noreturn_throw: false,
                             branch_on_ret: None,
+                            results: Vec::new(),
                         },
                     );
                     break;
@@ -2415,6 +2704,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     store_to_local: false,
                     noreturn_throw: is_direct_noreturn,
                     branch_on_ret: None,
+                    results: Vec::new(),
                 },
             );
         }
@@ -2530,8 +2820,25 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         self.op(last).code() == OpCode::Return && self.op(last).get_halt_type() == 0
                     });
 
+                // Whether nothing but computing follows the call in its block.
+                let tail_clean = bops
+                    .iter()
+                    .skip_while(|&&o| o != ci_op_id)
+                    .skip(1)
+                    .all(|&o| {
+                        self.dropped.contains(&o)
+                            || match self.op(o).code() {
+                                OpCode::Callind | OpCode::Store | OpCode::Branchind => false,
+                                OpCode::Call => self.is_pure_runtime_init_call(self.op(o)),
+                                _ => true,
+                            }
+                    });
                 // Match against loaded templates on each external ancestor (outermost first).
                 let mut matched = false;
+                // A method that returns a field when there is nothing to call: the
+                // arm that reads it is all of the code after the inlined method,
+                // whatever became of the other one.
+                let mut fallback: Option<(ExtCall, Vec<OpId>)> = None;
                 for (recv_place, owner_def, owner_ty, field_path) in ancestors.iter().rev() {
                     let Some(tmpls) = self.ext_templates.get(owner_def) else {
                         continue;
@@ -2680,77 +2987,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             {
                                 continue;
                             }
+                            // The arm that calls and the one that does not both go on
+                            // with the code after the inlined method: whole in either,
+                            // as `head` tests a field no other code sees. So nothing
+                            // says that the arms meet again.
                             let join = null_out;
-                            let ci_ret_blk = if ci_succs.is_empty() && ci_ends_in_return {
-                                Some(ci_blk)
-                            } else if ci_succs.len() == 1
-                                && self.is_pure_return_except(
-                                    ci_succs[0],
-                                    &live_succs,
-                                    by_block,
-                                    &no_ignored,
-                                )
-                            {
-                                Some(ci_succs[0])
-                            } else {
-                                None
-                            };
-                            let tail_return_match = self.is_pure_return_except(
-                                join,
-                                &live_succs,
-                                by_block,
-                                &no_ignored,
-                            ) && ci_ret_blk
-                                .is_some_and(|rb| self.same_return_val(join, rb, by_block));
-                            if ci_succs != vec![join] && !tail_return_match {
-                                continue;
-                            }
                             // Guard against live non-ram `Multiequal` values at `join` depending on `arm_chain`.
-                            if ci_succs == vec![join] {
-                                let arm_set: HashSet<i32> = arm_chain.iter().copied().collect();
-                                let mut has_live_arm_phi = false;
-                                for &jo in by_block.get(&join).unwrap_or(&empty) {
-                                    let jop = self.op(jo);
-                                    if jop.code() != OpCode::Multiequal {
-                                        continue;
-                                    }
-                                    let Some(jout) = jop.get_out() else {
-                                        continue;
-                                    };
-                                    if self.space(jout) == "ram"
-                                        || self.f.vn(jout).descend().is_empty()
-                                        || self.is_dead_phi_value(jout)
-                                    {
-                                        continue;
-                                    }
-                                    let jop = self.op(jo);
-                                    let is_stack_phi = self.space(jout) == "stack";
-                                    let live_from_arm = (0..jop.num_input()).any(|i| {
-                                        let iv = self.peel_copy_cast(jop.get_in(i));
-                                        self.f.vn(iv).get_def().is_some_and(|d| {
-                                            let dop = self.op(d);
-                                            if (is_stack_phi || self.space(iv) == "stack")
-                                                && dop.code() == OpCode::Indirect
-                                                && !self.folded_stack_store(dop)
-                                            {
-                                                return false;
-                                            }
-                                            if dop.get_parent().is_none_or(|p| {
-                                                !arm_set.contains(&self.block_index(p))
-                                            }) {
-                                                return false;
-                                            }
-                                            !self.arm_phi_is_passthrough(iv, jop, &arm_set)
-                                        })
-                                    });
-                                    if live_from_arm {
-                                        has_live_arm_phi = true;
-                                        break;
-                                    }
-                                }
-                                if has_live_arm_phi {
-                                    continue;
-                                }
+                            let arm_set: HashSet<i32> = arm_chain.iter().copied().collect();
+                            if self.arm_value_needed(join, &arm_set, None, by_block) {
+                                continue;
                             }
 
                             self.dropped.insert(cmp_id);
@@ -2779,11 +3024,63 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                     store_to_local: false,
                                     noreturn_throw: false,
                                     branch_on_ret: None,
+                                    results: Vec::new(),
                                 },
                             );
                             matched = true;
                             break;
-                        } else if ret_is_void && let Some((store_path, p_idx)) = null_store {
+                        }
+                        if fallback.is_none()
+                            && !ret_is_void
+                            && !*returns_bool_ne_zero
+                            && null_store.is_none()
+                            && let Some(ret_path) = null_ret_field_path
+                        {
+                            let class_args: &[Ty] = match owner_ty {
+                                Ty::GenericInst { args, .. } => args.as_slice(),
+                                _ => &[],
+                            };
+                            let ret_ty =
+                                subst(&self.rt.registration.ty(pm.return_type), class_args, &[]);
+                            let results = self.inlined_results(
+                                (recv_place, *owner_def, ret_path),
+                                &ret_ty,
+                                (head, null_out),
+                                &arm_chain,
+                                by_block,
+                                (&live_succs, &live_preds),
+                                &reached,
+                            )?;
+                            let arm_set: HashSet<i32> = arm_chain.iter().copied().collect();
+                            if let Some(results) = results
+                                && !self.arm_value_needed(
+                                    null_out,
+                                    &arm_set,
+                                    ci_op.get_out().map(|v| (v, &results[..])),
+                                    by_block,
+                                )
+                            {
+                                let mut loads: Vec<OpId> = load_id_opt.into_iter().collect();
+                                loads.extend(extra_drop.iter().copied());
+                                let call = ExtCall {
+                                    method: tmpl.method,
+                                    parent_ty: parent_ty.clone(),
+                                    receiver: Some(recv_place.clone()),
+                                    args: call_args.clone(),
+                                    returns: true,
+                                    out_vn: None,
+                                    store_to_local: false,
+                                    noreturn_throw: false,
+                                    branch_on_ret: None,
+                                    results,
+                                };
+                                fallback = Some((call, loads));
+                            }
+                        }
+                        if !tail_clean {
+                            continue;
+                        }
+                        if ret_is_void && let Some((store_path, p_idx)) = null_store {
                             // Case 2: Void GuardedIface with null-branch store
                             // (e.g. AsyncUniTaskMethodBuilder.SetException,
                             //       AsyncUniTaskMethodBuilder<T>.SetResult / SetException).
@@ -2958,6 +3255,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                     store_to_local: false,
                                     noreturn_throw: false,
                                     branch_on_ret: None,
+                                    results: Vec::new(),
                                 },
                             );
                             matched = true;
@@ -3040,16 +3338,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                         _ => None,
                                     };
                                     if let Some(is_eq) = is_eq {
-                                        let l = self.peel_copy_cast(ccop.get_in(0));
-                                        let r = self.peel_copy_cast(ccop.get_in(1));
+                                        let l = self.low_part_of(ccop.get_in(0));
+                                        let r = self.low_part_of(ccop.get_in(1));
                                         let tests_ci = (self.same_vn(l, ci_out)
                                             && self.constant(r) == Some(0))
                                             || (self.same_vn(r, ci_out)
                                                 && self.constant(l) == Some(0));
                                         let ci_out_sole_use =
-                                            self.f.vn(ci_out).descend().iter().all(|&u| {
-                                                u == ci_cmp_id || self.dropped.contains(&u)
-                                            });
+                                            self.only_read_by(ci_out, ci_cmp_id, 4);
                                         if tests_ci && ci_out_sole_use {
                                             let taken_is_zero =
                                                 is_eq ^ self.op(ci_cb).is_boolean_flip();
@@ -3060,7 +3356,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                             };
                                             let expected_null_dst =
                                                 if nc != 0 { ci_nonzero_dst } else { ci_zero_dst };
-                                            if null_out == expected_null_dst {
+                                            let mut arm: HashSet<i32> =
+                                                arm_chain.iter().copied().collect();
+                                            arm.insert(post_ci_blk);
+                                            let hop = self.op(cb_op);
+                                            let tested = self
+                                                .null_test(hop.get_in(1), hop.is_boolean_flip());
+                                            if null_out == expected_null_dst
+                                                || tested.is_some_and(|(object, _)| {
+                                                    self.tests_null_again(
+                                                        expected_null_dst,
+                                                        (head, post_ci_blk, null_out),
+                                                        object,
+                                                        &arm,
+                                                        by_block,
+                                                    )
+                                                })
+                                            {
                                                 let (true_dst, false_dst) =
                                                     (ci_nonzero_dst, ci_zero_dst);
                                                 self.dropped.insert(cmp_id);
@@ -3094,6 +3406,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                                         store_to_local: false,
                                                         noreturn_throw: false,
                                                         branch_on_ret: Some((true_dst, false_dst)),
+                                                        results: Vec::new(),
                                                     },
                                                 );
                                                 matched = true;
@@ -3227,6 +3540,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                         store_to_local: true,
                                         noreturn_throw: false,
                                         branch_on_ret: None,
+                                        results: Vec::new(),
                                     },
                                 );
                                 matched = true;
@@ -3451,6 +3765,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                         store_to_local: false,
                                         noreturn_throw: false,
                                         branch_on_ret: Some((true_dst, false_dst)),
+                                        results: Vec::new(),
                                     },
                                 );
                                 matched = true;
@@ -3610,6 +3925,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                     store_to_local: true,
                                     noreturn_throw: false,
                                     branch_on_ret: None,
+                                    results: Vec::new(),
                                 },
                             );
                             matched = true;
@@ -3620,6 +3936,83 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         break;
                     }
                 }
+                if let Some((call, loads)) = fallback.filter(|_| !matched) {
+                    self.dropped.insert(cmp_id);
+                    self.dropped.insert(ci_op_id);
+                    let reads = self.made_by_reads(&call.results);
+                    self.dropped.extend(reads);
+                    candidate_load_drops.extend(loads);
+                    forced.insert(head, null_out);
+                    live_succs.insert(head, vec![null_out]);
+                    bypassed_blocks.extend(arm_chain.iter().copied());
+                    if let Some(seeds) = eh_seed_lps {
+                        for &ab in &arm_chain {
+                            if let Some(&lp) = seeds.get(&ab) {
+                                transferred_eh_seeds.insert(head, lp);
+                            }
+                        }
+                    }
+                    self.ext_calls.insert(cb_op, call);
+                }
+            }
+        }
+
+        // Pass 3b: the same from the null test, where several share one
+        // dispatch, or where the ones before settled which way control goes.
+        let mut again = true;
+        while std::mem::take(&mut again) {
+            let mut left: HashSet<i32> = HashSet::default();
+            let mut work: Vec<i32> = (blocks.first().map(|&b| self.block_index(b)).into_iter())
+                .chain(
+                    eh_seed_lps
+                        .into_iter()
+                        .flat_map(|lps| lps.values().copied()),
+                )
+                .collect();
+            while let Some(b) = work.pop() {
+                if left.insert(b) {
+                    work.extend(live_succs.get(&b).into_iter().flatten());
+                }
+            }
+            // Blocks no way leads to any more.
+            bypassed_blocks.extend(reached.difference(&left));
+            reached = left;
+            live_preds.clear();
+            for &src in &reached {
+                for &dst in live_succs.get(&src).into_iter().flatten() {
+                    live_preds.entry(dst).or_default().push(src);
+                }
+            }
+            for &b in blocks {
+                let head = self.block_index(b);
+                if !reached.contains(&head)
+                    || forced.contains_key(&head)
+                    || branch_overrides.contains_key(&head)
+                {
+                    continue;
+                }
+                let flow = LiveFlow {
+                    by_block,
+                    succs: &live_succs,
+                    preds: &live_preds,
+                    reached: &reached,
+                };
+                let Some(found) = self.shared_dispatch(head, &flow)? else {
+                    continue;
+                };
+                self.dropped.extend(found.dropped);
+                candidate_load_drops.extend(found.loads);
+                forced.insert(head, found.to);
+                live_succs.insert(head, vec![found.to]);
+                for lp in (found.region.iter())
+                    .filter_map(|b| eh_seed_lps.and_then(|lps| lps.get(b)))
+                    .copied()
+                {
+                    transferred_eh_seeds.insert(head, lp);
+                }
+                self.ext_calls.insert(found.branch, found.call);
+                again = true;
+                break;
             }
         }
 
@@ -3636,6 +4029,31 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 });
                 if all_dead {
                     self.dropped.insert(ld_id);
+                }
+            }
+        }
+
+        // Copies of a struct's private bytes made for a lookup that is gone.
+        if !self.ext_calls.is_empty() {
+            for &b in blocks {
+                let at = self.block_index(b);
+                if !reached.contains(&at) || bypassed_blocks.contains(&at) {
+                    continue;
+                }
+                for &o in by_block.get(&at).unwrap_or(&empty) {
+                    let op = self.op(o);
+                    if matches!(op.code(), OpCode::Copy | OpCode::Cast)
+                        && !self.dropped.contains(&o)
+                        && let Some(out) = op.get_out()
+                        && self.space(out) != "stack"
+                        && self.struct_slot_for_vn(op.get_in(0)).is_some()
+                        && self.only_read_by_gone(out, |u| {
+                            let at = self.op(u).get_parent();
+                            at.is_some_and(|p| bypassed_blocks.contains(&self.block_index(p)))
+                        })
+                    {
+                        self.dropped.insert(o);
+                    }
                 }
             }
         }
