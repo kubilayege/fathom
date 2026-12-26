@@ -952,7 +952,9 @@ impl<'a> Lifter<'a> {
         self.session
             .define(address, &format!("m{method}"), Some(&proto))?;
         self.defined.insert(address);
-        let mut kept_slots = HashSet::default();
+        // By the op that makes each: its block, and its place there. The next
+        // analysis numbers its values anew.
+        let mut kept_slots: HashSet<(i32, usize)> = HashSet::default();
         for _ in 0..16 {
             let fixed = self.session.fixed_calls(address);
             let runtime = &self.runtime;
@@ -1089,9 +1091,12 @@ impl<'a> Lifter<'a> {
                     }
                 }
                 Err(reason) if reason.starts_with("NEEDSLOT:") => {
-                    for v in reason["NEEDSLOT:".len()..].split(',') {
-                        let v = v.parse().map_err(|_| "stack value")?;
-                        kept_slots.insert(ghidra_decompiler::varnode::VarnodeId(v));
+                    for at in reason["NEEDSLOT:".len()..].split(',') {
+                        let (block, op) = at.split_once('/').ok_or("stack value")?;
+                        kept_slots.insert((
+                            block.parse().map_err(|_| "stack value")?,
+                            op.parse().map_err(|_| "stack value")?,
+                        ));
                     }
                 }
                 Err(reason) if reason.starts_with("NEEDPROTO:") => {

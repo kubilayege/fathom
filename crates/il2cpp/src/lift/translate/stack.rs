@@ -141,12 +141,39 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         {
             ty = widened;
         }
+        // Nor as a 32-bit number when a constant it takes has more bits: two
+        // fields of a struct put into one register (`new Vector2Int(1, 3)`).
+        if self.f.vn(v).get_size() == 8
+            && matches!(&ty, Ty::Primitive(_))
+            && (1..=4).contains(&self.size_of(&ty))
+            && self.takes_wide_constant(h)
+        {
+            ty = Ty::Primitive(kind::I8);
+        }
         let sig = self.sig_of(&ty);
         self.locals.push(sig);
         let l = (self.locals.len() - 1) as u16;
         self.local_of.insert(h, l);
         self.local_types.insert(l, ty);
         Ok(Holder::Local(l))
+    }
+
+    /// Whether variable `h` takes a constant of more than 32 bits.
+    fn takes_wide_constant(&self, h: u32) -> bool {
+        let wide = |v: VarnodeId| {
+            self.constant(v).is_some_and(|n| {
+                self.f.vn(v).get_size() == 8
+                    && u32::try_from(n).is_err()
+                    && i32::try_from(n as i64).is_err()
+            })
+        };
+        (self.members.get(&h).into_iter().flatten()).any(|&m| {
+            wide(m)
+                || self.def(m).is_some_and(|d| {
+                    matches!(d.code(), OpCode::Copy | OpCode::Cast | OpCode::Multiequal)
+                        && (0..d.num_input()).any(|i| wide(d.get_in(i)))
+                })
+        })
     }
 
     /// If `v` is kept in a struct-typed local or by-value parameter, returns
@@ -385,11 +412,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Copies the stack values made by `o` that are read after their slot
     /// holds others (one `out` variable passed to several calls, say).
     pub(super) fn keep_slot_values(&mut self, o: OpId) -> R<()> {
-        let Some(slots) = self.kept_slots.filter(|s| !s.is_empty()) else {
-            return Ok(());
-        };
         let mut made: Vec<VarnodeId> = Vec::new();
-        for &v in slots {
+        for &v in &self.kept_slots {
             let Some(mut d) = self.f.vn(v).get_def() else {
                 continue;
             };

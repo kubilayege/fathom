@@ -2234,7 +2234,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         }
                         continue;
                     }
-                    OpCode::Indirect if !self.f.vn(op.get_in(0)).is_constant() => {
+                    // What a call leaves in a stack slot whose address it got
+                    // is a value of its own.
+                    OpCode::Indirect
+                        if !self.f.vn(op.get_in(0)).is_constant() && self.space(r) != "stack" =>
+                    {
                         work.push(op.get_in(0));
                         continue;
                     }
@@ -2262,6 +2266,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         Ok(true)
+    }
+
+    /// Whether `arg` is kept in a register that is no argument's: the code
+    /// moved it into the argument's place for the call.
+    fn moved_for_call(&self, arg: VarnodeId) -> bool {
+        const X0: u64 = 0x4000;
+        let root = self.root(arg);
+        // x19 to x28, which calls leave alone.
+        !self.rt.image.is_32bit()
+            && self.space(root) == "register"
+            && (X0 + 19 * 8..X0 + 29 * 8).contains(&self.f.vn(root).get_offset())
     }
 
     /// Whether the code a call runs reads parameter `k` (`this` first).
@@ -2406,8 +2421,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     };
                     // What the callee reads was put there for it: the type
                     // this method gives the value is what is wrong.
-                    if dead && !is_receiver && self.argument_use(op, k)? == Use::Read {
-                        fail!("an argument the callee reads as another type");
+                    if dead && !is_receiver {
+                        match self.argument_use(op, k)? {
+                            Use::Read => fail!("an argument the callee reads as another type"),
+                            Use::Unknown if self.moved_for_call(arg) => {
+                                fail!("an argument moved for the callee, of another type")
+                            }
+                            Use::Unknown | Use::Ignored => {}
+                        }
                     }
                     if dead {
                         self.dead_args.insert((o, slot));

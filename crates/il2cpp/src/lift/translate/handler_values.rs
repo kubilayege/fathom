@@ -390,6 +390,134 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         })
     }
 
+    /// Whether something reads what `merge` holds at the start of block
+    /// `from`, in a `catch` or on a way on from it. The ways are followed
+    /// with what is known there of the merges: after a `finally` clang shares
+    /// between both ways into it, code that runs only when nothing was thrown
+    /// does not read what the `catch` left.
+    pub(super) fn read_after_catch(
+        &self,
+        merge: VarnodeId,
+        from: i32,
+        by_block: &BTreeMap<i32, Vec<OpId>>,
+        by_index: &HashMap<i32, BlockId>,
+        dropped: &HashSet<OpId>,
+    ) -> bool {
+        const MOST: usize = 4000;
+        // Holding the merge's value, and known to be zero or not.
+        type Held = BTreeSet<VarnodeId>;
+        type Known = BTreeMap<VarnodeId, bool>;
+        let is_zero = |mut v: VarnodeId, known: &Known| -> Option<bool> {
+            for _ in 0..8 {
+                if let Some(&z) = known.get(&v) {
+                    return Some(z);
+                }
+                if let Some(n) = self.constant(v) {
+                    return Some(n == 0);
+                }
+                if self.is_caught_exception(v) {
+                    return Some(false);
+                }
+                match self.def(v) {
+                    Some(d) if matches!(d.code(), OpCode::Copy | OpCode::Cast) => v = d.get_in(0),
+                    _ => return None,
+                }
+            }
+            None
+        };
+        let holds = |mut condition: VarnodeId, known: &Known| -> Option<bool> {
+            let mut negated = false;
+            while let Some(d) = self
+                .def(condition)
+                .filter(|d| d.code() == OpCode::BoolNegate)
+            {
+                condition = d.get_in(0);
+                negated = !negated;
+            }
+            let zero = is_zero(self.null_tested(condition)?, known)?;
+            match self.def(condition)?.code() {
+                OpCode::IntEqual => Some(zero != negated),
+                OpCode::IntNotequal => Some(zero == negated),
+                _ => None,
+            }
+        };
+        let mut seen: HashSet<(i32, Held, Known)> = HashSet::default();
+        let mut work = vec![(from, Held::from([merge]), Known::new())];
+        while let Some((b, mut held, known)) = work.pop() {
+            if !seen.insert((b, held.clone(), known.clone())) {
+                continue;
+            }
+            if seen.len() > MOST {
+                return true;
+            }
+            let ops = by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]);
+            for &o in ops {
+                let op = self.op(o);
+                if op.code() == OpCode::Multiequal || dropped.contains(&o) {
+                    continue;
+                }
+                let read: Vec<VarnodeId> = (0..op.num_input())
+                    .map(|i| op.get_in(i))
+                    .filter(|v| held.contains(v))
+                    .collect();
+                if read.is_empty() {
+                    if let Some(out) = op.get_out() {
+                        held.remove(&out);
+                    }
+                    continue;
+                }
+                match op.code() {
+                    OpCode::Copy | OpCode::Cast | OpCode::Indirect => held.extend(op.get_out()),
+                    OpCode::Call | OpCode::Callind
+                        if read.iter().all(|&v| self.only_past_arguments(op, v)) => {}
+                    _ => return true,
+                }
+            }
+            let Some(fb) = by_index.get(&b).map(|&id| self.f.block(id)) else {
+                continue;
+            };
+            let taken = ops
+                .last()
+                .map(|&o| self.op(o))
+                .filter(|op| op.code() == OpCode::Cbranch && fb.size_out() == 2)
+                .and_then(|op| Some(holds(op.get_in(1), &known)? != op.is_boolean_flip()));
+            for i in 0..fb.size_out() {
+                if taken.is_some_and(|t| t != (i == 1)) {
+                    continue;
+                }
+                let to = fb.get_out(i);
+                let next = self.f.block(to);
+                let Some(edge) = (0..next.size_in()).find(|&e| next.get_in(e) == by_index[&b])
+                else {
+                    continue;
+                };
+                let (mut held_there, mut known_there) = (held.clone(), known.clone());
+                let to = self.block_index(to);
+                for &o in by_block.get(&to).map(Vec::as_slice).unwrap_or(&[]) {
+                    let op = self.op(o);
+                    if op.code() != OpCode::Multiequal || edge >= op.num_input() {
+                        continue;
+                    }
+                    let Some(out) = op.get_out() else { continue };
+                    let v = op.get_in(edge);
+                    if held.contains(&v) {
+                        held_there.insert(out);
+                    } else {
+                        held_there.remove(&out);
+                    }
+                    match is_zero(v, &known) {
+                        Some(z) => known_there.insert(out, z),
+                        None => known_there.remove(&out),
+                    };
+                }
+                if !held_there.is_empty() {
+                    work.push((to, held_there, known_there));
+                }
+            }
+        }
+        false
+    }
+
     /// Whether `held`, a merge at the head of a loop, is `value` wherever the
     /// check at the end of block `q` finds `checked` null and goes to `raise`:
     /// every way round the loop has seen `checked` not null, and it is set

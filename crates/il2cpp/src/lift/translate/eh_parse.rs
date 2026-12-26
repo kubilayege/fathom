@@ -1476,7 +1476,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         for _ in 0..4 {
             let ops = by_block.get(&b).unwrap_or(&empty);
             if self.is_raise_block(ops) {
-                return Some((b, tramps));
+                // What else it does only happens after an exception: the
+                // `fault` block of an iterator, say.
+                let only_raises = ops.iter().all(|&o| {
+                    let op = self.op(o);
+                    match op.code() {
+                        _ if pre_dropped_ops.contains(&o) => true,
+                        OpCode::Call => matches!(
+                            self.rt.helper(self.target(op)),
+                            Some(Helper::Raise | Helper::CxaThrow | Helper::CxaRethrow)
+                        ),
+                        OpCode::Callind | OpCode::Callother | OpCode::Store => false,
+                        _ => true,
+                    }
+                });
+                return only_raises.then_some((b, tramps));
             }
             let outs = successors.get(&b).map(Vec::as_slice).unwrap_or(&[]);
             if outs.len() != 1 || tramps.contains(&b) {

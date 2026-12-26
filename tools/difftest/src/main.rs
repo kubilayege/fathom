@@ -3,7 +3,11 @@
 //!
 //!   difftest <libil2cpp.so> <global-metadata.dat> <dll dir> <assembly>
 //!            [--seeds N] [--only Type.Method,...] [--jobs N] [--verbose]
-//!            [--mutate] [--recompiled <dll> [--state-machines]]
+//!            [--mutate] [--throw] [--recompiled <dll> [--state-machines]]
+//!
+//! `--throw` tests exception handlers: it runs the methods that have any with
+//! each of their calls in turn throwing instead of returning. With `--mutate`
+//! it breaks instructions of the handlers.
 //!
 //! `--mutate` checks the check: it breaks one instruction in every body and
 //! counts how many of the methods that were the same are now found to differ.
@@ -52,6 +56,8 @@ struct Args {
     mutate: bool,
     recompiled: Option<String>,
     machines: bool,
+    /// Every call throws in turn.
+    throws: bool,
 }
 
 impl Args {
@@ -70,6 +76,7 @@ fn main() -> Result<(), String> {
         mutate: false,
         recompiled: None,
         machines: false,
+        throws: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
@@ -80,6 +87,7 @@ fn main() -> Result<(), String> {
             "--only" => a.only = next()?.split(',').map(str::to_string).collect(),
             "--verbose" => a.verbose = true,
             "--mutate" => a.mutate = true,
+            "--throw" => a.throws = true,
             "--recompiled" => a.recompiled = Some(next()?),
             "--state-machines" => a.machines = true,
             _ => a.paths.push(s),
@@ -158,12 +166,16 @@ fn main() -> Result<(), String> {
         };
         todo.retain(|&m| machine(m) == a.machines && r.body(m).is_some());
     }
+    if a.throws {
+        let r = Resolver::new(&metadata, &registration, &rows, &compiled, None);
+        todo.retain(|&m| r.body(m).is_some_and(|(_, b)| !b.clauses.is_empty()));
+    }
     let mut results = run(&compiled, &todo, &HashMap::new());
     if a.mutate {
         let broken = {
             let recompiled = a.recompiled.is_some().then_some(assembly.as_str());
             let r = Resolver::new(&metadata, &registration, &rows, &compiled, recompiled);
-            mutations(&r, &compiled, &todo)
+            mutations(&r, &compiled, &todo, a.throws)
         };
         let mut changed = compiled.clone();
         for m in broken.values() {
@@ -265,6 +277,7 @@ fn mutations(
     r: &Resolver,
     assemblies: &HashMap<String, Vec<u8>>,
     todo: &[u32],
+    throws: bool,
 ) -> HashMap<u32, Mutation> {
     use fathom_cil::opcodes::{Operand, decode};
     let mut out = HashMap::new();
@@ -280,10 +293,20 @@ fn mutations(
         let Ok(insts) = decode(body.code) else {
             continue;
         };
+        let handler = |o: u32| {
+            body.clauses
+                .iter()
+                .any(|c| o >= c.handler_offset && o < c.handler_offset + c.handler_length)
+        };
         let options: Vec<(&'static str, u32, Vec<u8>)> = insts
             .iter()
+            .filter(|i| !throws || handler(i.offset))
             .filter_map(|i| {
                 let (kind, to) = match (i.opcode.value, &i.operand) {
+                    (0x16, _) if throws => ("0 for 1", vec![0x17]),
+                    (0x17, _) if throws => ("1 for 0", vec![0x16]),
+                    (0x18, _) if throws => ("2 for 3", vec![0x19]),
+                    (0x14, _) if throws => ("null for 0", vec![0x15]),
                     (0x39, _) => ("branch turned round", vec![0x3a]),
                     (0x3a, _) => ("branch turned round", vec![0x39]),
                     (0x58, _) => ("add for sub", vec![0x59]),
@@ -459,10 +482,107 @@ fn check<'a>(
     a: &Args,
 ) -> (Verdict, String) {
     let at = w.rt.method_addresses.get(&callee.method).copied();
-    let (v, why) = over_seeds(a, |seed| trial(w, r, machine, callee, seed));
+    let (v, why) = if a.throws {
+        throwing(w, r, machine, callee, a)
+    } else {
+        over_seeds(a, |seed| trial(w, r, machine, callee, seed))
+    };
     match v {
         Verdict::Differs => (v, format!("{:#x} {why}", at.unwrap_or(0))),
         _ => (v, why),
+    }
+}
+
+/// Every call throws in turn, something each time else.
+fn throwing<'a>(
+    w: &mut World<'a>,
+    r: &Resolver<'a>,
+    machine: &mut Machine,
+    callee: &Callee,
+    a: &Args,
+) -> (Verdict, String) {
+    let Some((module, body)) = r.body(callee.method) else {
+        return (Verdict::Unclear, "no body".into());
+    };
+    let clauses = body.clauses.len();
+    let mut types: Vec<fathom_il2cpp::registration::Ty> = Vec::new();
+    for c in &body.clauses {
+        if c.kind() == fathom_cil::ClauseKind::Catch
+            && let Some(t) = r.ty(module, fathom_cil::tables::Token(c.class_token_or_filter))
+            && !types.contains(&t)
+        {
+            types.push(t);
+        }
+    }
+    for n in [
+        "InvalidOperationException",
+        "OperationCanceledException",
+        "Exception",
+        "IOException",
+    ] {
+        if let Some(t) = w.named_type(n)
+            && !types.contains(&t)
+        {
+            types.push(t);
+        }
+    }
+    w.entered.clear();
+    w.landed.clear();
+    let (mut same, mut thrown, mut unclear) = (0, 0, BTreeMap::<String, usize>::new());
+    let mut wrong = None;
+    'all: for seed in 0..a.seeds {
+        for k in 0..41usize {
+            // First as it is, then with a call that throws.
+            w.throws = k.checked_sub(1).map(|k| {
+                let n = Rng::new(&[seed, k as u64, 5]).below(types.len() as u64);
+                (k, types[n as usize].clone())
+            });
+            w.threw = false;
+            w.thrower.clear();
+            match trial(w, r, machine, callee, seed) {
+                Ok(_) => {
+                    if w.threw {
+                        same += 1;
+                        thrown += 1;
+                    } else if k > 0 {
+                        break;
+                    }
+                }
+                Err(Stop::Unclear(m)) => {
+                    *unclear.entry(m).or_default() += 1;
+                    if k > 0 && !w.threw {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let m = match e {
+                        Stop::Wrong(m) => m,
+                        e => format!("{e:?}"),
+                    };
+                    let what = w.throws.as_ref().map_or("no throw".into(), |(k, t)| {
+                        format!("call {k} ({}) throws {}", w.thrower, il::type_name(w, t))
+                    });
+                    wrong = Some(format!("seed {seed}, {what}: {m}"));
+                    break 'all;
+                }
+            }
+        }
+    }
+    w.throws = None;
+    let first = unclear
+        .iter()
+        .max_by_key(|u| u.1)
+        .map(|u| format!("{} x{}", u.0, u.1))
+        .unwrap_or_default();
+    let cover = format!(
+        "[{} of {clauses} clauses entered, {} pads, {thrown} throws]",
+        w.entered.len(),
+        w.landed.len()
+    );
+    match wrong {
+        Some(m) => (Verdict::Differs, format!("{cover} {m}")),
+        None if same > 0 => (Verdict::Same, format!("{same}/{} {cover} {first}", same)),
+        None => (Verdict::Unclear, format!("{first} {cover}")),
     }
 }
 

@@ -151,6 +151,9 @@ pub struct EhSite {
     /// Whether the site's action chain has a catch-all clause (a null
     /// type info: `catch (...)`, or clang's terminate landing pad).
     pub catch_all: bool,
+    /// The first type its action chain catches, as the type table numbers
+    /// it; 0 when there is none.
+    pub filter: i64,
 }
 
 /// Exception-handling metadata recovered from `PT_GNU_EH_FRAME` for a function.
@@ -2271,6 +2274,25 @@ impl<'a> Image<'a> {
                     }
                     false
                 };
+                let first_filter = |action: u64| -> i64 {
+                    let mut at = cs_end.wrapping_add(action).wrapping_sub(1);
+                    for _ in 0..64 {
+                        let Some((filter, next)) = self.read_sleb(at) else {
+                            return 0;
+                        };
+                        if filter > 0 {
+                            return filter;
+                        }
+                        let Some((d, _)) = self.read_sleb(next) else {
+                            return 0;
+                        };
+                        if d == 0 {
+                            return 0;
+                        }
+                        at = next.wrapping_add_signed(d);
+                    }
+                    0
+                };
                 while lp < cs_end {
                     let (Some(cs_s), n1) = self.read_eh_ptr(lp, cs_enc, eh_va)? else {
                         break;
@@ -2293,6 +2315,7 @@ impl<'a> Image<'a> {
                             landing_pad: lp_start.wrapping_add(cs_lp),
                             action: cs_act,
                             catch_all: cs_act != 0 && catch_all(cs_act),
+                            filter: if cs_act == 0 { 0 } else { first_filter(cs_act) },
                         });
                     }
                 }
@@ -3087,6 +3110,7 @@ mod tests {
                     landing_pad: 0x1260,
                     action: 1,
                     catch_all: false,
+                    filter: 0,
                 }],
                 unwind_only: vec![(0x1200, 0x1210)],
             })

@@ -2200,7 +2200,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             || self.key(out).is_some_and(|h| active_ex_highs.contains(&h))
                             || self.only_method_info(out)
                             || self.invariant_behind(out).is_some()
-                            || !read_in_arm(self, out)
+                            || !(read_in_arm(self, out)
+                                || self.read_after_catch(
+                                    out,
+                                    if arm.blocks.contains(&b) {
+                                        b
+                                    } else {
+                                        arm.entry
+                                    },
+                                    by_block,
+                                    by_index,
+                                    &dropped_ops,
+                                ))
                         {
                             continue;
                         }

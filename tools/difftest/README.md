@@ -13,6 +13,7 @@ cd tools/difftest && cargo build --release
 target/release/difftest libil2cpp.so global-metadata.dat DLL_DIR Assembly-CSharp --jobs 8
 target/release/difftest ... --only Type.Method --verbose   # one method, step by step
 target/release/difftest ... --mutate                       # how many broken bodies it would notice
+target/release/difftest ... --throw                        # exception handlers: each call throws in turn
 target/release/difftest ... --recompiled NEW.dll           # the written C# instead of the lifted IL
 target/release/difftest ... --recompiled NEW.dll --state-machines
 ```
@@ -23,6 +24,8 @@ Each method is `same`, `differs` or `unclear`. `unclear` means that one side met
 
 - The order of a null check and a read or call that cannot be told apart in C#.
 - A callee that always throws. The test makes it return, and the machine code after the call was never meant to run.
+
+`--throw` tests exception handlers. It runs every method that has some with each of its calls throwing in turn instead of returning, on both sides: the machine code goes on at its landing pad, the IL at its clause. Handlers often call library code, so lift the libraries they use too (`UniTask`, `mscorlib`, `System.Core`, `UnityEngine.CoreModule`) and put them in `DLL_DIR`. One call throws per run, throws from outlined code are `unclear`, and generic methods are not run. With `--mutate` it breaks instructions of the handlers only.
 
 `--recompiled` takes the assembly the C# compiler builds from Fathom's C#. The test finds each method again by its type, name and signature (lambdas and closures by what they were made for and in which order) and runs that body against the machine code. A method that is `same` as lifted IL and `differs` here went wrong while it was written as C#, or the compiler left out something nobody uses, such as an unused delegate.
 

@@ -680,6 +680,11 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     /// Null checks no dereference covers, kept: at the end of these
     /// blocks, and at these outlined `NullCheck` calls.
     null_checks: HashMap<i32, VarnodeId>,
+    /// The landing pads that raises of checks folded into a block's end go to.
+    raise_pads: HashMap<i32, i32>,
+    /// Checks of a block before the `try` they raise in, made where that
+    /// starts: that block, by the one whose check it is.
+    checks_after: HashMap<i32, i32>,
     null_check_ops: HashMap<OpId, VarnodeId>,
     /// Bounds checks whose raiser was dropped: (block, array, index).
     bounds_checked: Vec<(i32, VarnodeId, VarnodeId, i64)>,
@@ -733,7 +738,7 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     /// the run emits `Some(...)`, earlier ops in the run emit nothing (`None`).
     struct_writes: HashMap<OpId, Option<coalesce::CoalescedWrite>>,
     /// Stack values to copy where they are made.
-    kept_slots: Option<&'x HashSet<VarnodeId>>,
+    kept_slots: HashSet<VarnodeId>,
     /// The copies made so far of [`Self::kept_slots`].
     kept_slot_locals: HashMap<VarnodeId, u16>,
     /// Values that are what a recovered call returned, and where it is.
@@ -892,9 +897,16 @@ pub(super) fn is_ref(ty: &Ty) -> bool {
 
 impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Stack values an earlier attempt found read after their slot was
-    /// written again: each is copied where it is made.
-    pub fn with_kept_slots(mut self, slots: &'x HashSet<VarnodeId>) -> Self {
-        self.kept_slots = Some(slots);
+    /// written again: each is copied where it is made. By the block and the
+    /// place in it of the op that makes them.
+    pub fn with_kept_slots(mut self, slots: &HashSet<(i32, usize)>) -> Self {
+        if !slots.is_empty() {
+            let by_block = super::dump::ops_by_block(self.f);
+            self.kept_slots = slots
+                .iter()
+                .filter_map(|&(b, at)| self.f.op(*by_block.get(&b)?.get(at)?).get_out())
+                .collect();
+        }
         self
     }
 
@@ -981,7 +993,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             zeroings: HashMap::default(),
             struct_writes: HashMap::default(),
             struct_write_at: HashMap::default(),
-            kept_slots: None,
+            kept_slots: HashSet::default(),
             kept_slot_locals: HashMap::default(),
             ext_results: HashMap::default(),
             merged_results: HashMap::default(),
@@ -998,6 +1010,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             as_casts: HashMap::default(),
             cast_checks: HashMap::default(),
             null_checks: HashMap::default(),
+            raise_pads: HashMap::default(),
+            checks_after: HashMap::default(),
             null_check_ops: HashMap::default(),
             bounds_checked: Vec::new(),
             rewritten_bounds: Vec::new(),

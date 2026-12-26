@@ -329,7 +329,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 continue;
                             }
                             let uop = self.op(u);
-                            if uop.get_parent().is_none_or(|p| !active_blocks.contains(&p)) {
+                            // A handler gets it through merges in a landing
+                            // pad, which is not written.
+                            let to_handler = handlers.contains_key(&b)
+                                && matches!(uop.code(), OpCode::Multiequal | OpCode::Indirect);
+                            if !to_handler
+                                && uop.get_parent().is_none_or(|p| !active_blocks.contains(&p))
+                            {
                                 continue;
                             }
                             match uop.code() {

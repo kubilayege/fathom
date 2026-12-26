@@ -119,7 +119,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
+        // Where a variable a handler reads changes: what may throw before it
+        // must be done by then, not wait for its use after it.
+        let mut handler_sets: HashSet<i32> = HashSet::default();
+        for h in self.eh.iter().flat_map(|eh| &eh.handler_values) {
+            if h.local.is_some() {
+                handler_sets.extend(h.at_start.keys());
+                handler_sets.extend(h.after.keys().filter_map(|o| op_block.get(o)));
+            }
+        }
         let can_merge = |cur: i32, next: i32| -> bool {
+            if handler_sets.contains(&next) {
+                return false;
+            }
             if Some(next) == entry_block || cur == next || !reachable.contains(&cur) {
                 return false;
             }
@@ -550,7 +562,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             )
             .collect();
         for (b, object) in block_checks {
-            if let Some(&last) = by_block.get(&b).and_then(|ops| ops.last()) {
+            let user = match self.checks_after.get(&b) {
+                Some(to) => by_block.get(to).and_then(|ops| ops.first()),
+                None => by_block.get(&b).and_then(|ops| ops.last()),
+            };
+            if let Some(&last) = user {
                 extra_users
                     .entry(self.resolve_alias(object))
                     .or_default()

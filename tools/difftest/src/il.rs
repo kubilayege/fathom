@@ -135,6 +135,25 @@ pub struct Interp<'w, 'a> {
     pub machine: Option<u32>,
 }
 
+/// What to do at the end of a `finally`.
+enum After {
+    /// The blocks still to run, then where to go.
+    Leave(Vec<usize>, usize),
+    /// On to the clauses from this one with what is thrown.
+    Unwind(End, u32, usize),
+}
+
+#[derive(Default)]
+struct Run {
+    stack: Vec<V>,
+    at: usize,
+    leaving: Vec<After>,
+    /// What each clause's handler was given.
+    caught: HashMap<usize, u64>,
+    filter: Option<(End, u32, usize)>,
+    thrown: Option<(End, u32, usize)>,
+}
+
 struct Frame<'m, 'a> {
     module: &'m Module<'a>,
     class: Vec<Ty>,
@@ -283,6 +302,9 @@ impl<'w, 'a> Interp<'w, 'a> {
 
     /// The made up result of the `k`th call, its `out` parameters written.
     fn answer(&mut self, k: usize, callee: &Callee, s: &Shape, args: &[Vec<u8>]) -> R<Vec<u8>> {
+        if let Some(p) = self.w.always_throws(k, callee, self.seed) {
+            return Err(Stop::End(End::Throw(p)));
+        }
         let (value, outs) = effects(self.w, k, self.seed, callee, s, args);
         for (i, b) in outs {
             // The builder is handed the state machine and leaves it alone.
@@ -452,6 +474,14 @@ impl<'w, 'a> Interp<'w, 'a> {
             }
             return Ok(());
         }
+        // One the runtime raises by name there may be written out here.
+        if self
+            .w
+            .raised_name(n)
+            .is_some_and(|x| x == type_name_at(self.w, i))
+        {
+            return Ok(());
+        }
         if !made(n) && !made(i) {
             let on_stack = n >= 0x30_0000_0000 && (FRAMES..HEAP + HEAP_SIZE).contains(&i);
             return if n == i || on_stack {
@@ -551,8 +581,13 @@ impl<'w, 'a> Interp<'w, 'a> {
             self.back.insert(b, a);
             return self.same_object(a, b, e, depth);
         }
-        if (close32(a as u32, b as u32) && close32((a >> 32) as u32, (b >> 32) as u32))
-            || close64(a, b)
+        // Two NaNs are the same only when they look computed: -1 and
+        // -2 are NaNs too.
+        let nan32 = |x: u32| f32::from_bits(x).is_nan() && !matches!(x >> 16, 0x7fc0 | 0xffc0);
+        let nan64 = |x: u64| f64::from_bits(x).is_nan() && !matches!(x >> 48, 0x7ff8 | 0xfff8);
+        let n32 = |x: u32, y: u32| x == y || !(nan32(x) || nan32(y)) && close32(x, y);
+        if (n32(a as u32, b as u32) && n32((a >> 32) as u32, (b >> 32) as u32))
+            || !(nan64(a) || nan64(b)) && close64(a, b)
         {
             return Ok(());
         }
@@ -784,6 +819,18 @@ impl<'w, 'a> Interp<'w, 'a> {
             }
             return self.call_il(&target, &s, args);
         }
+        // The null check raises before the call; the same method may be
+        // what a handler calls next.
+        if this == Some(0)
+            && !s.params[0].by_ref
+            && self
+                .native
+                .events
+                .get(self.next)
+                .is_some_and(|e| e.x[0] != 0)
+        {
+            return raise("NullReferenceException");
+        }
         if self.is_next(callee, this.filter(|_| !s.params[0].by_ref), is_virtual) {
             return self.matched(callee, &s, args, &name);
         }
@@ -889,6 +936,13 @@ impl<'w, 'a> Interp<'w, 'a> {
         }
         self.same_state(Some(k))
             .map_err(|m| Stop::Wrong(format!("at call {k} of {name}: {m}")))?;
+        if let Some((at, ty)) = self.w.throws.clone()
+            && at == k
+        {
+            let p = self.w.thrown(k, &ty, self.seed);
+            self.w.thrower = name.to_string();
+            return Err(Stop::End(End::Throw(p)));
+        }
         self.answer(k, callee, s, &args)
     }
 
@@ -1143,6 +1197,9 @@ impl<'w, 'a> Interp<'w, 'a> {
                     let element = &s.params[1];
                     let a = self.w.word(items);
                     if a == 0 {
+                        // Counted before it looks at the array.
+                        let v = self.w.word32(version);
+                        self.w.put_word32(version, v.wrapping_add(1));
                         return raise("NullReferenceException");
                     }
                     if u64::from(n) >= self.w.word(a + 24) {
@@ -1340,7 +1397,7 @@ impl<'w, 'a> Interp<'w, 'a> {
         Ok((at, plain(ty)))
     }
 
-    #[expect(clippy::too_many_lines)]
+    /// Runs a body, sending what is thrown to its handlers.
     fn interpret(
         &mut self,
         f: &mut Frame<'_, 'a>,
@@ -1349,11 +1406,88 @@ impl<'w, 'a> Interp<'w, 'a> {
         index: &HashMap<i64, usize>,
         clauses: &[fathom_cil::ExceptionClause],
     ) -> R<Vec<u8>> {
-        let mut stack: Vec<V> = Vec::new();
-        let mut at = 0usize;
+        let mut st = Run::default();
+        loop {
+            // What is thrown, where, and the first clause to ask.
+            let (e, pc, mut n) = match self.steps(f, s, code, index, clauses, &mut st) {
+                Ok(Some(v)) => return Ok(v),
+                Ok(None) => st.thrown.take().need("thrown")?,
+                Err(Stop::End(e)) if !clauses.is_empty() => (e, code[st.at - 1].offset, 0),
+                Err(e) => return Err(e),
+            };
+            let covers = |c: &fathom_cil::ExceptionClause| {
+                pc >= c.try_offset && pc < c.try_offset + c.try_length
+            };
+            let mut went = false;
+            while n < clauses.len() {
+                let c = &clauses[n];
+                if !covers(c) {
+                    n += 1;
+                    continue;
+                }
+                let seed = self.seed;
+                let p = match &e {
+                    End::Throw(p) => *p,
+                    End::Raise(name) => self.w.raised(name, seed).need("exception by name")?,
+                    _ => return Err(Stop::End(e)),
+                };
+                let to = |o: u32| index.get(&i64::from(o)).copied().need("handler");
+                st.stack.clear();
+                match c.kind() {
+                    fathom_cil::ClauseKind::Catch => {
+                        let t = self.ty(f, Token(c.class_token_or_filter))?;
+                        let k = self.w.class(&t);
+                        if !is_a(self.w, p, k).need("catch")? {
+                            n += 1;
+                            continue;
+                        }
+                        st.stack.push(V::N(p));
+                        st.caught.insert(n, p);
+                        st.at = to(c.handler_offset)?;
+                    }
+                    fathom_cil::ClauseKind::Filter => {
+                        st.stack.push(V::N(p));
+                        st.caught.insert(n, p);
+                        st.filter = Some((e.clone(), pc, n));
+                        st.at = to(c.class_token_or_filter)?;
+                    }
+                    fathom_cil::ClauseKind::Finally | fathom_cil::ClauseKind::Fault => {
+                        st.leaving.push(After::Unwind(e.clone(), pc, n + 1));
+                        st.at = to(c.handler_offset)?;
+                    }
+                    _ => return unclear("clause"),
+                }
+                if self.depth == 1 {
+                    self.w.entered.insert(n);
+                }
+                went = true;
+                break;
+            }
+            if !went {
+                return Err(Stop::End(e));
+            }
+        }
+    }
+
+    #[expect(clippy::too_many_lines)]
+    fn steps(
+        &mut self,
+        f: &mut Frame<'_, 'a>,
+        s: &Shape,
+        code: &[Instruction],
+        index: &HashMap<i64, usize>,
+        clauses: &[fathom_cil::ExceptionClause],
+        st: &mut Run,
+    ) -> R<Option<Vec<u8>>> {
+        let Run {
+            stack,
+            at,
+            leaving,
+            caught,
+            filter,
+            thrown,
+        } = st;
         let mut constrained: Option<Ty> = None;
-        // `finally` blocks still to run, then where to go.
-        let mut leaving: Vec<(Vec<usize>, usize)> = Vec::new();
         macro_rules! pop {
             () => {
                 stack.pop().need("empty stack")?
@@ -1379,9 +1513,9 @@ impl<'w, 'a> Interp<'w, 'a> {
             if let Some(m) = &self.w.fault {
                 return unclear(m.clone());
             }
-            let i = code.get(at).need("ran off the end")?;
+            let i = code.get(*at).need("ran off the end")?;
             self.w.reached |= f.watch == Some(i.offset);
-            at += 1;
+            *at += 1;
             let name = i.opcode.name.trim_end_matches(".s");
             let token = match i.operand {
                 Operand::Token(t) => t,
@@ -1453,7 +1587,7 @@ impl<'w, 'a> Interp<'w, 'a> {
                     let Operand::Target(t) = i.operand else {
                         return unclear("branch");
                     };
-                    at = goto(t)?;
+                    *at = goto(t)?;
                 }
                 "brfalse" | "brtrue" => {
                     let Operand::Target(t) = i.operand else {
@@ -1466,7 +1600,7 @@ impl<'w, 'a> Interp<'w, 'a> {
                         v => return unclear(format!("condition {v:?}")),
                     };
                     if set == (name == "brtrue") {
-                        at = goto(t)?;
+                        *at = goto(t)?;
                     }
                 }
                 "beq" | "bge" | "bgt" | "ble" | "blt" | "bne.un" | "bge.un" | "bgt.un"
@@ -1476,7 +1610,7 @@ impl<'w, 'a> Interp<'w, 'a> {
                     };
                     let (b, a) = (pop!(), pop!());
                     if compare(&name[1..], &a, &b)? {
-                        at = goto(t)?;
+                        *at = goto(t)?;
                     }
                 }
                 "ceq" | "cgt" | "cgt.un" | "clt" | "clt.un" => {
@@ -1491,16 +1625,16 @@ impl<'w, 'a> Interp<'w, 'a> {
                         return unclear("switch value");
                     };
                     if let Some(&t) = ts.get(n as u32 as usize) {
-                        at = goto(t)?;
+                        *at = goto(t)?;
                     }
                 }
                 "ret" => {
                     let u = &s.ret;
                     if self.width(u)? == 0 && !u.by_ref {
-                        return Ok(Vec::new());
+                        return Ok(Some(Vec::new()));
                     }
                     let v = pop!();
-                    return self.bytes(&v, u);
+                    return self.bytes(&v, u).map(Some);
                 }
                 "add" | "sub" | "mul" | "div" | "div.un" | "rem" | "rem.un" | "and" | "or"
                 | "xor" | "shl" | "shr" | "shr.un" | "add.ovf" | "add.ovf.un" | "sub.ovf"
@@ -1906,19 +2040,59 @@ impl<'w, 'a> Interp<'w, 'a> {
                     }
                     let to = goto(t)?;
                     if blocks.is_empty() {
-                        at = to;
+                        *at = to;
                     } else {
-                        at = blocks.remove(0);
-                        leaving.push((blocks, to));
+                        *at = blocks.remove(0);
+                        leaving.push(After::Leave(blocks, to));
                     }
                 }
                 "endfinally" => {
-                    let (mut blocks, to) = leaving.pop().need("endfinally")?;
+                    let (mut blocks, to) = match leaving.pop().need("endfinally")? {
+                        After::Leave(b, t) => (b, t),
+                        After::Unwind(e, pc, n) => {
+                            *thrown = Some((e, pc, n));
+                            return Ok(None);
+                        }
+                    };
                     if blocks.is_empty() {
-                        at = to;
+                        *at = to;
                     } else {
-                        at = blocks.remove(0);
-                        leaving.push((blocks, to));
+                        *at = blocks.remove(0);
+                        leaving.push(After::Leave(blocks, to));
+                    }
+                }
+                "rethrow" => {
+                    // Of the innermost handler around it.
+                    let p = clauses
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| {
+                            i.offset >= c.handler_offset
+                                && i.offset < c.handler_offset + c.handler_length
+                                && matches!(
+                                    c.kind(),
+                                    fathom_cil::ClauseKind::Catch | fathom_cil::ClauseKind::Filter
+                                )
+                        })
+                        .and_then(|(n, _)| caught.get(&n))
+                        .copied()
+                        .need("rethrow")?;
+                    return Err(Stop::End(End::Throw(p)));
+                }
+                "endfilter" => {
+                    let yes = match pop!() {
+                        V::I4(n) => n != 0,
+                        v => return unclear(format!("filter {v:?}")),
+                    };
+                    let (e, pc, n) = filter.take().need("filter")?;
+                    if yes {
+                        let p = *caught.get(&n).need("filter")?;
+                        stack.clear();
+                        stack.push(V::N(p));
+                        *at = goto(i64::from(clauses[n].handler_offset))?;
+                    } else {
+                        *thrown = Some((e, pc, n + 1));
+                        return Ok(None);
                     }
                 }
                 other => return unclear(format!("opcode {other}")),

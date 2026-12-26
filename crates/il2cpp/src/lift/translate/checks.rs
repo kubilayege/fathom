@@ -5,6 +5,7 @@
 //! path, or no path dereferences the value) is kept where the code makes
 //! it: `if (x == null) throw new NullReferenceException();`.
 
+use super::eh::{HandlerKind, TryRegion};
 use super::*;
 
 /// What one op does, for a null check of `x` in front of it.
@@ -681,6 +682,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let (xs, addrs, nulls, bounds) = &carried;
                 match self.null_check_step(o, xs, addrs, at, (nulls, bounds))? {
                     Step::Deref | Step::Throws => {
+                        if !self.caught_alike(block, b) {
+                            return Ok(false);
+                        }
                         ended = true;
                         break;
                     }
@@ -711,6 +715,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 if at.is_none()
                     && let Some(&(array, ..)) = self.bounds_checks.get(&b)
                     && self.is_x(array, &carried.0)
+                    && self.caught_alike(block, b)
                 {
                     continue;
                 }
@@ -815,6 +820,56 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         true
     }
 
+    /// Whether region `r` stops a `NullReferenceException` or an
+    /// `IndexOutOfRangeException` thrown in it.
+    fn stops_faults(&self, r: &TryRegion) -> bool {
+        let HandlerKind::Catches(arms) = &r.handler else {
+            return true;
+        };
+        const CAUGHT_BY: [&str; 5] = [
+            "Object",
+            "Exception",
+            "SystemException",
+            "NullReferenceException",
+            "IndexOutOfRangeException",
+        ];
+        arms.iter().any(|arm| match &arm.catch_ty {
+            Ty::Def { def, .. } => {
+                (CAUGHT_BY.iter()).any(|t| self.rt.library_type(t) == Some(*def))
+            }
+            _ => true,
+        })
+    }
+
+    /// The region whose handler a null or bounds check failing in block `b`
+    /// goes to.
+    fn handled_in(&self, b: i32) -> Option<usize> {
+        // Innermost first.
+        let regions = &self.eh.as_ref()?.regions;
+        (regions.iter()).position(|r| r.try_blocks.contains(&b) && self.stops_faults(r))
+    }
+
+    /// The region whose handler the raise of the check at the end of block
+    /// `check` goes to.
+    fn raised_in(&self, check: i32) -> Option<usize> {
+        let regions = &self.eh.as_ref()?.regions;
+        let Some(from) =
+            (self.raise_pads.get(&check)).and_then(|lp| regions.iter().position(|r| r.lp == *lp))
+        else {
+            return self.handled_in(check);
+        };
+        (from..regions.len()).find(|&i| {
+            regions[from].try_blocks.is_subset(&regions[i].try_blocks)
+                && self.stops_faults(&regions[i])
+        })
+    }
+
+    /// Whether an exception in block `b` goes to the same handler as the one
+    /// the check at the end of block `check` raises.
+    fn caught_alike(&self, check: i32, b: i32) -> bool {
+        b == check || self.handled_in(b) == self.raised_in(check)
+    }
+
     /// The null checks no dereference covers ([`Self::null_check_covered`]),
     /// kept: at the end of a block that branched to the raiser, or at an
     /// outlined `NullCheck` call. Their values.
@@ -914,6 +969,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             kept.push(x);
         }
+        self.place_checks(by_block, successors)?;
         Ok(kept)
     }
 
@@ -1007,6 +1063,51 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.asm.newobj(token, 0);
         self.asm.throw();
         self.asm.place(ok);
+        Ok(())
+    }
+
+    /// The null and bounds checks kept at the end of `block`.
+    pub(super) fn emit_block_checks(&mut self, block: i32) -> R<()> {
+        if let Some(&x) = self.null_checks.get(&block) {
+            self.emit_null_check(x)?;
+        }
+        if let Some(&(array, at, adjust)) = self.bounds_checks.get(&block) {
+            self.emit_bounds_check(array, at, adjust)?;
+        }
+        Ok(())
+    }
+
+    /// Finds the kept checks whose block is before the `try` they raise in.
+    fn place_checks(
+        &mut self,
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        successors: &HashMap<i32, Vec<i32>>,
+    ) -> R<()> {
+        let Some(eh) = &self.eh else { return Ok(()) };
+        let mut moved = Vec::new();
+        for &b in self.null_checks.keys().chain(self.bounds_checks.keys()) {
+            let raised_in = self.raised_in(b);
+            if self.handled_in(b) == raised_in {
+                continue;
+            }
+            let Some(&[to]) = successors.get(&b).map(Vec::as_slice) else {
+                fail!("a check raises in a `try` it is not in");
+            };
+            let ways = eh
+                .order
+                .iter()
+                .filter(|from| successors.get(from).is_some_and(|next| next.contains(&to)));
+            if self.handled_in(to) != raised_in
+                || ways.count() != 1
+                || eh.split_entries.contains_key(&to)
+                || self.cast_checks.contains_key(&b)
+                || by_block.get(&to).is_none_or(Vec::is_empty)
+            {
+                fail!("a check raises in a `try` it is not in");
+            }
+            moved.push((b, to));
+        }
+        self.checks_after.extend(moved);
         Ok(())
     }
 

@@ -788,46 +788,40 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             work.push(out);
                         }
                     }
-                    // The runtime's own functions take no MethodInfo: what
-                    // Ghidra passes them past their arguments they never read.
-                    OpCode::Call if let Some(helper) = self.rt.helper(self.target(op)) => {
-                        let read = helper.arguments().min(op.num_input() - 1);
-                        if (1..=read).any(|i| op.get_in(i) == x) {
-                            return false;
-                        }
-                    }
-                    OpCode::Call | OpCode::Callind
-                        if op.num_input() > 1 && op.get_in(op.num_input() - 1) == x =>
-                    {
-                        // A method's declared arguments come before it.
-                        let declared = (op.code() == OpCode::Call)
-                            .then(|| self.rt.methods.get(&self.target(op)))
-                            .flatten()
-                            .and_then(|ms| {
-                                ms.iter()
-                                    .filter_map(|&m| self.rt.metadata.method(m))
-                                    .map(|m| {
-                                        usize::from(m.parameter_count)
-                                            + usize::from(m.flags & 0x10 == 0)
-                                    })
-                                    .min()
-                            });
-                        if declared.is_some_and(|n| op.num_input() - 1 <= n as i32) {
-                            return false;
-                        }
-                        let mut i = 0;
-                        while i < op.num_input() - 1 {
-                            if op.get_in(i) == x {
-                                return false;
-                            }
-                            i += 1;
-                        }
-                    }
+                    OpCode::Call | OpCode::Callind if self.only_past_arguments(op, x) => {}
                     _ => return false,
                 }
             }
         }
         true
+    }
+
+    /// Whether the call `op` gets `x` only past the arguments it reads: as
+    /// its hidden MethodInfo argument, or as one a runtime function does not
+    /// have.
+    pub(super) fn only_past_arguments(&self, op: &PcodeOp, x: VarnodeId) -> bool {
+        let last = op.num_input() - 1;
+        // The runtime's own functions take no MethodInfo: what Ghidra passes
+        // them past their arguments they never read.
+        if op.code() == OpCode::Call
+            && let Some(helper) = self.rt.helper(self.target(op))
+        {
+            return !(1..=helper.arguments().min(last)).any(|i| op.get_in(i) == x);
+        }
+        if last < 1 || (0..last).any(|i| op.get_in(i) == x) {
+            return false;
+        }
+        // A method's declared arguments come before it.
+        let declared = (op.code() == OpCode::Call)
+            .then(|| self.rt.methods.get(&self.target(op)))
+            .flatten()
+            .and_then(|ms| {
+                ms.iter()
+                    .filter_map(|&m| self.rt.metadata.method(m))
+                    .map(|m| usize::from(m.parameter_count) + usize::from(m.flags & 0x10 == 0))
+                    .min()
+            });
+        declared.is_none_or(|n| last > n as i32)
     }
 
     /// A call that initialises metadata usage variables.
@@ -883,14 +877,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if late.is_empty() {
             return Ok(());
         }
-        if late
-            .iter()
-            .any(|v| self.kept_slots.is_some_and(|k| k.contains(v)))
-        {
-            fail!("a stack value read after its slot is written again");
-        }
         late.sort_unstable_by_key(|v| v.0);
-        let late: Vec<String> = late.iter().map(|v| v.0.to_string()).collect();
+        let by_block = crate::lift::dump::ops_by_block(self.f);
+        let made_at = |v: &VarnodeId| {
+            let made = self.f.vn(*v).get_def()?;
+            by_block.iter().find_map(|(b, ops)| {
+                let at = ops.iter().position(|&o| o == made)?;
+                Some(format!("{b}/{at}"))
+            })
+        };
+        let places: Option<Vec<String>> = late.iter().map(made_at).collect();
+        let Some(late) = places.filter(|_| late.iter().all(|v| !self.kept_slots.contains(v)))
+        else {
+            fail!("a stack value read after its slot is written again");
+        };
         fail!("NEEDSLOT:{}", late.join(","));
     }
 
@@ -1522,6 +1522,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             // null/bounds-checked CIL instruction inside the
                             // `try` region guarding `lp`.
                             transferred_eh_seeds.insert(keep, lp);
+                            self.raise_pads.insert(index, lp);
                         }
                         // A cast: an `isinst` whose null result raises
                         // InvalidCastException.
@@ -2247,6 +2248,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
             self.set_handler_values(b, &[])?;
+            let late = self.checks_after.iter().find(|&(_, &to)| to == b);
+            if let Some((&from, _)) = late {
+                self.emit_block_checks(from)?;
+            }
             let ops = by_block.get(&b).unwrap_or(&empty).clone();
             let mut ended = false;
             if self

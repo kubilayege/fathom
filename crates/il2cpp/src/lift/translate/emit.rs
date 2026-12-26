@@ -787,11 +787,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.emit_block_end_counter_steps(block);
                 let outs = successors.get(&block).cloned().unwrap_or_default();
                 if forced || outs.len() == 1 {
-                    if let Some(&x) = self.null_checks.get(&block) {
-                        self.emit_null_check(x)?;
-                    }
-                    if let Some(&(array, at, adjust)) = self.bounds_checks.get(&block) {
-                        self.emit_bounds_check(array, at, adjust)?;
+                    if !self.checks_after.contains_key(&block) {
+                        self.emit_block_checks(block)?;
                     }
                     if let Some(&(object, class)) = self.cast_checks.get(&block) {
                         self.emit_cast_check(object, class)?;

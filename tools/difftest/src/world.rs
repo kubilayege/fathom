@@ -166,6 +166,15 @@ pub struct World<'a> {
     recording: bool,
     subclasses: HashMap<u32, Vec<u32>>,
     primitive_of: HashMap<u32, u8>,
+    /// The call that throws instead of returning, and what.
+    pub throws: Option<(usize, Ty)>,
+    pub threw: bool,
+    pub thrower: String,
+    /// Names of runtime exceptions already given an object.
+    named: Vec<String>,
+    /// Clauses of the tested method whose handler ran.
+    pub entered: std::collections::BTreeSet<usize>,
+    pub landed: std::collections::BTreeSet<u64>,
     pub fault: Option<String>,
 }
 
@@ -241,6 +250,12 @@ impl<'a> World<'a> {
             test: TEST,
             alloc: ALLOC,
             call: None,
+            throws: None,
+            threw: false,
+            thrower: String::new(),
+            named: Vec::new(),
+            entered: Default::default(),
+            landed: Default::default(),
             allocated: Vec::new(),
             classes: HashMap::new(),
             class_of: HashMap::new(),
@@ -376,6 +391,12 @@ impl<'a> World<'a> {
             }
             self.heap[at..at + CALL_ARENA as usize].fill(0);
         }
+        for n in 0..16 {
+            let at = calls + (201 + n) * CALL_ARENA as usize;
+            if self.heap[at..at + 16].iter().any(|&b| b != 0) {
+                self.heap[at..at + CALL_ARENA as usize].fill(0);
+            }
+        }
         let (a, end) = ((ALLOC - HEAP) as usize, (self.alloc - HEAP) as usize);
         self.heap[a..end].fill(0);
         self.test = TEST;
@@ -418,6 +439,58 @@ impl<'a> World<'a> {
             self.fault = Some("too many calls".into());
             self.call = Some(CALLS_AT + 16);
         }
+    }
+
+    /// The exception the `k`th call throws: the same object in both runs.
+    pub fn thrown(&mut self, k: usize, ty: &Ty, seed: u64) -> u64 {
+        self.enter_call(Some(k));
+        let mut rng = Rng::new(&[seed, k as u64, 77]);
+        let o = self.object_of(ty, 2, &mut rng, Arena::Test);
+        self.enter_call(None);
+        o
+    }
+
+    /// What a method that only ever throws throws instead of returning.
+    pub fn always_throws(&mut self, k: usize, callee: &Callee, seed: u64) -> Option<u64> {
+        let owner = *self.rows.method_owner.get(callee.method as usize)?;
+        if self.metadata.method(callee.method)?.name != "ThrowMinMaxException"
+            || self.metadata.type_def(owner)?.name != "Math"
+        {
+            return None;
+        }
+        let ty = self.named_type("ArgumentException")?;
+        Some(self.thrown(k, &ty, seed)).filter(|&o| o != 0)
+    }
+
+    pub fn raised_name(&self, p: u64) -> Option<&str> {
+        let n = p.checked_sub(CALLS_AT + 201 * CALL_ARENA)? / CALL_ARENA;
+        (n < 16).then_some(self.named.get(n as usize)?.as_str())
+    }
+
+    pub fn named_type(&self, name: &str) -> Option<Ty> {
+        (0..self.metadata.type_count()).find_map(|t| {
+            let d = self.metadata.type_def(t)?;
+            (d.name == name && d.namespace.starts_with("System")).then_some(Ty::Def {
+                def: t,
+                value_type: false,
+            })
+        })
+    }
+
+    /// An object for an exception the runtime raises by name.
+    pub fn raised(&mut self, name: &str, seed: u64) -> Option<u64> {
+        let n = match self.named.iter().position(|x| x == name) {
+            Some(n) => n,
+            None => {
+                self.named.push(name.into());
+                self.named.len() - 1
+            }
+        };
+        if n > 15 {
+            return None;
+        }
+        let ty = self.named_type(name)?;
+        Some(self.thrown(201 + n, &ty, seed)).filter(|&o| o != 0)
     }
 
     /// Memory for an object the tested code makes.

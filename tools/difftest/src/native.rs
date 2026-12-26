@@ -132,6 +132,9 @@ pub struct Machine {
     _magic: Vec<u8>,
     plt: HashMap<u64, String>,
     heap: *mut u8,
+    /// Caught exceptions: where each one's wrapper is.
+    caught: Vec<u64>,
+    cells: u64,
     /// What the image's data held before this run wrote to it.
     undo: Vec<(u64, Vec<u8>)>,
 }
@@ -354,6 +357,8 @@ impl Machine {
             _magic: magic,
             plt,
             heap: w.heap.as_mut_ptr(),
+            caught: Vec::new(),
+            cells: 0,
             undo: Vec::new(),
         })
     }
@@ -438,6 +443,8 @@ impl Machine {
         seed: u64,
     ) -> Result<Outcome, String> {
         self.stack.fill(0);
+        self.caught.clear();
+        self.cells = 0;
         for n in 0..31 {
             if n < 29 {
                 self.uc.set_x(n, 0);
@@ -529,22 +536,46 @@ impl Machine {
                         Target::Virtual { klass, slot }
                     }
                 };
-                self.call(w, target, &mut events, hints, seed)?;
+                if let Some(e) = self.call(w, target, &mut events, hints, seed)? {
+                    match self.unwind(w, &e, lr, (address, end), seed)? {
+                        Some(pad) => pc = pad,
+                        None => break e,
+                    }
+                }
                 continue;
             }
-            if let Some(name) = self.plt.get(&at).cloned() {
+            let unwinds = matches!(
+                w.rt.helper(at),
+                Some(
+                    Helper::CxaBeginCatch
+                        | Helper::CxaEndCatch
+                        | Helper::CxaAllocateException
+                        | Helper::CxaThrow
+                        | Helper::CxaRethrow
+                        | Helper::UnwindResume
+                )
+            );
+            if !unwinds && let Some(name) = self.plt.get(&at).cloned() {
                 self.import(w, &name)?;
                 continue;
             }
             let managed = w.rt.methods.contains_key(&at) || w.rt.specs.contains_key(&at);
             if managed {
-                self.call(w, Target::Direct(at), &mut events, hints, seed)?;
+                if let Some(e) = self.call(w, Target::Direct(at), &mut events, hints, seed)? {
+                    match self.unwind(w, &e, lr, (address, end), seed)? {
+                        Some(pad) => pc = pad,
+                        None => break e,
+                    }
+                }
                 continue;
             }
             match w.rt.helper(at) {
                 Some(h) => {
-                    if let Some(end) = self.helper(w, h)? {
-                        break end;
+                    if let Some(e) = self.helper(w, h)? {
+                        match self.unwind(w, &e, lr, (address, end), seed)? {
+                            Some(pad) => pc = pad,
+                            None => break e,
+                        }
                     }
                 }
                 None if let Some(m) = w.rt.inline_copy(at)
@@ -552,7 +583,14 @@ impl Machine {
                 {
                     // Another copy of code that works for any type and asks
                     // the runtime about the one it has.
-                    self.call(w, Target::Direct(m.canon), &mut events, hints, seed)?;
+                    if let Some(e) =
+                        self.call(w, Target::Direct(m.canon), &mut events, hints, seed)?
+                    {
+                        match self.unwind(w, &e, lr, (address, end), seed)? {
+                            Some(pad) => pc = pad,
+                            None => break e,
+                        }
+                    }
                 }
                 None => {
                     // Code of the library's own: it runs.
@@ -596,6 +634,57 @@ impl Machine {
         })
     }
 
+    fn cell(&mut self, w: &mut World, p: u64) -> Result<u64, String> {
+        self.cells += 1;
+        let at = STACK + 0x100 + 16 * self.cells;
+        self.store(w, at, &p.to_le_bytes())?;
+        Ok(at)
+    }
+
+    /// Where the method goes on when what was called at `lr - 4` throws.
+    fn unwind(
+        &mut self,
+        w: &mut World,
+        e: &End,
+        lr: u64,
+        range: (u64, u64),
+        seed: u64,
+    ) -> Result<Option<u64>, String> {
+        if lr == RETURN {
+            return Ok(None);
+        }
+        let site = lr - 4;
+        if site < range.0 || site >= range.1 {
+            return Err("throws from outlined code".into());
+        }
+        let Some(info) = w.rt.image.eh_info(site) else {
+            return Ok(None);
+        };
+        let Some(s) = info.sites.iter().find(|s| s.start <= site && site < s.end) else {
+            if !info.sites.is_empty() && !info.unwind_only.iter().any(|r| r.0 <= site && site < r.1)
+            {
+                return Err("throws where nothing may".into());
+            }
+            return Ok(None);
+        };
+        let p = match e {
+            End::Throw(p) => *p,
+            End::Raise(n) => w.raised(n, seed).ok_or("exception by name")?,
+            _ => return Ok(None),
+        };
+        let cell = self.cell(w, p)?;
+        for n in 2..18 {
+            self.uc.set_x(n, RUBBISH + u64::from(n));
+        }
+        for n in 0..8 {
+            self.uc.set_q(n, FLOAT_RUBBISH);
+        }
+        self.uc.set_x(0, cell);
+        self.uc.set_x(1, s.filter as u64);
+        w.landed.insert(s.landing_pad);
+        Ok(Some(s.landing_pad))
+    }
+
     /// Records a call and makes up what it returns.
     fn call(
         &mut self,
@@ -604,7 +693,7 @@ impl Machine {
         events: &mut Vec<Event>,
         hints: &HashMap<usize, Callee>,
         seed: u64,
-    ) -> Result<(), String> {
+    ) -> Result<Option<End>, String> {
         let k = events.len();
         if k >= 200 {
             return Err("too many calls".into());
@@ -666,9 +755,22 @@ impl Machine {
             args: None,
         };
         events.push(event);
+        if let Some((at, ty)) = w.throws.clone()
+            && at == k
+        {
+            let p = w.thrown(k, &ty, seed);
+            if p == 0 {
+                return Err("no object of the exception".into());
+            }
+            w.threw = true;
+            return Ok(Some(End::Throw(p)));
+        }
         let Some(callee) = callee else {
-            return Ok(());
+            return Ok(None);
         };
+        if let Some(p) = w.always_throws(k, &callee, seed) {
+            return Ok(Some(End::Throw(p)));
+        }
         let Some(s) = shape(w, &callee) else {
             return Err("call of unknown shape".into());
         };
@@ -697,7 +799,8 @@ impl Machine {
                 Some(Some((_, r))) => x[*r as usize],
                 _ => return Err("result pointer on the stack".into()),
             };
-            return self.store(w, at, &value);
+            self.store(w, at, &value)?;
+            return Ok(None);
         }
         let ret = slot(w.layouts(), &s.ret);
         match abi::pass(&ret) {
@@ -720,7 +823,7 @@ impl Machine {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn helper(&mut self, w: &mut World, h: Helper) -> Result<Option<End>, String> {
@@ -852,6 +955,21 @@ impl Machine {
             Helper::Memcpy | Helper::Memmove => self.import(w, "memcpy")?,
             Helper::Memset => self.import(w, "memset")?,
             Helper::Libm(f) => self.math(w, f)?,
+            Helper::CxaBeginCatch => self.caught.push(x0),
+            Helper::CxaEndCatch => {
+                self.caught.pop();
+            }
+            Helper::CxaAllocateException => {
+                let c = self.cell(w, 0)?;
+                self.uc.set_x(0, c);
+            }
+            Helper::CxaThrow | Helper::UnwindResume => {
+                return Ok(Some(End::Throw(self.load64(w, x0)?)));
+            }
+            Helper::CxaRethrow => {
+                let c = *self.caught.last().ok_or("rethrow of nothing")?;
+                return Ok(Some(End::Throw(self.load64(w, c)?)));
+            }
             other => return Err(format!("helper {other:?}")),
         }
         Ok(None)
