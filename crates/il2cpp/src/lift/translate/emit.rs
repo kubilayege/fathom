@@ -179,6 +179,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 {
                     return Ok(false);
                 }
+                if self.unread_records.contains(&v) {
+                    return Ok(false);
+                }
                 if self.is_contested_stack_offset(off) && !self.contested_spills.contains(&v) {
                     match code {
                         OpCode::Indirect if !self.folded_stack_store(op) => return Ok(false),

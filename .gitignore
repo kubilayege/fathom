@@ -3,3 +3,4 @@
 /bench/agents/results/
 .DS_Store
 __pycache__/
+/tools/difftest/target/

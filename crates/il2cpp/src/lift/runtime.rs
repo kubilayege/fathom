@@ -50,6 +50,10 @@ pub enum Helper {
     /// `il2cpp_codegen_memory_barrier()` (`dmb ish; ret`), emitted around
     /// `volatile` field accesses.
     MemoryBarrier,
+    /// `il2cpp_codegen_get_instance_field_data_pointer(void* instance, FieldInfo* field) -> void*`:
+    /// how fully shared code reaches a field whose offset depends on a type
+    /// argument.
+    FieldAddress,
     /// 64-bit atomic compare-exchange `(location, value, comparand) -> prev`
     /// (`il2cpp_codegen_atomic_compare_exchange_pointer` and `long` CAS).
     CompareExchange64,
@@ -93,7 +97,7 @@ impl Helper {
             Self::ObjectNew | Self::ClassInit | Self::ClassInitReturn => 1,
             Self::Raise | Self::NullCheck | Self::CxaBeginCatch => 1,
             Self::Box | Self::Unbox | Self::NewArray | Self::IsInst => 2,
-            Self::WriteBarrier => 2,
+            Self::WriteBarrier | Self::FieldAddress => 2,
             _ => i32::MAX,
         }
     }
@@ -870,6 +874,14 @@ impl<'a> Runtime<'a> {
         self.arch.getter_loads(self.image, address)
     }
 
+    /// The part of the object or struct `x0` points to that a getter whose
+    /// whole code copies it to the caller's memory returns: (offset, size).
+    pub fn getter_copies(&self, address: u64) -> Option<(i64, i64)> {
+        self.arch.getter_copies(self.image, address, &|target| {
+            matches!(self.helper(target), Some(Helper::Memcpy | Helper::Memmove))
+        })
+    }
+
     /// Follows thin wrappers: `b X`, or `str x30, [sp, #-16]!` with at
     /// most two plain instructions (argument setup) before `bl X`.
     pub(super) fn unwrap(&self, address: u64) -> u64 {
@@ -953,6 +965,8 @@ impl<'a> Runtime<'a> {
                     Some(Helper::ArraySetAt)
                 } else if self.arch.is_memory_barrier(self.image, inner) {
                     Some(Helper::MemoryBarrier)
+                } else if self.arch.is_field_address(self.image, inner) {
+                    Some(Helper::FieldAddress)
                 } else if self.arch.is_class_init_guard(self.image, inner, &|callee| {
                     let unwrapped = self.arch.unwrap(self.image, callee);
                     self.internals.get(&unwrapped) == Some(&Helper::ClassInit)

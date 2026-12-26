@@ -392,6 +392,8 @@ code of generic value-type instances a build shares:
 **`SharedStructAbi.cs`** (`TaskAwaiter<T>` from a fully shared
 `GetAwaiter`, structs over a list or an array of `T` returned and passed
 in registers, structs holding a `T` through the return buffer) passes.
+**`EnumeratorSlots.cs`**, the same file as in `tests`, does not: ten of its
+methods do not lift there.
 
 Status on December 5, 2026:
 
@@ -474,8 +476,11 @@ Status on December 5, 2026:
   **`AwaitedValues.cs`** (the same, using the awaited result) and
   **`ThrowsInTry.cs`** (calls and null checks that throw inside a `try`,
   and what its handlers then read). 52 of
-  the 56 recompiled programs print the same as the originals. In the
-  other four some methods do not lift, each with a reason:
+  the 57 recompiled programs print the same as the originals. In the
+  other five some methods do not lift, each with a reason:
+  **`EnumeratorSlots.cs`** (several loops in one method, whose
+  enumerators share stack slots; only `Price`, which Clang gives a stack
+  protector, does not lift),
   **`CalledTwice.cs`** (one null test before several inlined calls),
   **`EmptyStructs.cs`** (an empty struct used as a value),
   **`AwaitedMore.cs`** (awaited results in loops, in a `try` and in one

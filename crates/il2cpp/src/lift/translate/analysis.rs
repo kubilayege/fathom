@@ -409,6 +409,32 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 // Out-pointer stack slots passed to libm helpers or CompareExchange.
                 if op.code() == OpCode::Call {
                     match self.rt.helper(self.target(op)) {
+                        // A value of a type parameter copied to the stack.
+                        Some(Helper::Memcpy | Helper::Memmove)
+                            if op.num_input() > 3
+                                && let Ok(Sem::TypeSize(ty)) = self.sem(op.get_in(3)) =>
+                        {
+                            if let Some(slot) = stack_at(self, op.get_in(1)) {
+                                if self.is_struct(&ty) {
+                                    add_event(self, o, slot, ty, true, Vec::new());
+                                } else {
+                                    self.stack_types.entry(slot).or_insert(ty);
+                                }
+                            }
+                            continue;
+                        }
+                        // A field of a struct on the stack, found by its address.
+                        Some(Helper::FieldAddress)
+                            if op.num_input() > 2
+                                && let Some(ty) = self.fields_owner(op.get_in(2)) =>
+                        {
+                            if self.is_struct(&ty)
+                                && let Some(slot) = stack_at(self, op.get_in(1))
+                            {
+                                add_event(self, o, slot, ty, false, Vec::new());
+                            }
+                            continue;
+                        }
                         Some(Helper::Libm(MathFn::Modf { single })) if op.num_input() > 2 => {
                             if let Some(slot) = stack_at(self, op.get_in(2)) {
                                 let ty = Ty::Primitive(if single { kind::R4 } else { kind::R8 });
@@ -491,8 +517,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             )
                         }
                         _ => {
-                            if self.fixed_calls.contains(&op.get_addr().get_offset())
-                                && let Ok(Some((_, invoke, dty, args))) = self.delegate_invoke(o)
+                            let fixed = self.fixed_calls.contains(&op.get_addr().get_offset());
+                            if let Ok(Some((_, invoke, dty, args, result))) =
+                                self.delegate_invoke(o)
                                 && let Some(dm) = self.rt.metadata.method(invoke)
                             {
                                 let class = match &dty {
@@ -501,11 +528,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 };
                                 let ret =
                                     subst(&self.rt.registration.ty(dm.return_type), &class, &[]);
-                                if self.passes_ret(&ret) == abi::Pass::Indirect
+                                if fixed
+                                    && self.passes_ret(&ret) == abi::Pass::Indirect
                                     && op.num_input() > 1
                                     && let Some(slot) = stack_at(self, op.get_in(1))
                                 {
                                     add_event(self, o, slot, ret, true, Vec::new());
+                                } else if let Some(buffer) = result
+                                    && let Some(slot) = stack_at(self, buffer)
+                                {
+                                    self.stack_types.insert(slot, ret);
                                 }
                                 for (p, &arg) in args.iter().enumerate() {
                                     let Some(param) =
@@ -520,13 +552,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                     );
                                     let by_ref =
                                         self.rt.registration.type_use(param.type_index).by_ref;
-                                    if self.is_struct(&ty)
+                                    if fixed
+                                        && self.is_struct(&ty)
                                         && (by_ref || self.passes(&ty) == abi::Pass::Indirect)
                                         && let Some(slot) = stack_at(self, arg)
                                     {
                                         add_event(self, o, slot, ty, false, Vec::new());
-                                    } else if by_ref
-                                        && !self.is_struct(&ty)
+                                    } else if !self.is_struct(&ty)
+                                        && (by_ref || !is_ref(&ty))
                                         && let Some(slot) = stack_at(self, arg)
                                     {
                                         self.stack_types.entry(slot).or_insert(ty);
@@ -910,13 +943,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.struct_slots.remove(&s);
         }
         if let Some(succs) = successors {
-            self.resolve_contested_stack_slots(order, by_block, succs, &events);
+            let records = self.cleanup_records(order, by_block);
+            self.resolve_contested_stack_slots(order, by_block, succs, &events, &records);
         }
         let covered: Vec<u64> = self
             .stack_types
             .keys()
             .copied()
-            .filter(|&s| self.struct_slot_at(s).is_some() || self.is_contested_stack_offset(s))
+            .filter(|&s| self.struct_slot_at(s).is_some())
             .collect();
         for s in covered {
             self.stack_types.remove(&s);
@@ -1027,6 +1061,103 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         state.insert(start, ty);
     }
 
+    /// The records C++ keeps on the stack for a `finally` around a value on the
+    /// stack, `{ no exception yet, &value }`, as (first op, start,
+    /// what is written). The compiler puts them where a struct it no longer needs was.
+    fn cleanup_records(
+        &mut self,
+        order: &[i32],
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+    ) -> Vec<(OpId, u64, Vec<VarnodeId>)> {
+        let mut out = Vec::new();
+        for &b in order {
+            let ops = by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]);
+            // Pointers to the stack stored, by the slot they are stored in.
+            let mut pointers: HashMap<u64, usize> = HashMap::default();
+            let mut zeros: Vec<(u64, usize)> = Vec::new();
+            for (i, &o) in ops.iter().enumerate() {
+                let op = self.op(o);
+                let Some(v) = op.get_out() else { continue };
+                if self.dropped.contains(&o) {
+                    continue;
+                }
+                // Both at once: `(0:&value) << 64`.
+                if op.code() == OpCode::IntLeft
+                    && self.space(v) == "stack"
+                    && self.f.vn(v).get_size() == 16
+                    && self.constant(op.get_in(1)) == Some(64)
+                    && let Some(pair) = self.def(op.get_in(0))
+                    && pair.code() == OpCode::Piece
+                    && self.stack_ptr_offset(pair.get_in(1)).is_some()
+                {
+                    out.push((o, self.f.vn(v).get_offset(), vec![v]));
+                    continue;
+                }
+                if op.code() != OpCode::Copy || self.f.vn(v).get_size() != 8 {
+                    continue;
+                }
+                if self.space(v) == "stack" && self.constant(op.get_in(0)) == Some(0) {
+                    zeros.push((self.f.vn(v).get_offset(), i));
+                } else if self.stack_ptr_offset(op.get_in(0)).is_some() {
+                    if self.space(v) == "stack" {
+                        pointers.insert(self.f.vn(v).get_offset(), i);
+                    }
+                    // Kept elsewhere until paths meet.
+                    for &u in self.f.vn(v).descend() {
+                        let uop = self.op(u);
+                        if uop.code() == OpCode::Multiequal
+                            && let Some(merged) = uop.get_out()
+                            && self.space(merged) == "stack"
+                        {
+                            pointers.insert(self.f.vn(merged).get_offset(), i);
+                        }
+                    }
+                }
+            }
+            // Or handed to the merge as it is.
+            let fb = ops.last().and_then(|&o| self.op(o).get_parent());
+            for &(start, i) in &zeros {
+                let Some(fb) = fb else { break };
+                let fb = self.f.block(fb);
+                let merged = (0..fb.size_out()).any(|k| {
+                    let next = self.f.block(fb.get_out(k));
+                    let Some(edge) =
+                        (0..next.size_in()).find(|&j| self.block_index(next.get_in(j)) == b)
+                    else {
+                        return false;
+                    };
+                    let next = self.block_index(fb.get_out(k));
+                    by_block.get(&next).is_some_and(|ops| {
+                        ops.iter().map(|&o| self.op(o)).any(|op| {
+                            op.code() == OpCode::Multiequal
+                                && op.get_out().is_some_and(|m| {
+                                    self.space(m) == "stack"
+                                        && self.f.vn(m).get_offset() == start.wrapping_add(8)
+                                })
+                                && self.stack_ptr_offset(op.get_in(edge as i32)).is_some()
+                        })
+                    })
+                });
+                if merged && !pointers.contains_key(&start.wrapping_add(8)) {
+                    out.extend(self.op(ops[i]).get_out().map(|v| (ops[i], start, vec![v])));
+                }
+            }
+            for (start, i) in zeros {
+                if let Some(&j) = pointers.get(&start.wrapping_add(8))
+                    && self.op(ops[i]).get_addr() == self.op(ops[j]).get_addr()
+                {
+                    let written = [i, j].map(|k| self.op(ops[k]).get_out());
+                    out.push((
+                        ops[i.min(j)],
+                        start,
+                        written.into_iter().flatten().collect(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     /// Detects stack byte ranges reused by incompatible struct types across
     /// lifetimes and runs forward/backward per-lifetime typing so each op and
     /// stack varnode sees its active struct type.
@@ -1036,7 +1167,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
         successors: &HashMap<i32, Vec<i32>>,
         events: &[(OpId, u64, Ty, bool, Vec<VarnodeId>)],
+        records: &[(OpId, u64, Vec<VarnodeId>)],
     ) {
+        const RECORD: i64 = 16;
         // Deduplicate `(slot, ty)` pairs to detect any conflict quickly.
         let mut unique: Vec<(u64, Ty)> = Vec::new();
         for (_, slot, ty, _, _) in events {
@@ -1051,6 +1184,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     contested_idx.insert(i);
                     contested_idx.insert(j);
                 }
+            }
+        }
+        for (i, (slot, ty)) in unique.iter().enumerate() {
+            let s = *slot as i64;
+            let e = s.wrapping_add(self.size_of(ty));
+            if records
+                .iter()
+                .any(|&(_, r, _)| s < (r as i64).wrapping_add(RECORD) && (r as i64) < e)
+            {
+                contested_idx.insert(i);
             }
         }
         if contested_idx.is_empty() {
@@ -1455,6 +1598,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if t.dropped.contains(&o) {
                 return;
             }
+            for &(at, start, _) in records {
+                if at == o {
+                    let a = start as i64;
+                    state.retain(|&s, ty| {
+                        let s = s as i64;
+                        s.wrapping_add(t.size_of(ty)) <= a || a.wrapping_add(RECORD) <= s
+                    });
+                }
+            }
             if let Some(ts) = triggers.get(&o) {
                 for (slot, ty) in ts {
                     t.set_active_slot(state, *slot, ty.clone());
@@ -1559,6 +1711,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.op_struct_slots.clear();
         self.vn_struct_slots.clear();
         self.contested_spills.clear();
+        self.unread_records.clear();
         let mut untyped_contested: Vec<VarnodeId> = Vec::new();
         for &b in order {
             let Some(mut state) = block_in.get(&b).cloned() else {
@@ -1602,6 +1755,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
 
+        let record_writes: HashSet<VarnodeId> = records.iter().flat_map(|r| r.2.clone()).collect();
         // Identify untyped contested stack writes that are provably pure scalar
         // register spills (read directly via SSA and never feeding any
         // overlapping struct-slot call or typed struct varnode).
@@ -1626,6 +1780,22 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     let uop = self.op(u);
                     if uop.code() == OpCode::Indirect && !self.folded_stack_store(uop) {
+                        // A call that writes a whole struct there ends the
+                        // record, which it cannot read.
+                        if record_writes.contains(&v)
+                            && let Some(evs) =
+                                indirect_owner.get(&u).and_then(|c| events_by_op.get(c))
+                            && evs.iter().any(|(ps, pt, is_write, _)| {
+                                let pa = *ps as i64;
+                                *is_write && pa <= va && vb <= pa.wrapping_add(self.size_of(pt))
+                            })
+                            && evs.iter().all(|(ps, pt, is_write, _)| {
+                                let pa = *ps as i64;
+                                *is_write || pa >= vb || pa.wrapping_add(self.size_of(pt)) <= va
+                            })
+                        {
+                            continue;
+                        }
                         if let Some(&owner_call) = indirect_owner.get(&u)
                             && events_by_op.get(&owner_call).is_some_and(|evs| {
                                 evs.iter().any(|(ps, pt, _, _)| {
@@ -1659,6 +1829,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     {
                         unsafe_use = true;
                         break;
+                    } else if record_writes.contains(&v)
+                        && matches!(uop.code(), OpCode::Subpiece | OpCode::Piece)
+                        && let Some(out) = uop.get_out()
+                    {
+                        work.push(out);
+                    } else if record_writes.contains(&v)
+                        && matches!(
+                            self.invariant_behind(cur),
+                            Some(super::eh_parse::Invariant::StackAddr(_))
+                        )
+                    {
+                        // Reads the address of the value, which `sem` knows.
                     } else {
                         has_direct_read = true;
                     }
@@ -1667,8 +1849,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     break;
                 }
             }
-            if has_direct_read && !unsafe_use {
+            if unsafe_use {
+                continue;
+            }
+            if has_direct_read {
                 self.contested_spills.insert(v);
+            } else if record_writes.contains(&v) {
+                // The handler that reads it is a `finally` here.
+                self.unread_records.insert(v);
             }
         }
     }

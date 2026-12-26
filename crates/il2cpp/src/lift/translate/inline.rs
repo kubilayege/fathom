@@ -625,13 +625,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 let uop = self.op(o);
                 if uop.code() == OpCode::Callind
-                    && let Ok(Some((d, _, _, args))) = self.delegate_invoke(o)
+                    && let Ok(Some((d, _, _, args, result))) = self.delegate_invoke(o)
                 {
                     extra_users
                         .entry(self.resolve_alias(d))
                         .or_default()
                         .push(o);
-                    for a in args {
+                    for a in args.into_iter().chain(result) {
                         extra_users
                             .entry(self.resolve_alias(a))
                             .or_default()

@@ -889,6 +889,8 @@ impl Machine {
                 }
             }
             Helper::RaiseNamed(name) => return raise(name),
+            // Nothing to throw: that is an exception of its own.
+            Helper::Raise if x0 == 0 => return raise("NullReferenceException"),
             Helper::Raise => return Ok(Some(End::Throw(x0))),
             Helper::IsInst => {
                 let yes = x0 != 0 && is_a(w, x0, x1)?;

@@ -153,6 +153,7 @@ fn helper_registers(h: Helper) -> u32 {
         | Helper::Raise
         | Helper::WriteBarrier
         | Helper::IsInst
+        | Helper::FieldAddress
         | Helper::GetGenericVirtualMethod
         | Helper::IsAssignableFrom
         | Helper::ArrayElementTypeCheck

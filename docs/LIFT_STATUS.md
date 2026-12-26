@@ -24,33 +24,33 @@
 
 | Oyun | Metadata | Lift Edilen / Toplam | Lift % | Roslyn Derleme |
 | --- | --- | ---: | ---: | --- |
-| **Cat Block Jam** (`com.grandgames.catblockjam`) | v31 | 31.781 / 32.534 | **%97,7** | 0 hata |
+| **Cat Block Jam** (`com.grandgames.catblockjam`) | v31 | 31.796 / 32.534 | **%97,7** | 0 hata *(Unity 2022.3 ile; Unity 6'da `FaceInfo.pointSize` artık `float`, 1 `CS0266`)* |
 | **Royal Smash** (`com.cyphergames.royalsmash`) | v31 | 794 / 849 | **%93,5** | 0 hata |
 | **Voxaboom** (`com.beecomgames.voxaboom`) | v31 | 1.806 / 1.880 | **%96,1** | 0 hata |
-| **Gift Sort** (`com.nar.giftsort`) | v31 | 8.392 / 8.940 | **%93,9** | 0 hata |
-| **Pack Wars** (`com.joygame.packwars`) | v31 | 10.170 / 10.760 | **%94,5** | 0 hata |
+| **Gift Sort** (`com.nar.giftsort`) | v31 | 8.467 / 8.940 | **%94,7** | 0 hata |
+| **Pack Wars** (`com.joygame.packwars`) | v31 | 10.208 / 10.760 | **%94,9** | 0 hata |
 | **Tap Arrow** (`com.tripledot.taparrow`) | v31 | 223 / 237 | **%94,1** | 0 hata |
-| **Mind Stack** (`com.unicostudio.mindstackcard`) | v31 | 2.658 / 2.825 | **%94,1** | 0 hata |
-| **Bee Colony** (`com.joygame.beecolony`) | v31 | 4.713 / 5.022 | **%93,8** | 0 hata |
-| **Whack Stack** (`com.peb.whackstack`) | v31 | 10.153 / 10.908 | **%93,1** | 1 `CS0619` *(Unity 6'da adı değişen `PhysicMaterial`)* |
-| **Loop Defense** (`com.Garawell.LoopDefense`) | v31 | 7.143 / 7.872 | **%90,8** | 0 hata |
-| **Color Grass** (`com.wind.colorgrass`) | v31 (PairIP) | 13.976 / 16.143 | **%86,6** | 0 hata |
+| **Mind Stack** (`com.unicostudio.mindstackcard`) | v31 | 2.663 / 2.825 | **%94,3** | 0 hata |
+| **Bee Colony** (`com.joygame.beecolony`) | v31 | 4.731 / 5.022 | **%94,2** | 0 hata |
+| **Whack Stack** (`com.peb.whackstack`) | v31 | 10.166 / 10.908 | **%93,2** | 1 `CS0619` *(Unity 6'da adı değişen `PhysicMaterial`)* |
+| **Loop Defense** (`com.Garawell.LoopDefense`) | v31 | 7.257 / 7.872 | **%92,2** | 0 hata |
+| **Color Grass** (`com.wind.colorgrass`) | v31 (PairIP) | 13.991 / 16.143 | **%86,7** | 0 hata |
 | **Block Order** (`com.tripledot.blockorder`) | v39 | 54 / 54 | **%100,0** | 0 hata |
-| **Ant Flow** (`com.vs.antflow`) | v39 | 12.495 / 12.992 | **%96,2** | 0 hata |
-| **Ninja Sort** (`com.mbs.ninjasort`) | v39 | 373 / 395 | **%94,4** | 0 hata |
-| **Cube Blast** (`com.rotatelab.cubeblast`) | v39 | 5.974 / 6.333 | **%94,3** | 0 hata |
-| **Tidy Up** (`com.tidyup.game`) | v39 (PairIP) | 609 / 724 | **%84,1** | 0 hata |
-| **Pile Pop** (`com.pile.pop`) | v39 (PairIP) | 3.065 / 4.638 | **%66,1** | 0 hata |
-| **Can Knockdown 3** (`pl.idreams.CanKnockdown3`) | v39 (PairIP) | 1.768 / 2.836 | **%62,3** | 0 hata |
-| **Toplam** | | 116.147 / 125.942 | **%92,2** | |
+| **Ant Flow** (`com.vs.antflow`) | v39 | 12.507 / 12.992 | **%96,3** | 0 hata |
+| **Ninja Sort** (`com.mbs.ninjasort`) | v39 | 374 / 395 | **%94,7** | 0 hata |
+| **Cube Blast** (`com.rotatelab.cubeblast`) | v39 | 5.989 / 6.333 | **%94,6** | 0 hata |
+| **Tidy Up** (`com.tidyup.game`) | v39 (PairIP) | 610 / 724 | **%84,3** | 0 hata |
+| **Pile Pop** (`com.pile.pop`) | v39 (PairIP) | 3.087 / 4.638 | **%66,6** | 0 hata |
+| **Can Knockdown 3** (`pl.idreams.CanKnockdown3`) | v39 (PairIP) | 1.770 / 2.836 | **%62,4** | 0 hata |
+| **Toplam** | | 116.493 / 125.942 | **%92,5** | |
 
-Korpus dışındaki 30 oyunda (her biri en çok 20.000 stüdyo metodu, `fathom decompile --csharp`, varsayılan seçim) hepsi tamamlandı: metotların %93,1'i (234.926 / 252.313), kod baytlarının %70,5'ü lift edildi. Uzun metotlar daha sık başarısız olduğu için bayt oranı daha düşük. Süre 17 sn – 6,0 dk (ortanca 102 sn), en yüksek bellek 8,0 GB.
+Korpus dışındaki 30 oyunda (her biri en çok 20.000 stüdyo metodu, `fathom decompile --csharp`, varsayılan seçim) hepsi tamamlandı: metotların %93,4'ü (235.671 / 252.313), kod baytlarının %71,2'si lift edildi. Uzun metotlar daha sık başarısız olduğu için bayt oranı daha düşük. Süre 17 sn – 3,8 dk (ortanca 88 sn), en yüksek bellek 8,0 GB.
 
 PairIP'li oyunlarda oran, bilinçli olarak lift edilmeyen şifreli metotlar yüzünden düşüktür.
 
-**Makine koduyla karşılaştırma (`tools/difftest`).** Lift edilen her metot, ARM64 koduyla aynı girdilerde (metot başına 32 deneme) çalıştırılıp çağrıları, belleği, sonucu ve istisnası karşılaştırıldı: 114.856 metottan **112.846'sı aynı, 26'sı farklı**, 1.984'ü belirsiz (araç metodu çalıştıramadı ya da karşılaştıramadı). Aynı çıkanlarda denemelerin %98,0'i sonuna kadar karşılaştırılabildi. Bu koşuda oyunun kullandığı kütüphaneler (`UniTask`, `mscorlib`, `System.Core`, `UnityEngine.CoreModule`) de lift edildi; onlarsız `foreach` gibi kalıplar yarıda kalıyordu. Kütüphaneler eklenince iki eski yanlış kod bulundu: bir metoda seçilen nesne yerine `null` geçiyordu (artık lift edilmiyor), iki `int`'lik bir struct'ın üst yarısı kayboluyordu (düzeltildi).
+**Makine koduyla karşılaştırma (`tools/difftest`).** Lift edilen her metot, ARM64 koduyla aynı girdilerde (metot başına 32 deneme) çalıştırılıp çağrıları, belleği, sonucu ve istisnası karşılaştırıldı: 115.189 metottan **113.144'ü aynı, 20'si farklı**, 2.025'i belirsiz (araç metodu çalıştıramadı ya da karşılaştıramadı). Aynı çıkanlarda denemelerin %98,0'i sonuna kadar karşılaştırılabildi. Bu koşuda oyunun kullandığı kütüphaneler (`UniTask`, `mscorlib`, `System.Core`, `UnityEngine.CoreModule`) de lift edildi; onlarsız `foreach` gibi kalıplar yarıda kalıyordu. Kütüphaneler eklenince iki eski yanlış kod bulundu: bir metoda seçilen nesne yerine `null` geçiyordu (artık lift edilmiyor), iki `int`'lik bir struct'ın üst yarısı kayboluyordu (düzeltildi).
 
-**İstisna blokları (`--throw`).** `catch`/`finally` içeren her metotta çağrılar sırayla istisna fırlatıyor: 3.767 metottan **3.605'i aynı, 3'ü farklı**, 159'u belirsiz. Farklı üçü lift hatası değil (tabloda). Bu test ilk çalıştığında yanlış yazılmış istisna blokları buldu; hepsi düzeltildi ya da lift edilmiyor (9 metot, sebepleri aşağıda). Testin gücü: blokların içine bilerek konan ve çalıştırılan 1.451 hatanın 1.300'ünü (%89,6) yakalıyor, yani küçük bir hata yine de gözden kaçabilir. Genel (generic) metotlar bu testte yok. Ayrıca `roundtrip/` testlerinde (gerçek Unity derlemesi) 56 programın 52'si aynı çıktıyı veriyor.
+**İstisna blokları (`--throw`).** `catch`/`finally` içeren her metotta çağrılar sırayla istisna fırlatıyor: 3.921 metottan **3.752'si aynı, 2'si farklı**, 167'si belirsiz. Farklı ikisi lift hatası değil (tabloda). Bu test ilk çalıştığında yanlış yazılmış istisna blokları buldu; hepsi düzeltildi ya da lift edilmiyor (9 metot, sebepleri aşağıda). Testin gücü: blokların içine bilerek konan ve çalıştırılan 1.463 hatanın 1.307'sini (%89,3) yakalıyor, yani küçük bir hata yine de gözden kaçabilir. Genel (generic) metotlar bu testte yok. Ayrıca `roundtrip/` testlerinde (gerçek Unity derlemesi) 57 programın 52'si aynı çıktıyı veriyor.
 
 | Lift edilmeyen | Sebep |
 | --- | --- |
@@ -64,7 +64,6 @@ Kalan farkların her birine bakıldı; hiçbiri lift hatası görünmüyor:
 
 | Oyun (metot sayısı) | Durum |
 | --- | --- |
-| Ant Flow (5, SQLite) | Hata nesnesi yerine boş değer fırlatan bir metot çağrılıyor; istisna aynı yerde |
 | Pile Pop (4, `add_`/`remove_` olay metotları) | Makine kodunun, başarısız olamayacak bir cast'i denetlemesi |
 | Loop Defense (3), Cat Block Jam (2) | Çağrılan metodun hiç okumadığı bir argüman farklı (doğrulandı) |
 | Ant Flow (1, `Invt..ctor`) | Araçtan kaynaklı: çağrılan metot `this`'i okumuyor (doğrulandı) |
@@ -73,11 +72,10 @@ Kalan farkların her birine bakıldı; hiçbiri lift hatası görünmüyor:
 | Loop Defense (1), Mind Stack (1), Color Grass (1) | İki hata birden olduğunda farklı istisna önce fırlıyor |
 | Cat Block Jam (1, `ToggleCollidersByThreshold`), Pack Wars (1, `PlaceBox`) | Çağrılan metodun okumadığı bir argüman farklı (doğrulandı) |
 | Whack Stack (1, `FrameOn`) | `Mathf.Max` makine kodunda `fmax` olmuş; yalnızca NaN'da farklı sonuç veriyor |
-| Ant Flow (1, `SQLiteConnection.Close`) | Araçtan kaynaklı: uydurulan hata nesnesi `null`, onu fırlatmak başka istisna veriyor |
 | Cat Block Jam (1) | Çağrılan metot her durumda istisna fırlatıyor |
 | Ant Flow (1, `RankItem.ClaimPrize`) | Metot zaten istisnayla bitiyor; bir alan yazımı istisnadan önce mi sonra mı, o değişiyor |
 
-**Iterator ve async.** Fathom'ın yazdığı C#, Roslyn'le yeniden derlenip lift edilmiş hâliyle adım adım karşılaştırıldı (`--state-machines`). Lift edilen 640 iterator'ın hepsi, async metotların yaklaşık %91'i `yield` / `await` olarak yazılıyor. Derlenen 17 oyunda (Whack Stack hariç) test edilen 1.395 iterator ve async metottan 1.373'ü aynı davrandı. Farklı çıkan 2 metotta araç, birbirine benzeyen lambdaları karıştırıyor; kalan 20'si belirsiz.
+**Iterator ve async.** Fathom'ın yazdığı C#, Roslyn'le yeniden derlenip lift edilmiş hâliyle adım adım karşılaştırıldı (`--state-machines`). Lift edilen 640 iterator'ın hepsi, async metotların yaklaşık %91'i `yield` / `await` olarak yazılıyor. Derlenen 17 oyunda (Whack Stack hariç) test edilen 1.399 iterator ve async metottan 1.377'si aynı davrandı. Farklı çıkan 2 metotta araç, birbirine benzeyen lambdaları karıştırıyor; kalan 20'si belirsiz.
 
 **Hız.** Lift artık çekirdekler arasında paralel hazırlanıyor. Korpus koşusunda (Apple M5) Bee Colony 43 sn, Pack Wars 94 sn sürdü.
 

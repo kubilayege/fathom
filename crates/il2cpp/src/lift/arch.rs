@@ -154,6 +154,14 @@ pub trait Arch: Sync {
         false
     }
 
+    /// Whether the code at `address` is
+    /// `il2cpp_codegen_get_instance_field_data_pointer(void* instance, FieldInfo* field)`:
+    /// the instance plus the field's offset, less the object header when the
+    /// field's class is a value type.
+    fn is_field_address(&self, _image: &Image, _address: u64) -> bool {
+        false
+    }
+
     /// Whether the code at `address` is `il2cpp_codegen_array_element_type_check(arr, val)`:
     /// returns immediately when `val == null`, loads `arr->klass->element_class`,
     /// calls `IsInst(val, element_class)`, and raises `ArrayTypeMismatchException` on null.
@@ -248,6 +256,18 @@ pub trait Arch: Sync {
     /// struct its first argument points to leaves in the argument
     /// registers: (float register, register number, offset, size), sorted.
     fn getter_loads(&self, image: &Image, address: u64) -> Option<Vec<(bool, u32, i64, i32)>>;
+
+    /// The part of the object or struct its first argument points to that a
+    /// getter whose whole code copies it to the caller's memory returns:
+    /// (offset, size).
+    fn getter_copies(
+        &self,
+        _image: &Image,
+        _address: u64,
+        _is_memcpy: &dyn Fn(u64) -> bool,
+    ) -> Option<(i64, i64)> {
+        None
+    }
 
     /// What a setter whose whole code stores its value arguments into the
     /// object or struct the first argument points to stores: (float
@@ -417,6 +437,9 @@ pub struct StaticGetter {
     /// What it leaves in the argument registers: (float register,
     /// register number, offset into the static fields, size), sorted.
     pub loads: Vec<(bool, u32, i64, i32)>,
+    /// What it copies to the caller's memory instead: (offset into the
+    /// static fields, size).
+    pub copied: Option<(i64, i64)>,
     /// The functions it calls on the way, each with the usage variable
     /// its first argument is about and whether that argument is the
     /// class (else the variable's address).
@@ -436,6 +459,60 @@ enum Symbol {
     Statics(u64),
     /// What was read from them: (variable, offset, size).
     Field(u64, i64, i32),
+    /// The address the caller wants the result at.
+    Result,
+}
+
+/// The one range of memory `parts` copies to the start of the result, each
+/// (offset in the result, offset copied from, size): (offset, size).
+fn whole_copy(mut parts: Vec<(i64, i64, i64)>) -> Option<(i64, i64)> {
+    parts.sort_unstable();
+    let from = parts.first()?.1;
+    let mut end = 0;
+    for (to, at, size) in parts {
+        if to != end || at != from + to {
+            return None;
+        }
+        end += size;
+    }
+    Some((from, end))
+}
+
+/// A load or store of one or two registers at a constant offset, without
+/// write-back: (load, float register, registers, offset, size of each).
+fn plain_access(word: u32) -> Option<(bool, bool, Vec<u32>, i64, i32)> {
+    let float = (word >> 26) & 1 == 1;
+    let rt = word & 0x1f;
+    // ldp and stp, signed offset.
+    if word & 0x3b80_0000 == 0x2900_0000 {
+        let size = match (word >> 30, float) {
+            (2, false) | (1, true) => 8,
+            (0, _) => 4,
+            (2, true) => 16,
+            _ => return None,
+        };
+        let offset = i64::from((((word >> 15) & 0x7f) as i32) << 25 >> 25);
+        let rt2 = (word >> 10) & 0x1f;
+        let load = (word >> 22) & 1 == 1;
+        return Some((load, float, vec![rt, rt2], offset * i64::from(size), size));
+    }
+    // ldr, ldur, str and stur; a load that extends its sign is not plain.
+    let unsigned = word & 0x3b00_0000 == 0x3900_0000;
+    let unscaled = word & 0x3b20_0c00 == 0x3800_0000;
+    if !unsigned && !unscaled {
+        return None;
+    }
+    let size = match (word >> 30, float, (word >> 23) & 1) {
+        (0, true, 1) => 16,
+        (scale, _, 0) => 1i32 << scale,
+        _ => return None,
+    };
+    let offset = if unsigned {
+        i64::from((word >> 10) & 0xfff) * i64::from(size)
+    } else {
+        i64::from((((word >> 12) & 0x1ff) as i32) << 23 >> 23)
+    };
+    Some(((word >> 22) & 1 == 1, float, vec![rt], offset, size))
 }
 
 /// Whether an ARM64 instruction writes memory.
@@ -1286,6 +1363,69 @@ impl Arch for Arm64 {
             && code_word(image, address + 4) == Some(0xd65f_03c0)
     }
 
+    fn is_field_address(&self, image: &Image, address: u64) -> bool {
+        /// What a register holds; sums are sets of their terms.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Is {
+            Field,
+            Class,
+            /// The bits after the class's type data, the top one of which
+            /// tells a value type.
+            Bits,
+            Header,
+            Sum(u8),
+            Other,
+        }
+        const INSTANCE: u8 = 1;
+        const OFFSET: u8 = 2;
+        const ADJUST: u8 = 4;
+        let address = skip_hints(image, address);
+        let mut r = [Is::Other; 32];
+        r[0] = Is::Sum(INSTANCE);
+        r[1] = Is::Field;
+        let mut compared = false;
+        for i in 0..12 {
+            let Some(w) = code_word(image, address + 4 * i) else {
+                return false;
+            };
+            if w == 0xd65f_03c0 {
+                return r[0] == Is::Sum(INSTANCE | OFFSET | ADJUST);
+            }
+            let (d, n, m) = (
+                (w & 31) as usize,
+                (w >> 5 & 31) as usize,
+                (w >> 16 & 31) as usize,
+            );
+            let now = match w {
+                // ldr xD, [xN, #0x10]: FieldInfo.parent
+                _ if w & 0xffff_fc00 == 0xf940_0800 && r[n] == Is::Field => Is::Class,
+                // ldrsw xD, [xN, #0x18]: FieldInfo.offset
+                _ if w & 0xffff_fc00 == 0xb980_1800 && r[n] == Is::Field => Is::Sum(OFFSET),
+                // ldr wD, [xN, #0x28]
+                _ if w & 0xffff_fc00 == 0xb940_2800 && r[n] == Is::Class => Is::Bits,
+                // mov xD, #-16
+                _ if w & 0xffff_ffe0 == 0x9280_01e0 => Is::Header,
+                // cmp wN, #0
+                _ if w & 0xffff_fc1f == 0x7100_001f && r[n] == Is::Bits => {
+                    compared = true;
+                    continue;
+                }
+                // csel xD, xN, xzr, lt
+                _ if w & 0xffff_fc00 == 0x9a9f_b000 && r[n] == Is::Header && compared => {
+                    Is::Sum(ADJUST)
+                }
+                // add xD, xN, xM
+                _ if w & 0xffe0_fc00 == 0x8b00_0000 => match (r[n], r[m]) {
+                    (Is::Sum(a), Is::Sum(b)) if a & b == 0 => Is::Sum(a | b),
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            r[d] = now;
+        }
+        false
+    }
+
     fn is_array_element_type_check(
         &self,
         image: &Image,
@@ -2046,6 +2186,67 @@ impl Arch for Arm64 {
         None
     }
 
+    /// Either loads from `x0` and stores to `x8` alone, or a jump to
+    /// `memcpy(x8, x0 + offset, size)`.
+    fn getter_copies(
+        &self,
+        image: &Image,
+        address: u64,
+        is_memcpy: &dyn Fn(u64) -> bool,
+    ) -> Option<(i64, i64)> {
+        let mut regs: HashMap<(bool, u32), (i64, i32)> = HashMap::default();
+        let mut parts = Vec::new();
+        // The arguments of `memcpy` so far.
+        let (mut to, mut from, mut length) = (false, None, None);
+        for i in 0..24u64 {
+            let at = address + 4 * i;
+            let word = code_word(image, at)?;
+            if is_protection_hint(word) {
+                continue;
+            }
+            if word == 0xd65f_03c0 {
+                return whole_copy(parts);
+            }
+            if is_b(word) {
+                return (to && parts.is_empty() && is_memcpy(branch_target(word, at)))
+                    .then_some((from?, length?));
+            }
+            // add x1, x0, #offset
+            if word & 0xffc0_03ff == 0x9100_0001 && !to {
+                from = Some(i64::from((word >> 10) & 0xfff));
+                continue;
+            }
+            // mov x0, x8
+            if word == 0xaa08_03e0 {
+                to = true;
+                continue;
+            }
+            // mov w2, #size
+            if word & 0xffe0_001f == 0x5280_0002 {
+                length = Some(i64::from((word >> 5) & 0xffff));
+                continue;
+            }
+            let (load, float, targets, offset, size) = plain_access(word)?;
+            let base = (word >> 5) & 0x1f;
+            for (r, k) in targets.into_iter().zip(0i64..) {
+                let offset = offset + k * i64::from(size);
+                if load {
+                    if base != 0 || to || (!float && (r == 0 || r == 8)) {
+                        return None;
+                    }
+                    regs.insert((float, r), (offset, size));
+                } else {
+                    let &(from, n) = regs.get(&(float, r))?;
+                    if base != 8 || n != size {
+                        return None;
+                    }
+                    parts.push((offset, from, i64::from(size)));
+                }
+            }
+        }
+        None
+    }
+
     fn setter_stores(
         &self,
         image: &Image,
@@ -2267,8 +2468,10 @@ impl Arch for Arm64 {
         // The registers on each way into an address: only forward
         // branches, so every way in is known when the address is reached.
         let mut incoming: HashMap<u64, Vec<Regs>> = HashMap::default();
-        let mut current: Option<Regs> = Some(Regs::default());
+        let mut current: Option<Regs> = Some(Regs::from_iter([((false, 8), Symbol::Result)]));
         let mut calls = Vec::new();
+        let mut parts: Vec<(i64, i64, i64)> = Vec::new();
+        let mut copied_from = None;
         let merge = |ways: Vec<Regs>| -> Regs {
             let mut ways = ways.into_iter();
             let mut first = ways.next().unwrap_or_default();
@@ -2299,6 +2502,14 @@ impl Arch for Arm64 {
                 }
                 let mut class = None;
                 let mut loads = Vec::new();
+                if let Some(class) = copied_from {
+                    return Some(StaticGetter {
+                        class,
+                        loads,
+                        copied: Some(whole_copy(parts)?),
+                        calls,
+                    });
+                }
                 for (&(float, r), &v) in &regs {
                     if let Symbol::Field(var, offset, size) = v
                         && r < 8
@@ -2314,6 +2525,7 @@ impl Arch for Arm64 {
                 return Some(StaticGetter {
                     class: class?,
                     loads,
+                    copied: None,
                     calls,
                 });
             }
@@ -2417,6 +2629,25 @@ impl Arch for Arm64 {
                 continue;
             }
             let base = regs.get(&(false, rn)).copied();
+            if !load && base == Some(Symbol::Result) {
+                // Only where every way passes.
+                if !incoming.is_empty() {
+                    return None;
+                }
+                let (_, _, sources, to, size) = plain_access(word)?;
+                for (r, k) in sources.into_iter().zip(0i64..) {
+                    let Some(&Symbol::Field(var, from, n)) = regs.get(&(float, r)) else {
+                        return None;
+                    };
+                    if n != size || copied_from.is_some_and(|c| c != var) {
+                        return None;
+                    }
+                    copied_from = Some(var);
+                    parts.push((to + k * i64::from(size), from, i64::from(size)));
+                }
+                current = Some(regs);
+                continue;
+            }
             if !load {
                 // Only the method's own initialised flag.
                 if !matches!(base, Some(Symbol::Const(_))) {
@@ -3314,6 +3545,36 @@ mod tests {
         assert!(Arm64.is_null_check(&image, 0x1b8, &|t| t == 0x144));
         assert!(Arm64.is_memory_barrier(&image, 0x1cc));
         assert!(!Arm64.is_memory_barrier(&image, 0x144));
+    }
+
+    #[test]
+    fn the_runtime_function_that_finds_a_field_is_recognised() {
+        // ldr x9, [x1, #16]; ldrsw x10, [x1, #24]; mov x8, #-16;
+        // ldr w9, [x9, #40]; cmp w9, #0; add x9, x0, x10;
+        // csel x8, x8, xzr, lt; add x0, x9, x8; ret
+        let code = [
+            0xf940_0829u32,
+            0xb980_182a,
+            0x9280_01e8,
+            0xb940_2929,
+            0x7100_013f,
+            0x8b0a_0009,
+            0x9a9f_b108,
+            0x8b08_0120,
+            0xd65f_03c0,
+        ];
+        let at = crate::lift::ghidra::tests::AT as u64;
+        let is = |code: &[u32]| {
+            let elf = crate::lift::ghidra::tests::elf_of(code);
+            Arm64.is_field_address(&Image::parse(&elf).unwrap(), at)
+        };
+        assert!(is(&code));
+        // Without the header of a value type's fields taken off.
+        assert!(!is(&[code[1], 0x8b0a_0000, code[8]]));
+        // csel ..., ge
+        let mut other = code;
+        other[6] = 0x9a9f_a108;
+        assert!(!is(&other));
     }
 
     #[test]

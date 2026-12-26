@@ -2658,6 +2658,7 @@ impl Arch for Arm32 {
                 return Some(StaticGetter {
                     class: class?,
                     loads,
+                    copied: None,
                     calls,
                 });
             }

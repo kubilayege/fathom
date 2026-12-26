@@ -97,6 +97,19 @@ pub struct ClassLayout {
     pub has_virtual_method_pointer: bool,
 }
 
+impl ClassLayout {
+    /// `Il2CppClass->fields`; events, properties, methods, nested types,
+    /// interfaces and interface offsets come between it and the statics.
+    fn class_fields(&self) -> i64 {
+        self.static_fields - 7 * self.ptr_size
+    }
+
+    /// `Il2CppClass->stack_slot_size` (64-bit, from Unity 2022 on).
+    fn stack_slot_size(&self) -> i64 {
+        self.static_fields + 0x44
+    }
+}
+
 /// Request from the translator to re-analyse an indirect call at `callpoint`
 /// with a substituted prototype: `(callpoint, method, class_args, method_args)`.
 #[derive(Clone, Debug)]
@@ -269,6 +282,11 @@ enum Sem {
     /// A field of an `Il2CppClass` (neither the vtable nor the static
     /// fields): the class of an object, or a class the code names.
     ClassField { of: ClassOf, offset: i64 },
+    /// `Il2CppClass->fields`: what the runtime keeps of a class's fields.
+    ClassFields(Ty),
+    /// `Il2CppClass->stack_slot_size`: how many bytes a value of the type
+    /// takes, which fully shared code copies.
+    TypeSize(Ty),
     /// `MethodInfo->rgctx_data`: this method's runtime generic context.
     Rgctx,
     /// `MethodSpec(s)->rgctx_data`: a called generic method spec's runtime generic context.
@@ -313,6 +331,8 @@ enum Base {
     /// What the `ref` or `out` parameter with this IL argument number
     /// points to.
     ArgPointee(u16),
+    /// A class's `FieldInfo`s.
+    ClassFields(Ty),
     /// `il2cpp_defaults`.
     Defaults,
     /// The hidden MethodInfo argument.
@@ -725,6 +745,9 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     /// Contested-range stack varnodes proven to be pure scalar register spills
     /// (never feeding an overlapping struct-slot call or pointer read).
     contested_spills: HashSet<VarnodeId>,
+    /// Parts of the record of a `finally`, in contested stack slots, that
+    /// nothing left in the method reads.
+    unread_records: HashSet<VarnodeId>,
     /// Local index for each `(start, Ty)` struct kept on the stack.
     struct_slot_locals: HashMap<(u64, Ty), u16>,
     /// The local of the struct returned through `x8`.
@@ -988,6 +1011,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             vn_struct_slots: HashMap::default(),
             block_ops: std::cell::OnceCell::new(),
             contested_spills: HashSet::default(),
+            unread_records: HashSet::default(),
             struct_slot_locals: HashMap::default(),
             result_local: None,
             zeroings: HashMap::default(),

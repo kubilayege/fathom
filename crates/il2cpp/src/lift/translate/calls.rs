@@ -1013,6 +1013,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 | Helper::MemoryBarrier
                 | Helper::MethodRgctxInit
                 | Helper::ClassInitReturn
+                | Helper::FieldAddress
                 | Helper::GetGenericVirtualMethod => Ok(()),
                 Helper::ArraySetAt => self.array_set_at(op),
                 Helper::Memcpy | Helper::Memset | Helper::Memmove => {
@@ -1721,36 +1722,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             self.asm.call(token, false, args.len() as i32, returns);
         }
         if let Some(ret_buf) = shared_ret_buf {
-            let ret = callee.ret.clone();
-            if self.is_struct(&ret) {
-                let place = match self.addr_of(ret_buf)? {
-                    Some(a) => self.place_at_any(a)?,
-                    None => None,
-                }
-                .and_then(|p| self.place_of_type(p, &ret))
-                .ok_or("where a struct result goes")?;
-                return self.store_struct(&place, &ret);
-            }
-            let place = self
-                .place_of(ret_buf)?
-                .ok_or("where a fully shared result goes")?;
-            if let Place::Stack(slot) = place {
-                let local = self.stack_local(slot, Some(&ret))?;
-                if let Some(lt) = self.local_types.get(&local)
-                    && *lt != ret
-                    && !(is_ref(lt) && is_ref(&ret) && self.assignable_ref(&ret, lt))
-                {
-                    fail!("one stack slot reused for values of different types");
-                }
-                self.asm.stloc(local);
-                return Ok(());
-            }
-            let tmp = self.temp(&ret);
-            self.asm.stloc(tmp);
-            return self.store_place(&place, |t| {
-                t.asm.ldloc(tmp);
-                Ok(())
-            });
+            return self.store_shared_result(ret_buf, &callee.ret);
         }
         if hidden {
             let ret = callee.ret.clone();
@@ -1769,6 +1741,40 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         Ok(())
+    }
+
+    /// Stores the result a call left on the stack where the build's call of
+    /// fully shared code had it written, `buffer`.
+    pub(super) fn store_shared_result(&mut self, buffer: VarnodeId, ret: &Ty) -> R<()> {
+        if self.is_struct(ret) {
+            let place = match self.addr_of(buffer)? {
+                Some(a) => self.place_at_any(a)?,
+                None => None,
+            }
+            .and_then(|p| self.place_of_type(p, ret))
+            .ok_or("where a struct result goes")?;
+            return self.store_struct(&place, ret);
+        }
+        let place = self
+            .place_of(buffer)?
+            .ok_or("where a fully shared result goes")?;
+        if let Place::Stack(slot) = place {
+            let local = self.stack_local(slot, Some(ret))?;
+            if let Some(lt) = self.local_types.get(&local)
+                && lt != ret
+                && !(is_ref(lt) && is_ref(ret) && self.assignable_ref(ret, lt))
+            {
+                fail!("one stack slot reused for values of different types");
+            }
+            self.asm.stloc(local);
+            return Ok(());
+        }
+        let tmp = self.temp(ret);
+        self.asm.stloc(tmp);
+        self.store_place(&place, |t| {
+            t.asm.ldloc(tmp);
+            Ok(())
+        })
     }
 
     /// Converts a struct value of type `have` on the stack into a single-field
@@ -2167,7 +2173,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     pub(super) fn call_indirect(&mut self, op: &PcodeOp) -> R<()> {
         let current = self.current.ok_or("no current op")?;
-        if let Some((d, invoke, dty, args)) = self.delegate_invoke(current)? {
+        if let Some((d, invoke, dty, args, result)) = self.delegate_invoke(current)? {
             let m = self.rt.metadata.method(invoke).ok_or("method")?;
             let class = match &dty {
                 Ty::GenericInst { args, .. } => args.clone(),
@@ -2246,6 +2252,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             let token = self.e.method_ref(invoke, parent);
             let returns = ret != Ty::Primitive(kind::VOID);
             self.asm.call(token, true, args.len() as i32 + 1, returns);
+            if let Some(buffer) = result {
+                return self.store_shared_result(buffer, &ret);
+            }
             if hidden {
                 let place = match self.addr_of(op.get_in(1))? {
                     Some(a) => self.place_at_any(a)?,

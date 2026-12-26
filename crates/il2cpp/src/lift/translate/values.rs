@@ -180,8 +180,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         // A slot of an outlined `finally`'s frame, which holds the address of
         // a local for as long as the frame is used.
-        if self.splices.is_some_and(|s| !s.is_empty())
-            && matches!(op.code(), OpCode::Multiequal | OpCode::Indirect)
+        if (self.splices.is_some_and(|s| !s.is_empty()) || !self.unread_records.is_empty())
+            && matches!(
+                op.code(),
+                OpCode::Multiequal | OpCode::Indirect | OpCode::Subpiece
+            )
             && self.space(v) == "stack"
             && i64::from(self.f.vn(v).get_size()) == self.layout.ptr_size
             && let Some(eh_parse::Invariant::StackAddr(at)) = self.invariant_behind(v)
@@ -470,6 +473,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     {
                         Sem::Ignore
                     }
+                    Sem::Addr(a)
+                        if a.index.is_none()
+                            && let Some(ty) = self.named_class(&a.base)
+                            && a.offset == self.layout.class_fields() =>
+                    {
+                        Sem::ClassFields(ty)
+                    }
+                    Sem::Addr(a)
+                        if a.index.is_none()
+                            && let Some(ty) = self.named_class(&a.base)
+                            && a.offset == self.layout.stack_slot_size() =>
+                    {
+                        Sem::TypeSize(ty)
+                    }
                     Sem::Addr(a) => match (&a.base, a.index) {
                         (Base::Object(o), None) if a.offset == 0 => Sem::Klass(*o),
                         (Base::Klass(o), None) if a.offset >= self.layout.vtable => {
@@ -695,7 +712,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             // A class's byte field or MethodInfo's 16-bit slot widened for indexing.
             OpCode::IntZext | OpCode::IntSext => match self.sem(input(0))? {
-                s @ (Sem::ClassField { .. } | Sem::MethodSlot(_)) => s,
+                s @ (Sem::ClassField { .. } | Sem::MethodSlot(_) | Sem::TypeSize(_)) => s,
                 _ => Sem::Value,
             },
             OpCode::Call if matches!(self.upkeep(op)?, Some(Some(_))) => {
@@ -742,6 +759,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         if op.num_input() >= 2 =>
                     {
                         self.sem(input(1))?
+                    }
+                    Some(Helper::FieldAddress) if op.num_input() >= 3 => {
+                        match self.field_address(input(1), input(2))? {
+                            Some(a) => Sem::Addr(a),
+                            None => fail!("the address of an unknown field"),
+                        }
                     }
                     Some(Helper::GetGenericVirtualMethod) if op.num_input() >= 3 => {
                         match (self.sem(input(1))?, self.sem(input(2))?) {
@@ -1269,6 +1292,73 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.owner_ty(owner, &s.class_args)
     }
 
+    /// The type whose class `base` is, when the code names it.
+    fn named_class(&self, base: &Base) -> Option<Ty> {
+        match base {
+            Base::Class(t) => Some(self.rt.registration.ty(*t)),
+            Base::ClassTy(ty) => Some(ty.clone()),
+            Base::MethodClass(s) => self.method_spec_owner_ty(*s),
+            _ => None,
+        }
+    }
+
+    /// Where in the object or struct at `instance` the field is whose
+    /// `FieldInfo` `field` points to.
+    fn field_address(&mut self, instance: VarnodeId, field: VarnodeId) -> R<Option<Addr>> {
+        let (ty, at) = match self.sem(field)? {
+            Sem::ClassFields(ty) => (ty, 0),
+            Sem::Addr(Addr {
+                base: Base::ClassFields(ty),
+                offset,
+                index: None,
+            }) => (ty, offset),
+            _ => return Ok(None),
+        };
+        // name, type, class, offset and token.
+        let size = 4 * self.layout.ptr_size;
+        let Some(index) = u32::try_from(at / size).ok().filter(|_| at % size == 0) else {
+            return Ok(None);
+        };
+        let Some(offset) = self.rt.layouts.of(&ty).and_then(|l| {
+            l.fields
+                .iter()
+                .find(|f| f.0 == index)
+                .map(|f| i64::from(f.1))
+        }) else {
+            return Ok(None);
+        };
+        let header = if self.is_struct(&ty) {
+            self.layout.object_header
+        } else {
+            0
+        };
+        let Some(a) = self.addr_of(instance)? else {
+            return Ok(None);
+        };
+        // Writes to a stack slot of no known type may go elsewhere.
+        if let Base::Stack(slot) = a.base
+            && self.struct_slot_at(slot).is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(Addr {
+            offset: a.offset + offset - header,
+            ..a
+        }))
+    }
+
+    /// The type one of whose fields `field` describes.
+    pub(super) fn fields_owner(&mut self, field: VarnodeId) -> Option<Ty> {
+        match self.sem(field).ok()? {
+            Sem::ClassFields(ty)
+            | Sem::Addr(Addr {
+                base: Base::ClassFields(ty),
+                ..
+            }) => Some(ty),
+            _ => None,
+        }
+    }
+
     pub(super) fn base_of(&mut self, v: VarnodeId) -> R<Option<Base>> {
         if let Some(a) = self.byref_arg(v)? {
             return Ok(Some(Base::ArgPointee(a)));
@@ -1303,6 +1393,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             Sem::ClassRgctx => Some(Base::ClassRgctx),
             Sem::SpecClassRgctx(ty) => Some(Base::SpecClassRgctx(ty)),
             Sem::RgctxMethod(spec) => Some(Base::RgctxMethod(spec)),
+            Sem::ClassFields(ty) => Some(Base::ClassFields(ty)),
             Sem::ClassField {
                 of: ClassOf::Object(o),
                 offset,
@@ -2360,7 +2451,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }),
                     _ => match self.f.vn(v).get_def() {
                         Some(d) => match self.delegate_invoke(d).ok().flatten() {
-                            Some((_, invoke, dty, _)) => {
+                            Some((_, invoke, dty, _, _)) => {
                                 let class = match &dty {
                                     Ty::GenericInst { args, .. } => args.clone(),
                                     _ => Vec::new(),

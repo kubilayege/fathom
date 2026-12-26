@@ -307,7 +307,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 | OpCode::IntNotequal
                 | OpCode::BoolNegate
                 | OpCode::Subpiece => self.space(v) != "ram",
-                OpCode::Load => matches!(self.sem(v)?, Sem::Global(_) | Sem::ClassField { .. }),
+                OpCode::Load => matches!(
+                    self.sem(v)?,
+                    Sem::Global(_) | Sem::ClassField { .. } | Sem::Ignore
+                ),
+                OpCode::Multiequal => self.sem(v)? == Sem::Ignore,
                 _ => false,
             };
             if runtime_only
@@ -1634,8 +1638,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     let mut chain: Vec<i32> = Vec::new();
                     let mut cur = drop;
                     let mut reaches_keep = false;
+                    // The arm that finds everything ready may only copy
+                    // registers before the arms meet.
+                    let kb = f.block(by_index[&keep]);
+                    let only_copies = kb.size_in() == 1
+                        && kb.size_out() == 1
+                        && by_block.get(&keep).is_none_or(|ops| {
+                            ops.iter().all(|&o| {
+                                matches!(
+                                    f.op(o).code(),
+                                    OpCode::Copy | OpCode::Cast | OpCode::Branch
+                                ) && f.op(o).get_out().is_none_or(|v| self.space(v) != "ram")
+                            })
+                        });
+                    let (join, fast_pred) = if only_copies {
+                        (self.block_index(kb.get_out(0)), keep)
+                    } else {
+                        (keep, index)
+                    };
                     for _ in 0..16 {
-                        if cur == keep {
+                        if cur == join {
                             reaches_keep = !chain.is_empty();
                             break;
                         }
@@ -1664,7 +1686,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         match self.skippable_state(
                             &dropped,
                             cb_forced,
-                            Some((keep, index, slow_pred, &by_index)),
+                            Some((join, fast_pred, slow_pred, &by_index)),
                         )? {
                             Some(is_init) => {
                                 has_init |= is_init || init_forced.contains(&cb);
@@ -1678,11 +1700,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     if all_skippable
                         && has_init
                         && !self.brings_another_address(
-                            keep,
-                            index,
+                            join,
+                            fast_pred,
                             slow_pred,
                             &by_index,
-                            by_block.get(&keep).unwrap_or(&empty),
+                            by_block.get(&join).unwrap_or(&empty),
                         )
                     {
                         forced.insert(index, keep);
@@ -1973,9 +1995,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 Err(e) if e.starts_with("NEEDCALLPROTO:") => return Err(e),
                                 Err(_) => None,
                             };
-                            if let Some((d, invoke, dty, args)) = del {
+                            if let Some((d, invoke, dty, args, result)) = del {
                                 work.push(d);
                                 work.extend(args);
+                                work.extend(result);
                                 let class = match &dty {
                                     Ty::GenericInst { args, .. } => args.clone(),
                                     _ => Vec::new(),

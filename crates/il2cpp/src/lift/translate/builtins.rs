@@ -580,6 +580,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let Some(load) = self.def(r) else {
             return Ok(None);
         };
+        // Two ways to one call each read the field before they meet.
+        if load.code() == OpCode::Multiequal && load.num_input() <= 4 {
+            let ways: Vec<VarnodeId> = (0..load.num_input()).map(|i| load.get_in(i)).collect();
+            let mut same = None;
+            for way in ways {
+                let way = self.root(way);
+                if !self.def(way).is_some_and(|d| d.code() == OpCode::Load) {
+                    return Ok(None);
+                }
+                let found = self.delegate_field(way)?;
+                if found.is_none() || same.is_some_and(|s| s != found) {
+                    return Ok(None);
+                }
+                same = Some(found);
+            }
+            return Ok(same.flatten());
+        }
         if load.code() != OpCode::Load {
             return Ok(None);
         }
@@ -607,12 +624,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// A delegate's invocation, inlined: `invoke_impl(method_code, args...,
     /// method)` with all three read from the delegate. Gives the delegate,
-    /// its `Invoke` method, the class arguments and the argument values.
+    /// its `Invoke` method, the class arguments, the argument values and,
+    /// when only code shared by every type is there to run, the address the
+    /// result goes to.
     #[allow(clippy::type_complexity)]
     pub(super) fn delegate_invoke(
         &mut self,
         o: OpId,
-    ) -> R<Option<(VarnodeId, u32, Ty, Vec<VarnodeId>)>> {
+    ) -> R<Option<(VarnodeId, u32, Ty, Vec<VarnodeId>, Option<VarnodeId>)>> {
         let op = self.op(o);
         if op.code() != OpCode::Callind {
             return Ok(None);
@@ -661,6 +680,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let pointer = Ty::Primitive(kind::I);
         let mut types = vec![pointer.clone()];
         let mut has_struct = false;
+        // Fully shared code takes and returns values by address. A type
+        // parameter still open stands for a reference.
+        let shared = if class.is_empty() || fixed || class.iter().any(has_generic) {
+            None
+        } else {
+            self.code_of(invoke, &class)
+                .or_else(|| self.rt.fully_shared_bodies.get(&invoke).copied())
+                .filter(|a| self.rt.fully_shared.contains(a))
+        };
         for p in 0..u32::from(m.parameter_count) {
             let param = self
                 .rt
@@ -671,7 +699,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             if self.is_struct(&ty) {
                 has_struct = true;
             }
-            types.push(ty);
+            let by_address = shared.is_some_and(|a| self.rt.fully_shared_param(a, invoke, p));
+            types.push(if by_address && !is_ref(&ty) {
+                pointer.clone()
+            } else {
+                ty
+            });
         }
         let ret = subst(&self.rt.registration.ty(m.return_type), &class, &[]);
         if self.is_struct(&ret) {
@@ -686,6 +719,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 spec: None,
             }];
             fail!("NEEDCALLPROTO:{callpoint}:{invoke}");
+        }
+        let result = ret != Ty::Primitive(kind::VOID)
+            && !is_ref(&ret)
+            && shared.is_some_and(|a| self.rt.fully_shared_ret(a, invoke));
+        if result {
+            types.push(pointer.clone());
         }
         types.push(pointer);
         let slots = if fixed {
@@ -704,11 +743,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if first != Some((d, "method_code")) || last != Some((d, "method")) {
             fail!("a delegate invocation not understood");
         }
-        let args = slots[1..slots.len() - 1]
+        let mut args: Vec<VarnodeId> = slots[1..slots.len() - 1]
             .iter()
             .map(|&s| op.get_in(s))
             .collect();
-        Ok(Some((d, invoke, dty, args)))
+        let result = if result { args.pop() } else { None };
+        Ok(Some((d, invoke, dty, args, result)))
     }
 
     /// Resolves `ptr` to a struct `Place` whose IL2CPP layout size equals `len`.
@@ -753,6 +793,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             && self.is_needed(out)
         {
             fail!("{helper:?} return value used");
+        }
+        // A value of a type parameter, which fully shared code copies by the
+        // size of the type argument.
+        if matches!(helper, Helper::Memcpy | Helper::Memmove)
+            && let Sem::TypeSize(ty) = self.sem(op.get_in(3))?
+        {
+            let from = match self.addr_of(op.get_in(2))? {
+                Some(a) => self.place_at_any(a)?,
+                None => None,
+            }
+            .and_then(|p| self.place_of_type(p, &ty))
+            .ok_or("where a value of a type parameter is")?;
+            if self.is_struct(&ty) {
+                self.load_struct(&from, &ty)?;
+            } else {
+                self.load_place(&from)?;
+            }
+            return self.store_shared_result(op.get_in(1), &ty);
         }
         let Some(len) = self.constant(op.get_in(3)) else {
             fail!("{helper:?} with non-constant size");

@@ -171,8 +171,32 @@ pub fn slot(layouts: &Layouts, t: &TypeUse) -> Slot {
     }
 }
 
+/// Of fields given as (offset, size), some of which share bytes (`Color32`'s
+/// `rgba` with its four channels), the smallest that together make up all of
+/// them: their indexes, or None when none do.
+pub fn separate_fields(fields: &[(u32, u32)]) -> Option<Vec<usize>> {
+    let mut order: Vec<usize> = (0..fields.len()).collect();
+    order.sort_by_key(|&i| fields[i]);
+    let mut kept: Vec<usize> = Vec::new();
+    let mut end = 0;
+    for &i in &order {
+        if fields[i].0 >= end {
+            kept.push(i);
+            end = fields[i].0 + fields[i].1;
+        }
+    }
+    let covered = |at: u32| {
+        kept.iter()
+            .any(|&k| fields[k].0 <= at && at < fields[k].0 + fields[k].1)
+    };
+    fields
+        .iter()
+        .all(|&(offset, size)| (offset..offset + size).all(covered))
+        .then_some(kept)
+}
+
 /// A struct with its instance fields where the runtime puts them, or None
-/// when they overlap or its layout is unknown.
+/// when its layout is unknown or fields overlap in a way not understood.
 fn struct_slot(layouts: &Layouts, ty: &Ty, name: String) -> Option<Slot> {
     let l = layouts.of(ty)?;
     let header = layouts.header_size();
@@ -195,14 +219,16 @@ fn struct_slot(layouts: &Layouts, ty: &Ty, name: String) -> Option<Slot> {
         }
         fields.push((offset, s));
     }
-    fields.sort_by_key(|f| f.0);
-    let mut end = 0;
-    for (offset, s) in &fields {
-        if *offset < end {
-            return None;
-        }
-        end = offset + slot_size(s, ptr_size)?;
+    let ranges: Vec<(u32, u32)> = fields
+        .iter()
+        .map(|(offset, s)| Some((*offset, slot_size(s, ptr_size)?)))
+        .collect::<Option<_>>()?;
+    let kept = separate_fields(&ranges)?;
+    // How a union of floats travels depends on every member.
+    if kept.len() < fields.len() && fields.iter().any(|(_, s)| !matches!(s, Slot::Int(_))) {
+        return None;
     }
+    let fields: Vec<(u32, Slot)> = kept.iter().map(|&k| fields[k].clone()).collect();
     if fields.is_empty() {
         // C++ / IL2CPP gives an empty value type (such as `UniTaskVoid`,
         // `ValueTuple`, or an empty event struct) a 1-byte dummy member so it
@@ -580,12 +606,15 @@ impl<'a> Lifter<'a> {
                         ret: Slot::Pointer,
                         params: vec![Slot::Pointer],
                     }),
-                    Some(Helper::Box | Helper::IsInst | Helper::GetGenericVirtualMethod) => {
-                        Some(Proto {
-                            ret: Slot::Pointer,
-                            params: vec![Slot::Pointer, Slot::Pointer],
-                        })
-                    }
+                    Some(
+                        Helper::Box
+                        | Helper::IsInst
+                        | Helper::FieldAddress
+                        | Helper::GetGenericVirtualMethod,
+                    ) => Some(Proto {
+                        ret: Slot::Pointer,
+                        params: vec![Slot::Pointer, Slot::Pointer],
+                    }),
                     Some(Helper::InterfaceInvokeSlowPath) => Some(Proto {
                         ret: Slot::Pointer,
                         params: vec![Slot::Pointer, Slot::Pointer, Slot::Int(4)],
@@ -1652,4 +1681,23 @@ fn format_method_signature(e: &Emitter, owner: u32, m: crate::metadata::MethodDe
     }
     let prefix = if m.flags & 0x10 != 0 { "static " } else { "" };
     format!("{prefix}{ret}({})", params.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::separate_fields;
+
+    #[test]
+    fn overlapping_fields_leave_the_smallest_that_cover_all() {
+        // Color32: rgba, r, g, b, a.
+        let color = [(0, 4), (0, 1), (1, 1), (2, 1), (3, 1)];
+        assert_eq!(separate_fields(&color), Some(vec![1, 2, 3, 4]));
+        // Decimal: flags, hi, lo, mid, ulomidLE.
+        let decimal = [(0, 4), (4, 4), (8, 4), (12, 4), (8, 8)];
+        assert_eq!(separate_fields(&decimal), Some(vec![0, 1, 2, 3]));
+        assert_eq!(separate_fields(&[(0, 4), (8, 8)]), Some(vec![0, 1]));
+        // A byte only the wider field has.
+        assert_eq!(separate_fields(&[(0, 4), (0, 1)]), None);
+        assert_eq!(separate_fields(&[(0, 4), (2, 4)]), None);
+    }
 }

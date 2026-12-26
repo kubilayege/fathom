@@ -52,11 +52,30 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         let def = self.rt.layouts.def_of(st)?;
         let l = self.rt.layouts.of(st)?;
+        let ranges: Vec<(u32, u32)> = l
+            .fields
+            .iter()
+            .map(|(_, offset, ty)| (*offset, self.size_of(ty) as u32))
+            .collect();
+        // Another way to see fields this assembly can name: `Color32`'s
+        // private `rgba` is its four channels.
+        let hidden: Vec<u32> = crate::lift::separate_fields(&ranges)
+            .filter(|kept| {
+                kept.len() < ranges.len()
+                    && kept.iter().all(|&k| self.field_visible(def, l.fields[k].0))
+            })
+            .map_or(Vec::new(), |kept| {
+                (0..ranges.len())
+                    .filter(|k| !kept.contains(k) && !self.field_visible(def, l.fields[*k].0))
+                    .map(|k| l.fields[k].0)
+                    .collect()
+            });
         // Offsets of a value type's fields count the object header the
         // boxed value has.
         let fields = l
             .fields
             .iter()
+            .filter(|f| !hidden.contains(&f.0))
             .map(|(i, offset, ty)| {
                 (
                     *i,
@@ -509,7 +528,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 Place::Inner { owner, field, .. } => (*owner, *field),
                 _ => return None,
             };
-            if self.is_backing_field(owner, field) {
+            if self.is_backing_field(owner, field) || self.only_by_accessors(current) {
                 return Some(current.clone());
             }
             match current {
@@ -517,6 +536,29 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 _ => return None,
             }
         }
+    }
+
+    /// Whether this assembly can neither name the instance field `p` is nor
+    /// needs to: its type has a getter and a setter for it.
+    fn only_by_accessors(&self, p: &Place) -> bool {
+        let (Place::Field {
+            owner,
+            field,
+            owner_ty,
+            ..
+        }
+        | Place::Inner {
+            owner,
+            field,
+            owner_ty,
+            ..
+        }) = p
+        else {
+            return false;
+        };
+        !self.field_visible(*owner, *field)
+            && self.trivial_getter(*owner, *field, owner_ty).is_some()
+            && self.trivial_setter(*owner, *field, owner_ty).is_some()
     }
 
     pub(super) fn is_backing_field(&self, owner: u32, field: u32) -> bool {
@@ -1042,7 +1084,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         &ty,
                         at.wrapping_sub(start) as i64,
                     ),
-                    None if self.is_contested_stack_offset(at) => None,
+                    None if self.is_contested_stack_offset(at)
+                        && !self.stack_types.contains_key(&at) =>
+                    {
+                        None
+                    }
                     None => Some(Place::Stack(at)),
                 }
             }
@@ -1576,6 +1622,26 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let expected = self.value_registers(&field_ty, offset, u32::from(setter));
         let is_wb = |target: u64| self.rt.helper(target) == Some(Helper::WriteBarrier);
         let void = Ty::Primitive(kind::VOID);
+        // A large struct is copied to the caller's memory.
+        if expected.is_none()
+            && !setter
+            && matches!(self.passes_ret(&field_ty), abi::Pass::Indirect)
+        {
+            let whole = (offset, self.size_of(&field_ty));
+            for mi in d.method_start..d.method_start + u32::from(d.method_count) {
+                let m = self.rt.metadata.method(mi)?;
+                if m.flags & 0x10 == 0
+                    && (m.flags & 0x40 == 0 || m.flags & 0x20 != 0)
+                    && m.parameter_count == 0
+                    && self.rt.registration.ty(m.return_type) == declared
+                    && self.accessible(owner, u32::from(m.flags & 7))
+                    && let Some(address) = self.code_of(mi, &class)
+                    && self.rt.getter_copies(address) == Some(whole)
+                {
+                    return Some(mi);
+                }
+            }
+        }
         if let Some(expected) = expected {
             for mi in d.method_start..d.method_start + u32::from(d.method_count) {
                 let m = self.rt.metadata.method(mi)?;
@@ -1722,7 +1788,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 .registration
                 .ty(self.rt.metadata.field(d.field_start + field)?.type_index);
         let offset = i64::from(self.rt.registration.field_offset(owner, field)?);
-        let expected = self.value_registers(&declared, offset, 0)?;
+        let expected = self.value_registers(&declared, offset, 0);
+        let whole = (offset, self.size_of(&declared));
+        if expected.is_none() && !matches!(self.passes_ret(&declared), abi::Pass::Indirect) {
+            return None;
+        }
         let follow = |global: u64| {
             let target = self.rt.image.pointer(global)?;
             self.rt.usage(target).is_some().then_some(target)
@@ -1780,7 +1850,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     ) && !self.rt.methods.contains_key(&target)
                 }
             });
-            if this_class(getter.class) && calls_fit && getter.loads == expected {
+            let fits = match &expected {
+                Some(e) => getter.copied.is_none() && getter.loads == *e,
+                None => getter.copied == Some(whole),
+            };
+            if this_class(getter.class) && calls_fit && fits {
                 return Some(mi);
             }
         }

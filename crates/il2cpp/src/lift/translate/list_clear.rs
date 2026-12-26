@@ -2,8 +2,8 @@
 //!
 //! Handles both the reference-containing form (`old_size = _size`, `_size = 0`,
 //! `_version++`, `if (old_size > 0) Array.Clear(_items, 0, old_size)`) and the
-//! branchless value-type form (`_size = 0`, `_version++` when `T` contains no
-//! managed references).
+//! branchless form (`_size = 0`, `_version++`) for elements without managed
+//! references and lists known to be empty.
 
 use super::*;
 use crate::lift::dead::Use;
@@ -1413,7 +1413,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     if !matches!(op.code(), OpCode::Load | OpCode::Copy | OpCode::Cast) {
                         continue;
                     }
-                    let is_load = op.code() == OpCode::Load;
                     let mut same = true;
                     for &u in self.f.vn(out).descend() {
                         if clear_op_set.contains(&u) {
@@ -1434,7 +1433,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             (Ok(Sem::Usage(a)), Ok(Sem::Usage(b))) if a == b => continue,
                             _ => {}
                         }
-                        same = same && is_load && self.loads_same_place(before, out);
+                        same = same && self.loads_same_place(before, out);
                     }
                     if same {
                         reloads.insert(o);
@@ -1603,8 +1602,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
 
-        // Pass 2: branchless value-type `List<T>.Clear()` (`_size = 0` + `_version++`
-        // when `T` contains no managed references).
+        // Pass 2: branchless `List<T>.Clear()` (`_size = 0` + `_version++`).
         let mut changed = true;
         while changed {
             changed = false;
@@ -1638,10 +1636,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     let Some(info) = self.list_info(&list_ty) else {
                         continue;
                     };
-                    if owner != info.def
-                        || field != info.size_field
-                        || self.type_contains_references(&info.elem_ty, 0)
-                    {
+                    // Where the elements hold references, this is what is
+                    // left once the compiler knew the list to be empty (after
+                    // a loop to its end). Any other `Array.Clear` still
+                    // names the private `_items` and keeps the method out.
+                    if owner != info.def || field != info.size_field {
                         continue;
                     }
                     // Look for a matching `list._version = list._version + 1` in the same

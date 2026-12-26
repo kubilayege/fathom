@@ -116,7 +116,7 @@ It takes the same selection as the listing (default studio code, `-a`, `-t`, `-m
 
 Two limits keep one method from holding up a game, and neither depends on how fast the machine is, so a second run gives up on the same methods. A method whose values take more than 400 million steps to work out is not lifted (one method in the 30 games below). A body of more than 6,144 instructions (24 KB) gets neither C# nor pseudocode: the comment says so and names the methods it calls. Only the last resorts go by the clock: the pseudocode of one method is stopped after 30 seconds, or after 600 with `--csharp`.
 
-30 games outside the 18 of [docs/LIFT_STATUS.md](docs/LIFT_STATUS.md), each with at most 20,000 studio methods, all finish: 13 seconds to 6.6 minutes, a median of 140 seconds, and at most 8.1 GB at the peak, on the M5 above. 92.5% of their 252,237 methods lift, which is 68.3% of the bytes of their code, since long methods fail more often.
+30 games outside the 18 of [docs/LIFT_STATUS.md](docs/LIFT_STATUS.md), each with at most 20,000 studio methods, all finish: 17 seconds to 3.8 minutes, a median of 88 seconds, and at most 8.1 GB at the peak, on the M5 above. 93.4% of their 252,313 methods lift, which is 71.2% of the bytes of their code, since long methods fail more often.
 
 | Path | Contents |
 | --- | --- |
@@ -129,7 +129,7 @@ A lambda, local function or state machine method that lifted is written inside t
 
 The files of an assembly compile together once each not-lifted body gets a `throw null;` back. `tools/corpus/compile-cli-cs.sh` does that and runs Roslyn against Unity 6000.0's reference assemblies and the build's other assemblies. Bee Colony's `Assembly-CSharp` (680 files) compiles with no errors.
 
-Compiling does not show that the code is right, so [tools/difftest](tools/difftest/README.md) runs a method's ARM64 code and its lifted code on the same inputs and compares the calls, memory, results and exceptions. Over `Assembly-CSharp` of the 18 corpus games (December 26, 2026, 32 runs per method), 112,846 of 114,856 methods behaved the same, 26 differed and 1,984 could not be compared. Of the 3,767 with exception handlers, run with each call throwing in turn, 3,605 behaved the same and 3 differed. [docs/LIFT_STATUS.md](docs/LIFT_STATUS.md) explains each difference.
+Compiling does not show that the code is right, so [tools/difftest](tools/difftest/README.md) runs a method's ARM64 code and its lifted code on the same inputs and compares the calls, memory, results and exceptions. Over `Assembly-CSharp` of the 18 corpus games (December 26, 2026, 32 runs per method), 113,144 of 115,189 methods behaved the same, 20 differed and 2,025 could not be compared. Of the 3,921 with exception handlers, run with each call throwing in turn, 3,752 behaved the same and 2 differed. [docs/LIFT_STATUS.md](docs/LIFT_STATUS.md) explains each difference.
 
 ### What "not lifted" means
 
