@@ -1023,6 +1023,13 @@ impl<'w, 'a> Interp<'w, 'a> {
         };
         let out = match (d.namespace, d.name, m.name) {
             ("System", "Object", ".ctor") => Vec::new(),
+            // What the lifted code throws where the build calls the runtime's
+            // raise: only the type of the exception is compared.
+            (
+                "System",
+                "NullReferenceException" | "OverflowException" | "IndexOutOfRangeException",
+                ".ctor",
+            ) if v.len() == 1 => Vec::new(),
             ("System.Threading", "Thread" | "Interlocked", "MemoryBarrier") => Vec::new(),
             (
                 "System",

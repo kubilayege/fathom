@@ -56,7 +56,7 @@ struct Args {
 fn main() -> Result<(), String> {
     let mut a = Args {
         paths: Vec::new(),
-        seeds: 6,
+        seeds: 32,
         only: None,
         jobs: 4,
         verbose: false,
@@ -223,7 +223,18 @@ fn main() -> Result<(), String> {
     for (r, n) in why.iter().take(40) {
         eprintln!("{n:6}  {r}");
     }
-    eprintln!("{} methods: {counts:?}", results.len());
+    // How much a "same" rests on: a seed that stops early compares nothing.
+    let compared: u64 = results
+        .iter()
+        .filter(|r| r.2 == Verdict::Same)
+        .filter_map(|r| r.3.split('/').next()?.parse::<u64>().ok())
+        .sum();
+    let same = counts.get(&Verdict::Same).copied().unwrap_or(0) as u64;
+    eprintln!(
+        "{} methods: {counts:?}, {compared} of {} seeds compared in those that are the same",
+        results.len(),
+        same * a.seeds
+    );
     Ok(())
 }
 

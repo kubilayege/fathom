@@ -8,7 +8,8 @@
 #   DIFFTEST_BIN   The release binary (default: target/release/difftest here)
 #   UNICORN_LIB    Unicorn's dynamic library
 #   GAMES          Optional space-separated filter of package names
-#   JOBS, SEEDS    Default: all cores but one, and 4
+#   JOBS, SEEDS    Default: all cores but one, and 32
+#                  (4 seeds missed 23 methods that differ)
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -30,7 +31,7 @@ for dir in "$OUT_ROOT"/corpus*/*/; do
   "$BIN" "$in_dir/lib/arm64-v8a/libil2cpp.so" \
     "$in_dir/assets/bin/Data/Managed/Metadata/global-metadata.dat" \
     "$dir/lift/dll" Assembly-CSharp \
-    --seeds "${SEEDS:-4}" --jobs "${JOBS:-$((CORES > 1 ? CORES - 1 : 1))}" \
+    --seeds "${SEEDS:-32}" --jobs "${JOBS:-$((CORES > 1 ? CORES - 1 : 1))}" \
     > "$dir/difftest.txt" 2>&1 || true
   echo "== $game: $(tail -1 "$dir/difftest.txt")"
   grep '^differs' "$dir/difftest.txt" || true

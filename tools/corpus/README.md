@@ -82,6 +82,10 @@ $FATHOM_CORPUS/<group>/<package>/in/
   every checkpoint; the counts must not increase.
   `uv run tools/corpus/bugshapes.py` (or `python3` with `tree_sitter` and
   `tree_sitter_c_sharp` importable; `--json OUT` for a full report).
+- `lostvalues.py OUT_ROOT` — two signs of a value the lifter lost: IL locals
+  read before anything set them, and C# locals that read a field for nothing.
+  Neither is always a bug, so compare two runs (`--list` names the methods):
+  the counts must not increase.
 - `../difftest/corpus.sh OUT_ROOT` — runs every game's lifted methods and the
   machine code they came from on the same inputs and compares what they do
   (see `../difftest/README.md`).

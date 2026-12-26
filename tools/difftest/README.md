@@ -10,7 +10,7 @@ python3 -m venv ~/.cache/fathom/difftest-venv
 export UNICORN_LIB=$(find ~/.cache/fathom/difftest-venv -name 'libunicorn.*' | head -1)
 cd tools/difftest && cargo build --release
 
-target/release/difftest libil2cpp.so global-metadata.dat DLL_DIR Assembly-CSharp --seeds 4 --jobs 8
+target/release/difftest libil2cpp.so global-metadata.dat DLL_DIR Assembly-CSharp --jobs 8
 target/release/difftest ... --only Type.Method --verbose   # one method, step by step
 target/release/difftest ... --mutate                       # how many broken bodies it would notice
 target/release/difftest ... --recompiled NEW.dll           # the written C# instead of the lifted IL
@@ -19,7 +19,7 @@ target/release/difftest ... --recompiled NEW.dll --state-machines
 
 `DLL_DIR` is the `lift/dll` folder `tools/corpus/run.sh` writes. `corpus.sh OUT_ROOT` runs the test on every game of such a run and writes `difftest.txt` beside each `lift` folder.
 
-Each method is `same`, `differs` or `unclear`. `unclear` means that one side met something the test does not model, or that no input got far enough to compare. A `differs` is a bug in the lifter or in the test. Two kinds are neither:
+Each method is `same`, `differs` or `unclear`. `unclear` means that one side met something the test does not model, or that no input got far enough to compare. A `differs` is a bug in the lifter or in the test. `--seeds N` sets how many inputs each method gets (32 by default; with 4, five kinds of wrong code went unnoticed). The last line says how many of them got far enough to compare. Two kinds of `differs` are neither:
 
 - The order of a null check and a read or call that cannot be told apart in C#.
 - A callee that always throws. The test makes it return, and the machine code after the call was never meant to run.
