@@ -1652,7 +1652,7 @@ impl Arch for Arm64 {
                 continue;
             }
             // `fmov sd, wzr` / `fmov dd, xzr`.
-            if (word & 0xffbf_ffe0) == 0x1e27_03e0 || (word & 0xffbf_ffe0) == 0x9e67_03e0 {
+            if (word & 0xffbf_ffe0) == 0x1e27_03e0 || (word & 0xffff_ffe0) == 0x9e67_03e0 {
                 fregs.insert(rd, CtorSource::Const(0));
                 continue;
             }

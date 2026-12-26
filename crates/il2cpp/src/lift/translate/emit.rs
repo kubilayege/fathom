@@ -165,6 +165,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     return Ok(false);
                 }
                 if self.is_stack_self_view(op)
+                    && !self.packed_merge_stores.contains_key(&v)
                     && !self.stack_range_has_types(off, self.f.vn(v).get_size())
                 {
                     return Ok(false);

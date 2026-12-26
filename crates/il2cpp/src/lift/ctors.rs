@@ -25,6 +25,10 @@ pub enum Source {
     Param(u16),
     /// A constant and its size in bytes.
     Const(u64, i32),
+    /// What the static method without parameters at this address returns.
+    /// Only for a store after the base constructor call: an iterator
+    /// keeps `Environment.CurrentManagedThreadId`.
+    Call(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -147,6 +151,8 @@ pub fn extract(
     let mut after = Vec::new();
     let mut base = None;
     let mut blocks_with_effects = 0;
+    // The result of a static call the next store has to keep.
+    let mut returned: Option<(VarnodeId, u64)> = None;
     for ops in ops_by_block(f).values() {
         let mut effects = false;
         for &o in ops {
@@ -158,7 +164,11 @@ pub fn extract(
                         continue;
                     }
                     let offset = this_offset(f, arch, machine, sig, ptr)?;
-                    let value = source(f, arch, machine, sig, op.get_in(2))?;
+                    let value = match returned.take() {
+                        Some((v, target)) if root(f, op.get_in(2)) == v => Source::Call(target),
+                        Some(_) => return None,
+                        None => source(f, arch, machine, sig, op.get_in(2))?,
+                    };
                     effects = true;
                     if base.is_none() {
                         before.push((offset, value));
@@ -179,6 +189,16 @@ pub fn extract(
                     if let Some(methods) = rt.methods.get(&target) {
                         let m = *methods.first()?;
                         let method = rt.metadata.method(m)?;
+                        if method.flags & 0x10 != 0
+                            && method.name != ".cctor"
+                            && method.parameter_count == 0
+                            && base.is_some()
+                            && returned.is_none()
+                        {
+                            returned = Some((op.get_out()?, target));
+                            effects = true;
+                            continue;
+                        }
                         if method.name != ".ctor" || base.is_some() || op.num_input() < 2 {
                             return None;
                         }
@@ -219,7 +239,7 @@ pub fn extract(
             blocks_with_effects += 1;
         }
     }
-    if blocks_with_effects > 1 {
+    if blocks_with_effects > 1 || returned.is_some() {
         return None;
     }
     Some(Template {

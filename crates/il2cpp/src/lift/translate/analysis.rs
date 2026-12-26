@@ -112,16 +112,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         None | Some(None) => continue,
                         Some(Some(t)) => t.clone(),
                     };
-                    if let Some(args) = self.match_template(
-                        &template,
-                        &callee,
-                        op,
-                        &class,
-                        &before,
-                        &after,
-                        m.parameter_count,
-                    )? {
-                        found.push((mi, args, template.after.len()));
+                    let calls = self.template_calls(&template, &ops, pos, &after);
+                    if let Some(calls) = calls
+                        && let Some(args) = self.match_template(
+                            &template,
+                            &callee,
+                            op,
+                            &class,
+                            &before,
+                            &after,
+                            m.parameter_count,
+                        )?
+                    {
+                        found.push((mi, args, template.after.len(), calls));
                     }
                 }
                 if std::env::var_os("FATHOM_LIFT_TRACE").is_some() {
@@ -143,18 +146,81 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         found.len()
                     );
                 }
-                let (ctor, args, after_count) = found.pop().unwrap();
+                let (ctor, args, after_count, calls) = found.pop().unwrap();
                 if on_this {
                     self.base_plans.insert(o, (ctor, args));
                 } else {
                     self.plans.insert(o, (ctor, args));
                 }
+                self.dropped.extend(calls);
                 self.dropped.extend(before.iter().map(|e| e.0));
                 self.dropped
                     .extend(after.iter().take(after_count).map(|e| e.0));
             }
         }
         Ok(())
+    }
+
+    /// The static calls whose results the stores in `after` keep, one for
+    /// each the constructor of `template` makes. They run inside the
+    /// constructor, so nothing else may happen before them (`ops` from
+    /// `pos`, the base constructor's call), nor use their results.
+    fn template_calls(
+        &self,
+        template: &Template,
+        ops: &[OpId],
+        pos: usize,
+        after: &[(OpId, (u32, u32), VarnodeId)],
+    ) -> Option<Vec<OpId>> {
+        let mut calls = Vec::new();
+        for (i, (_, source)) in template.after.iter().enumerate() {
+            let Source::Call(target) = source else {
+                continue;
+            };
+            let mut value = after.get(i)?.2;
+            let call = loop {
+                let def = self.f.vn(value).get_def()?;
+                let op = self.op(def);
+                if self.f.vn(value).descend().len() != 1 {
+                    return None;
+                }
+                match op.code() {
+                    OpCode::Copy | OpCode::Cast => value = op.get_in(0),
+                    OpCode::Call if self.target(op) == *target => break def,
+                    _ => return None,
+                }
+            };
+            let at = ops.iter().position(|&o| o == call)?;
+            if at < pos {
+                return None;
+            }
+            for &o in &ops[pos + 1..at] {
+                let op = self.op(o);
+                let ours = match op.code() {
+                    OpCode::Store => after[..i].iter().any(|(store, ..)| *store == o),
+                    OpCode::Call => {
+                        calls.contains(&o)
+                            || matches!(
+                                self.rt.helper(self.target(op)),
+                                Some(
+                                    Helper::ClassInit
+                                        | Helper::MetadataInit
+                                        | Helper::MetadataInitInline
+                                        | Helper::MemoryBarrier
+                                        | Helper::WriteBarrier
+                                )
+                            )
+                    }
+                    OpCode::Callind | OpCode::Callother => false,
+                    _ => true,
+                };
+                if !ours {
+                    return None;
+                }
+            }
+            calls.push(call);
+        }
+        Some(calls)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -201,6 +267,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     };
                     n.is_constant() && n.get_offset() & mask == c & mask
                 }
+                // Checked by `template_calls`.
+                Source::Call(_) => true,
             }
         };
         if call.num_input() < 2 + template.base.1.len() as i32 {

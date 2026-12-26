@@ -1297,9 +1297,23 @@ impl Translator<'_, '_, '_, '_> {
             let mut work: Vec<VarnodeId> = (0..op.num_input()).map(|i| op.get_in(i)).collect();
             let mut seen: HashSet<VarnodeId> = HashSet::default();
             while let Some(x) = work.pop() {
-                if !seen.insert(x)
-                    || self.key(x) != Some(h)
-                    || self.sem(x)? != Sem::Packed
+                if !seen.insert(x) || self.key(x) != Some(h) {
+                    continue;
+                }
+                // Part of a struct the caller passes on the stack, read
+                // where it lies: the merged variable is given it all the
+                // same.
+                if self.space(x) == "stack"
+                    && (self.f.vn(x).get_offset() as i64) >= 0
+                    && self.struct_slot_for_vn(x).is_none()
+                    && self.def(x).is_some_and(|d| self.is_stack_self_view(d))
+                    && matches!(self.sem(x)?, Sem::Value | Sem::Packed)
+                {
+                    self.coalesced_dead.remove(&x);
+                    self.packed_merge_stores.insert(x, m);
+                    continue;
+                }
+                if self.sem(x)? != Sem::Packed
                     || self.is_zero(x)
                     || self.whole_stack_struct(x).is_some()
                 {
