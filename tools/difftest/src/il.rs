@@ -570,6 +570,17 @@ impl<'w, 'a> Interp<'w, 'a> {
             return Ok(());
         }
         let made = |p: u64| (ALLOC..FRAMES).contains(&p);
+        // An exception the runtime raised on one side, `throw new` on the other.
+        for (p, q) in [(a, b), (b, a)] {
+            if made(q)
+                && self
+                    .w
+                    .raised_name(p)
+                    .is_some_and(|n| type_name_at(self.w, q) == n)
+            {
+                return Ok(());
+            }
+        }
         if made(a) && made(b) {
             if self.pairs.get(&a) == Some(&b) {
                 return Ok(());
@@ -1488,6 +1499,8 @@ impl<'w, 'a> Interp<'w, 'a> {
             thrown,
         } = st;
         let mut constrained: Option<Ty> = None;
+        // The branch that led here, in the tested body.
+        let mut branch: Option<u32> = None;
         macro_rules! pop {
             () => {
                 stack.pop().need("empty stack")?
@@ -1515,6 +1528,13 @@ impl<'w, 'a> Interp<'w, 'a> {
             }
             let i = code.get(*at).need("ran off the end")?;
             self.w.reached |= f.watch == Some(i.offset);
+            if self.depth == 1 {
+                self.w.cover.ran.insert(i.offset);
+                if let Some(b) = branch.take() {
+                    self.w.cover.ways.insert((b, i.offset));
+                }
+                branch = crate::aim::branches(i).then_some(i.offset);
+            }
             *at += 1;
             let name = i.opcode.name.trim_end_matches(".s");
             let token = match i.operand {

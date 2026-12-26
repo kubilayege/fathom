@@ -435,6 +435,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             is_whole_struct: bool,
             arms: Vec<(i32, EdgePlaceSource)>,
             leaf_addrs: Vec<Addr>,
+            /// No arm's load can throw where it is made.
+            non_trapping: bool,
             upstream: Vec<VarnodeId>,
         }
         let mut resolved: HashMap<VarnodeId, ResolvedMerge> = HashMap::default();
@@ -566,16 +568,22 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let mut leaf_addrs: Vec<Addr> = Vec::new();
                 let mut upstream: Vec<VarnodeId> = Vec::new();
                 let mut has_string_lit = false;
-                for (_, arm) in &raw_arms {
+                let mut non_trapping = true;
+                for (pred, arm) in &raw_arms {
                     match arm {
                         RawArm::Merged(u) => {
                             if !upstream.contains(u) {
                                 upstream.push(*u);
                             }
                             leaf_addrs.extend(resolved[u].leaf_addrs.iter().cloned());
+                            non_trapping &= resolved[u].non_trapping;
                         }
                         RawArm::StringLit(_) => has_string_lit = true,
-                        RawArm::Addr(a, _) => leaf_addrs.push(a.clone()),
+                        RawArm::Addr(a, _) => {
+                            leaf_addrs.push(a.clone());
+                            non_trapping &= self.addr_is_non_trapping(a)
+                                || self.null_tested_on_edge(a, *pred, b, by_block, by_index);
+                        }
                     }
                 }
 
@@ -779,6 +787,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             is_whole_struct,
                             arms,
                             leaf_addrs,
+                            non_trapping,
                             upstream,
                         },
                     );
@@ -815,7 +824,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         let non_trapping_merges: HashSet<VarnodeId> = resolved
             .iter()
-            .filter(|(_, rm)| rm.leaf_addrs.iter().all(|a| self.addr_is_non_trapping(a)))
+            .filter(|(_, rm)| rm.non_trapping)
             .map(|(&m, _)| m)
             .collect();
         loop {
@@ -1088,6 +1097,35 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         saw_use
+    }
+
+    /// Whether `addr` is a field of an object tested against null on the way
+    /// from block `pred` to `block`.
+    fn null_tested_on_edge(
+        &self,
+        addr: &Addr,
+        pred: i32,
+        block: i32,
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        by_index: &HashMap<i32, BlockId>,
+    ) -> bool {
+        let (Base::Object(o), None) = (&addr.base, &addr.index) else {
+            return false;
+        };
+        let Some(&at) = by_index.get(&pred) else {
+            return false;
+        };
+        let fb = self.f.block(at);
+        if fb.size_out() == 2
+            && let Some(&last) = by_block.get(&pred).and_then(|ops| ops.last())
+            && self.op(last).code() == OpCode::Cbranch
+        {
+            let to = |k| self.block_index(fb.get_out(k)) == block;
+            if to(0) != to(1) && self.branch_excludes(last, to(1), *o, 0) {
+                return true;
+            }
+        }
+        self.dominating_excludes(at, *o, 0)
     }
 
     /// Whether loading from `addr` cannot throw `NullReferenceException` or

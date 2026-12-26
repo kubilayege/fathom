@@ -306,9 +306,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             Sem::StringAddr => {
                                 has_string_addr = true;
                             }
-                            Sem::Statics(_) | Sem::Addr(_)
-                                if self.place_of(x)?.and_then(|p| self.place_ty(&p))
-                                    == Some(Ty::Primitive(kind::STRING)) => {}
                             _ => all_string_addrs = false,
                         }
                     } else {
@@ -1772,6 +1769,27 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Ty::Primitive(kind::OBJECT)
     }
 
+    /// What a load of `size` bytes at a place of type `ty` gives when that is
+    /// the low half of a 64-bit integer, and the opcode that takes it. What the
+    /// machine computes from it wraps at 32 bits.
+    pub(super) fn low_half(&self, ty: &Ty, size: i32) -> Option<(Ty, u8)> {
+        match ty {
+            _ if size != 4 => None,
+            Ty::Primitive(kind::I8) => Some((Ty::Primitive(kind::I4), 0x69)), // conv.i4
+            Ty::Primitive(kind::U8) => Some((Ty::Primitive(kind::U4), 0x6d)), // conv.u4
+            _ => None,
+        }
+    }
+
+    /// Pushes the value kept at `p` as a load of `size` bytes gives it.
+    pub(super) fn load_place_as(&mut self, p: &Place, size: i32) -> R<()> {
+        self.load_place(p)?;
+        if let Some((_, conv)) = self.place_ty(p).and_then(|t| self.low_half(&t, size)) {
+            self.asm.unary(conv);
+        }
+        Ok(())
+    }
+
     /// Reinterprets the float or integer just pushed as the other kind
     /// ([`bit_cast`]). IL2CPP keeps the metadata of every method the IL
     /// calls, so code that used `BitConverter` has it; a cast by pointer or
@@ -2128,9 +2146,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 Sem::UsageAddr(at) if matches!(self.rt.usage(at), Some(Usage::String(_))) => {
                     return Ok(Some(Ty::Primitive(kind::STRING)));
                 }
-                Sem::Statics(_) | Sem::Addr(_) if self.feeds_string_addr(v)? => {
-                    return Ok(Some(Ty::Primitive(kind::STRING)));
-                }
                 Sem::Uninit(ty) => return Ok(Some(ty)),
                 Sem::Packed | Sem::Wide(_) => {
                     if let Some(t) = self.whole_stack_struct(v) {
@@ -2365,10 +2380,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         {
                             return Ok(Some(self.rt.registration.ty(gm.return_type)));
                         }
-                        self.place_ty(&p)
+                        let ty = self.place_ty(&p);
+                        match ty.as_ref().and_then(|t| self.low_half(t, size)) {
+                            Some((low, _)) => Some(low),
+                            None => ty,
+                        }
                     }
                     None => self
-                        .conditional_places(op.get_in(1))?
+                        .conditional_places(op.get_in(1), self.f.vn(v).get_size())?
                         .map(|(_, _, ty)| ty)
                         .or_else(|| {
                             let a = self.addr_of(op.get_in(1)).ok().flatten()?;

@@ -229,12 +229,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     return Ok(false);
                 }
                 Sem::Statics(_) | Sem::Addr(_) => {
-                    if self.feeds_string_addr(v)?
-                        && let Some(p) = self.place_of(v)?
-                    {
-                        self.load_place(&p)?;
-                        self.store_direct(v)?;
-                    }
                     return Ok(false);
                 }
                 Sem::StringAddr => {
@@ -637,11 +631,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                     return Ok(false);
                                 }
                             }
-                            None => self.load_place(&p)?,
+                            None => self.load_place_as(&p, self.f.vn(v).get_size())?,
                         }
                     }
                     None => {
-                        if let Some((idx, cases, ty)) = self.conditional_places(op.get_in(1))? {
+                        if let Some((idx, cases, ty)) =
+                            self.conditional_places(op.get_in(1), self.f.vn(v).get_size())?
+                        {
                             self.emit_conditional_load(idx, &cases, &ty)?;
                         } else if let Some(RodataTable::Scalars {
                             index,
@@ -717,7 +713,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     None => {
                         let store_size = i64::from(self.f.vn(value).get_size());
-                        if let Some((idx, cases, _)) = self.conditional_places(op.get_in(1))? {
+                        if let Some((idx, cases, ty)) =
+                            self.conditional_places(op.get_in(1), store_size as i32)?
+                        {
+                            if self.is_struct(&ty) {
+                                fail!("a struct stored to one of several places");
+                            }
                             self.emit_conditional_store(idx, &cases, value)?;
                             return Ok(false);
                         }

@@ -869,6 +869,11 @@ impl Machine {
             Helper::MetadataInit | Helper::MetadataInitInline => {
                 let held = self.load64(w, x0)?;
                 let v = if held & 1 == 0 {
+                    // Neither a token nor what one resolves to: the build
+                    // keeps its data encrypted.
+                    if held != 0 && w.read(held, 1).is_none() {
+                        return Err("metadata usage not readable".into());
+                    }
                     held
                 } else {
                     let usage = w.rt.usage(x0).ok_or("metadata usage")?;

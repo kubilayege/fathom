@@ -1026,7 +1026,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
     }
 
-    fn is_finite_float_const(&self, v: VarnodeId) -> bool {
+    /// Whether `v` is a constant, or a copy of one, that is a number.
+    fn is_finite_float_const(&self, mut v: VarnodeId) -> bool {
+        for _ in 0..4 {
+            match self.def(v) {
+                Some(d) if matches!(d.code(), OpCode::Copy | OpCode::Cast) => v = d.get_in(0),
+                _ => break,
+            }
+        }
         let n = self.f.vn(v);
         if !n.is_constant() {
             return false;
@@ -1045,6 +1052,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         &self,
         cbranch_op: &PcodeOp,
         cmp_op: &PcodeOp,
+        flip: bool,
     ) -> Option<bool> {
         let parent = cbranch_op.get_parent()?;
         let fb = self.f.block(parent);
@@ -1075,15 +1083,27 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Some(nan_true)
                 } else if t_start == Some(addr + 4) && f_start != Some(addr + 4) {
                     Some(!nan_true)
-                } else if self.space(cbranch_op.get_in(0)) == "ram"
-                    && self.f.vn(cbranch_op.get_in(0)).get_offset() == target
-                {
-                    Some(nan_true)
                 } else {
+                    // Ghidra moved the first instruction of both blocks away
+                    // and may have swapped the ways, so the target it keeps
+                    // says nothing.
                     None
                 }
             }
             FloatCondInstr::Select { nan_true } => {
+                // Ghidra puts selects on the same flags in one block, where
+                // the edges may be those of another select. The condition
+                // code says it for `<` and `<=`.
+                if let Some(strict) = strict_float_order(cmp_op)
+                    && let conds = self
+                        .rt
+                        .arch
+                        .float_flag_conds(self.rt.image, self.code_address(addr))
+                    && let [cond] = conds[..]
+                    && let Some(holds) = arm64_float_order_nan(cond, strict)
+                {
+                    return Some(holds ^ flip);
+                }
                 let fb_false = self.f.block(false_blk);
                 let fb_true = self.f.block(true_blk);
                 let false_to_true = fb_false.size_out() == 1 && fb_false.get_out(0) == true_blk;
@@ -1150,10 +1170,41 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
     }
 
+    /// What `cmp_op` is for NaNs, from the conditions the machine code reads
+    /// the flags of its compare with. Ghidra writes `!(a < b)` as `b <= a`,
+    /// which only the condition code tells apart.
+    pub(super) fn float_compare_flags_nan(&self, cmp_op: &PcodeOp) -> Option<bool> {
+        let strict = strict_float_order(cmp_op)?;
+        let address = self.code_address(cmp_op.get_addr().get_offset());
+        let mut found = self
+            .rt
+            .arch
+            .float_flag_conds(self.rt.image, address)
+            .into_iter()
+            .filter_map(|c| arm64_float_order_nan(c, strict));
+        let first = found.next()?;
+        found.all(|x| x == first).then_some(first)
+    }
+
     /// Recovers the NaN truth value of `cmp_op` when it produces a boolean via
     /// `CSET`/`CSETM` (either directly at `cset`'s address or at `fcmp`'s
     /// address immediately preceding `cset`).
     pub(super) fn float_compare_cset_nan(&self, cmp_op: &PcodeOp) -> Option<bool> {
+        // Written to the flags themselves, for code several compares reach.
+        let out = cmp_op.get_out()?;
+        let flag = self.register(out);
+        let merged = self.f.vn(out).descend().iter().any(|&o| {
+            let user = self.f.op(o);
+            user.code() == OpCode::Multiequal
+                && user.get_out().is_some_and(|m| self.register(m) == flag)
+        });
+        if merged {
+            match (cmp_op.code(), flag.as_deref()) {
+                (OpCode::FloatLessequal, Some("CY")) => return Some(true),
+                (OpCode::FloatLess, Some("NG")) => return Some(false),
+                _ => {}
+            }
+        }
         let cmp_addr = self.code_address(cmp_op.get_addr().get_offset());
         let (cset_addr, cset_nan_true) =
             match self.rt.arch.float_cond_instr(self.rt.image, cmp_addr)? {
@@ -1163,6 +1214,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 _ => return None,
             };
+        // The `cset` may follow the compare for another reader of the flags.
+        let of_cset = self.f.vn(out).descend().iter().any(|&o| {
+            let at = self.code_address(self.op(o).get_addr().get_offset());
+            at == cmp_addr || at == cset_addr
+        });
+        if !of_cset && let Some(nan) = self.float_compare_flags_nan(cmp_op) {
+            return Some(nan);
+        }
         // If SLEIGH/Ghidra placed a `BoolNegate` at `cmp_addr` or `cset_addr`
         // as part of the `cset` lowering itself, flip `cset_nan_true` so the
         // pre-negation compare produces the right final value after negation.
@@ -1192,10 +1251,71 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         Some(cset_nan_true ^ neg)
     }
 
+    /// What `cmp_op` is for NaNs when it is one half of a condition, as
+    /// `x < y` in the `x == y || x < y` of a `gt` or `ls`. A branch that reads
+    /// the same compare alone may need the opposite, and compares again.
+    fn float_compare_half_nan(&self, cmp_op: &PcodeOp) -> Option<bool> {
+        let strict = strict_float_order(cmp_op)?;
+        let mut found = None;
+        let mut todo = vec![cmp_op.get_out()?];
+        for _ in 0..8 {
+            let Some(v) = todo.pop() else {
+                break;
+            };
+            for &user in self.f.vn(v).descend() {
+                let user = self.op(user);
+                match user.code() {
+                    OpCode::BoolNegate | OpCode::Copy => todo.extend(user.get_out()),
+                    OpCode::BoolOr | OpCode::BoolAnd
+                        if (0..2).any(|k| self.is_float_equality_of(user.get_in(k), cmp_op)) =>
+                    {
+                        let at = self.code_address(user.get_addr().get_offset());
+                        for cond in self.rt.arch.float_flag_conds(self.rt.image, at) {
+                            let Some(nan) = arm64_float_half_nan(cond, strict) else {
+                                continue;
+                            };
+                            if *found.get_or_insert(nan) != nan {
+                                return None;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether `v` says if the operands of the compare `cmp_op` are equal.
+    fn is_float_equality_of(&self, mut v: VarnodeId, cmp_op: &PcodeOp) -> bool {
+        for _ in 0..4 {
+            let Some(op) = self.def(v) else {
+                return false;
+            };
+            match op.code() {
+                OpCode::BoolNegate | OpCode::Copy => v = op.get_in(0),
+                OpCode::FloatEqual | OpCode::FloatNotequal => {
+                    let (a, b) = (cmp_op.get_in(0), cmp_op.get_in(1));
+                    let same = |x: VarnodeId, y: VarnodeId| {
+                        let constant = self.constant(x);
+                        x == y || constant.is_some() && constant == self.constant(y)
+                    };
+                    let (x, y) = (op.get_in(0), op.get_in(1));
+                    return same(x, a) && same(y, b) || same(x, b) && same(y, a);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Recovers the desired NaN truth value for a non-deferred float
     /// comparison emitted directly by [`Self::arithmetic`].
     fn float_compare_want_nan(&self, cmp_op: &PcodeOp) -> Option<bool> {
         let out = cmp_op.get_out()?;
+        if let Some(half) = self.float_compare_half_nan(cmp_op) {
+            return Some(half);
+        }
         // First trace through copies/negations to consumer `Cbranch` ops (e.g.
         // when `fcmp` is separated from `b.cond` by `sdiv` or other ops).
         let mut stack: Vec<(VarnodeId, bool, u8)> = vec![(out, false, 0)];
@@ -1216,7 +1336,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let uop = self.op(uid);
                 match uop.code() {
                     OpCode::Cbranch if uop.get_in(1) == vn => {
-                        let Some(jump_on_nan) = self.cbranch_float_jump_on_nan(uop, cmp_op) else {
+                        let Some(jump_on_nan) = self.cbranch_float_jump_on_nan(
+                            uop,
+                            cmp_op,
+                            uop.is_boolean_flip() ^ neg,
+                        ) else {
                             all_branches = false;
                             break;
                         };
@@ -1279,6 +1403,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             return branch_want;
         }
         self.float_compare_cset_nan(cmp_op)
+            .or_else(|| self.float_compare_flags_nan(cmp_op))
     }
 
     /// `v` as the full 128-bit product of two 64-bit values, both sign- or
@@ -1422,5 +1547,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         self.asm.binary(shr);
         self.asm.binary(0x58);
         Ok(())
+    }
+}
+
+/// Whether `op` is `<` rather than `<=`, if it is either.
+fn strict_float_order(op: &PcodeOp) -> Option<bool> {
+    match op.code() {
+        OpCode::FloatLess => Some(true),
+        OpCode::FloatLessequal => Some(false),
+        _ => None,
     }
 }

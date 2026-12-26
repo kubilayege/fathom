@@ -19,7 +19,10 @@
 //! Anything else fails the method, which then keeps a `throw null` body.
 
 use super::abi;
-use super::arch::{Arch, CtorSource, FloatCondInstr, FloatOp, FloatRoundKind};
+use super::arch::{
+    Arch, CtorSource, FloatCondInstr, FloatOp, FloatRoundKind, arm64_float_half_nan,
+    arm64_float_order_nan,
+};
 use super::ctors::{Source, Template};
 use super::ext_templates::ExtTemplate;
 use super::ghidra::{CallRegisters, Slot};

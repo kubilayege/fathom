@@ -2,8 +2,12 @@
 //! on the same made up inputs, and what they do has to be the same.
 //!
 //!   difftest <libil2cpp.so> <global-metadata.dat> <dll dir> <assembly>
-//!            [--seeds N] [--only Type.Method,...] [--jobs N] [--verbose]
-//!            [--mutate] [--throw] [--recompiled <dll> [--state-machines]]
+//!            [--seeds N] [--more N] [--only Type.Method,...] [--jobs N]
+//!            [--verbose] [--mutate] [--throw] [--recompiled <dll> [--state-machines]]
+//!
+//! A method some of whose branches never went one of their ways gets more
+//! seeds than the others, up to `--more`. One that ran less than half of its code
+//! is `thin`, not the same: nothing is known about the rest.
 //!
 //! `--throw` tests exception handlers: it runs the methods that have any with
 //! each of their calls in turn throwing instead of returning. With `--mutate`
@@ -19,6 +23,7 @@
 //!
 //! `UNICORN_LIB` names Unicorn's dynamic library.
 
+mod aim;
 mod il;
 mod machines;
 mod native;
@@ -36,12 +41,15 @@ use il::{Interp, Stop, method_name};
 use native::{End, Machine, shape};
 use resolve::Resolver;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use world::*;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash, PartialOrd, Ord)]
 enum Verdict {
     Same,
+    /// The same, but less than half of the code ran.
+    Thin,
     Differs,
     Unclear,
 }
@@ -49,6 +57,8 @@ enum Verdict {
 struct Args {
     paths: Vec<String>,
     seeds: u64,
+    /// The most seeds a method gets whose branches did not all go every way.
+    more: u64,
     /// Only methods whose names hold one of these.
     only: Vec<String>,
     jobs: usize,
@@ -70,6 +80,7 @@ fn main() -> Result<(), String> {
     let mut a = Args {
         paths: Vec::new(),
         seeds: 32,
+        more: 256,
         only: Vec::new(),
         jobs: 4,
         verbose: false,
@@ -83,6 +94,7 @@ fn main() -> Result<(), String> {
         let mut next = || it.next().ok_or(format!("{s} needs a value"));
         match s.as_str() {
             "--seeds" => a.seeds = next()?.parse().map_err(|_| "--seeds")?,
+            "--more" => a.more = next()?.parse().map_err(|_| "--more")?,
             "--jobs" => a.jobs = next()?.parse().map_err(|_| "--jobs")?,
             "--only" => a.only = next()?.split(',').map(str::to_string).collect(),
             "--verbose" => a.verbose = true,
@@ -185,7 +197,7 @@ fn main() -> Result<(), String> {
         }
         let same: HashSet<u32> = results
             .iter()
-            .filter(|r| r.2 == Verdict::Same)
+            .filter(|r| matches!(r.2, Verdict::Same | Verdict::Thin))
             .map(|r| r.0)
             .collect();
         let todo: Vec<u32> = todo
@@ -195,10 +207,11 @@ fn main() -> Result<(), String> {
         let mut counts: BTreeMap<(&str, String), usize> = BTreeMap::new();
         for (m, name, v, why) in run(&changed, &todo, &broken) {
             let what = &broken[&m];
-            let missed = v == Verdict::Same && why != NOT_REACHED;
+            let alike = matches!(v, Verdict::Same | Verdict::Thin);
+            let missed = alike && why != NOT_REACHED;
             let outcome = match v {
-                Verdict::Same if !missed => NOT_REACHED.into(),
-                Verdict::Same => "missed".into(),
+                Verdict::Same | Verdict::Thin if !missed => NOT_REACHED.into(),
+                Verdict::Same | Verdict::Thin => "missed".into(),
                 Verdict::Differs => "found".into(),
                 Verdict::Unclear => "unclear".to_string(),
             };
@@ -234,7 +247,8 @@ fn main() -> Result<(), String> {
                 *why.entry(key).or_default() += 1;
             }
             Verdict::Same if a.verbose => println!("same     {name} {reason}"),
-            Verdict::Same => {}
+            Verdict::Thin if a.verbose => println!("thin     {name} {reason}"),
+            Verdict::Same | Verdict::Thin => {}
         }
     }
     let mut why: Vec<_> = why.into_iter().collect();
@@ -243,16 +257,28 @@ fn main() -> Result<(), String> {
         eprintln!("{n:6}  {r}");
     }
     // How much a "same" rests on: a seed that stops early compares nothing.
-    let compared: u64 = results
-        .iter()
-        .filter(|r| r.2 == Verdict::Same)
-        .filter_map(|r| r.3.split('/').next()?.parse::<u64>().ok())
-        .sum();
-    let same = counts.get(&Verdict::Same).copied().unwrap_or(0) as u64;
+    let (mut compared, mut seeds) = (0, 0);
+    // Methods with branches, and those all of whose branches went every way.
+    let (mut branching, mut covered) = (0, 0);
+    for (_, _, _, why) in results.iter().filter(|r| r.2 == Verdict::Same) {
+        let pair = |s: &str| -> Option<(u64, u64)> {
+            let (x, y) = s.split([' ', '}']).next()?.split_once('/')?;
+            Some((x.parse().ok()?, y.parse().ok()?))
+        };
+        let (x, y) = pair(why).unwrap_or_default();
+        compared += x;
+        seeds += y;
+        if let Some((x, y)) = why.rsplit_once("ways ").and_then(|w| pair(w.1))
+            && y > 0
+        {
+            branching += 1;
+            covered += u32::from(x == y);
+        }
+    }
     eprintln!(
-        "{} methods: {counts:?}, {compared} of {} seeds compared in those that are the same",
+        "{} methods: {counts:?}, {compared} of {seeds} seeds compared in those that are the same, \
+         {covered} of the {branching} with branches covered",
         results.len(),
-        same * a.seeds
     );
     Ok(())
 }
@@ -463,7 +489,7 @@ fn run_machines(
         }
         w.watch = broken.get(&m).map(|b| (m, b.il));
         w.reached = false;
-        let (v, mut why) = over_seeds(a, |seed| machines::trial(&mut w, &r, &c, it, seed));
+        let (v, mut why) = over_seeds(a, |seed| (machines::trial(&mut w, &r, &c, it, seed), None));
         if w.watch.is_some() && !w.reached {
             why = NOT_REACHED.into();
         }
@@ -482,10 +508,26 @@ fn check<'a>(
     a: &Args,
 ) -> (Verdict, String) {
     let at = w.rt.method_addresses.get(&callee.method).copied();
+    w.reset();
+    w.aim = Rc::new(aim::Aim::of(w, r, callee.method));
+    w.cover.clear();
     let (v, why) = if a.throws {
         throwing(w, r, machine, callee, a)
     } else {
-        over_seeds(a, |seed| trial(w, r, machine, callee, seed))
+        let code = aim::Code::of(r, callee.method);
+        let (v, why) = over_seeds(a, |seed| {
+            let ended = trial(w, r, machine, callee, seed);
+            let covered = code.as_ref().is_none_or(|c| c.covered(&w.cover));
+            (ended, (!covered).then_some(w.cover.ways.len()))
+        });
+        match code {
+            Some(c) if v != Verdict::Differs => {
+                let thin = v == Verdict::Same && c.thin(&w.cover);
+                let why = format!("{why} {}", c.show(&w.cover));
+                (if thin { Verdict::Thin } else { v }, why)
+            }
+            _ => (v, why),
+        }
     };
     match v {
         Verdict::Differs => (v, format!("{:#x} {why}", at.unwrap_or(0))),
@@ -586,11 +628,25 @@ fn throwing<'a>(
     }
 }
 
-fn over_seeds(a: &Args, mut trial: impl FnMut(u64) -> Result<usize, Stop>) -> (Verdict, String) {
+/// Seeds with small inputs.
+const FIRST: u64 = 32;
+
+/// Seeds after which a method gets no more when none of them took a branch a
+/// way it had not gone before.
+const NO_NEWS: u64 = 64;
+
+/// `trial` runs one seed and says how many ways the branches have gone so
+/// far, unless there is none left.
+fn over_seeds(
+    a: &Args,
+    mut trial: impl FnMut(u64) -> (Result<usize, Stop>, Option<usize>),
+) -> (Verdict, String) {
     let mut unclear = String::new();
-    let mut same = 0;
-    for seed in 0..a.seeds {
-        match trial(seed) {
+    let (mut same, mut seed) = (0, 0);
+    let (mut most, mut news) = (0, 0);
+    loop {
+        let (ended, ways) = trial(seed);
+        match ended {
             Ok(_) => same += 1,
             Err(Stop::Unclear(m)) => {
                 if a.verbose && a.only.len() == 1 {
@@ -603,9 +659,16 @@ fn over_seeds(a: &Args, mut trial: impl FnMut(u64) -> Result<usize, Stop>) -> (V
             }
             Err(other) => return (Verdict::Differs, format!("seed {seed}: {other:?}")),
         }
+        seed += 1;
+        if ways.is_some_and(|n| n > most) {
+            (most, news) = (ways.unwrap_or(0), seed);
+        }
+        if seed >= a.seeds && (ways.is_none() || seed >= a.more || seed >= news + NO_NEWS) {
+            break;
+        }
     }
     if same > 0 {
-        (Verdict::Same, format!("{same}/{} {unclear}", a.seeds))
+        (Verdict::Same, format!("{same}/{seed} {unclear}"))
     } else {
         (Verdict::Unclear, unclear)
     }
@@ -629,8 +692,12 @@ fn trial<'a>(
         _ => w.rt.next_start(address).unwrap_or(address + 4),
     };
     let s = shape(w, callee).ok_or_else(|| bad("shape".into()))?;
+    // What the first seeds did not reach is often behind longer paths and lists.
+    let more = u32::from(seed >= FIRST) * 2;
     let inputs = |w: &mut World| -> Vec<Vec<u8>> {
         w.reset();
+        w.long = more > 0;
+        w.new_statics(seed);
         let mut rng = Rng::new(&[seed, u64::from(callee.method)]);
         let args = s
             .params
@@ -638,7 +705,7 @@ fn trial<'a>(
             .enumerate()
             .map(|(i, p)| {
                 if p.by_ref {
-                    let mut v = w.make(&p.ty, 3, &mut rng, Arena::Test);
+                    let mut v = w.make(&p.ty, 3 + more, &mut rng, Arena::Test);
                     // C# has to set an `out` parameter before anything else
                     // can happen; the machine code need not.
                     if p.attrs & 3 == 2 {
@@ -648,11 +715,11 @@ fn trial<'a>(
                 }
                 if s.this && i == 0 {
                     return w
-                        .object_of(&p.ty, 4, &mut rng, Arena::Test)
+                        .object_of(&p.ty, 4 + more, &mut rng, Arena::Test)
                         .to_le_bytes()
                         .to_vec();
                 }
-                w.make(&p.ty, 3, &mut rng, Arena::Test)
+                w.make(&p.ty, 3 + more, &mut rng, Arena::Test)
             })
             .collect();
         w.record();

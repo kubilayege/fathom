@@ -719,6 +719,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 {
                     continue;
                 }
+                // A check kept there throws before the access that would
+                // have covered this one, and not always the same.
+                if self.bounds_checks.contains_key(&b)
+                    || (at.is_some() && self.null_checks.contains_key(&b))
+                {
+                    return Ok(false);
+                }
                 for &(_, array, _, _) in self.bounds_checked.iter().filter(|c| c.0 == b) {
                     carried.3.push(array);
                 }
@@ -880,16 +887,42 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         successors: &HashMap<i32, Vec<i32>>,
     ) -> R<Vec<VarnodeId>> {
         let mut kept = Vec::new();
-        let empty = Vec::new();
-        // The bounds checks first: one that is kept reads the array, and so
-        // covers its null check.
-        let mut checked = self.bounds_checked.clone();
+        let mut bounds = self.bounds_checked.clone();
         for test in self.rewritten_bounds.clone() {
             if !self.element_used_after(test.1, test.0, by_block, successors)? {
-                checked.push(test);
+                bounds.push(test);
             }
         }
-        for (b, array, at, adjust) in checked {
+        // A kept check may uncover others before it. The bounds checks first:
+        // one that is kept reads the array, and so covers its null check.
+        loop {
+            let before = kept.len();
+            loop {
+                let before = kept.len();
+                self.keep_bounds_checks(&bounds, &mut kept, by_block, by_index, successors)?;
+                if kept.len() == before {
+                    break;
+                }
+            }
+            self.keep_null_checks(&mut kept, by_block, by_index, successors)?;
+            if kept.len() == before {
+                break;
+            }
+        }
+        self.place_checks(by_block, successors)?;
+        Ok(kept)
+    }
+
+    fn keep_bounds_checks(
+        &mut self,
+        bounds: &[(i32, VarnodeId, VarnodeId, i64)],
+        kept: &mut Vec<VarnodeId>,
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        by_index: &HashMap<i32, BlockId>,
+        successors: &HashMap<i32, Vec<i32>>,
+    ) -> R<()> {
+        let empty = Vec::new();
+        for &(b, array, at, adjust) in bounds {
             if self.bounds_checks.contains_key(&b)
                 || successors.get(&b).is_none_or(|next| next.len() != 1)
                 || !(self.is_needed(array) || self.only_compared(array))
@@ -923,10 +956,27 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             kept.push(array);
             kept.push(at);
         }
+        Ok(())
+    }
+
+    fn keep_null_checks(
+        &mut self,
+        kept: &mut Vec<VarnodeId>,
+        by_block: &std::collections::BTreeMap<i32, Vec<OpId>>,
+        by_index: &HashMap<i32, BlockId>,
+        successors: &HashMap<i32, Vec<i32>>,
+    ) -> R<()> {
+        let empty = Vec::new();
         let checks = self.null_checked.clone();
         let mut done: HashSet<(i32, Option<OpId>)> = HashSet::default();
         for (b, call, x) in checks {
-            if !done.insert((b, call)) || !successors.contains_key(&b) {
+            if !done.insert((b, call))
+                || !successors.contains_key(&b)
+                || match call {
+                    Some(c) => self.null_check_ops.contains_key(&c),
+                    None => self.null_checks.contains_key(&b),
+                }
+            {
                 continue;
             }
             // A value only code the C# calls instead reads (a list's items
@@ -969,8 +1019,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             kept.push(x);
         }
-        self.place_checks(by_block, successors)?;
-        Ok(kept)
+        Ok(())
     }
 
     /// Whether the variable of `x` takes another value in block `ops` after

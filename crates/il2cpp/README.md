@@ -410,7 +410,8 @@ Status on December 5, 2026:
   another, an explicit implementation, `IList<T>`, `IDisposable`) and
   **`Ordering.cs`** (reads around calls that change them, operand and
   nested call order, swaps through temporaries, `&&` with side effects),
-  **`Accessors.cs`**, **`Floats.cs`**, **`Boxing.cs`**, **`Merges.cs`**
+  **`Accessors.cs`**, **`Floats.cs`**, **`RareInputs.cs`** (NaN, large
+  numbers and nulls where few inputs reach), **`Boxing.cs`**, **`Merges.cs`**
   (string literals and constructed objects merged across branches and loops,
   metadata initialisation with live floats, dead merges across class
   initialisation, zero-extended packed struct field reads and scalar-part

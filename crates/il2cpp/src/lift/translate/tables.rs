@@ -53,10 +53,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
 
     /// Resolves `base + offset_var * scale` when `offset_var` merges a small
     /// set of constant field offsets on a single object/struct/statics base
-    /// that all name compatible places.
+    /// that all name compatible places of `size` bytes: a struct when only
+    /// the struct is that long, not its first field.
     pub(super) fn conditional_places(
         &mut self,
         addr_vn: VarnodeId,
+        size: i32,
     ) -> R<Option<(VarnodeId, Vec<(i64, Place)>, Ty)>> {
         let Some(Addr {
             base,
@@ -79,13 +81,32 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let mut cases = Vec::with_capacity(offs.len());
         let mut common: Option<Ty> = None;
         for c in offs {
-            let Some(p) = self.place_at(Addr {
+            let addr = Addr {
                 base: base.clone(),
                 offset: offset.wrapping_add(c.wrapping_mul(scale)),
                 index: None,
-            })?
-            else {
-                return Ok(None);
+            };
+            let whole = self.place_at_any(addr.clone())?.filter(|p| {
+                self.place_ty(p)
+                    .is_some_and(|t| self.is_struct(&t) && self.size_of(&t) == i64::from(size))
+            });
+            let first = self.place_at(addr);
+            let p = match (first, whole) {
+                (Ok(Some(p)), whole) => {
+                    let fits = self
+                        .place_ty(&p)
+                        .is_some_and(|t| self.size_of(&t) == i64::from(size));
+                    match whole {
+                        Some(w) if !fits => w,
+                        _ if fits => p,
+                        _ => return Ok(None),
+                    }
+                }
+                (_, Some(w)) => w,
+                (first, None) => {
+                    first?;
+                    return Ok(None);
+                }
             };
             let Some(ty) = self.place_ty(&p) else {
                 return Ok(None);
@@ -242,59 +263,68 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// Whether a dominating `Cbranch` above `block` proves `idx != excluded`.
-    fn dominating_excludes(&self, block: BlockId, idx: VarnodeId, excluded: u64) -> bool {
+    pub(super) fn dominating_excludes(
+        &self,
+        block: BlockId,
+        idx: VarnodeId,
+        excluded: u64,
+    ) -> bool {
+        let mut cur = block;
+        for _ in 0..4 {
+            let Some(&(parent, guard)) = self.block_guard.get(&cur) else {
+                break;
+            };
+            if let Some((cbranch, went_true)) = guard
+                && self.branch_excludes(cbranch, went_true, idx, excluded)
+            {
+                return true;
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    /// Whether the way out of `Cbranch` `cbranch_id` proves `idx != excluded`.
+    pub(super) fn branch_excludes(
+        &self,
+        cbranch_id: OpId,
+        went_true: bool,
+        idx: VarnodeId,
+        excluded: u64,
+    ) -> bool {
         let same_var = |a: VarnodeId, b: VarnodeId| -> bool {
             let (ua, ub) = (self.unwrap_index(a), self.unwrap_index(b));
             ua == ub
                 || self.root(ua) == self.root(ub)
                 || (self.key(ua).is_some() && self.key(ua) == self.key(ub))
         };
-        let mut cur = block;
-        for _ in 0..4 {
-            let Some(&(parent, guard)) = self.block_guard.get(&cur) else {
-                break;
-            };
-            if let Some((cbranch_id, went_true)) = guard {
-                let cbranch = self.op(cbranch_id);
-                let mut eff_true = if cbranch.is_boolean_flip() {
-                    !went_true
-                } else {
-                    went_true
-                };
-                let mut cond_vn = cbranch.get_in(1);
-                for _ in 0..3 {
-                    if let Some(dop) = self.def(cond_vn) {
-                        match dop.code() {
-                            OpCode::Copy | OpCode::Cast => cond_vn = dop.get_in(0),
-                            OpCode::BoolNegate => {
-                                eff_true = !eff_true;
-                                cond_vn = dop.get_in(0);
-                            }
-                            _ => break,
-                        }
-                    } else {
-                        break;
-                    }
+        let cbranch = self.op(cbranch_id);
+        let mut eff_true = went_true ^ cbranch.is_boolean_flip();
+        let mut cond_vn = cbranch.get_in(1);
+        for _ in 0..3 {
+            match self.def(cond_vn) {
+                Some(op) if matches!(op.code(), OpCode::Copy | OpCode::Cast) => {
+                    cond_vn = op.get_in(0);
                 }
-                if let Some(cond) = self.def(cond_vn) {
-                    let excludes = match cond.code() {
-                        OpCode::IntEqual if !eff_true => true,
-                        OpCode::IntNotequal if eff_true => true,
-                        _ => false,
-                    };
-                    if excludes {
-                        let (a, b) = (cond.get_in(0), cond.get_in(1));
-                        if (same_var(a, idx) && self.constant(b) == Some(excluded))
-                            || (same_var(b, idx) && self.constant(a) == Some(excluded))
-                        {
-                            return true;
-                        }
-                    }
+                Some(op) if op.code() == OpCode::BoolNegate => {
+                    eff_true = !eff_true;
+                    cond_vn = op.get_in(0);
                 }
+                _ => break,
             }
-            cur = parent;
         }
-        false
+        let Some(cond) = self.def(cond_vn) else {
+            return false;
+        };
+        let excludes = match cond.code() {
+            OpCode::IntEqual => !eff_true,
+            OpCode::IntNotequal => eff_true,
+            _ => false,
+        };
+        let (a, b) = (cond.get_in(0), cond.get_in(1));
+        excludes
+            && ((same_var(a, idx) && self.constant(b) == Some(excluded))
+                || (same_var(b, idx) && self.constant(a) == Some(excluded)))
     }
 
     /// Finds an intrinsic unsigned upper bound `len` (`2 <= len <= 64`) on
@@ -629,18 +659,27 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 self.asm.compare(1); // ceq
                 self.asm.brfalse(next);
-                self.load_place(place)?;
+                self.load_whole(place, ty)?;
                 self.asm.stloc(tmp);
                 self.asm.br(end);
                 self.asm.place(next);
             } else {
-                self.load_place(place)?;
+                self.load_whole(place, ty)?;
                 self.asm.stloc(tmp);
             }
         }
         self.asm.place(end);
         self.asm.ldloc(tmp);
         Ok(())
+    }
+
+    /// Pushes the value of type `ty` kept at `place`, a struct too.
+    fn load_whole(&mut self, place: &Place, ty: &Ty) -> R<()> {
+        if self.is_struct(ty) {
+            self.load_struct(place, ty)
+        } else {
+            self.load_place(place)
+        }
     }
 
     pub(super) fn emit_conditional_store(

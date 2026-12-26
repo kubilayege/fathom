@@ -8,7 +8,8 @@
 #   DIFFTEST_BIN   The release binary (default: target/release/difftest here)
 #   UNICORN_LIB    Unicorn's dynamic library
 #   GAMES          Optional space-separated filter of package names
-#   JOBS, SEEDS    Default: all cores but one, and 32
+#   JOBS, SEEDS    Default: all cores but one, and 32 (up to 256 where
+#                  branches are left to reach)
 #                  (4 seeds missed 23 methods that differ)
 set -euo pipefail
 

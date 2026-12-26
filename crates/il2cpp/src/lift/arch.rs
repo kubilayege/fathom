@@ -363,6 +363,13 @@ pub trait Arch: Sync {
     fn next_cset_after_fcmp(&self, _image: &Image, _fcmp_addr: u64) -> Option<(u64, bool)> {
         None
     }
+
+    /// The condition codes that may be what a float comparison Ghidra has at
+    /// `address` stands for: the instruction's own, and those of the
+    /// instructions after a compare that read its flags.
+    fn float_flag_conds(&self, _image: &Image, _address: u64) -> Vec<u8> {
+        Vec::new()
+    }
 }
 
 /// Where one stored field of a leaf struct constructor comes from.
@@ -2890,6 +2897,73 @@ impl Arch for Arm64 {
         }
         None
     }
+
+    fn float_flag_conds(&self, image: &Image, address: u64) -> Vec<u8> {
+        let mut found = Vec::new();
+        let Some(word) = code_word(image, address) else {
+            return found;
+        };
+        found.extend(arm64_flag_cond(word));
+        if !matches!(
+            decode_float_cond_instr(word, address),
+            Some(FloatCondInstr::Compare | FloatCondInstr::CondCompare { .. })
+        ) {
+            return found;
+        }
+        for step in 1..=16u64 {
+            let Some(word) = code_word(image, address.wrapping_add(step * 4)) else {
+                break;
+            };
+            found.extend(arm64_flag_cond(word));
+            if is_arm64_nzcv_or_control(word)
+                || matches!(
+                    decode_float_cond_instr(word, 0),
+                    Some(FloatCondInstr::Compare | FloatCondInstr::CondCompare { .. })
+                )
+            {
+                break;
+            }
+        }
+        found
+    }
+}
+
+/// The condition code an AArch64 instruction reads the flags with.
+fn arm64_flag_cond(word: u32) -> Option<u8> {
+    // B.cond
+    if word & 0xff00_0010 == 0x5400_0000 {
+        return Some((word & 0xf) as u8);
+    }
+    // FCSEL, FCCMP; CSEL and its kin; CCMP, CCMN
+    (matches!(word & 0xff20_0c00, 0x1e20_0c00 | 0x1e20_0400)
+        || word & 0x3fe0_0800 == 0x1a80_0000
+        || word & 0x3fe0_0410 == 0x3a40_0000)
+        .then_some((word >> 12 & 0xf) as u8)
+}
+
+/// What a float comparison is for NaNs that is, for numbers, the condition
+/// `cond` or its opposite. `strict` when it is `<`, not `<=`.
+pub fn arm64_float_order_nan(cond: u8, strict: bool) -> Option<bool> {
+    let strict_cond = match cond {
+        // CC(3), MI(4), HI(8), LT(11), GT(12)
+        3 | 4 | 8 | 11 | 12 => true,
+        // CS(2), PL(5), LS(9), GE(10), LE(13)
+        2 | 5 | 9 | 10 | 13 => false,
+        _ => return None,
+    };
+    Some(arm64_float_cond_nan_true(cond)? ^ (strict != strict_cond))
+}
+
+/// What the order in a condition of two halves is for NaNs: `x >= y` when
+/// not `strict`, else `x < y`, beside the `x == y` that is false for them.
+pub fn arm64_float_half_nan(cond: u8, strict: bool) -> Option<bool> {
+    match cond {
+        // HI(8), LS(9) read C, which NaNs set
+        8 | 9 => Some(!strict),
+        // GT(12), LE(13) read N == V, which NaNs make false
+        12 | 13 => Some(strict),
+        _ => None,
+    }
 }
 
 /// `fmax s4, s3, s4` as `fmax s4, s4, s3`, and the same for `fmin`, `fmaxnm`
@@ -3103,6 +3177,46 @@ fn decode_float_op(word: u32) -> Option<FloatOp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_condition_of_an_instruction_on_the_flags() {
+        assert_eq!(arm64_flag_cond(0x5400_00ed), Some(13)); // b.le
+        assert_eq!(arm64_flag_cond(0x1a80_c020), Some(12)); // csel w0, w1, w0, gt
+        assert_eq!(arm64_flag_cond(0x9a81_1000), Some(1)); // csel x0, x0, x1, ne
+        assert_eq!(arm64_flag_cond(0x1e21_4c00), Some(4)); // fcsel s0, s0, s1, mi
+        assert_eq!(arm64_flag_cond(0x1e21_c400), Some(12)); // fccmp s0, s1, #0, gt
+        assert_eq!(arm64_flag_cond(0x7a41_b000), Some(11)); // ccmp w0, w1, #0, lt
+        assert_eq!(arm64_flag_cond(0x1e21_2000), None); // fcmp s0, s1
+        assert_eq!(arm64_flag_cond(0x0b01_0000), None); // add w0, w0, w1
+    }
+
+    #[test]
+    fn half_of_a_float_condition_gives_the_condition_for_nan() {
+        // `gt` is `!(x == y || x < y)`, `ls` is `x == y || !(x >= y)`.
+        for (cond, strict) in [(12, true), (13, true), (8, true), (9, true)] {
+            let below = arm64_float_half_nan(cond, strict).unwrap();
+            assert_eq!(arm64_float_half_nan(cond, !strict), Some(!below));
+            let holds = below ^ matches!(cond, 8 | 12);
+            assert_eq!(arm64_float_cond_nan_true(cond), Some(holds));
+        }
+        assert_eq!(arm64_float_half_nan(4, true), None);
+    }
+
+    #[test]
+    fn a_float_order_keeps_what_its_condition_does_with_nan() {
+        // `b.le` after `fcmp x, limit` jumps for NaN: `limit < x`, which
+        // stays, does not hold.
+        assert_eq!(arm64_float_order_nan(13, true), Some(false));
+        assert_eq!(arm64_float_order_nan(13, false), Some(true));
+        // `b.gt` does not jump: `x <= limit`, its opposite, holds.
+        assert_eq!(arm64_float_order_nan(12, true), Some(false));
+        assert_eq!(arm64_float_order_nan(12, false), Some(true));
+        // `b.pl` jumps where `b.ge` does not.
+        assert_eq!(arm64_float_order_nan(5, false), Some(true));
+        assert_eq!(arm64_float_order_nan(10, false), Some(false));
+        // Equality is no order.
+        assert_eq!(arm64_float_order_nan(0, true), None);
+    }
 
     #[test]
     fn finds_the_epilogue_that_puts_back_what_was_saved() {

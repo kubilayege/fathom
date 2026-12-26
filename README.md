@@ -129,7 +129,7 @@ A lambda, local function or state machine method that lifted is written inside t
 
 The files of an assembly compile together once each not-lifted body gets a `throw null;` back. `tools/corpus/compile-cli-cs.sh` does that and runs Roslyn against Unity 6000.0's reference assemblies and the build's other assemblies. Bee Colony's `Assembly-CSharp` (680 files) compiles with no errors.
 
-Compiling does not show that the code is right, so [tools/difftest](tools/difftest/README.md) runs a method's ARM64 code and its lifted code on the same inputs and compares the calls, memory, results and exceptions. Over `Assembly-CSharp` of the 18 corpus games (December 26, 2026, 32 runs per method), 113,144 of 115,189 methods behaved the same, 20 differed and 2,025 could not be compared. Of the 3,921 with exception handlers, run with each call throwing in turn, 3,752 behaved the same and 2 differed. [docs/LIFT_STATUS.md](docs/LIFT_STATUS.md) explains each difference.
+Compiling does not show that the code is right, so [tools/difftest](tools/difftest/README.md) runs a method's ARM64 code and its lifted code on the same inputs and compares the calls, memory, results and exceptions. Over `Assembly-CSharp` of the 18 corpus games (December 27, 2026, 32 to 256 runs per method), 109,850 of 115,221 methods behaved the same, 20 differed and 1,973 could not be compared. In the other 3,378 nothing differed either, but the inputs reached less than half of the code. Of the 3,926 with exception handlers, run with each call throwing in turn, 3,814 behaved the same and 2 differed. [docs/LIFT_STATUS.md](docs/LIFT_STATUS.md) lists each difference and what is known of it.
 
 ### What "not lifted" means
 

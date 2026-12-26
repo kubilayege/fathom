@@ -1812,7 +1812,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         });
                         match whole {
                             Some((outer, ty)) => self.load_struct(&outer, &ty)?,
-                            None => self.load_place(&p)?,
+                            None => self.load_place_as(&p, self.f.vn(v).get_size())?,
                         }
                     }
                     None => fail!("deferred load without place"),
@@ -1914,8 +1914,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         break;
                     }
                     let jump_on_nan = self
-                        .cbranch_float_jump_on_nan(cbranch_op, op)
-                        .or_else(|| self.float_compare_cset_nan(op).map(|n| n ^ flip));
+                        .cbranch_float_jump_on_nan(cbranch_op, op, flip)
+                        .or_else(|| {
+                            self.float_compare_cset_nan(op)
+                                .or_else(|| self.float_compare_flags_nan(op))
+                                .map(|n| n ^ flip)
+                        });
                     let (il, negate) = Self::float_compare_il(op.code(), flip, jump_on_nan);
                     let prev = self.current;
                     self.current = Some(def);
@@ -1953,7 +1957,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         let total_flip = flip ^ extra_flip;
                         if let Some(&stored_nan) = self.float_cmp_nan.get(&cur)
                             && let Some(want_jump) =
-                                self.cbranch_float_jump_on_nan(cbranch_op, def_op)
+                                self.cbranch_float_jump_on_nan(cbranch_op, def_op, total_flip)
                             && (stored_nan ^ total_flip) != want_jump
                             && self.can_reload_float_operand(def_op.get_in(0))
                             && self.can_reload_float_operand(def_op.get_in(1))

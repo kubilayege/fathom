@@ -15,6 +15,8 @@ pub const TEST: u64 = HEAP + PERSIST_SIZE;
 const TEST_SIZE: u64 = 0x400_0000;
 /// Where what the `k`th call returns is made.
 pub const CALL_ARENA: u64 = 0x1_0000;
+/// Above this many bytes of objects, new ones hold no others.
+const CROWDED: u64 = 0x8000;
 const CALLS_AT: u64 = TEST + 0x100_0000;
 pub const ALLOC: u64 = TEST + TEST_SIZE;
 const ALLOC_SIZE: u64 = 0x400_0000;
@@ -175,6 +177,14 @@ pub struct World<'a> {
     /// Clauses of the tested method whose handler ran.
     pub entered: std::collections::BTreeSet<usize>,
     pub landed: std::collections::BTreeSet<u64>,
+    /// What of the tested body ran, on all seeds so far.
+    pub cover: crate::aim::Cover,
+    /// What the tested body's inputs are drawn from.
+    pub aim: std::rc::Rc<crate::aim::Aim>,
+    /// Whether some arrays are long.
+    pub long: bool,
+    /// Static fields as they were before this seed's.
+    statics: Vec<(u64, Vec<u8>)>,
     pub fault: Option<String>,
 }
 
@@ -256,6 +266,10 @@ impl<'a> World<'a> {
             named: Vec::new(),
             entered: Default::default(),
             landed: Default::default(),
+            cover: Default::default(),
+            aim: Default::default(),
+            long: false,
+            statics: Vec::new(),
             allocated: Vec::new(),
             classes: HashMap::new(),
             class_of: HashMap::new(),
@@ -378,6 +392,9 @@ impl<'a> World<'a> {
         for (a, old) in std::mem::take(&mut self.undo).into_iter().rev() {
             self.put(a, &old);
         }
+        for (a, old) in std::mem::take(&mut self.statics).into_iter().rev() {
+            self.put(a, &old);
+        }
         self.touched.clear();
         self.allocated.clear();
         let base = (TEST - HEAP) as usize;
@@ -404,6 +421,19 @@ impl<'a> World<'a> {
         self.fault = None;
     }
 
+    /// Gives the static fields the tested body names new values. The rest of
+    /// the persistent state is made once, so on it a branch always goes one way.
+    pub fn new_statics(&mut self, seed: u64) {
+        for (n, (at, ty)) in self.aim.clone().statics.iter().enumerate() {
+            let mut rng = Rng::new(&[seed, n as u64, 13]);
+            let v = self.make(ty, 2, &mut rng, Arena::Test);
+            if let Some(old) = self.read(*at, v.len() as u64).map(<[u8]>::to_vec) {
+                self.statics.push((*at, old));
+                self.put(*at, &v);
+            }
+        }
+    }
+
     pub fn record(&mut self) {
         self.recording = true;
     }
@@ -426,6 +456,15 @@ impl<'a> World<'a> {
             *at -= size;
         }
         a
+    }
+
+    /// The bytes of objects made so far for this seed, or for what one call
+    /// of it returns.
+    fn made(&self) -> u64 {
+        match self.call {
+            Some(at) => (at - CALLS_AT) % CALL_ARENA,
+            None => self.test - TEST,
+        }
     }
 
     /// Whether objects are made for what the `k`th call returns.
@@ -1000,7 +1039,13 @@ impl<'a> World<'a> {
     /// The bytes of a made up value of `ty`.
     pub fn make(&mut self, ty: &Ty, depth: u32, rng: &mut Rng, arena: Arena) -> Vec<u8> {
         let ty = self.normal(ty);
+        let aim = self.aim.clone();
         let int = |rng: &mut Rng| -> i64 {
+            // Next to a constant of the code, as often as not on it.
+            if !aim.ints.is_empty() && rng.below(3) == 0 {
+                let v = aim.ints[rng.below(aim.ints.len() as u64) as usize];
+                return v.wrapping_add([0, 0, 1, -1][rng.below(4) as usize]);
+            }
             match rng.below(12) {
                 0..=6 => rng.below(5) as i64,
                 7 => -1,
@@ -1011,6 +1056,14 @@ impl<'a> World<'a> {
             }
         };
         let float = |rng: &mut Rng| -> f64 {
+            if rng.below(16) == 0 {
+                return [f64::NAN, f64::NAN, f64::INFINITY, f64::NEG_INFINITY]
+                    [rng.below(4) as usize];
+            }
+            if !aim.floats.is_empty() && rng.below(3) == 0 {
+                let v = aim.floats[rng.below(aim.floats.len() as u64) as usize];
+                return v + [0.0, 0.0, 0.125, -0.125][rng.below(4) as usize];
+            }
             match rng.below(10) {
                 0 | 1 => 0.0,
                 2 => 1.0,
@@ -1032,6 +1085,11 @@ impl<'a> World<'a> {
                     .to_vec(),
                 kind::I2 | kind::U2 => (int(rng) as u16).to_le_bytes().to_vec(),
                 kind::I4 | kind::U4 => (int(rng) as u32).to_le_bytes().to_vec(),
+                // More than an int holds.
+                kind::I8 | kind::U8 if rng.below(8) == 0 => {
+                    let high = rng.below(1 << 20) << 32;
+                    (int(rng) as u64 ^ high).to_le_bytes().to_vec()
+                }
                 kind::I8 | kind::U8 | kind::I | kind::U => (int(rng) as u64).to_le_bytes().to_vec(),
                 kind::R4 => (float(rng) as f32).to_le_bytes().to_vec(),
                 kind::R8 => float(rng).to_le_bytes().to_vec(),
@@ -1041,7 +1099,12 @@ impl<'a> World<'a> {
             Ty::Ptr(_) | Ty::FnPtr | Ty::Unknown => vec![0; 8],
             Ty::Def { def, .. } if self.metadata.type_def(*def).is_some_and(|d| d.is_enum()) => {
                 let size = self.size(&ty).unwrap_or(4) as usize;
-                let mut b = (rng.below(5)).to_le_bytes().to_vec();
+                let n = if !aim.ints.is_empty() && rng.below(3) == 0 {
+                    aim.ints[rng.below(aim.ints.len() as u64) as usize] as u64
+                } else {
+                    rng.below(5)
+                };
+                let mut b = n.to_le_bytes().to_vec();
                 b.truncate(size);
                 b
             }
@@ -1073,7 +1136,11 @@ impl<'a> World<'a> {
 
     pub fn object_of(&mut self, ty: &Ty, depth: u32, rng: &mut Rng, arena: Arena) -> u64 {
         let ty = self.normal(ty);
-        let depth = depth.saturating_sub(1);
+        let mut depth = depth.saturating_sub(1);
+        // Objects of objects grow fast, and most are never looked at.
+        if matches!(arena, Arena::Test) && self.made() > CROWDED {
+            depth = 0;
+        }
         match &ty {
             Ty::Primitive(kind::STRING | kind::OBJECT) => {
                 const TEXTS: [&str; 6] = ["", "a", "Level_12", "0.5", "x,y;z", "Hello world"];
@@ -1081,7 +1148,10 @@ impl<'a> World<'a> {
                 return self.make_string(&t, arena);
             }
             Ty::SzArray(e) => {
-                let n = rng.below(5);
+                let n = match self.long && depth > 0 && rng.below(3) == 0 {
+                    true => 5 + rng.below(16),
+                    false => rng.below(5),
+                };
                 return self.make_array(&ty, e, n, depth, rng, arena);
             }
             Ty::Array(..) => return 0,

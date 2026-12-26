@@ -1,6 +1,6 @@
 # Fathom — IL2CPP Lift Durumu, Proje Matrisi, Kalan Eksikler ve Alternatif Karşılaştırması
 
-> **Son güncelleme:** 2026-12-26 · **Workspace testleri:** `305/305` geçti
+> **Son güncelleme:** 2026-12-27 · **Workspace testleri:** `310/310` geçti
 
 ---
 
@@ -24,33 +24,35 @@
 
 | Oyun | Metadata | Lift Edilen / Toplam | Lift % | Roslyn Derleme |
 | --- | --- | ---: | ---: | --- |
-| **Cat Block Jam** (`com.grandgames.catblockjam`) | v31 | 31.796 / 32.534 | **%97,7** | 0 hata *(Unity 2022.3 ile; Unity 6'da `FaceInfo.pointSize` artık `float`, 1 `CS0266`)* |
+| **Cat Block Jam** (`com.grandgames.catblockjam`) | v31 | 31.808 / 32.534 | **%97,8** | 0 hata *(Unity 2022.3 ile; Unity 6'da `FaceInfo.pointSize` artık `float`, 1 `CS0266`)* |
 | **Royal Smash** (`com.cyphergames.royalsmash`) | v31 | 794 / 849 | **%93,5** | 0 hata |
 | **Voxaboom** (`com.beecomgames.voxaboom`) | v31 | 1.806 / 1.880 | **%96,1** | 0 hata |
-| **Gift Sort** (`com.nar.giftsort`) | v31 | 8.467 / 8.940 | **%94,7** | 0 hata |
-| **Pack Wars** (`com.joygame.packwars`) | v31 | 10.208 / 10.760 | **%94,9** | 0 hata |
+| **Gift Sort** (`com.nar.giftsort`) | v31 | 8.472 / 8.940 | **%94,8** | 0 hata |
+| **Pack Wars** (`com.joygame.packwars`) | v31 | 10.213 / 10.760 | **%94,9** | 0 hata |
 | **Tap Arrow** (`com.tripledot.taparrow`) | v31 | 223 / 237 | **%94,1** | 0 hata |
 | **Mind Stack** (`com.unicostudio.mindstackcard`) | v31 | 2.663 / 2.825 | **%94,3** | 0 hata |
-| **Bee Colony** (`com.joygame.beecolony`) | v31 | 4.731 / 5.022 | **%94,2** | 0 hata |
-| **Whack Stack** (`com.peb.whackstack`) | v31 | 10.166 / 10.908 | **%93,2** | 1 `CS0619` *(Unity 6'da adı değişen `PhysicMaterial`)* |
+| **Bee Colony** (`com.joygame.beecolony`) | v31 | 4.732 / 5.022 | **%94,2** | 0 hata |
+| **Whack Stack** (`com.peb.whackstack`) | v31 | 10.170 / 10.908 | **%93,2** | 1 `CS0619` *(Unity 6'da adı değişen `PhysicMaterial`)* |
 | **Loop Defense** (`com.Garawell.LoopDefense`) | v31 | 7.257 / 7.872 | **%92,2** | 0 hata |
-| **Color Grass** (`com.wind.colorgrass`) | v31 (PairIP) | 13.991 / 16.143 | **%86,7** | 0 hata |
+| **Color Grass** (`com.wind.colorgrass`) | v31 (PairIP) | 13.995 / 16.143 | **%86,7** | 0 hata |
 | **Block Order** (`com.tripledot.blockorder`) | v39 | 54 / 54 | **%100,0** | 0 hata |
-| **Ant Flow** (`com.vs.antflow`) | v39 | 12.507 / 12.992 | **%96,3** | 0 hata |
+| **Ant Flow** (`com.vs.antflow`) | v39 | 12.508 / 12.992 | **%96,3** | 0 hata |
 | **Ninja Sort** (`com.mbs.ninjasort`) | v39 | 374 / 395 | **%94,7** | 0 hata |
 | **Cube Blast** (`com.rotatelab.cubeblast`) | v39 | 5.989 / 6.333 | **%94,6** | 0 hata |
 | **Tidy Up** (`com.tidyup.game`) | v39 (PairIP) | 610 / 724 | **%84,3** | 0 hata |
 | **Pile Pop** (`com.pile.pop`) | v39 (PairIP) | 3.087 / 4.638 | **%66,6** | 0 hata |
 | **Can Knockdown 3** (`pl.idreams.CanKnockdown3`) | v39 (PairIP) | 1.770 / 2.836 | **%62,4** | 0 hata |
-| **Toplam** | | 116.493 / 125.942 | **%92,5** | |
+| **Toplam** | | 116.525 / 125.942 | **%92,5** | |
 
 Korpus dışındaki 30 oyunda (her biri en çok 20.000 stüdyo metodu, `fathom decompile --csharp`, varsayılan seçim) hepsi tamamlandı: metotların %93,4'ü (235.671 / 252.313), kod baytlarının %71,2'si lift edildi. Uzun metotlar daha sık başarısız olduğu için bayt oranı daha düşük. Süre 17 sn – 3,8 dk (ortanca 88 sn), en yüksek bellek 8,0 GB.
 
 PairIP'li oyunlarda oran, bilinçli olarak lift edilmeyen şifreli metotlar yüzünden düşüktür.
 
-**Makine koduyla karşılaştırma (`tools/difftest`).** Lift edilen her metot, ARM64 koduyla aynı girdilerde (metot başına 32 deneme) çalıştırılıp çağrıları, belleği, sonucu ve istisnası karşılaştırıldı: 115.189 metottan **113.144'ü aynı, 20'si farklı**, 2.025'i belirsiz (araç metodu çalıştıramadı ya da karşılaştıramadı). Aynı çıkanlarda denemelerin %98,0'i sonuna kadar karşılaştırılabildi. Bu koşuda oyunun kullandığı kütüphaneler (`UniTask`, `mscorlib`, `System.Core`, `UnityEngine.CoreModule`) de lift edildi; onlarsız `foreach` gibi kalıplar yarıda kalıyordu. Kütüphaneler eklenince iki eski yanlış kod bulundu: bir metoda seçilen nesne yerine `null` geçiyordu (artık lift edilmiyor), iki `int`'lik bir struct'ın üst yarısı kayboluyordu (düzeltildi).
+**Makine koduyla karşılaştırma (`tools/difftest`).** Lift edilen her metot, ARM64 koduyla aynı girdilerde çalıştırılıp çağrıları, belleği, sonucu ve istisnası karşılaştırıldı (metot başına 32 deneme, tek yöne giden dalları olan metotlarda 256'ya kadar). 115.221 metottan **109.850'si aynı, 3.378'i "ince", 20'si farklı**, 1.973'ü belirsiz (araç metodu çalıştıramadı ya da karşılaştıramadı). "İnce" sonuçta fark yok, ama girdiler metodun kodunun yarısından azına ulaştı; eskiden bunlar da "aynı" sayılıyordu. Dallı 35.783 metodun 27.651'inde (%77) her dal iki yöne de gitti. Aynı çıkanlarda denemelerin %98,2'si sonuna kadar karşılaştırılabildi. Bu koşuda oyunun kullandığı kütüphaneler (`UniTask`, `mscorlib`, `System.Core`, `UnityEngine.CoreModule`) de lift edildi.
 
-**İstisna blokları (`--throw`).** `catch`/`finally` içeren her metotta çağrılar sırayla istisna fırlatıyor: 3.921 metottan **3.752'si aynı, 2'si farklı**, 167'si belirsiz. Farklı ikisi lift hatası değil (tabloda). Bu test ilk çalıştığında yanlış yazılmış istisna blokları buldu; hepsi düzeltildi ya da lift edilmiyor (9 metot, sebepleri aşağıda). Testin gücü: blokların içine bilerek konan ve çalıştırılan 1.463 hatanın 1.307'sini (%89,3) yakalıyor, yani küçük bir hata yine de gözden kaçabilir. Genel (generic) metotlar bu testte yok. Ayrıca `roundtrip/` testlerinde (gerçek Unity derlemesi) 57 programın 52'si aynı çıktıyı veriyor.
+Girdilere NaN, sonsuz, metodun kendi sabitleri ve her denemede yeni statik alanlar eklenince, önceki sürümde gözden kaçan yanlış kodlar bulundu ve düzeltildi: NaN'da ters çıkan karşılaştırmalar, yanlış alandan ya da yarım okunan değerler, kaybolan null ve sınır denetimleri.
+
+**İstisna blokları (`--throw`).** `catch`/`finally` içeren her metotta çağrılar sırayla istisna fırlatıyor: 3.926 metottan **3.814'ü aynı, 2'si farklı**, 110'u belirsiz. Farklı ikisi lift hatası değil (tabloda). Bu test ilk çalıştığında yanlış yazılmış istisna blokları buldu; hepsi düzeltildi ya da lift edilmiyor (9 metot, sebepleri aşağıda). Testin gücü: blokların içine bilerek konan ve çalıştırılan 1.463 hatanın 1.307'sini (%89,3) yakalıyor, yani küçük bir hata yine de gözden kaçabilir. Genel (generic) metotlar bu testte yok. Ayrıca `roundtrip/` testlerinde (gerçek Unity derlemesi) 58 programın 53'ü aynı çıktıyı veriyor.
 
 | Lift edilmeyen | Sebep |
 | --- | --- |
@@ -60,20 +62,16 @@ PairIP'li oyunlarda oran, bilinçli olarak lift edilmeyen şifreli metotlar yüz
 | 1 metot | Iterator'ın `fault` bloğu ayrı bir fonksiyona taşınmış |
 | 1 metot | Çağrılan metoda başka tipte bir argüman geçiyor (eskiden sessizce `null` yazılıyordu) |
 
-Kalan farkların her birine bakıldı; hiçbiri lift hatası görünmüyor:
+Kalan 20 farkın 15'i açıklandı ve lift hatası görünmüyor. Son satırdaki 5'inin sebebi henüz bulunmadı; bunlar gerçek hata olabilir. Yirmisi de önceki sürümde vardı.
 
 | Oyun (metot sayısı) | Durum |
 | --- | --- |
-| Pile Pop (4, `add_`/`remove_` olay metotları) | Makine kodunun, başarısız olamayacak bir cast'i denetlemesi |
-| Loop Defense (3), Cat Block Jam (2) | Çağrılan metodun hiç okumadığı bir argüman farklı (doğrulandı) |
-| Ant Flow (1, `Invt..ctor`) | Araçtan kaynaklı: çağrılan metot `this`'i okumuyor (doğrulandı) |
-| Ant Flow (1, `BasePopup.AnimateShow`) | Yine okunmayan bir float argüman (makine kodundan doğrulandı) |
-| Loop Defense (1, `ClipperBase.IsValidOwner`) | Araçtan kaynaklı: metodun kendi girişine dönen döngüyü çağrı sayıyor (doğrulandı) |
-| Loop Defense (1), Mind Stack (1), Color Grass (1) | İki hata birden olduğunda farklı istisna önce fırlıyor |
-| Cat Block Jam (1, `ToggleCollidersByThreshold`), Pack Wars (1, `PlaceBox`) | Çağrılan metodun okumadığı bir argüman farklı (doğrulandı) |
-| Whack Stack (1, `FrameOn`) | `Mathf.Max` makine kodunda `fmax` olmuş; yalnızca NaN'da farklı sonuç veriyor |
-| Cat Block Jam (1) | Çağrılan metot her durumda istisna fırlatıyor |
+| Loop Defense (3: iki joystick `HandleInput`, `GroupVertices`), Cat Block Jam (4: iki `StartAnimation`, `ToggleCollidersByThreshold`, `SelectObstacleMigrationKindToShow`), Pack Wars (1, `PlaceBox`), Ant Flow (2: `Invt..ctor`, `BasePopup.AnimateShow`) | Çağrılan metodun hiç okumadığı bir argüman farklı |
+| Loop Defense (1, `ClipperBase.IsValidOwner`) | Araçtan kaynaklı: metodun kendi girişine dönen döngüyü çağrı sayıyor |
+| Mind Stack (2: `SkeletonClipping.Clip`, `TimelineExtensions.Evaluate`) | İki hata birden olduğunda farklı istisna önce fırlıyor |
+| Cat Block Jam (1, `PerformLogin…`) | Çağrılan metot her durumda istisna fırlatıyor |
 | Ant Flow (1, `RankItem.ClaimPrize`) | Metot zaten istisnayla bitiyor; bir alan yazımı istisnadan önce mi sonra mı, o değişiyor |
+| Loop Defense (1, `LeanSpawnBetween.Spawn`), Pack Wars (2: `FtueOverlayView.ClearContext`, `PlaceButtonBox`), Cube Blast (1, `MetaProgressionController.Start`), Color Grass (1, `RewardInfoBubble.PositionBubble`) | **Açıklanmadı.** İkisi yalnızca NaN ya da sonsuz değerde ayrılıyor |
 
 **Iterator ve async.** Fathom'ın yazdığı C#, Roslyn'le yeniden derlenip lift edilmiş hâliyle adım adım karşılaştırıldı (`--state-machines`). Lift edilen 640 iterator'ın hepsi, async metotların yaklaşık %91'i `yield` / `await` olarak yazılıyor. Derlenen 17 oyunda (Whack Stack hariç) test edilen 1.399 iterator ve async metottan 1.377'si aynı davrandı. Farklı çıkan 2 metotta araç, birbirine benzeyen lambdaları karıştırıyor; kalan 20'si belirsiz.
 
@@ -141,7 +139,7 @@ Kalan farkların her birine bakıldı; hiçbiri lift hatası görünmüyor:
 | **Metadata Sürümleri** | **v24, v27, v29, v31, v39** (Unity 2019 – 6000.1+) | v16 – v31 (v39 topluluk fork'ları) | v24 – v31+ (v39 geriden gelir) | Dumper'a bağımlı | v16 – v29 (eski) |
 | **Custom Attributes** | v29+ tam + **v24/v27 ARM64 & ARM32/Thumb-2 generator decode** | v29+ (v24/v27 yalnızca tip/boş) | v29+ + kısmi pre-v29 | Yok | Kısmi |
 | **Platform / Mimari** | Android **ARM64 + ARM32**, iOS **Mach-O ARM64** | Android, iOS, Windows, Switch (x86/x64/ARM) | Android, iOS, Windows, Switch (x86/x64/ARM) | Tüm mimariler | Android, iOS, Windows |
-| **Kaynak Kod Doğruluğu** | 55 round-trip (51'i geçiyor) + 2 gerçek oyun kaynak-kod fidelity harness | Uygulanamaz | Test edilmiyor | Manuel | Uygulanamaz |
+| **Kaynak Kod Doğruluğu** | 58 round-trip (53'ü geçiyor) + 2 gerçek oyun kaynak-kod fidelity harness | Uygulanamaz | Test edilmiyor | Manuel | Uygulanamaz |
 
 ### Özet Konumlandırma
 - **Kod okuma & C# geri kazanım kalitesinde** Fathom şu an açık kaynak alternatiflerin belirgin biçimde **önünde**: Il2CppDumper ve Il2CppInspector hiç gövde üretmezken, Ghidra/IDA ham C pseudocode verirken ve Cpp2IL'in C# çıktısı derlenemez/ham kalırken; Fathom **Unity 2019'dan Unity 6000.1+ (v24–v39)** kadar gerçek oyunların **%85–97,6'sını Roslyn ile 0 hatayla derlenen, `UniTask`/`async`/coroutine/closure geri sarılmış C#'a** çeviriyor.
