@@ -40,8 +40,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
+
+      # Masks that can never match, such as one of an instruction's encoding.
+      - name: Check bit masks
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy --workspace --all-targets -- -A clippy::all -D clippy::bad_bit_mask
 
       - name: Run workspace tests
         run: cargo test --workspace
