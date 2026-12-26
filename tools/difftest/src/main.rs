@@ -2,7 +2,7 @@
 //! on the same made up inputs, and what they do has to be the same.
 //!
 //!   difftest <libil2cpp.so> <global-metadata.dat> <dll dir> <assembly>
-//!            [--seeds N] [--only Type.Method] [--jobs N] [--verbose]
+//!            [--seeds N] [--only Type.Method,...] [--jobs N] [--verbose]
 //!            [--mutate] [--recompiled <dll> [--state-machines]]
 //!
 //! `--mutate` checks the check: it breaks one instruction in every body and
@@ -45,7 +45,8 @@ enum Verdict {
 struct Args {
     paths: Vec<String>,
     seeds: u64,
-    only: Option<String>,
+    /// Only methods whose names hold one of these.
+    only: Vec<String>,
     jobs: usize,
     verbose: bool,
     mutate: bool,
@@ -53,11 +54,17 @@ struct Args {
     machines: bool,
 }
 
+impl Args {
+    fn skips(&self, name: &str) -> bool {
+        !self.only.is_empty() && !self.only.iter().any(|o| name.contains(o.as_str()))
+    }
+}
+
 fn main() -> Result<(), String> {
     let mut a = Args {
         paths: Vec::new(),
         seeds: 32,
-        only: None,
+        only: Vec::new(),
         jobs: 4,
         verbose: false,
         mutate: false,
@@ -70,7 +77,7 @@ fn main() -> Result<(), String> {
         match s.as_str() {
             "--seeds" => a.seeds = next()?.parse().map_err(|_| "--seeds")?,
             "--jobs" => a.jobs = next()?.parse().map_err(|_| "--jobs")?,
-            "--only" => a.only = Some(next()?),
+            "--only" => a.only = next()?.split(',').map(str::to_string).collect(),
             "--verbose" => a.verbose = true,
             "--mutate" => a.mutate = true,
             "--recompiled" => a.recompiled = Some(next()?),
@@ -354,7 +361,7 @@ fn run_all(
                                 method_args: Vec::new(),
                             };
                             let name = method_name(&w, &callee);
-                            if a.only.as_ref().is_some_and(|o| !name.contains(o.as_str())) {
+                            if a.skips(&name) {
                                 continue;
                             }
                             if r.body(m).is_none() {
@@ -420,7 +427,7 @@ fn run_machines(
             "{outer}.{}{kind}",
             metadata.type_def(t).map_or("", |d| d.name)
         );
-        if a.only.as_ref().is_some_and(|o| !name.contains(o.as_str())) {
+        if a.skips(&name) {
             continue;
         }
         if generic || !c.made(t) {
@@ -466,7 +473,7 @@ fn over_seeds(a: &Args, mut trial: impl FnMut(u64) -> Result<usize, Stop>) -> (V
         match trial(seed) {
             Ok(_) => same += 1,
             Err(Stop::Unclear(m)) => {
-                if a.verbose && a.only.is_some() {
+                if a.verbose && a.only.len() == 1 {
                     println!("  seed {seed}: unclear: {m}");
                 }
                 unclear = m;
