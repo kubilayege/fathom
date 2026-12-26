@@ -24,31 +24,31 @@
 
 | Oyun | Metadata | Lift Edilen / Toplam | Lift % | Roslyn Derleme |
 | --- | --- | ---: | ---: | --- |
-| **Cat Block Jam** (`com.grandgames.catblockjam`) | v31 | 31.680 / 32.534 | **%97,4** | 0 hata |
-| **Royal Smash** (`com.cyphergames.royalsmash`) | v31 | 792 / 849 | **%93,3** | 0 hata |
-| **Voxaboom** (`com.beecomgames.voxaboom`) | v31 | 1.789 / 1.880 | **%95,2** | 0 hata |
-| **Gift Sort** (`com.nar.giftsort`) | v31 | 8.355 / 8.940 | **%93,5** | 0 hata |
-| **Pack Wars** (`com.joygame.packwars`) | v31 | 10.086 / 10.760 | **%93,7** | 0 hata |
+| **Cat Block Jam** (`com.grandgames.catblockjam`) | v31 | 31.726 / 32.534 | **%97,5** | 0 hata |
+| **Royal Smash** (`com.cyphergames.royalsmash`) | v31 | 794 / 849 | **%93,5** | 0 hata |
+| **Voxaboom** (`com.beecomgames.voxaboom`) | v31 | 1.799 / 1.880 | **%95,7** | 0 hata |
+| **Gift Sort** (`com.nar.giftsort`) | v31 | 8.359 / 8.940 | **%93,5** | 0 hata |
+| **Pack Wars** (`com.joygame.packwars`) | v31 | 10.088 / 10.760 | **%93,8** | 0 hata |
 | **Tap Arrow** (`com.tripledot.taparrow`) | v31 | 222 / 237 | **%93,7** | 0 hata |
 | **Mind Stack** (`com.unicostudio.mindstackcard`) | v31 | 2.645 / 2.825 | **%93,6** | 0 hata |
 | **Bee Colony** (`com.joygame.beecolony`) | v31 | 4.655 / 5.022 | **%92,7** | 0 hata |
-| **Whack Stack** (`com.peb.whackstack`) | v31 | 9.974 / 10.908 | **%91,4** | 1 `CS0619` *(Unity 6'da adı değişen `PhysicMaterial`)* |
-| **Loop Defense** (`com.Garawell.LoopDefense`) | v31 | 7.112 / 7.872 | **%90,3** | 0 hata |
-| **Color Grass** (`com.wind.colorgrass`) | v31 (PairIP) | 13.897 / 16.143 | **%86,1** | 0 hata |
+| **Whack Stack** (`com.peb.whackstack`) | v31 | 10.006 / 10.908 | **%91,7** | 1 `CS0619` *(Unity 6'da adı değişen `PhysicMaterial`)* |
+| **Loop Defense** (`com.Garawell.LoopDefense`) | v31 | 7.124 / 7.872 | **%90,5** | 0 hata |
+| **Color Grass** (`com.wind.colorgrass`) | v31 (PairIP) | 13.914 / 16.143 | **%86,2** | 0 hata |
 | **Block Order** (`com.tripledot.blockorder`) | v39 | 54 / 54 | **%100,0** | 0 hata |
-| **Ant Flow** (`com.vs.antflow`) | v39 | 12.425 / 12.992 | **%95,6** | 0 hata |
+| **Ant Flow** (`com.vs.antflow`) | v39 | 12.439 / 12.992 | **%95,7** | 0 hata |
 | **Ninja Sort** (`com.mbs.ninjasort`) | v39 | 373 / 395 | **%94,4** | 0 hata |
-| **Cube Blast** (`com.rotatelab.cubeblast`) | v39 | 5.923 / 6.333 | **%93,5** | 0 hata |
+| **Cube Blast** (`com.rotatelab.cubeblast`) | v39 | 5.931 / 6.333 | **%93,7** | 0 hata |
 | **Tidy Up** (`com.tidyup.game`) | v39 (PairIP) | 603 / 724 | **%83,3** | 0 hata |
-| **Pile Pop** (`com.pile.pop`) | v39 (PairIP) | 3.051 / 4.638 | **%65,8** | 0 hata |
+| **Pile Pop** (`com.pile.pop`) | v39 (PairIP) | 3.059 / 4.638 | **%66,0** | 0 hata |
 | **Can Knockdown 3** (`pl.idreams.CanKnockdown3`) | v39 (PairIP) | 1.765 / 2.836 | **%62,2** | 0 hata |
-| **Toplam** | | 115.401 / 125.942 | **%91,6** | |
+| **Toplam** | | 115.556 / 125.942 | **%91,8** | |
 
 Korpus dışındaki 30 oyunda (her biri en çok 20.000 stüdyo metodu, `fathom decompile --csharp`, varsayılan seçim) hepsi tamamlandı: metotların %92,5'i (233.237 / 252.237), kod baytlarının %68,3'ü lift edildi. Uzun metotlar daha sık başarısız olduğu için bayt oranı daha düşük. Süre 13 sn – 6,6 dk (ortanca 140 sn), en yüksek bellek 8,1 GB.
 
 PairIP'li oyunlarda oran, bilinçli olarak lift edilmeyen şifreli metotlar yüzünden düşüktür.
 
-**Makine koduyla karşılaştırma (`tools/difftest`).** Lift edilen her metot, ARM64 koduyla aynı girdilerde (metot başına 4 deneme) çalıştırılıp çağrıları, belleği, sonucu ve istisnası karşılaştırıldı: 114.115 metottan **107.041'i aynı, 8'i farklı**, 7.066'i belirsiz (araç metodu çalıştıramadı ya da karşılaştıramadı). Kalan farklar:
+**Makine koduyla karşılaştırma (`tools/difftest`).** Lift edilen her metot, ARM64 koduyla aynı girdilerde (metot başına 4 deneme) çalıştırılıp çağrıları, belleği, sonucu ve istisnası karşılaştırıldı: 114.270 metottan **108.545'i aynı, 9'u farklı**, 5.716'sı belirsiz (araç metodu çalıştıramadı ya da karşılaştıramadı). Kalan farklar:
 
 | Oyun (metot sayısı) | Durum |
 | --- | --- |
@@ -56,6 +56,9 @@ PairIP'li oyunlarda oran, bilinçli olarak lift edilmeyen şifreli metotlar yüz
 | Ant Flow (1), Loop Defense (3) | Büyük olasılıkla araçtan kaynaklı (okunmayan float argüman, metodun kendi girişine dönen döngü); kanıtlanmadı |
 | Color Grass (1), Mind Stack (1) | İki hata birden olduğunda farklı istisna önce fırlıyor |
 | Cat Block Jam (1) | Çağrılan metot her durumda istisna fırlatıyor |
+| Cat Block Jam (1) | Araçtan kaynaklı: çağrılan metot o float parametreyi hiç okumuyor (doğrulandı) |
+
+**Iterator ve async.** Fathom'ın yazdığı C#, Roslyn'le yeniden derlenip lift edilmiş hâliyle adım adım karşılaştırıldı (`--state-machines`). Lift edilen 640 iterator'ın hepsi, async metotların yaklaşık %91'i `yield` / `await` olarak yazılıyor. Test edilen 632 iterator'dan 613'ü, 836 async metottan 831'i aynı davrandı. Farklı çıkan 1'er metotta araç, birbirine benzeyen lambdaları karıştırıyor; kalan 22'si belirsiz.
 
 **Hız.** Lift artık çekirdekler arasında paralel hazırlanıyor. Korpus koşusunda (Apple M5) Bee Colony 43 sn, Pack Wars 94 sn sürdü.
 
