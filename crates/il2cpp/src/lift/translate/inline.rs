@@ -229,6 +229,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     pinned_highs.insert(h);
                 }
             }
+            for h in &eh.handler_values {
+                let set = h.at_start.values().chain(h.after.values());
+                pinned_highs.extend(set.chain([&h.out]).filter_map(|&v| self.key(v)));
+            }
             for reloads in eh.finally_reloads.values() {
                 for &(out, ptr) in reloads {
                     if let Some(h) = self.key(out) {
@@ -516,6 +520,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // Any varnode referenced as a `finally_reload` pointer must stay materialized.
         let mut reload_ptrs: HashSet<VarnodeId> = HashSet::default();
         if let Some(ref eh) = self.eh {
+            for h in &eh.handler_values {
+                for &v in h.at_start.values().chain(h.after.values()) {
+                    reload_ptrs.insert(self.resolve_alias(v));
+                }
+            }
             for reloads in eh.finally_reloads.values() {
                 for &(_, ptr) in reloads {
                     reload_ptrs.insert(self.resolve_alias(ptr));

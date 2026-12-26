@@ -15,6 +15,7 @@ pub mod inline_copies;
 pub mod layout;
 pub mod outlined;
 pub mod runtime;
+pub mod splice;
 pub mod translate;
 mod unitask;
 
@@ -715,7 +716,10 @@ impl<'a> Lifter<'a> {
             if self.runtime.is_noreturn(target) {
                 self.session.set_no_return(target)?;
             }
-            if self.runtime.helper(target) == Some(Helper::CxaEndCatch) {
+            if matches!(
+                self.runtime.helper(target),
+                Some(Helper::CxaEndCatch | Helper::MetadataInit | Helper::MetadataInitInline)
+            ) {
                 self.session.set_no_throw(target);
             }
         }
@@ -765,9 +769,15 @@ impl<'a> Lifter<'a> {
             .ok()?;
         let runtime = &self.runtime;
         self.session
-            .analyze(address, length, thumb, &tails, &[], |f, _, _| {
-                outlined::signature(f, runtime)
-            })
+            .analyze(
+                address,
+                length,
+                thumb,
+                &tails,
+                &[],
+                &Default::default(),
+                |f, _, _| outlined::signature(f, runtime),
+            )
             .ok()
             .flatten()
     }
@@ -929,11 +939,19 @@ impl<'a> Lifter<'a> {
         let thumb = self.runtime.is_thumb(address);
         let (targets, tails) = self.runtime.calls(address);
         self.define_callees(targets)?;
+        let length = self.runtime.extent(address);
+        let spliced = splice::plan(&self.runtime, address, length, &eh_sites, &eh_unwind_only);
+        let (eh_sites, eh_unwind_only, splices) = match spliced {
+            Some(plan) => {
+                self.define_callees(plan.targets)?;
+                (plan.sites, plan.unwind_only, plan.splices)
+            }
+            None => (eh_sites, eh_unwind_only, Default::default()),
+        };
         let proto = self.proto(method).ok_or("prototype")?;
         self.session
             .define(address, &format!("m{method}"), Some(&proto))?;
         self.defined.insert(address);
-        let length = self.runtime.extent(address);
         let mut kept_slots = HashSet::default();
         for _ in 0..16 {
             let fixed = self.session.fixed_calls(address);
@@ -959,6 +977,7 @@ impl<'a> Lifter<'a> {
                 thumb,
                 &tails,
                 &eh_sites,
+                &splices,
                 |f, arch, calls| {
                     if dump {
                         eprintln!("== {} at {address:#x}\n{}", m.name, dump::function(f, arch));
@@ -984,6 +1003,7 @@ impl<'a> Lifter<'a> {
                     )
                     .with_unwind_only(&eh_unwind_only)
                     .with_kept_slots(&kept_slots)
+                    .with_splices(&splices)
                     .run()
                 },
             )?;
@@ -1185,11 +1205,15 @@ impl<'a> Lifter<'a> {
         let length = self.runtime.extent(address);
         let runtime = &self.runtime;
         let started = std::time::Instant::now();
-        let template = self
-            .session
-            .analyze(address, length, thumb, &tails, &[], |f, arch, _| {
-                ctors::extract(f, arch, &sig, runtime)
-            });
+        let template = self.session.analyze(
+            address,
+            length,
+            thumb,
+            &tails,
+            &[],
+            &Default::default(),
+            |f, arch, _| ctors::extract(f, arch, &sig, runtime),
+        );
         let entry = self
             .stats
             .analyses
@@ -1314,18 +1338,26 @@ impl<'a> Lifter<'a> {
             let started = std::time::Instant::now();
             let tmpl = self
                 .session
-                .analyze(address, length, thumb, &tails, &[], |f, arch, _| {
-                    ext_templates::extract(
-                        f,
-                        arch,
-                        runtime,
-                        class,
-                        &canonical_owner_ty,
-                        method,
-                        &class_rgctx,
-                        static_fields_off,
-                    )
-                })
+                .analyze(
+                    address,
+                    length,
+                    thumb,
+                    &tails,
+                    &[],
+                    &Default::default(),
+                    |f, arch, _| {
+                        ext_templates::extract(
+                            f,
+                            arch,
+                            runtime,
+                            class,
+                            &canonical_owner_ty,
+                            method,
+                            &class_rgctx,
+                            static_fields_off,
+                        )
+                    },
+                )
                 .ok()
                 .flatten();
             let entry = self

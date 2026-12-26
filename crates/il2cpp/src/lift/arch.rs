@@ -93,6 +93,24 @@ pub trait Arch: Sync {
         self.calls(image, address, end)
     }
 
+    /// The direct calls in the code from `address` to `end`: (where, target).
+    fn call_sites(&self, _image: &Image, _address: u64, _end: u64) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
+
+    /// Whether the code from `address` to `end` reads the first word of what
+    /// its first argument points at and tests it against zero right away.
+    fn tests_first_word_of_argument(&self, _image: &Image, _address: u64, _end: u64) -> bool {
+        false
+    }
+
+    /// The code of the function at `address` that puts the stack pointer and
+    /// every register it saved back and returns, `None` when it is not one
+    /// run of instructions.
+    fn epilogue(&self, _image: &Image, _address: u64, _end: u64) -> Option<(u64, u64)> {
+        None
+    }
+
     /// Where a thin wrapper (a jump, or a frame around one call) leads.
     fn unwrap(&self, image: &Image, address: u64) -> u64;
 
@@ -433,6 +451,58 @@ fn code_word(image: &Image, address: u64) -> Option<u32> {
         .flatten()
 }
 
+/// The first run of instructions of a function that puts back every register
+/// it saved, and the stack pointer, and returns.
+fn epilogue_of(words: &[u32]) -> Option<(usize, usize)> {
+    const RET: u32 = 0xd65f_03c0;
+    // What a load or store of one or two 64-bit registers through `sp`
+    // moves: bit n for `xN`, bit 32 + n for `dN`.
+    let moved = |w: u32, load: bool| -> Option<u64> {
+        if w >> 5 & 0x1f != 31 || (w & 1 << 22 != 0) != load {
+            return None;
+        }
+        let vector = if w & 1 << 26 != 0 { 32 } else { 0 };
+        let first = 1u64 << ((w & 0x1f) + vector);
+        let second = 1u64 << ((w >> 10 & 0x1f) + vector);
+        // `ldp`/`stp`: at an offset, or writing `sp` back.
+        if matches!(w >> 22 & 0x3f9, 0x2a0 | 0x2a1 | 0x1b0 | 0x1b1) {
+            return Some(first | second);
+        }
+        // `ldr`/`str`, the same.
+        let one = match w >> 22 & 0x3ef {
+            0x3e4 | 0x3e5 => true,
+            0x3e0 | 0x3e1 => w >> 21 & 1 == 0 && w >> 10 & 1 == 1,
+            _ => false,
+        };
+        one.then_some(first)
+    };
+    let adds_to_sp = |w: u32| w & 0xff80_03ff == 0x9100_03ff;
+    // What a function has to put back: x19-x30 and d8-d15.
+    let kept = 0x7ff8_0000u64 | 0xff00 << 32;
+    let saved = words
+        .iter()
+        .take_while(|&&w| !is_bl(w))
+        .filter_map(|&w| moved(w, false))
+        .fold(0, |a, b| a | b)
+        & kept;
+    words.iter().enumerate().find_map(|(ret, &w)| {
+        if w != RET {
+            return None;
+        }
+        let (mut start, mut restored) = (ret, 0u64);
+        while start > 0 {
+            let w = words[start - 1];
+            match moved(w, true) {
+                Some(registers) => restored |= registers,
+                None if adds_to_sp(w) => {}
+                None => break,
+            }
+            start -= 1;
+        }
+        (saved & !restored == 0).then_some((start, ret + 1))
+    })
+}
+
 /// `bti` landing pads and the return address signing `-mbranch-protection`
 /// adds (`paciasp` / `autiasp`, or the B key's). They compute nothing the
 /// code around them reads.
@@ -550,6 +620,51 @@ impl Arch for Arm64 {
             at += 4;
         }
         (targets, tails)
+    }
+
+    fn call_sites(&self, image: &Image, address: u64, end: u64) -> Vec<(u64, u64)> {
+        (address..end)
+            .step_by(4)
+            .filter_map(|at| {
+                let word = code_word(image, at)?;
+                is_bl(word).then(|| (at, branch_target(word, at)))
+            })
+            .collect()
+    }
+
+    fn tests_first_word_of_argument(&self, image: &Image, address: u64, end: u64) -> bool {
+        // The registers that hold the argument.
+        let mut holds = vec![0u32];
+        for at in (address..end).step_by(4) {
+            let Some(word) = code_word(image, at) else {
+                return false;
+            };
+            // `mov xD, x0`
+            if word & 0xffff_ffe0 == 0xaa00_03e0 && at < address + 0x40 {
+                holds.push(word & 0x1f);
+            }
+            // `ldr xT, [xN]`, then `cbz`/`cbnz xT`
+            if word & 0xffff_fc00 == 0xf940_0000 && holds.contains(&(word >> 5 & 0x1f)) {
+                let read = word & 0x1f;
+                let tested = (1..=3).any(|k| {
+                    code_word(image, at + 4 * k)
+                        .is_some_and(|w| w & 0xfe00_0000 == 0xb400_0000 && w & 0x1f == read)
+                });
+                if tested {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn epilogue(&self, image: &Image, address: u64, end: u64) -> Option<(u64, u64)> {
+        let words: Vec<u32> = (address..end)
+            .step_by(4)
+            .map(|at| code_word(image, at))
+            .collect::<Option<_>>()?;
+        let (start, end) = epilogue_of(&words)?;
+        Some((address + 4 * start as u64, address + 4 * end as u64))
     }
 
     /// Follows thin wrappers: `b X`, or `str x30, [sp, #-16]!` with at
@@ -2757,6 +2872,45 @@ fn decode_float_op(word: u32) -> Option<FloatOp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_epilogue_that_puts_back_what_was_saved() {
+        let code = [
+            0xa9be_4ff4, // stp x20, x19, [sp, #-32]!
+            0xf900_0bfe, // str x30, [sp, #16]
+            0xaa00_03f3, // mov x19, x0
+            0x9400_0010, // bl
+            0xf940_0bfe, // ldr x30, [sp, #16]
+            0xa8c2_4ff4, // ldp x20, x19, [sp], #32
+            0xd65f_03c0, // ret
+            0xaa13_03e0, // mov x0, x19
+        ];
+        assert_eq!(epilogue_of(&code), Some((4, 7)));
+        // Without the load of x30 it is not whole.
+        let mut part = code;
+        part[4] = 0xd503_201f;
+        assert_eq!(epilogue_of(&part), None);
+        // Nothing saved: the return alone.
+        assert_eq!(epilogue_of(&[0xaa13_03e0, 0xd65f_03c0]), Some((1, 2)));
+    }
+
+    #[test]
+    fn an_epilogue_puts_back_floating_point_registers() {
+        let code = [
+            0xd100_83ff, // sub sp, sp, #32
+            0x6d01_23e9, // stp d9, d8, [sp, #16]
+            0xf900_03fe, // str x30, [sp]
+            0x9400_0010, // bl
+            0x6d41_23e9, // ldp d9, d8, [sp, #16]
+            0xf940_03fe, // ldr x30, [sp]
+            0x9100_83ff, // add sp, sp, #32
+            0xd65f_03c0, // ret
+        ];
+        assert_eq!(epilogue_of(&code), Some((4, 8)));
+        let mut part = code;
+        part[4] = 0xd503_201f;
+        assert_eq!(epilogue_of(&part), None);
+    }
 
     #[test]
     fn decodes_arm64_float_rounding_instructions() {

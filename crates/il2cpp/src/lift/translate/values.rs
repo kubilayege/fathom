@@ -31,6 +31,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         {
             return Ok(Sem::Value);
         }
+        if self.eh.is_none() && !self.eh_sites.is_empty() && self.is_caught_exception(v) {
+            return Ok(Sem::Value);
+        }
         // A stepped pointer read after its step: the counter has stepped too.
         if let Some(h) = self.induction_step.get(&v)
             && let Some(ind) = self.inductions.get(h)
@@ -171,6 +174,20 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
             _ => {}
+        }
+        // A slot of an outlined `finally`'s frame, which holds the address of
+        // a local for as long as the frame is used.
+        if self.splices.is_some_and(|s| !s.is_empty())
+            && matches!(op.code(), OpCode::Multiequal | OpCode::Indirect)
+            && self.space(v) == "stack"
+            && i64::from(self.f.vn(v).get_size()) == self.layout.ptr_size
+            && let Some(eh_parse::Invariant::StackAddr(at)) = self.invariant_behind(v)
+        {
+            return Ok(Sem::Addr(Addr {
+                base: Base::Stack(at),
+                offset: 0,
+                index: None,
+            }));
         }
         Ok(match op.code() {
             // A register a call clobbers holds nothing.
@@ -707,6 +724,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 .map_or(Sem::Ignore, Sem::Usage),
                         }
                     }
+                    // A test in a handler that is written with its dispatch.
+                    Some(Helper::IsAssignableFrom) if self.eh.is_some() => Sem::Value,
                     Some(
                         Helper::CxaBeginCatch
                         | Helper::CxaAllocateException
@@ -1142,9 +1161,45 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }))
     }
 
+    /// The incoming value a stack slot was given and still holds at `v`,
+    /// when it is given no other. Only for what no call can change through
+    /// the slot's address: C# has no reference to a reference.
+    fn kept_input(&self, v: VarnodeId) -> Option<VarnodeId> {
+        let mut found = None;
+        let mut seen: HashSet<VarnodeId> = HashSet::default();
+        let mut work = vec![v];
+        while let Some(x) = work.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if self.is_reg_input(x) {
+                if *found.get_or_insert(x) != x {
+                    return None;
+                }
+                continue;
+            }
+            if seen.len() > 512 {
+                return None;
+            }
+            let op = self.def(x)?;
+            match op.code() {
+                OpCode::Copy | OpCode::Cast | OpCode::Indirect => work.push(op.get_in(0)),
+                OpCode::Multiequal => work.extend((0..op.num_input()).map(|i| op.get_in(i))),
+                _ => return None,
+            }
+        }
+        found
+    }
+
     /// The `ref` or `out` parameter `v` is, through copies and casts.
     pub(super) fn byref_arg(&mut self, v: VarnodeId) -> R<Option<u16>> {
-        let r = self.root(v);
+        let mut r = self.root(v);
+        if self.space(r) == "stack"
+            && self.sig.params.iter().any(|p| p.ty.by_ref)
+            && let Some(input) = self.kept_input(r)
+        {
+            r = input;
+        }
         if (self.is_reg_input(r) || matches!(self.stack_param_of(r)?, Some(StackParam::Whole(_))))
             && let Some(a) = self.input_arg(r)?
             && self.sig.params[a as usize].ty.by_ref
@@ -1179,16 +1234,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         address.is_some_and(|address| image.is_pairip_encrypted_usage(address))
     }
 
-    fn is_pairip_usage_value(&mut self, v: VarnodeId) -> bool {
+    pub(super) fn is_pairip_usage_value(&mut self, v: VarnodeId) -> bool {
         if self.f.vn(v).get_size() != 8 {
             return false;
         }
         if let Ok(Sem::Global(g)) = self.sem(v) {
             return self.rt.image.is_pairip_encrypted_usage(g);
         }
-        self.def(self.root(v))
-            .filter(|op| op.code() == OpCode::Load)
-            .is_some_and(|op| self.is_pairip_usage_address(op.get_in(1)))
+        self.def(self.root(v)).is_some_and(|op| match op.code() {
+            OpCode::Load => self.is_pairip_usage_address(op.get_in(1)),
+            OpCode::Call => {
+                matches!(
+                    self.rt.helper(self.target(op)),
+                    Some(Helper::MetadataInit | Helper::MetadataInitInline)
+                ) && op.num_input() >= 2
+                    && self.is_pairip_usage_address(op.get_in(1))
+            }
+            _ => false,
+        })
     }
 
     /// Resolves the declaring type of a `MethodSpec` index, instantiating
@@ -1939,6 +2002,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         {
             return Ok(Some(arms[ai].catch_ty.clone()));
         }
+        if self.eh.is_none()
+            && !self.eh_sites.is_empty()
+            && self.is_caught_exception(v)
+            && let Some(def) = self.rt.library_type("Exception")
+        {
+            return Ok(Some(Ty::Def {
+                def,
+                value_type: false,
+            }));
+        }
+        // A parameter an outlined `finally` reads from its frame, round a
+        // loop too.
+        if self.splices.is_some_and(|s| !s.is_empty())
+            && self.space(v) == "stack"
+            && let Some(input) = self.kept_input(v)
+        {
+            return self.ty(input);
+        }
         let n = self.f.vn(v);
         if !n.is_constant() {
             match self.sem(v)? {
@@ -2124,6 +2205,30 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 Sem::PlaceAddr(ty) => Some(ty),
                 _ => match self.place_of(op.get_in(1))? {
                     Some(Place::Length(_)) => Some(Ty::Primitive(kind::I4)),
+                    // A local an outlined `finally` reads through its frame.
+                    Some(Place::Stack(slot)) if self.splices.is_some_and(|s| !s.is_empty()) => {
+                        match self.stack_types.get(&slot).cloned() {
+                            Some(ty) => Some(ty),
+                            None => {
+                                let of_slot: Vec<VarnodeId> = (self.members.values().flatten())
+                                    .copied()
+                                    .filter(|&m| {
+                                        self.space(m) == "stack"
+                                            && self.f.vn(m).get_offset() == slot
+                                            && self.f.vn(m).get_size() == size as i32
+                                    })
+                                    .collect();
+                                let mut found = None;
+                                for m in of_slot {
+                                    found = self.ty(m)?;
+                                    if found.is_some() {
+                                        break;
+                                    }
+                                }
+                                found
+                            }
+                        }
+                    }
                     Some(p) => {
                         let p = if self.has_union_siblings(&p) {
                             let want = self.use_type(v, 0)?;
@@ -2172,6 +2277,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     Some(c) => Some(c.ret.clone()),
                     None => match self.rt.helper(target) {
                         Some(Helper::Box) => Some(Ty::Primitive(kind::OBJECT)),
+                        Some(Helper::IsAssignableFrom) => Some(Ty::Primitive(kind::BOOLEAN)),
                         Some(Helper::MetadataInitInline)
                             if op.num_input() >= 2
                                 && self.sem(op.get_in(1))? == Sem::StringAddr =>
@@ -2258,7 +2364,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 match self
                     .rt
                     .arch
-                    .float_op(self.rt.image, op.get_addr().get_offset())
+                    .float_op(self.rt.image, self.code_address(op.get_addr().get_offset()))
                 {
                     Some(FloatOp::FloatToFloat { single, .. }) => {
                         Some(Ty::Primitive(if single { kind::R4 } else { kind::R8 }))

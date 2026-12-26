@@ -1096,6 +1096,28 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     Ok(())
                 }
+                // A handler's own test of what it caught: `e is T`.
+                Helper::IsAssignableFrom => {
+                    let Ok(ty) = self.resolve_catch_ty(op.get_in(1)) else {
+                        if self.is_pairip_usage_value(op.get_in(1)) {
+                            fail!("metadata usage encrypted by PairIP");
+                        }
+                        fail!("a type test against an unknown class");
+                    };
+                    let Sem::Klass(object) = self.sem(op.get_in(2))? else {
+                        fail!("a type test of an unknown object's class");
+                    };
+                    self.load(object, Some(&Ty::Primitive(kind::OBJECT)))?;
+                    let token = self.e.type_def_or_ref(&ty);
+                    self.asm.isinst(token);
+                    self.asm.ldnull();
+                    self.asm.compare(3);
+                    match op.get_out() {
+                        Some(v) if self.is_needed(v) => self.store(v)?,
+                        _ => self.asm.pop(),
+                    }
+                    Ok(())
+                }
                 Helper::Box => {
                     let Some(ty) = self.class_ty_of(op.get_in(1))? else {
                         fail!("box of an unknown class");

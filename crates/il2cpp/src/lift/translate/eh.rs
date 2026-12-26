@@ -7,6 +7,7 @@
 //! exception clauses, or return `Err("exception handling not supported")`.
 //! Silently dropping handlers is never permitted.
 
+use super::handler_values::HandlerValue;
 use super::*;
 use crate::lift::ghidra::is_eh_cond_addr;
 use std::collections::{BTreeMap, VecDeque};
@@ -76,6 +77,8 @@ pub(super) struct EhPlan {
     /// `finally` entry because clang hoisted the load out of the normal path
     /// and placed a reload inside the unemitted landing pad.
     pub finally_reloads: HashMap<i32, Vec<(VarnodeId, VarnodeId)>>,
+    /// Merges of what a register held at each call that throws to a `catch`.
+    pub handler_values: Vec<HandlerValue>,
     /// `Call` ops inside a `catch` handler that rethrow the active exception.
     pub rethrow_calls: HashSet<OpId>,
     /// Synthetic 0-op blocks that emit a single CIL `rethrow` (cloned from a
@@ -99,6 +102,9 @@ pub(super) struct EhPlan {
     /// A jump into the entry from outside the region sets the local and
     /// branches (or `leave`s) to the dispatcher instead.
     pub entry_of: HashMap<i32, (i32, usize)>,
+    /// Dispatcher of a `try` inside a dispatched one -> the dispatcher whose
+    /// local it reads.
+    pub dispatch_after: HashMap<i32, i32>,
     /// First blocks of `try` regions that start with code no handler's
     /// call-site range covers: the index of the op the `try` starts at.
     pub split_entries: HashMap<i32, usize>,
@@ -456,6 +462,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// Builds and validates the complete [`EhPlan`] for a method that has
     /// `.eh_frame` exception handlers. Returns `Err("exception handling not supported")`
     /// on any pattern that cannot be lowered cleanly and soundly to ECMA-335 CIL.
+    ///
+    /// With `store_and_go_on`, a landing pad that is no dispatch over catch
+    /// types is written as what it does: `catch (Exception e)` that keeps `e`
+    /// in a variable and goes on with the code after the `try`, which throws
+    /// it at the end of the `finally`. With `whole_dispatch`, so is one that
+    /// is a dispatch: its type tests become part of the handler.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_eh(
         &mut self,
@@ -468,6 +480,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         eh_cbranch_ops: HashSet<OpId>,
         lp_begin_ops: HashMap<i32, OpId>,
         transferred_seeds: &HashMap<i32, i32>,
+        store_and_go_on: bool,
+        whole_dispatch: bool,
     ) -> R<EhPlan> {
         // 0. Strip ARM64 stack-protector canary checks (`mrs tpidr_el0`, load
         //    at `+0x28`, compare with stack canary slot, branch to
@@ -522,13 +536,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let mut pre_active_ex_count_slots: HashSet<u64> = HashSet::default();
         let mut raw_catch_entries: Vec<(usize, usize, i32, HashSet<VarnodeId>)> = Vec::new();
         let mut dup_finally_blocks: Vec<HashSet<i32>> = Vec::new();
+        // The landing pads emitted as the start of a handler that goes on
+        // with normal code.
+        let mut stored_lps: HashSet<i32> = HashSet::default();
 
         for &lp in &all_lps {
             let begin_op = lp_begin_ops[&lp];
             let wrapper_vns = self.wrapper_varnodes(begin_op);
-            if let Some((arms, excl, h_ex, h_counts)) =
-                self.parse_catch_chain(lp, &wrapper_vns, by_block, successors)?
-            {
+            let chain = match whole_dispatch {
+                true => None,
+                false => self.parse_catch_chain(lp, &wrapper_vns, by_block, successors)?,
+            };
+            if let Some((arms, excl, h_ex, h_counts)) = chain {
                 lp_dispatch_blocks.insert(lp, excl.clone());
                 excluded_blocks.extend(excl);
                 hoisted_ex_vns.extend(h_ex);
@@ -546,14 +565,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     });
                 }
                 parsed_regions.push((lp, HashSet::default(), HandlerKind::Catches(catch_arms)));
-            } else if let Some((fin, excl, ef_ops, reloads)) = self.parse_finally_lp(
-                lp,
-                &wrapper_vns,
-                by_block,
-                by_index,
-                successors,
-                &pre_dropped_ops,
-            )? {
+            } else if !store_and_go_on
+                && let Some((fin, excl, ef_ops, reloads)) = self.parse_finally_lp(
+                    lp,
+                    &wrapper_vns,
+                    by_block,
+                    by_index,
+                    successors,
+                    &pre_dropped_ops,
+                )?
+            {
                 lp_dispatch_blocks.insert(lp, excl.clone());
                 excluded_blocks.extend(excl);
                 endfinally_ops.extend(ef_ops);
@@ -575,6 +596,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     &normal_reached,
                     &pre_dropped_ops,
                 )?
+                .filter(|(arm, ..)| {
+                    // Not when another handler goes on in its blocks.
+                    !store_and_go_on
+                        || arm.blocks.iter().filter(|&&b| b != lp).all(|b| {
+                            by_index.get(b).is_none_or(|&id| {
+                                let fb = self.f.block(id);
+                                (0..fb.size_in())
+                                    .all(|i| arm.blocks.contains(&self.block_index(fb.get_in(i))))
+                            })
+                        })
+                })
             {
                 lp_dispatch_blocks.insert(lp, HashSet::from_iter([lp]));
                 pre_dropped_ops.extend(drop_ops);
@@ -583,6 +615,24 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     successors.insert(src, vec![dst]);
                 }
                 dup_finally_blocks.push(arm.blocks.clone());
+                parsed_regions.push((lp, HashSet::default(), HandlerKind::Catches(vec![arm])));
+            } else if (store_and_go_on || whole_dispatch)
+                && by_block.get(&lp).is_some_and(|ops| ops.contains(&begin_op))
+                && let Some(catch_ty) = self.rt.library_type("Exception").map(|def| Ty::Def {
+                    def,
+                    value_type: false,
+                })
+            {
+                pre_dropped_ops.insert(begin_op);
+                raw_catch_entries.push((parsed_regions.len(), 0, lp, wrapper_vns.clone()));
+                stored_lps.insert(lp);
+                let arm = CatchArm {
+                    catch_ty,
+                    entry: lp,
+                    blocks: HashSet::default(),
+                    wrapper_vns,
+                    ex_local: None,
+                };
                 parsed_regions.push((lp, HashSet::default(), HandlerKind::Catches(vec![arm])));
             } else {
                 eh_fail!("step14");
@@ -721,14 +771,94 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
             reach_from_arm.push(r);
         }
+        // The arms of a `try` that is wholly inside another arm (the one a
+        // `when` filter's own exceptions end in, say): where both go on
+        // together is still inside the outer arm.
+        let throwing: Vec<Vec<i32>> = raw_catch_entries
+            .iter()
+            .map(|&(ridx, ..)| {
+                let lp = parsed_regions[ridx].0;
+                eh_seed_lps
+                    .iter()
+                    .filter(|&(b, &to)| {
+                        // Not the raises folded into a check.
+                        to == lp
+                            && (normal_reached.contains(b)
+                                || reach_from_arm.iter().any(|r| r.contains(b)))
+                    })
+                    .map(|(&b, _)| b)
+                    .collect()
+            })
+            .collect();
+        // Not where the `try` would start with the handler, which has to take
+        // the exception first: that `try` goes around the outer one instead.
+        let mut direct: Vec<Vec<bool>> = reach_from_arm
+            .iter()
+            .zip(&raw_catch_entries)
+            .map(|(reach, &(_, _, start, _))| {
+                throwing
+                    .iter()
+                    .map(|seeds| {
+                        !seeds.is_empty() && seeds.iter().all(|&b| b != start && reach.contains(&b))
+                    })
+                    .collect()
+            })
+            .collect();
+        // The regions whose type tests throw on to each arm's `try`, which is
+        // therefore around them: in the outer arm only if they are.
+        let passes_on: Vec<Vec<usize>> = raw_catch_entries
+            .iter()
+            .map(|&(ridx, ..)| {
+                let to = parsed_regions[ridx].0;
+                raw_catch_entries
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &(from, ..))| {
+                        let from = parsed_regions[from].0;
+                        from != to
+                            && lp_dispatch_blocks.get(&from).is_some_and(|bs| {
+                                bs.iter().any(|b| eh_seed_lps.get(b) == Some(&to))
+                            })
+                    })
+                    .map(|(from, _)| from)
+                    .collect()
+            })
+            .collect();
         // Blocks reachable from multiple distinct catch arms belong outside both
         // arms (shared post-catch tail / epilogue).
-        let mut arm_block_counts: HashMap<i32, usize> = HashMap::default();
-        for set in &reach_from_arm {
-            for &b in set {
-                *arm_block_counts.entry(b).or_default() += 1;
+        let only_from = |holds: &[Vec<bool>], i: usize, b: i32| {
+            reach_from_arm
+                .iter()
+                .enumerate()
+                .all(|(k, reach)| k == i || !reach.contains(&b) || holds[i][k] && !holds[k][i])
+        };
+        let holds = loop {
+            let mut holds = direct.clone();
+            for via in 0..holds.len() {
+                for i in 0..holds.len() {
+                    if holds[i][via] {
+                        for k in 0..holds.len() {
+                            holds[i][k] |= holds[via][k];
+                        }
+                    }
+                }
             }
-        }
+            let mut same = true;
+            for (i, row) in direct.iter_mut().enumerate() {
+                for (k, inside) in row.iter_mut().enumerate() {
+                    if *inside
+                        && (passes_on[k].iter().any(|&from| !holds[i][from])
+                            || throwing[k].iter().any(|&b| !only_from(&holds, i, b)))
+                    {
+                        *inside = false;
+                        same = false;
+                    }
+                }
+            }
+            if same {
+                break holds;
+            }
+        };
         let mut shared_catch_tails: HashSet<i32> = HashSet::default();
         for (i, &(ridx, aidx, arm_entry, ref wrapper_vns)) in raw_catch_entries.iter().enumerate() {
             if let Some(synth) = tail_merged_arm[i] {
@@ -738,10 +868,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 continue;
             }
-            let exclusive: HashSet<i32> = reach_from_arm[i]
+            let exclusive: HashSet<i32> = reach_from_arm
                 .iter()
-                .copied()
-                .filter(|b| arm_block_counts[b] == 1)
+                .enumerate()
+                .filter(|&(k, _)| k == i || holds[i][k] && !holds[k][i])
+                .flat_map(|(_, reach)| reach.iter().copied())
+                .filter(|&b| only_from(&holds, i, b))
                 .collect();
             if !exclusive.contains(&arm_entry) {
                 // Clang merged multiple identical catch arms (e.g.
@@ -884,6 +1016,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 HandlerKind::Finally(fin) => {
                     probe.extend(fin.blocks.iter().copied());
                 }
+            }
+            // The exception a handler keeps is thrown at the end of the
+            // `finally`, which is in every `try` around this one.
+            if stored_lps.contains(&inner_lp) {
+                probe.extend(self.throws_of(&lp_begin_ops[&inner_lp], by_block));
             }
             for b in probe {
                 if let Some(&outer_lp) = eh_seed_lps.get(&b)
@@ -1438,6 +1575,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         // already belongs to another dispatcher.
         let mut entry_dispatch: HashMap<i32, (Vec<i32>, Option<u16>)> = HashMap::default();
         let mut entry_of: HashMap<i32, (i32, usize)> = HashMap::default();
+        let mut dispatch_after: HashMap<i32, i32> = HashMap::default();
         {
             let finally_blocks: HashSet<i32> = regions
                 .iter()
@@ -1546,6 +1684,85 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     entry_of.insert(e, (d, i));
                 }
                 entry_dispatch.insert(d, (entries, None));
+                done.push(try_set);
+            }
+            // A `try` entered in several places too, inside one that has a
+            // dispatcher now: every jump into it goes through that one, which
+            // goes on to a dispatcher of its own, reading the same local.
+            let mut through: HashMap<i32, i32> =
+                entry_of.iter().map(|(&e, &(d, _))| (e, d)).collect();
+            for ri in (0..regions.len()).rev() {
+                let try_set = regions[ri].try_blocks.clone();
+                if done.contains(&try_set) || try_set.contains(&entry) {
+                    continue;
+                }
+                let entries = region_entries(entry, &live_blocks, successors, &try_set);
+                let firsts: HashSet<Option<(i32, i32)>> = entries
+                    .iter()
+                    .map(|e| Some((entry_of.get(e)?.0, *through.get(e)?)))
+                    .collect();
+                let (true, Some(&Some((outer, last)))) =
+                    (entries.len() > 1 && firsts.len() == 1, firsts.iter().next())
+                else {
+                    continue;
+                };
+                // Only from outside the dispatched `try`, which is around
+                // this one: a jump inside it sets no local.
+                let around = regions
+                    .iter()
+                    .filter(|r| r.try_blocks.contains(&outer))
+                    .min_by_key(|r| r.try_blocks.len());
+                let sound = around.is_some_and(|r| {
+                    try_set.is_subset(&r.try_blocks)
+                        && !try_set.contains(&last)
+                        && live_blocks.iter().all(|b| {
+                            !r.try_blocks.contains(b)
+                                || try_set.contains(b)
+                                || successors
+                                    .get(b)
+                                    .is_none_or(|ss| ss.iter().all(|s| !entries.contains(s)))
+                        })
+                });
+                if !sound {
+                    continue;
+                }
+                let d = next_synth;
+                next_synth -= 1;
+                for r in regions.iter_mut() {
+                    if try_set.is_subset(&r.try_blocks) {
+                        r.try_blocks.insert(d);
+                    }
+                    match &mut r.handler {
+                        HandlerKind::Catches(arms) => {
+                            for a in arms.iter_mut() {
+                                if try_set.is_subset(&a.blocks) {
+                                    a.blocks.insert(d);
+                                }
+                            }
+                        }
+                        HandlerKind::Finally(fin) => {
+                            if try_set.is_subset(&fin.blocks) {
+                                fin.blocks.insert(d);
+                            }
+                        }
+                    }
+                }
+                live_blocks.insert(d);
+                let all = &mut entry_dispatch.get_mut(&last).unwrap().0;
+                // Those it is never entered with go anywhere in the `try`.
+                let any = *entries.iter().min().unwrap();
+                let own = all
+                    .iter()
+                    .map(|e| if entries.contains(e) { *e } else { any })
+                    .collect();
+                for e in all.iter_mut().filter(|e| entries.contains(e)) {
+                    *e = d;
+                }
+                for &e in &entries {
+                    through.insert(e, d);
+                }
+                entry_dispatch.insert(d, (own, None));
+                dispatch_after.insert(d, outer);
                 done.push(try_set);
             }
         }
@@ -1696,10 +1913,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     if r.try_blocks.contains(&s) {
                         // A jump from outside a dispatched region enters at
                         // its dispatcher.
-                        match entry_of.get(&s) {
-                            Some(&(d, _)) if r.try_blocks.contains(&d) => entries.insert(d),
-                            _ => entries.insert(s),
-                        };
+                        let mut at = entry_of.get(&s).copied();
+                        while let Some((d, i)) = at
+                            && !r.try_blocks.contains(&d)
+                        {
+                            let next = entry_dispatch[&d].0[i];
+                            at = entry_dispatch.contains_key(&next).then_some((next, i));
+                        }
+                        entries.insert(at.map_or(s, |(d, _)| d));
                     }
                 }
             }
@@ -1766,6 +1987,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                     }
                                     Some(Helper::CxaRethrow) => {
                                         rethrow_calls.insert(o);
+                                    }
+                                    Some(Helper::CxaThrow)
+                                        if stored_lps.contains(&r.lp)
+                                            && let Some(gone) =
+                                                self.throws_again(op, &arm.wrapper_vns) =>
+                                    {
+                                        rethrow_calls.insert(o);
+                                        dropped_ops.extend(gone);
                                     }
                                     _ => {}
                                 },
@@ -1866,7 +2095,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         )
                     )
                 {
-                    eh_fail!("step30");
+                    eh_fail!(format!(
+                        "step30: {:?} in block {b}",
+                        self.rt.helper(self.target(op))
+                    ));
                 }
             }
         }
@@ -1914,10 +2146,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
-        for r in &regions {
+        // Those emitted are part of their handlers.
+        lp_blocks.retain(|b| !stored_lps.contains(b));
+        let written: HashSet<i32> = order.iter().copied().collect();
+        let mut handler_values: Vec<HandlerValue> = Vec::new();
+        for (ri, r) in regions.iter().enumerate() {
             let HandlerKind::Catches(arms) = &r.handler else {
                 continue;
             };
+            let goes_on = stored_lps.contains(&r.lp);
             for arm in arms {
                 let read_in_arm = |t: &Self, v: VarnodeId| -> bool {
                     let mut work = vec![(v, 0)];
@@ -1925,7 +2162,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         for &u in t.f.vn(x).descend() {
                             let uop = t.op(u);
                             let ub = uop.get_parent().map(|b| t.block_index(b));
-                            if ub.is_some_and(|b| arm.blocks.contains(&b))
+                            if ub.is_some_and(|b| goes_on || arm.blocks.contains(&b))
                                 && !dropped_ops.contains(&u)
                             {
                                 if !matches!(uop.code(), OpCode::Multiequal | OpCode::Indirect) {
@@ -1959,7 +2196,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             continue;
                         }
                         let Some(out) = op.get_out() else { continue };
-                        if !matches!(self.space(out).as_str(), "register" | "unique")
+                        if !matches!(self.space(out).as_str(), "register" | "unique" | "stack")
                             || self.key(out).is_some_and(|h| active_ex_highs.contains(&h))
                             || self.only_method_info(out)
                             || self.invariant_behind(out).is_some()
@@ -1967,6 +2204,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         {
                             continue;
                         }
+                        let mut fault: Option<String> = None;
                         for i in 0..op.num_input().min(fb.size_in()) {
                             let pred = self.block_index(fb.get_in(i));
                             if !r.try_blocks.contains(&pred) && !lp_blocks.contains(&pred) {
@@ -1976,9 +2214,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             // and where it is written into the variable.
                             let u = op.get_in(i);
                             if self.f.vn(u).is_constant() || self.key(u) != self.key(out) {
-                                eh_fail!(format!(
-                                    "catch merge over an exception edge: block {b} input {i} from {pred}"
-                                ));
+                                fault = Some(format!("input {i} from {pred}"));
+                                break;
                             }
                             let Some(d) = self.f.vn(u).get_def() else {
                                 continue;
@@ -1988,9 +2225,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 continue;
                             };
                             if lp_blocks.contains(&db) {
-                                eh_fail!(format!(
-                                    "catch merge over an exception edge: block {b} input {i} set in landing pad {db}"
-                                ));
+                                fault = Some(format!("input {i} set in landing pad {db}"));
+                                break;
                             }
                             if r.try_blocks.contains(&db) {
                                 let ops = by_block.get(&db).map(Vec::as_slice).unwrap_or(&[]);
@@ -1998,11 +2234,34 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                 if ops[..at].iter().any(|&x| {
                                     matches!(self.op(x).code(), OpCode::Call | OpCode::Callind)
                                 }) {
-                                    eh_fail!(format!(
-                                        "catch merge over an exception edge: block {b} input {i} set after a call in {db}"
-                                    ));
+                                    fault = Some(format!("input {i} set after a call in {db}"));
+                                    break;
                                 }
                             }
+                        }
+                        let Some(fault) = fault else { continue };
+                        if handler_values
+                            .iter()
+                            .any(|h: &HandlerValue| h.region == ri && h.out == out)
+                        {
+                            continue;
+                        }
+                        match self.plan_handler_value(
+                            op,
+                            b,
+                            ri,
+                            &r.try_blocks,
+                            &written,
+                            &lp_blocks,
+                            &eh_cbranch_ops,
+                            by_block,
+                            by_index,
+                            successors,
+                        ) {
+                            Ok(h) => handler_values.push(h),
+                            Err(e) => eh_fail!(format!(
+                                "catch merge over an exception edge: {e}: block {b} {fault}"
+                            )),
                         }
                     }
                 }
@@ -2065,6 +2324,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             active_ex_highs,
             catch_ex_loads,
             finally_reloads,
+            handler_values,
             rethrow_calls,
             synth_rethrows,
             order,
@@ -2073,6 +2333,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             ret_trampoline: None,
             entry_dispatch,
             entry_of,
+            dispatch_after,
             split_entries,
         })
     }
@@ -2396,6 +2657,84 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             }
         }
         active_ex_highs.extend(canary_highs);
+    }
+
+    /// The ops that make what the `__cxa_throw` call `throw` throws, when it
+    /// is a copy of what the handler caught.
+    fn throws_again(&self, throw: &PcodeOp, wrapper: &HashSet<VarnodeId>) -> Option<Vec<OpId>> {
+        let mut made = throw.get_in(1);
+        while let Some(op) = self.def(made)
+            && matches!(op.code(), OpCode::Copy | OpCode::Cast)
+        {
+            made = op.get_in(0);
+        }
+        let call = self.f.vn(made).get_def()?;
+        let allocates = self.op(call).code() == OpCode::Call
+            && self.rt.helper(self.target(self.op(call))) == Some(Helper::CxaAllocateException);
+        if !allocates {
+            return None;
+        }
+        let mut gone = vec![call];
+        let mut work = vec![made];
+        let mut holds = false;
+        while let Some(v) = work.pop() {
+            for &u in self.f.vn(v).descend() {
+                let op = self.op(u);
+                match op.code() {
+                    OpCode::Copy | OpCode::Cast => {
+                        gone.push(u);
+                        work.extend(op.get_out());
+                    }
+                    OpCode::Store if op.get_in(1) == v => {
+                        let read = self.def(op.get_in(2))?;
+                        holds = read.code() == OpCode::Load && wrapper.contains(&read.get_in(1));
+                        gone.push(u);
+                    }
+                    OpCode::Call if self.rt.helper(self.target(op)) == Some(Helper::CxaThrow) => {}
+                    _ => return None,
+                }
+            }
+        }
+        holds.then_some(gone)
+    }
+
+    /// The blocks that throw the exception caught at `begin_op` once it has
+    /// gone through variables.
+    fn throws_of(&self, begin_op: &OpId, by_block: &BTreeMap<i32, Vec<OpId>>) -> Vec<i32> {
+        let wrapper = self.wrapper_varnodes(*begin_op);
+        let mut work: Vec<VarnodeId> = Vec::new();
+        for &w in &wrapper {
+            for &u in self.f.vn(w).descend() {
+                let op = self.op(u);
+                if op.code() == OpCode::Load && op.get_in(1) == w {
+                    work.extend(op.get_out());
+                }
+            }
+        }
+        let mut seen: HashSet<VarnodeId> = HashSet::default();
+        let mut raises: HashSet<OpId> = HashSet::default();
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            for &u in self.f.vn(v).descend() {
+                let op = self.op(u);
+                match op.code() {
+                    OpCode::Copy | OpCode::Cast | OpCode::Multiequal | OpCode::Indirect => {
+                        work.extend(op.get_out());
+                    }
+                    OpCode::Call if self.rt.helper(self.target(op)) == Some(Helper::Raise) => {
+                        raises.insert(u);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        by_block
+            .iter()
+            .filter(|(_, ops)| ops.iter().any(|o| raises.contains(o)))
+            .map(|(&b, _)| b)
+            .collect()
     }
 
     /// The start of the call-site range with a handler an address is in.

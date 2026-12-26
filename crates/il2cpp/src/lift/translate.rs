@@ -65,6 +65,7 @@ mod eh_emit;
 mod eh_parse;
 mod emit;
 mod flow;
+mod handler_values;
 mod inductions;
 mod inline;
 mod inlined_ext;
@@ -807,6 +808,8 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     eh_sites: &'x [crate::image::EhSite],
     /// Call-site ranges with no landing pad ([`crate::image::EhInfo::unwind_only`]).
     eh_unwind_only: &'x [(u64, u64)],
+    /// The code put in place of calls of outlined `finally` blocks.
+    splices: Option<&'x super::splice::Splices>,
     /// Validated exception handling plan when `eh_sites` is non-empty.
     eh: Option<eh::EhPlan>,
     /// SSA copy-propagation map: copied varnode -> canonical source varnode.
@@ -830,6 +833,8 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     deferred_vn: HashMap<VarnodeId, OpId>,
     /// Deferred ops already emitted (guards against duplicate emission).
     deferred_emitted: HashSet<OpId>,
+    /// How many sets of handler values are written (`handler_values.rs`).
+    handler_sets_done: usize,
     /// Stack of varnodes currently being emitted inline (leave value on stack).
     inline_targets: Vec<VarnodeId>,
     /// Pre-clobber snapshots for address/index varnodes (`(consumer_op, vn) -> temp local`).
@@ -886,6 +891,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     pub fn with_kept_slots(mut self, slots: &'x HashSet<VarnodeId>) -> Self {
         self.kept_slots = Some(slots);
         self
+    }
+
+    pub fn with_splices(mut self, splices: &'x super::splice::Splices) -> Self {
+        self.splices = Some(splices);
+        self
+    }
+
+    /// Where the instruction the analysis shows at `address` is.
+    fn code_address(&self, address: u64) -> u64 {
+        self.splices.map_or(address, |s| s.origin(address))
     }
 
     /// The call-site ranges with no landing pad of the method.
@@ -1009,6 +1024,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             written_uninits: HashSet::default(),
             eh_sites,
             eh_unwind_only: &[],
+            splices: None,
             eh: None,
             copy_alias: HashMap::default(),
             inline_skip: HashSet::default(),
@@ -1020,6 +1036,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             place_addr_locals: HashMap::default(),
             deferred_vn: HashMap::default(),
             deferred_emitted: HashSet::default(),
+            handler_sets_done: 0,
             inline_targets: Vec::new(),
             addr_snaps: HashMap::default(),
             addr_snap_ops: HashMap::default(),

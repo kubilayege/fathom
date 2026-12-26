@@ -338,15 +338,23 @@ impl<'a> Lifter<'a> {
         self.defined.insert(address);
         let runtime = &self.runtime;
         self.session
-            .analyze(address, length, thumb, &tails, &[], |f, arch, _| {
-                if std::env::var_os("FATHOM_UNITASK_DEBUG").is_some() {
-                    eprintln!(
-                        "method {method} at {address:#x} {proto:?}\n{}",
-                        dump::function(f, arch)
-                    );
-                }
-                read(f, arch, runtime, &proto)
-            })
+            .analyze(
+                address,
+                length,
+                thumb,
+                &tails,
+                &[],
+                &Default::default(),
+                |f, arch, _| {
+                    if std::env::var_os("FATHOM_UNITASK_DEBUG").is_some() {
+                        eprintln!(
+                            "method {method} at {address:#x} {proto:?}\n{}",
+                            dump::function(f, arch)
+                        );
+                    }
+                    read(f, arch, runtime, &proto)
+                },
+            )
             .ok()
     }
 

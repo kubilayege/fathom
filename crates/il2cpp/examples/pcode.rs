@@ -96,9 +96,15 @@ fn main() {
                 let eh_sites = image.eh_info(address).map(|e| e.sites).unwrap_or_default();
                 let thumb = runtime.is_thumb(address);
                 let text = session
-                    .analyze(address, length, thumb, &tails, &eh_sites, |f, a, _| {
-                        fathom_il2cpp::lift::dump::function(f, a)
-                    })
+                    .analyze(
+                        address,
+                        length,
+                        thumb,
+                        &tails,
+                        &eh_sites,
+                        &Default::default(),
+                        |f, a, _| fathom_il2cpp::lift::dump::function(f, a),
+                    )
                     .unwrap();
                 println!("== {type_name}.{method_name} at {address:#x}\n{text}");
             }

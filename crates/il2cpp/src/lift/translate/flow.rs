@@ -690,7 +690,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     /// The value `condition` compares with null.
-    fn null_tested(&self, condition: VarnodeId) -> Option<VarnodeId> {
+    pub(super) fn null_tested(&self, condition: VarnodeId) -> Option<VarnodeId> {
         let op = self.def(condition)?;
         let (a, b) = (op.get_in(0), (op.num_input() > 1).then(|| op.get_in(1))?);
         match (self.constant(a), self.constant(b)) {
@@ -788,9 +788,33 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             work.push(out);
                         }
                     }
+                    // The runtime's own functions take no MethodInfo: what
+                    // Ghidra passes them past their arguments they never read.
+                    OpCode::Call if let Some(helper) = self.rt.helper(self.target(op)) => {
+                        let read = helper.arguments().min(op.num_input() - 1);
+                        if (1..=read).any(|i| op.get_in(i) == x) {
+                            return false;
+                        }
+                    }
                     OpCode::Call | OpCode::Callind
                         if op.num_input() > 1 && op.get_in(op.num_input() - 1) == x =>
                     {
+                        // A method's declared arguments come before it.
+                        let declared = (op.code() == OpCode::Call)
+                            .then(|| self.rt.methods.get(&self.target(op)))
+                            .flatten()
+                            .and_then(|ms| {
+                                ms.iter()
+                                    .filter_map(|&m| self.rt.metadata.method(m))
+                                    .map(|m| {
+                                        usize::from(m.parameter_count)
+                                            + usize::from(m.flags & 0x10 == 0)
+                                    })
+                                    .min()
+                            });
+                        if declared.is_some_and(|n| op.num_input() - 1 <= n as i32) {
+                            return false;
+                        }
                         let mut i = 0;
                         while i < op.num_input() - 1 {
                             if op.get_in(i) == x {
@@ -886,6 +910,22 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let f = self.f;
         let mut by_block = crate::lift::dump::ops_by_block(f);
         self.build_classes();
+        if !self.eh_sites.is_empty() {
+            let landing: HashSet<i32> = by_block
+                .iter()
+                .filter(|(_, ops)| {
+                    ops.iter().any(|&o| {
+                        self.op(o).code() == OpCode::Call
+                            && self.rt.helper(self.target(self.op(o)))
+                                == Some(Helper::CxaBeginCatch)
+                    })
+                })
+                .map(|(&b, _)| b)
+                .collect();
+            for ops in by_block.values_mut() {
+                self.copy_before_throwing(ops, &landing);
+            }
+        }
         // Written varnodes per high variable, for merged types.
         for ops in by_block.values() {
             for &o in ops {
@@ -1732,17 +1772,39 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let entry = self.block_index(blocks[0]);
         let mut order: Vec<i32> =
             if let Some((_, eh_seed_lps, eh_cbranch_ops, lp_begin_ops)) = eh_detected {
-                let plan = self.plan_eh(
-                    entry,
-                    &blocks,
-                    &mut by_block,
-                    &by_index,
-                    &mut successors,
-                    eh_seed_lps,
-                    eh_cbranch_ops,
-                    lp_begin_ops,
-                    &transferred_eh_seeds,
-                )?;
+                let (whole_blocks, whole_successors) = (by_block.clone(), successors.clone());
+                // As written first; then with less and less taken for C#'s own
+                // shapes (see `plan_eh`).
+                let mut plan = Err(String::new());
+                for (store_and_go_on, whole_dispatch) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    by_block.clone_from(&whole_blocks);
+                    successors.clone_from(&whole_successors);
+                    let next = self.plan_eh(
+                        entry,
+                        &blocks,
+                        &mut by_block,
+                        &by_index,
+                        &mut successors,
+                        eh_seed_lps.clone(),
+                        eh_cbranch_ops.clone(),
+                        lp_begin_ops.clone(),
+                        &transferred_eh_seeds,
+                        store_and_go_on,
+                        whole_dispatch,
+                    );
+                    if let Err(e) = &next
+                        && std::env::var_os("FATHOM_LIFT_DEBUG").is_some()
+                    {
+                        eprintln!("  eh plan {store_and_go_on} {whole_dispatch}: {e}");
+                    }
+                    plan = next;
+                    if plan.is_ok() {
+                        break;
+                    }
+                }
+                let plan = plan?;
                 let ord = plan.order.clone();
                 self.dropped.extend(plan.dropped_ops.iter().copied());
                 self.eh = Some(plan);
@@ -1855,6 +1917,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             for &o in by_block.get(&b).map(Vec::as_slice).unwrap_or(&[]) {
                 let op = f.op(o);
                 if self.dropped.contains(&o) {
+                    continue;
+                }
+                // `rethrow` takes nothing.
+                if (self.eh.as_ref()).is_some_and(|eh| eh.rethrow_calls.contains(&o)) {
                     continue;
                 }
                 if let Some((_, receiver)) = self.synthetic_calls.get(&o) {
@@ -2005,6 +2071,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         work.push(ptr);
                         continue;
                     }
+                    if let Some(eh) = self.eh.as_ref() {
+                        for h in eh.handler_values.iter().filter(|h| h.out == m) {
+                            work.extend(h.at_start.values().chain(h.after.values()));
+                        }
+                    }
                     if let Some(op) = self.def(m)
                         && !matches!(op.code(), OpCode::Call | OpCode::Callind | OpCode::Indirect)
                     {
@@ -2032,8 +2103,14 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
         // Allocate the entry selector of each multi-entry `try` dispatcher.
         if let Some(mut eh) = self.eh.take() {
-            for (_, local) in eh.entry_dispatch.values_mut() {
-                *local = Some(self.temp(&Ty::Primitive(kind::I4)));
+            for (d, (_, local)) in &mut eh.entry_dispatch {
+                if !eh.dispatch_after.contains_key(d) {
+                    *local = Some(self.temp(&Ty::Primitive(kind::I4)));
+                }
+            }
+            for (d, first) in &eh.dispatch_after {
+                let local = eh.entry_dispatch[first].1;
+                eh.entry_dispatch.get_mut(d).unwrap().1 = local;
             }
             self.eh = Some(eh);
         }
@@ -2051,6 +2128,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             arm.ex_local = Some(l);
                         }
                     }
+                }
+            }
+            self.eh = Some(eh);
+        }
+        if let Some(mut eh) = self.eh.take() {
+            for h in &mut eh.handler_values {
+                if self.is_needed(h.out) {
+                    let ty = self.ty(h.out)?.ok_or("a merge of unknown type")?;
+                    h.local = Some(self.temp(&ty));
                 }
             }
             self.eh = Some(eh);
@@ -2129,6 +2215,17 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             Some(l) => self.asm.stloc(l),
                             None => self.asm.pop(),
                         }
+                        let values: Vec<(u16, VarnodeId)> = self
+                            .eh
+                            .iter()
+                            .flat_map(|eh| &eh.handler_values)
+                            .filter(|h| h.region == ri)
+                            .filter_map(|h| Some((h.local?, h.out)))
+                            .collect();
+                        for (local, out) in values {
+                            self.asm.ldloc(local);
+                            self.store_direct(out)?;
+                        }
                     }
                 }
             }
@@ -2148,6 +2245,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                 }
             }
+            self.set_handler_values(b, &[])?;
             let ops = by_block.get(&b).unwrap_or(&empty).clone();
             let mut ended = false;
             if self
@@ -2192,6 +2290,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     break;
                 }
                 self.keep_slot_values(o)?;
+                self.set_handler_values(b, &ops[..=i])?;
             }
             self.spill();
             if !ended {
@@ -2224,6 +2323,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             } else {
                 self.asm.ret(false);
             }
+        }
+        let sets: usize = self
+            .eh
+            .iter()
+            .flat_map(|eh| &eh.handler_values)
+            .filter(|h| h.local.is_some())
+            .map(|h| h.at_start.len() + h.after.len())
+            .sum();
+        if sets != self.handler_sets_done {
+            fail!("exception handling not supported");
         }
         self.register_eh_clauses(&slot_start_labels, &slot_end_labels)?;
         // Every `Sem::Uninit` merged into a live value variable must have

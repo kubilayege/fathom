@@ -24,31 +24,31 @@
 
 | Oyun | Metadata | Lift Edilen / Toplam | Lift % | Roslyn Derleme |
 | --- | --- | ---: | ---: | --- |
-| **Cat Block Jam** (`com.grandgames.catblockjam`) | v31 | 31.763 / 32.534 | **%97,6** | 0 hata |
+| **Cat Block Jam** (`com.grandgames.catblockjam`) | v31 | 31.785 / 32.534 | **%97,7** | 0 hata |
 | **Royal Smash** (`com.cyphergames.royalsmash`) | v31 | 794 / 849 | **%93,5** | 0 hata |
-| **Voxaboom** (`com.beecomgames.voxaboom`) | v31 | 1.802 / 1.880 | **%95,9** | 0 hata |
-| **Gift Sort** (`com.nar.giftsort`) | v31 | 8.383 / 8.940 | **%93,8** | 0 hata |
-| **Pack Wars** (`com.joygame.packwars`) | v31 | 10.147 / 10.760 | **%94,3** | 0 hata |
+| **Voxaboom** (`com.beecomgames.voxaboom`) | v31 | 1.806 / 1.880 | **%96,1** | 0 hata |
+| **Gift Sort** (`com.nar.giftsort`) | v31 | 8.393 / 8.940 | **%93,9** | 0 hata |
+| **Pack Wars** (`com.joygame.packwars`) | v31 | 10.169 / 10.760 | **%94,5** | 0 hata |
 | **Tap Arrow** (`com.tripledot.taparrow`) | v31 | 223 / 237 | **%94,1** | 0 hata |
-| **Mind Stack** (`com.unicostudio.mindstackcard`) | v31 | 2.657 / 2.825 | **%94,1** | 0 hata |
-| **Bee Colony** (`com.joygame.beecolony`) | v31 | 4.702 / 5.022 | **%93,6** | 0 hata |
-| **Whack Stack** (`com.peb.whackstack`) | v31 | 10.104 / 10.908 | **%92,6** | 1 `CS0619` *(Unity 6'da adı değişen `PhysicMaterial`)* |
-| **Loop Defense** (`com.Garawell.LoopDefense`) | v31 | 7.139 / 7.872 | **%90,7** | 0 hata |
-| **Color Grass** (`com.wind.colorgrass`) | v31 (PairIP) | 13.973 / 16.143 | **%86,6** | 0 hata |
+| **Mind Stack** (`com.unicostudio.mindstackcard`) | v31 | 2.658 / 2.825 | **%94,1** | 0 hata |
+| **Bee Colony** (`com.joygame.beecolony`) | v31 | 4.712 / 5.022 | **%93,8** | 0 hata |
+| **Whack Stack** (`com.peb.whackstack`) | v31 | 10.155 / 10.908 | **%93,1** | 1 `CS0619` *(Unity 6'da adı değişen `PhysicMaterial`)* |
+| **Loop Defense** (`com.Garawell.LoopDefense`) | v31 | 7.144 / 7.872 | **%90,8** | 0 hata |
+| **Color Grass** (`com.wind.colorgrass`) | v31 (PairIP) | 13.975 / 16.143 | **%86,6** | 0 hata |
 | **Block Order** (`com.tripledot.blockorder`) | v39 | 54 / 54 | **%100,0** | 0 hata |
-| **Ant Flow** (`com.vs.antflow`) | v39 | 12.485 / 12.992 | **%96,1** | 0 hata |
+| **Ant Flow** (`com.vs.antflow`) | v39 | 12.496 / 12.992 | **%96,2** | 0 hata |
 | **Ninja Sort** (`com.mbs.ninjasort`) | v39 | 373 / 395 | **%94,4** | 0 hata |
-| **Cube Blast** (`com.rotatelab.cubeblast`) | v39 | 5.960 / 6.333 | **%94,1** | 0 hata |
+| **Cube Blast** (`com.rotatelab.cubeblast`) | v39 | 5.974 / 6.333 | **%94,3** | 0 hata |
 | **Tidy Up** (`com.tidyup.game`) | v39 (PairIP) | 607 / 724 | **%83,8** | 0 hata |
-| **Pile Pop** (`com.pile.pop`) | v39 (PairIP) | 3.064 / 4.638 | **%66,1** | 0 hata |
+| **Pile Pop** (`com.pile.pop`) | v39 (PairIP) | 3.065 / 4.638 | **%66,1** | 0 hata |
 | **Can Knockdown 3** (`pl.idreams.CanKnockdown3`) | v39 (PairIP) | 1.768 / 2.836 | **%62,3** | 0 hata |
-| **Toplam** | | 115.998 / 125.942 | **%92,1** | |
+| **Toplam** | | 116.151 / 125.942 | **%92,2** | |
 
 Korpus dışındaki 30 oyunda (her biri en çok 20.000 stüdyo metodu, `fathom decompile --csharp`, varsayılan seçim) hepsi tamamlandı: metotların %92,5'i (233.237 / 252.237), kod baytlarının %68,3'ü lift edildi. Uzun metotlar daha sık başarısız olduğu için bayt oranı daha düşük. Süre 13 sn – 6,6 dk (ortanca 140 sn), en yüksek bellek 8,1 GB.
 
 PairIP'li oyunlarda oran, bilinçli olarak lift edilmeyen şifreli metotlar yüzünden düşüktür.
 
-**Makine koduyla karşılaştırma (`tools/difftest`).** Lift edilen her metot, ARM64 koduyla aynı girdilerde (metot başına 32 deneme) çalıştırılıp çağrıları, belleği, sonucu ve istisnası karşılaştırıldı: 114.708 metottan **111.737'si aynı, 22'si farklı**, 2.949'u belirsiz (araç metodu çalıştıramadı ya da karşılaştıramadı). Aynı çıkanlarda denemelerin %96,6'sı sonuna kadar karşılaştırılabildi. Kalan farklar arasında bilinen bir lift hatası yok:
+**Makine koduyla karşılaştırma (`tools/difftest`).** Lift edilen her metot, ARM64 koduyla aynı girdilerde (metot başına 32 deneme) çalıştırılıp çağrıları, belleği, sonucu ve istisnası karşılaştırıldı: 114.860 metottan **111.880'i aynı, 22'si farklı**, 2.958'i belirsiz (araç metodu çalıştıramadı ya da karşılaştıramadı). Aynı çıkanlarda denemelerin %96,6'sı sonuna kadar karşılaştırılabildi. Araç `catch` bloklarına girmiyor; onların içi `roundtrip/` testleriyle (gerçek Unity derlemesi, 54 programın 50'si aynı çıktıyı veriyor) ve örneklerin makine kodundan okunmasıyla denetlendi. Kalan farklar arasında bilinen bir lift hatası yok:
 
 | Oyun (metot sayısı) | Durum |
 | --- | --- |
@@ -62,7 +62,7 @@ PairIP'li oyunlarda oran, bilinçli olarak lift edilmeyen şifreli metotlar yüz
 | Cat Block Jam (1) | Çağrılan metot her durumda istisna fırlatıyor |
 | Ant Flow (1, `RankItem.ClaimPrize`) | Metot zaten istisnayla bitiyor; bir alan yazımı istisnadan önce mi sonra mı, o değişiyor |
 
-**Iterator ve async.** Fathom'ın yazdığı C#, Roslyn'le yeniden derlenip lift edilmiş hâliyle adım adım karşılaştırıldı (`--state-machines`). Lift edilen 640 iterator'ın hepsi, async metotların yaklaşık %91'i `yield` / `await` olarak yazılıyor. Derlenen 17 oyunda (Whack Stack hariç) test edilen 558 iterator'dan 541'i, 833 async metottan 828'i aynı davrandı. Farklı çıkan 1'er metotta araç, birbirine benzeyen lambdaları karıştırıyor; kalan 20'si belirsiz.
+**Iterator ve async.** Fathom'ın yazdığı C#, Roslyn'le yeniden derlenip lift edilmiş hâliyle adım adım karşılaştırıldı (`--state-machines`). Lift edilen 640 iterator'ın hepsi, async metotların yaklaşık %91'i `yield` / `await` olarak yazılıyor. Derlenen 17 oyunda (Whack Stack hariç) test edilen 1.397 iterator ve async metottan 1.375'i aynı davrandı. Farklı çıkan 2 metotta araç, birbirine benzeyen lambdaları karıştırıyor; kalan 20'si belirsiz.
 
 **Hız.** Lift artık çekirdekler arasında paralel hazırlanıyor. Korpus koşusunda (Apple M5) Bee Colony 43 sn, Pack Wars 94 sn sürdü.
 
@@ -101,8 +101,8 @@ PairIP'li oyunlarda oran, bilinçli olarak lift edilmeyen şifreli metotlar yüz
    - Private metot hataları `34 → 5`, private alan hataları `133 → 99` seviyesine indi; kalanlar çoğunlukla karmaşık `UniTask` / `MessagePipe` / `PrimeTween` iç durum makinesi alanları.
 2. **Büyük (>16B) dolaylı struct ABI & SIMD/paketli struct operasyonları (`~190` metod, eskiden `~290`):**
    - `p-code Piece` (`32 → 0`), `Uninit` birleşimleri (`29 → 0`), 1-ref struct değişken çakışması (`30 → 1`) ve çözülemeyen adres yazımları (`37 → <7`) büyük ölçüde kapandı. Kalanlar: `56` çözülemeyen adres yüklemesi (`84 → 56`), `41` struct byte'larının tek değer kullanımı (`55 → 41`), `30` `Packed` birleşimi, `22` çoklu alan yazımı (`40 → 22`), `22` `p-code Ptradd`, `16` bilinmeyen struct layout.
-3. **Exception Handling (`51` metod, eskiden `92`, `-41`):**
-   - `unprotected_throw` (`12 → 0`), `multi_entry_try` (`5 → 0`), `step3` (`5 → 0`), `step7` (`3 → 0`) sıfırlandı; kalan 51 metodun 46'sı outlined C++ RAII `~Finally()` / `catch ... when` filtreleri (`step14`) için bilinçli fail-closed.
+3. **Exception Handling (korpusta `83` metod / 218 KB, eskiden `410` / 822 KB):**
+   - Outlined `~Finally()`, `catch ... when` filtreleri, iç içe ve çok girişli `try` blokları artık yazılıyor. Kalanlar tanınmayan handler biçimleri için bilinçli fail-closed.
 
 ### B. Mimari, Platform ve Koruma Boşlukları
 

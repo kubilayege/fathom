@@ -2228,6 +2228,8 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
             let access = format!(".{}", auto.backing);
             let mut safe = true;
             let mut has_external_use = false;
+            // A lambda of this type may be written inside another one.
+            let mut has_use = false;
             if let Some(field_rid) = auto.field_rid
                 && let Some(il_uses) = self.backing_uses.get(&field_rid)
             {
@@ -2236,6 +2238,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     {
                         continue;
                     }
+                    has_use = true;
                     if u.caller_owner != auto.owner_rid {
                         has_external_use = true;
                     }
@@ -2276,14 +2279,13 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                     }
                 }
             }
-            if has_external_use
-                && self
-                    .backing_name_counts
-                    .get(&auto.backing)
-                    .copied()
-                    .unwrap_or(0)
-                    > 1
-            {
+            let shared_name = self
+                .backing_name_counts
+                .get(&auto.backing)
+                .copied()
+                .unwrap_or(0)
+                > 1;
+            if has_external_use && shared_name {
                 safe = false;
             }
             if !safe {
@@ -2452,7 +2454,7 @@ impl<'u, 'a> ModuleWriter<'u, 'a> {
                 self.out[line] = REMOVED_LINE.into();
             }
             let renamed = format!(".{}", auto.name);
-            if has_external_use {
+            if has_use && !shared_name {
                 self.collapsed.push((access.clone(), renamed.clone()));
             }
             for (line, positions) in rewrites {

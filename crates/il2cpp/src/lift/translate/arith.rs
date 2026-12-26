@@ -717,7 +717,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 match self
                     .rt
                     .arch
-                    .float_op(self.rt.image, op.get_addr().get_offset())
+                    .float_op(self.rt.image, self.code_address(op.get_addr().get_offset()))
                 {
                     Some(FloatOp::FloatToFloat { kind, single }) => {
                         self.emit_float_round(a, in_size, kind, single)?;
@@ -1054,9 +1054,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         let false_blk = fb.get_out(0);
         let true_blk = fb.get_out(1);
         let addr = cbranch_op.get_addr().get_offset();
-        let instr = self.rt.arch.float_cond_instr(self.rt.image, addr)?;
+        let instr = self
+            .rt
+            .arch
+            .float_cond_instr(self.rt.image, self.code_address(addr))?;
         match instr {
             FloatCondInstr::Branch { target, nan_true } => {
+                let target = self.splices.map_or(target, |s| s.target(addr, target));
                 let fb_true = self.f.block(true_blk);
                 let fb_false = self.f.block(false_blk);
                 let t_start =
@@ -1150,7 +1154,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     /// `CSET`/`CSETM` (either directly at `cset`'s address or at `fcmp`'s
     /// address immediately preceding `cset`).
     pub(super) fn float_compare_cset_nan(&self, cmp_op: &PcodeOp) -> Option<bool> {
-        let cmp_addr = cmp_op.get_addr().get_offset();
+        let cmp_addr = self.code_address(cmp_op.get_addr().get_offset());
         let (cset_addr, cset_nan_true) =
             match self.rt.arch.float_cond_instr(self.rt.image, cmp_addr)? {
                 FloatCondInstr::Cset { nan_true } => (cmp_addr, nan_true),
@@ -1170,7 +1174,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 break;
             }
             let uop = self.op(users[0]);
-            let uaddr = uop.get_addr().get_offset();
+            let uaddr = self.code_address(uop.get_addr().get_offset());
             if uaddr != cmp_addr && uaddr != cset_addr {
                 break;
             }

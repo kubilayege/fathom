@@ -47,6 +47,31 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         set
     }
 
+    /// Whether `v` is the exception a C++ catch clause read from what it
+    /// caught.
+    pub(super) fn is_caught_exception(&self, v: VarnodeId) -> bool {
+        let Some(load) = self.def(v) else {
+            return false;
+        };
+        if load.code() != OpCode::Load {
+            return false;
+        }
+        let mut at = load.get_in(1);
+        for _ in 0..4 {
+            let Some(op) = self.def(at) else {
+                return false;
+            };
+            match op.code() {
+                OpCode::Copy | OpCode::Cast => at = op.get_in(0),
+                OpCode::Call => {
+                    return self.rt.helper(self.target(op)) == Some(Helper::CxaBeginCatch);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Resolves the `Il2CppClass*` argument of `il2cpp_class_is_assignable_from`
     /// in a catch dispatch block to a CIL catch `Ty`.
     pub(super) fn resolve_catch_ty(&mut self, mut v: VarnodeId) -> R<Ty> {
@@ -967,7 +992,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
                 let needs_lp_work = lp_vs.iter().any(|&lv| {
                     let slv = strip(lv);
-                    lp_defs.contains(&lv)
+                    self.set_after_throwing(lv, lp, by_block, by_index)
+                        || lp_defs.contains(&lv)
                         || lp_defs.contains(&slv)
                         || (lp_passthroughs.contains(&lv) && self.key(lv) != self.key(out))
                         || (lp_passthroughs.contains(&slv) && self.key(slv) != self.key(out))
@@ -1043,6 +1069,55 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             endfinally_ops,
             reloads,
         )))
+    }
+
+    /// Whether `v`, live at the end of landing pad `lp`, is written into its
+    /// variable by a throwing block after the call that throws: an exception
+    /// then finds what the variable held before.
+    fn set_after_throwing(
+        &self,
+        v: VarnodeId,
+        lp: i32,
+        by_block: &BTreeMap<i32, Vec<OpId>>,
+        by_index: &HashMap<i32, BlockId>,
+    ) -> bool {
+        let Some(fb) = by_index.get(&lp).map(|&b| self.f.block(b)) else {
+            return false;
+        };
+        let before: Vec<i32> = (0..fb.size_in())
+            .map(|i| self.block_index(fb.get_in(i)))
+            .collect();
+        let mut work = vec![v];
+        let mut seen: HashSet<VarnodeId> = HashSet::default();
+        while let Some(x) = work.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            let Some(d) = self.f.vn(x).get_def() else {
+                continue;
+            };
+            let op = self.op(d);
+            let Some(at) = op.get_parent().map(|b| self.block_index(b)) else {
+                continue;
+            };
+            if at == lp {
+                match op.code() {
+                    OpCode::Multiequal => work.extend((0..op.num_input()).map(|i| op.get_in(i))),
+                    OpCode::Copy | OpCode::Cast | OpCode::Indirect => work.push(op.get_in(0)),
+                    _ => {}
+                }
+            } else if before.contains(&at) && op.code() != OpCode::Multiequal {
+                let ops = by_block.get(&at).map(Vec::as_slice).unwrap_or(&[]);
+                let place = ops.iter().position(|&o| o == d);
+                let call = ops
+                    .iter()
+                    .rposition(|&o| matches!(self.op(o).code(), OpCode::Call | OpCode::Callind));
+                if call.is_some() && place > call {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// A value that is the same on every path through it, if any: one

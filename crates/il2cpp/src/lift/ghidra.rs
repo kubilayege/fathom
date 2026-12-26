@@ -1,6 +1,7 @@
 //! A Ghidra decompiler session over `libil2cpp.so`: functions with the
 //! prototypes the metadata gives them, analysed into SSA p-code.
 
+use super::splice::{Spliced, Splices};
 use crate::Result;
 use crate::image::EhSite;
 use fathom_cil::det::HashMap;
@@ -531,6 +532,8 @@ impl Session {
     /// for `length` bytes and whose branches at `tail_calls` leave it, and
     /// hands the result to `read`. When `eh_sites` is non-empty, landing pads
     /// with `action > 0` are included in the CFG via synthetic exception edges.
+    /// The calls in `splices` are analysed as the code they reach.
+    #[allow(clippy::too_many_arguments)]
     pub fn analyze<R>(
         &mut self,
         address: u64,
@@ -538,6 +541,7 @@ impl Session {
         thumb: bool,
         tail_calls: &[u64],
         eh_sites: &[EhSite],
+        splices: &Splices,
         read: impl FnOnce(&Funcdata, &Architecture, &CallRegisters) -> R,
     ) -> Result<R> {
         let symbol = *self.defined.get(&address).ok_or("function not defined")?;
@@ -580,6 +584,15 @@ impl Session {
         let original_flow = architecture.flowoptions;
         let no_throw = &self.no_throw;
         architecture.flowoptions |= ghidra_decompiler::flow::ERROR_OUTOFBOUNDS;
+        let code = architecture.translate.clone();
+        if !splices.is_empty()
+            && let Some(code) = &code
+        {
+            architecture.translate = Some(std::sync::Arc::new(Spliced {
+                code: code.clone(),
+                splices: splices.clone(),
+            }));
+        }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             architecture.with_function(symbol, |function, architecture| {
                 if function.has_no_code() {
@@ -620,6 +633,7 @@ impl Session {
                             address,
                             length,
                             eh_sites,
+                            splices,
                             no_throw,
                             architecture,
                         )?;
@@ -644,6 +658,7 @@ impl Session {
                             address,
                             length,
                             eh_sites,
+                            splices,
                             no_throw,
                             architecture,
                         )?;
@@ -665,6 +680,7 @@ impl Session {
             })
         }));
         architecture.flowoptions = original_flow;
+        architecture.translate = code;
         match result {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => Err(err(e)),
@@ -748,12 +764,14 @@ fn has_eh_sentinel(f: &Funcdata) -> bool {
 /// exception landing pad in `eh_sites`, wiring synthetic exception-dispatch
 /// edges from covered calls to their landing pads before building basic blocks.
 /// Returns `true` when at least one synthetic EH edge was injected.
+#[allow(clippy::too_many_arguments)]
 fn follow_flow_with_eh(
     function: &mut Funcdata,
     first: &Address,
     address: u64,
     length: u64,
     eh_sites: &[EhSite],
+    splices: &Splices,
     no_throw: &fathom_cil::det::HashSet<u64>,
     architecture: &mut Architecture,
 ) -> ghidra_decompiler::error::Result<bool> {
@@ -776,7 +794,7 @@ fn follow_flow_with_eh(
     }
     let end_va = address + length;
     for &lp in &catch_lps {
-        if lp < address || lp >= end_va {
+        if !(address..end_va).contains(&lp) && !splices.holds(lp) {
             return Err(ghidra_decompiler::error::Error::Lowlevel(format!(
                 "landing pad {lp:#x} out of function bounds [{address:#x}, {end_va:#x})"
             )));
@@ -784,7 +802,9 @@ fn follow_flow_with_eh(
     }
     let fl = architecture.flowoptions;
     let mut flow = FlowInfo::new(function);
-    let last = first.add(length as i64 - 1);
+    // With copies of other code past the method, the translator tells what
+    // is outside both.
+    let last = Address::new(space.clone(), (end_va - 1).max(splices.end()));
     flow.set_range(first, &last);
     flow.set_flags(fl);
     flow.set_maximum_instructions(architecture.max_instructions);
@@ -868,7 +888,10 @@ fn follow_flow_with_eh(
     // Split basic blocks at every `action > 0` call-site start so instructions
     // before a `try` block stay in a separate basic block outside `try`.
     for site in eh_sites {
-        if site.action > 0 && site.start > address && site.start < end_va {
+        if site.action > 0
+            && site.start != address
+            && ((address..end_va).contains(&site.start) || splices.holds(site.start))
+        {
             let start_addr = Address::new(space.clone(), site.start);
             if let Ok(op) = flow.target(&start_addr, function) {
                 function.op_mark_start_basic(op);
@@ -1006,7 +1029,15 @@ pub(crate) mod tests {
         session.define(AT as u64, "f", Some(proto)).unwrap();
         let length = 4 * code.len() as u64;
         session
-            .analyze(AT as u64, length, false, &[], &[], |f, _, _| read(f))
+            .analyze(
+                AT as u64,
+                length,
+                false,
+                &[],
+                &[],
+                &Splices::default(),
+                |f, _, _| read(f),
+            )
             .unwrap()
     }
 

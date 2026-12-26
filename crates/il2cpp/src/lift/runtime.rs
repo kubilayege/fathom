@@ -85,6 +85,20 @@ pub enum Helper {
     Libm(MathFn),
 }
 
+impl Helper {
+    /// How many arguments it reads, at most.
+    pub fn arguments(self) -> i32 {
+        match self {
+            Self::RaiseNamed(_) | Self::CxaEndCatch | Self::CxaRethrow => 0,
+            Self::ObjectNew | Self::ClassInit | Self::ClassInitReturn => 1,
+            Self::Raise | Self::NullCheck | Self::CxaBeginCatch => 1,
+            Self::Box | Self::Unbox | Self::NewArray | Self::IsInst => 2,
+            Self::WriteBarrier => 2,
+            _ => i32::MAX,
+        }
+    }
+}
+
 /// A C `libm` math function called through a PLT stub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MathFn {
