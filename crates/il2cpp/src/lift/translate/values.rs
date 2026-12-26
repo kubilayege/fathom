@@ -95,6 +95,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if self.space(v) == "stack" && self.struct_slot_for_vn(v).is_some() {
             return Ok(Sem::Packed);
         }
+        if self.merged_results.contains_key(&v) {
+            return Ok(Sem::Value);
+        }
         if self.is_reg_input(v) {
             // The memory for a struct result, which the caller passes.
             if self.register(v).as_deref() == Some(self.rt.arch.result_address_register())
@@ -281,8 +284,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let mut plain = Vec::new();
                 let mut all_string_addrs = op.num_input() > 0;
                 let mut has_string_addr = false;
+                let merge = self.f.vn(v).get_def();
                 for i in 0..op.num_input() {
                     let x = input(i);
+                    if merge.is_some_and(|m| self.dead_ways.contains(&(m, i))) {
+                        continue;
+                    }
                     let sx = self.sem(x)?;
                     let same_var =
                         self.space(x) != "ram" && self.def(x).is_some() && self.key(x) == h;
@@ -2076,6 +2083,10 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         if n.is_constant() {
             return Ok(None);
         }
+        if let Some(ty) = self.merged_results.get(&v) {
+            let whole = self.size_of(ty) == i64::from(size);
+            return Ok(Some(if whole { ty.clone() } else { int_ty(size) }));
+        }
         if let Some(sp) = self.stack_param_of(v)? {
             return Ok(match sp {
                 StackParam::Whole(i) => {
@@ -2138,8 +2149,12 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 let mut found: Option<Ty> = None;
                 let mut non_bool_const = false;
                 let mut non_bool_ty: Option<Ty> = None;
+                let merge = self.f.vn(v).get_def();
                 for i in 0..op.num_input() {
                     let inp = op.get_in(i);
+                    if merge.is_some_and(|m| self.dead_ways.contains(&(m, i))) {
+                        continue;
+                    }
                     if self.is_non_bool_const(inp) {
                         non_bool_const = true;
                     }

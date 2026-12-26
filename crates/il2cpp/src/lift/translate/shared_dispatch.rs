@@ -41,6 +41,14 @@ struct Region {
     blocks: HashSet<i32>,
 }
 
+/// One byte of a value.
+#[derive(Clone, Copy)]
+enum Byte {
+    Known(u8),
+    /// Byte `.1` of a value nothing takes apart further.
+    Of(VarnodeId, i32),
+}
+
 impl Translator<'_, '_, '_, '_> {
     /// `v` for control that came into `region` from its test: through copies,
     /// and through merges that merge one value on the edges of the region.
@@ -325,9 +333,11 @@ impl Translator<'_, '_, '_, '_> {
                     {
                         v = self.value_in(d.get_in(0), &region);
                     }
-                    // It must be there before the call.
+                    // It must be there before the call (what the other arm
+                    // stores is checked with that store).
                     let made_in = self.def(v).and_then(PcodeOp::get_parent);
-                    good &= made_in.is_none_or(|b| !region.blocks.contains(&self.block_index(b)));
+                    good &= (null_store.as_ref()).is_some_and(|(_, p)| *p == k)
+                        || made_in.is_none_or(|b| !region.blocks.contains(&self.block_index(b)));
                     params.push(v);
                 }
                 if !good {
@@ -368,14 +378,17 @@ impl Translator<'_, '_, '_, '_> {
                         }
                     }
                     (Some((path, param)), None) if is_void => {
-                        let Some(&param) = params.get(*param) else {
+                        let Some(param) = params.get_mut(*param) else {
                             continue;
                         };
                         let stored = (receiver, *owner, path);
-                        let Some(store) = self.only_store(null_out, head, stored, param, flow)?
+                        let gone = &region.blocks;
+                        let Some((store, value)) =
+                            self.only_store(null_out, head, stored, (*param, gone), flow)?
                         else {
                             continue;
                         };
+                        *param = value;
                         dropped.extend(&store);
                         own = store;
                     }
@@ -473,9 +486,14 @@ impl Translator<'_, '_, '_, '_> {
             };
             let mut same = true;
             for i in 0..ways {
-                let a = self.stack_value_before(self.op(merge).get_in(i))?;
-                let b = self.stack_value_before(self.op(m).get_in(i))?;
-                same = same && self.same_vn(a, b);
+                let (one, other) = (self.op(merge).get_in(i), self.op(m).get_in(i));
+                let a = self.stack_value_before(one)?;
+                let b = self.stack_value_before(other)?;
+                let size = self.f.vn(one).get_size();
+                same = same
+                    && (self.same_vn(a, b)
+                        || size == self.f.vn(other).get_size()
+                            && self.same_bytes(one, other, size, &[]));
             }
             if same {
                 return Ok(Some(slot));
@@ -559,6 +577,7 @@ impl Translator<'_, '_, '_, '_> {
         object: VarnodeId,
         region: &HashSet<i32>,
         by_block: &BTreeMap<i32, Vec<OpId>>,
+        blocks: &HashMap<i32, BlockId>,
     ) -> bool {
         let Some(&branch) = by_block.get(&b).and_then(|ops| ops.last()) else {
             return false;
@@ -578,8 +597,29 @@ impl Translator<'_, '_, '_, '_> {
             .f
             .block(parent)
             .get_out(if true_is_null { 1 } else { 0 });
-        if self.block_index(goes) != null_out {
+        // Where the two ways meet, each maybe through a block that only computes.
+        let next = self.block_index(goes);
+        let past = |t: &mut Self, from: i32| {
+            let block = t.f.block(*blocks.get(&from)?);
+            (block.size_out() == 1 && t.is_clean_iface_arm_block(from, branch, by_block))
+                .then(|| t.block_index(block.get_out(0)))
+        };
+        let mut firsts = vec![(null_out, head)];
+        firsts.extend(past(self, null_out).map(|to| (to, null_out)));
+        let mut seconds = vec![(next, b)];
+        seconds.extend(past(self, next).map(|to| (to, next)));
+        let met = (firsts.iter())
+            .flat_map(|&one| seconds.iter().map(move |&other| (one, other)))
+            .find(|(one, other)| one.0 == other.0 && one.1 != other.1);
+        let Some(((meet, before), (_, via))) = met else {
             return false;
+        };
+        let mut ways = vec![(b, tail)];
+        if before == null_out {
+            ways.push((null_out, head));
+        }
+        if via == next {
+            ways.push((next, b));
         }
         let object = self.peel_copy_cast(object);
         let at_tail =
@@ -587,9 +627,9 @@ impl Translator<'_, '_, '_, '_> {
         if !self.same_vn(at_tail(self, tested), object) {
             return false;
         }
-        // What `b` merges must be there without the region, and `null_out`
-        // must get what it got from `head`.
-        for at in [b, null_out] {
+        // What `b` merges must be there without the region, and what comes
+        // after must get what it got from `head`.
+        for at in [b, meet] {
             for &m in by_block.get(&at).into_iter().flatten() {
                 let merge = self.op(m);
                 let Some(out) = merge
@@ -618,10 +658,14 @@ impl Translator<'_, '_, '_, '_> {
                     self.same_vn(was, object)
                         || !made_here && (in_slot || self.key(was) == self.key(out))
                 } else {
-                    let first = self.entered_with(self.merged_from(out, at, head), region, 12);
-                    let then = self.merged_from(out, at, b);
-                    let then = at_tail(self, then);
-                    merge.num_input() >= 2 && self.same_vn(first, then)
+                    let count = merge.num_input();
+                    let first = self.merged_from(out, at, before);
+                    let then = self.merged_from(out, at, via);
+                    count >= 2
+                        && (ways.len() == 1
+                            && self
+                                .same_vn(self.entered_with(first, region, 12), at_tail(self, then))
+                            || self.same_bytes(first, then, self.read_width(out), &ways))
                 };
                 if !good {
                     return false;
@@ -629,6 +673,150 @@ impl Translator<'_, '_, '_, '_> {
             }
         }
         true
+    }
+
+    /// How many low bytes of `v` anything reads.
+    fn read_width(&self, v: VarnodeId) -> i32 {
+        let whole = self.f.vn(v).get_size();
+        let read = |&u: &OpId| {
+            let op = self.op(u);
+            match op.code() {
+                _ if self.dropped.contains(&u) => 0,
+                OpCode::Subpiece if self.constant(op.get_in(1)) == Some(0) => {
+                    op.get_out().map_or(whole, |out| self.f.vn(out).get_size())
+                }
+                OpCode::IntAnd => match self.constant(op.get_in(1)) {
+                    Some(mask) => (64 - mask.leading_zeros() as i32 + 7) / 8,
+                    None => whole,
+                },
+                _ => whole,
+            }
+        };
+        (self.f.vn(v).descend().iter().map(read).max())
+            .unwrap_or(whole)
+            .min(whole)
+    }
+
+    /// Whether `stored`, made outside the blocks `gone`, is the low bytes of
+    /// `param`, which a register holds with more above them.
+    pub(super) fn same_when_stored(
+        &mut self,
+        stored: VarnodeId,
+        param: VarnodeId,
+        gone: impl Fn(i32) -> bool,
+    ) -> bool {
+        let made_in = self.def(stored).and_then(PcodeOp::get_parent);
+        let size = self.f.vn(stored).get_size();
+        made_in.is_none_or(|b| !gone(self.block_index(b)))
+            && size <= self.f.vn(param).get_size()
+            && self.same_bytes(stored, param, size, &[])
+    }
+
+    /// Whether the low `size` bytes of `one` and of `other` are the same,
+    /// where control that comes to a block `at.0` comes from its `at.1`.
+    fn same_bytes(
+        &mut self,
+        one: VarnodeId,
+        other: VarnodeId,
+        size: i32,
+        at: &[(i32, i32)],
+    ) -> bool {
+        size > 0
+            && (0..size).all(|k| {
+                let a = self.byte_of(one, k, at, 40);
+                let b = self.byte_of(other, k, at, 40);
+                match (a, b) {
+                    (Some(Byte::Known(a)), Some(Byte::Known(b))) => a == b,
+                    (Some(Byte::Of(a, i)), Some(Byte::Of(b, k))) => i == k && self.same_vn(a, b),
+                    _ => false,
+                }
+            })
+    }
+
+    /// Where byte `k` of `v` was made: before copies, cuts, joins, masks, calls
+    /// that leave it alone and merges of one value.
+    fn byte_of(
+        &mut self,
+        mut v: VarnodeId,
+        mut k: i32,
+        at: &[(i32, i32)],
+        mut depth: u32,
+    ) -> Option<Byte> {
+        while depth > 0 {
+            depth -= 1;
+            v = self.stack_value_before(v).ok()?;
+            if let Some(c) = self.constant(v) {
+                return Some(Byte::Known(if k < 8 { (c >> (8 * k)) as u8 } else { 0 }));
+            }
+            let Some(op) = self.def(v) else {
+                break;
+            };
+            let first = (op.num_input() > 0).then(|| op.get_in(0))?;
+            let given = (op.num_input() > 1).then(|| self.constant(op.get_in(1)));
+            let size = |v| self.f.vn(v).get_size();
+            match (op.code(), given.flatten()) {
+                (OpCode::Subpiece, Some(cut)) => {
+                    v = first;
+                    k += cut as i32;
+                }
+                (OpCode::Piece, _) => {
+                    let low = op.get_in(1);
+                    if k < size(low) {
+                        v = low;
+                    } else {
+                        k -= size(low);
+                        v = first;
+                    }
+                }
+                (OpCode::IntZext, _) => {
+                    if k >= size(first) {
+                        return Some(Byte::Known(0));
+                    }
+                    v = first;
+                }
+                (OpCode::IntAnd, Some(mask)) if k < 8 => match (mask >> (8 * k)) as u8 {
+                    0xff => v = first,
+                    0 => return Some(Byte::Known(0)),
+                    _ => break,
+                },
+                (OpCode::IntRight, Some(bits)) if bits % 8 == 0 && bits < 256 => {
+                    k += (bits / 8) as i32;
+                    if k >= size(first) {
+                        return Some(Byte::Known(0));
+                    }
+                    v = first;
+                }
+                (OpCode::Multiequal, _) => {
+                    let parent = op.get_parent()?;
+                    let ways: Vec<VarnodeId> = (0..op.num_input()).map(|i| op.get_in(i)).collect();
+                    let here = self.block_index(parent);
+                    if let Some(&(_, from)) = at.iter().find(|w| w.0 == here) {
+                        v = self.merged_from(v, here, from);
+                        if self.def(v).is_some_and(|d| d.get_parent() == Some(parent)) {
+                            break;
+                        }
+                        continue;
+                    }
+                    let mut one: Option<Byte> = None;
+                    for way in ways {
+                        let was = self.byte_of(way, k, at, depth.min(8))?;
+                        let same = match (one, was) {
+                            (None, _) => true,
+                            (Some(Byte::Known(a)), Byte::Known(b)) => a == b,
+                            (Some(Byte::Of(a, i)), Byte::Of(b, j)) => i == j && self.same_vn(a, b),
+                            _ => false,
+                        };
+                        if !same {
+                            return Some(Byte::Of(v, k));
+                        }
+                        one = Some(was);
+                    }
+                    return one;
+                }
+                _ => break,
+            }
+        }
+        Some(Byte::Of(v, k))
     }
 
     /// Whether parameter `k` of `method`, of type `owner`, is a `bool`.
@@ -653,9 +841,9 @@ impl Translator<'_, '_, '_, '_> {
         b: i32,
         head: i32,
         stored: (&Place, u32, &crate::lift::ext_templates::FieldPath),
-        param: VarnodeId,
+        (param, region): (VarnodeId, &HashSet<i32>),
         flow: &LiveFlow,
-    ) -> R<Option<Vec<OpId>>> {
+    ) -> R<Option<(Vec<OpId>, VarnodeId)>> {
         if flow.preds.get(&b).map(Vec::as_slice) != Some(&[head]) {
             return Ok(None);
         }
@@ -677,10 +865,21 @@ impl Translator<'_, '_, '_, '_> {
                                 *o == stored.1 && fp == stored.2 && self.same_place(p, stored.0)
                             });
                     let value = self.peel_copy_cast(op.get_in(2));
-                    if !there || !self.same_vn(value, param) {
+                    let made_in = self.def(param).and_then(PcodeOp::get_parent);
+                    let there_yet = made_in.is_none_or(|b| !region.contains(&self.block_index(b)));
+                    let given = if self.same_vn(value, param) && there_yet {
+                        param
+                    } else if self
+                        .same_when_stored(value, param, |at| at == b || region.contains(&at))
+                    {
+                        value
+                    } else {
+                        return Ok(None);
+                    };
+                    if !there {
                         return Ok(None);
                     }
-                    found = Some((o, op.get_in(1)));
+                    found = Some((o, op.get_in(1), given));
                     break;
                 }
                 OpCode::Call if self.is_pure_runtime_init_call(op) => {}
@@ -690,7 +889,7 @@ impl Translator<'_, '_, '_, '_> {
                 _ => {}
             }
         }
-        let Some((store, at)) = found else {
+        let Some((store, at, given)) = found else {
             return Ok(None);
         };
         let mut dropped = vec![store];
@@ -703,6 +902,6 @@ impl Translator<'_, '_, '_, '_> {
                 dropped.push(o);
             }
         }
-        Ok(Some(dropped))
+        Ok(Some((dropped, given)))
     }
 }

@@ -1344,7 +1344,10 @@ impl Translator<'_, '_, '_, '_> {
                 continue;
             }
             let Some(h) = self.key(m) else { continue };
-            let mut work: Vec<VarnodeId> = (0..op.num_input()).map(|i| op.get_in(i)).collect();
+            let mut work: Vec<VarnodeId> = (0..op.num_input())
+                .filter(|&i| !self.dead_ways.contains(&(mo, i)))
+                .map(|i| op.get_in(i))
+                .collect();
             let mut seen: HashSet<VarnodeId> = HashSet::default();
             while let Some(x) = work.pop() {
                 if !seen.insert(x) || self.key(x) != Some(h) {
@@ -1382,7 +1385,9 @@ impl Translator<'_, '_, '_, '_> {
                 match dop.code() {
                     OpCode::Multiequal => {
                         for i in 0..dop.num_input() {
-                            work.push(dop.get_in(i));
+                            if !self.dead_ways.contains(&(def_id, i)) {
+                                work.push(dop.get_in(i));
+                            }
                         }
                     }
                     OpCode::Indirect => {

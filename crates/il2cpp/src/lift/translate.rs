@@ -738,6 +738,11 @@ pub struct Translator<'x, 'e, 'a, 'r> {
     kept_slot_locals: HashMap<VarnodeId, u16>,
     /// Values that are what a recovered call returned, and where it is.
     ext_results: HashMap<VarnodeId, u16>,
+    /// Of those the ones a merge takes, which are set where the code read
+    /// them, with the type the call returns.
+    merged_results: HashMap<VarnodeId, Ty>,
+    /// The inputs of merges on ways recovered calls closed.
+    dead_ways: HashSet<(OpId, i32)>,
     /// Stack values read once their slot may hold others, and the local
     /// nothing sets that is read instead: a body that still reads one is not
     /// used, and the next attempt keeps the value.
@@ -979,6 +984,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             kept_slots: None,
             kept_slot_locals: HashMap::default(),
             ext_results: HashMap::default(),
+            merged_results: HashMap::default(),
+            dead_ways: HashSet::default(),
             late_slot_locals: HashMap::default(),
             open_run_ops: HashSet::default(),
             open_run_reads: Vec::new(),

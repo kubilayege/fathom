@@ -120,6 +120,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 }
             }
         }
+        if let Some(v) = out
+            && self.merged_results.contains_key(&v)
+        {
+            if self.is_needed(v) && !self.coalesced_dead.contains(&v) {
+                self.load(v, None)?;
+                self.store(v)?;
+            }
+            return Ok(false);
+        }
         // Values of skipped computations, and ones nothing reads, need no
         // code.
         if let Some(v) = out

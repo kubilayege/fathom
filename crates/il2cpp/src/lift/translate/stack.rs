@@ -226,6 +226,23 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     pub(super) fn load(&mut self, v: VarnodeId, want: Option<&Ty>) -> R<()> {
         if let Some(&l) = self.ext_results.get(&v) {
             self.asm.ldloc(l);
+            let size = i64::from(self.f.vn(v).get_size());
+            if let Some(ty) = self.merged_results.get(&v)
+                && self.size_of(ty) < size
+            {
+                // The register had it with zeros above.
+                if matches!(ty, Ty::Primitive(kind::R4 | kind::R8)) {
+                    fail!("the bits of a call's result in a wider register");
+                }
+                match self.size_of(ty) {
+                    1 => self.asm.unary(0xd2), // conv.u1
+                    2 => self.asm.unary(0xd1), // conv.u2
+                    _ => {}
+                }
+                if size == 8 {
+                    self.asm.unary(0x6e); // conv.u8
+                }
+            }
             return self.downcast(v, want);
         }
         self.load_value(v, want)

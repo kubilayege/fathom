@@ -2563,6 +2563,15 @@ impl Translator<'_, '_, '_, '_> {
                 let load_sole_use = self.f.vn(cur).descend().iter().all(|&u| {
                     u == expected_user
                         || self.dropped.contains(&u)
+                        // A merge only what is gone reads.
+                        || self.op(u).code() == OpCode::Multiequal
+                            && self.op(u).get_out().is_some_and(|out| {
+                                self.space(out) != "stack"
+                                    && self.only_read_by_gone(out, |r| {
+                                        (self.op(r).get_parent())
+                                            .is_none_or(|p| !active_blocks.contains(&p))
+                                    })
+                            })
                         || self
                             .op(u)
                             .get_parent()

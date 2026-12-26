@@ -2078,6 +2078,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     if let Some(op) = self.def(m)
                         && !matches!(op.code(), OpCode::Call | OpCode::Callind | OpCode::Indirect)
+                        && !self.merged_results.contains_key(&m)
                     {
                         // A type test reads only the object.
                         if let Ok(Some((object, _))) = self.type_test(op) {

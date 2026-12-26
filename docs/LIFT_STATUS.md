@@ -1,6 +1,6 @@
 # Fathom — IL2CPP Lift Durumu, Proje Matrisi, Kalan Eksikler ve Alternatif Karşılaştırması
 
-> **Son güncelleme:** 2026-12-26 · **Workspace testleri:** `294/294` geçti
+> **Son güncelleme:** 2026-12-26 · **Workspace testleri:** `305/305` geçti
 
 ---
 
@@ -28,27 +28,27 @@
 | **Royal Smash** (`com.cyphergames.royalsmash`) | v31 | 794 / 849 | **%93,5** | 0 hata |
 | **Voxaboom** (`com.beecomgames.voxaboom`) | v31 | 1.806 / 1.880 | **%96,1** | 0 hata |
 | **Gift Sort** (`com.nar.giftsort`) | v31 | 8.393 / 8.940 | **%93,9** | 0 hata |
-| **Pack Wars** (`com.joygame.packwars`) | v31 | 10.169 / 10.760 | **%94,5** | 0 hata |
+| **Pack Wars** (`com.joygame.packwars`) | v31 | 10.170 / 10.760 | **%94,5** | 0 hata |
 | **Tap Arrow** (`com.tripledot.taparrow`) | v31 | 223 / 237 | **%94,1** | 0 hata |
 | **Mind Stack** (`com.unicostudio.mindstackcard`) | v31 | 2.658 / 2.825 | **%94,1** | 0 hata |
-| **Bee Colony** (`com.joygame.beecolony`) | v31 | 4.712 / 5.022 | **%93,8** | 0 hata |
+| **Bee Colony** (`com.joygame.beecolony`) | v31 | 4.713 / 5.022 | **%93,8** | 0 hata |
 | **Whack Stack** (`com.peb.whackstack`) | v31 | 10.155 / 10.908 | **%93,1** | 1 `CS0619` *(Unity 6'da adı değişen `PhysicMaterial`)* |
 | **Loop Defense** (`com.Garawell.LoopDefense`) | v31 | 7.144 / 7.872 | **%90,8** | 0 hata |
-| **Color Grass** (`com.wind.colorgrass`) | v31 (PairIP) | 13.975 / 16.143 | **%86,6** | 0 hata |
+| **Color Grass** (`com.wind.colorgrass`) | v31 (PairIP) | 13.976 / 16.143 | **%86,6** | 0 hata |
 | **Block Order** (`com.tripledot.blockorder`) | v39 | 54 / 54 | **%100,0** | 0 hata |
 | **Ant Flow** (`com.vs.antflow`) | v39 | 12.496 / 12.992 | **%96,2** | 0 hata |
 | **Ninja Sort** (`com.mbs.ninjasort`) | v39 | 373 / 395 | **%94,4** | 0 hata |
 | **Cube Blast** (`com.rotatelab.cubeblast`) | v39 | 5.974 / 6.333 | **%94,3** | 0 hata |
-| **Tidy Up** (`com.tidyup.game`) | v39 (PairIP) | 607 / 724 | **%83,8** | 0 hata |
+| **Tidy Up** (`com.tidyup.game`) | v39 (PairIP) | 609 / 724 | **%84,1** | 0 hata |
 | **Pile Pop** (`com.pile.pop`) | v39 (PairIP) | 3.065 / 4.638 | **%66,1** | 0 hata |
 | **Can Knockdown 3** (`pl.idreams.CanKnockdown3`) | v39 (PairIP) | 1.768 / 2.836 | **%62,3** | 0 hata |
-| **Toplam** | | 116.151 / 125.942 | **%92,2** | |
+| **Toplam** | | 116.156 / 125.942 | **%92,2** | |
 
-Korpus dışındaki 30 oyunda (her biri en çok 20.000 stüdyo metodu, `fathom decompile --csharp`, varsayılan seçim) hepsi tamamlandı: metotların %92,5'i (233.237 / 252.237), kod baytlarının %68,3'ü lift edildi. Uzun metotlar daha sık başarısız olduğu için bayt oranı daha düşük. Süre 13 sn – 6,6 dk (ortanca 140 sn), en yüksek bellek 8,1 GB.
+Korpus dışındaki 30 oyunda (her biri en çok 20.000 stüdyo metodu, `fathom decompile --csharp`, varsayılan seçim) hepsi tamamlandı: metotların %93,1'i (234.926 / 252.313), kod baytlarının %70,5'ü lift edildi. Uzun metotlar daha sık başarısız olduğu için bayt oranı daha düşük. Süre 17 sn – 6,0 dk (ortanca 102 sn), en yüksek bellek 8,0 GB.
 
 PairIP'li oyunlarda oran, bilinçli olarak lift edilmeyen şifreli metotlar yüzünden düşüktür.
 
-**Makine koduyla karşılaştırma (`tools/difftest`).** Lift edilen her metot, ARM64 koduyla aynı girdilerde (metot başına 32 deneme) çalıştırılıp çağrıları, belleği, sonucu ve istisnası karşılaştırıldı: 114.860 metottan **111.880'i aynı, 22'si farklı**, 2.958'i belirsiz (araç metodu çalıştıramadı ya da karşılaştıramadı). Aynı çıkanlarda denemelerin %96,6'sı sonuna kadar karşılaştırılabildi. Araç `catch` bloklarına girmiyor; onların içi `roundtrip/` testleriyle (gerçek Unity derlemesi, 54 programın 50'si aynı çıktıyı veriyor) ve örneklerin makine kodundan okunmasıyla denetlendi. Kalan farklar arasında bilinen bir lift hatası yok:
+**Makine koduyla karşılaştırma (`tools/difftest`).** Lift edilen her metot, ARM64 koduyla aynı girdilerde (metot başına 32 deneme) çalıştırılıp çağrıları, belleği, sonucu ve istisnası karşılaştırıldı: 114.865 metottan **111.885'i aynı, 22'si farklı**, 2.958'i belirsiz (araç metodu çalıştıramadı ya da karşılaştıramadı). Aynı çıkanlarda denemelerin %96,6'sı sonuna kadar karşılaştırılabildi. Araç `catch` bloklarına girmiyor; onların içi `roundtrip/` testleriyle (gerçek Unity derlemesi, 55 programın 51'i aynı çıktıyı veriyor) ve örneklerin makine kodundan okunmasıyla denetlendi. Kalan farklar arasında bilinen bir lift hatası yok:
 
 | Oyun (metot sayısı) | Durum |
 | --- | --- |
@@ -128,7 +128,7 @@ PairIP'li oyunlarda oran, bilinçli olarak lift edilmeyen şifreli metotlar yüz
 | **Metadata Sürümleri** | **v24, v27, v29, v31, v39** (Unity 2019 – 6000.1+) | v16 – v31 (v39 topluluk fork'ları) | v24 – v31+ (v39 geriden gelir) | Dumper'a bağımlı | v16 – v29 (eski) |
 | **Custom Attributes** | v29+ tam + **v24/v27 ARM64 & ARM32/Thumb-2 generator decode** | v29+ (v24/v27 yalnızca tip/boş) | v29+ + kısmi pre-v29 | Yok | Kısmi |
 | **Platform / Mimari** | Android **ARM64 + ARM32**, iOS **Mach-O ARM64** | Android, iOS, Windows, Switch (x86/x64/ARM) | Android, iOS, Windows, Switch (x86/x64/ARM) | Tüm mimariler | Android, iOS, Windows |
-| **Kaynak Kod Doğruluğu** | 51 round-trip (46'sı geçiyor) + 2 gerçek oyun kaynak-kod fidelity harness | Uygulanamaz | Test edilmiyor | Manuel | Uygulanamaz |
+| **Kaynak Kod Doğruluğu** | 55 round-trip (51'i geçiyor) + 2 gerçek oyun kaynak-kod fidelity harness | Uygulanamaz | Test edilmiyor | Manuel | Uygulanamaz |
 
 ### Özet Konumlandırma
 - **Kod okuma & C# geri kazanım kalitesinde** Fathom şu an açık kaynak alternatiflerin belirgin biçimde **önünde**: Il2CppDumper ve Il2CppInspector hiç gövde üretmezken, Ghidra/IDA ham C pseudocode verirken ve Cpp2IL'in C# çıktısı derlenemez/ham kalırken; Fathom **Unity 2019'dan Unity 6000.1+ (v24–v39)** kadar gerçek oyunların **%85–97,6'sını Roslyn ile 0 hatayla derlenen, `UniTask`/`async`/coroutine/closure geri sarılmış C#'a** çeviriyor.

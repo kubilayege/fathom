@@ -1697,6 +1697,13 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     read = true;
                     continue;
                 }
+                if op.code() == OpCode::Multiequal
+                    && (0..op.num_input())
+                        .all(|i| op.get_in(i) != cur || self.dead_ways.contains(&(u, i)))
+                {
+                    read = true;
+                    continue;
+                }
                 match (op.code(), op.get_out()) {
                     (OpCode::Multiequal | OpCode::Copy | OpCode::Cast, Some(out))
                         if self.space(out) != "stack" =>
@@ -1710,12 +1717,88 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         read
     }
 
+    /// Finds the inputs of merges that come on ways which were open in `before`
+    /// and are not in `now`, from the blocks control enters at.
+    fn find_dead_ways(
+        &mut self,
+        blocks: &[BlockId],
+        by_block: &BTreeMap<i32, Vec<OpId>>,
+        (before, now): (&HashMap<i32, Vec<i32>>, &HashMap<i32, Vec<i32>>),
+        entered: &[i32],
+    ) {
+        let reach = |flow: &HashMap<i32, Vec<i32>>| {
+            let mut found: HashSet<i32> = HashSet::default();
+            let mut work = entered.to_vec();
+            while let Some(b) = work.pop() {
+                if found.insert(b) {
+                    work.extend(flow.get(&b).into_iter().flatten());
+                }
+            }
+            found
+        };
+        let (was, is) = (reach(before), reach(now));
+        let open = |flow: &HashMap<i32, Vec<i32>>, reached: &HashSet<i32>, from: i32, to: i32| {
+            reached.contains(&from) && flow.get(&from).is_some_and(|ways| ways.contains(&to))
+        };
+        for &b in blocks {
+            let at = self.block_index(b);
+            let ways: Vec<i32> = (0..self.f.block(b).size_in())
+                .map(|i| self.block_index(self.f.block(b).get_in(i)))
+                .collect();
+            if !ways.iter().any(|&from| open(now, &is, from, at)) {
+                continue;
+            }
+            for &o in by_block.get(&at).into_iter().flatten() {
+                if self.op(o).code() != OpCode::Multiequal {
+                    continue;
+                }
+                for (i, &from) in ways.iter().enumerate() {
+                    if open(before, &was, from, at) && !open(now, &is, from, at) {
+                        self.dead_ways.insert((o, i as i32));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a merge takes `v`, which a register holds.
+    fn is_merged(&self, v: VarnodeId) -> bool {
+        self.space(v) != "stack"
+            && (self.f.vn(v).descend().iter())
+                .any(|&u| self.op(u).code() == OpCode::Multiequal && !self.dropped.contains(&u))
+    }
+
+    /// Notes the results of recovered calls that merges take.
+    fn find_merged_results(&mut self) {
+        let mut found = Vec::new();
+        for call in self.ext_calls.values() {
+            let class_args: &[Ty] = match &call.parent_ty {
+                Some(Ty::GenericInst { args, .. }) => args.as_slice(),
+                _ => &[],
+            };
+            let Some(m) = self.rt.metadata.method(call.method) else {
+                continue;
+            };
+            let ty = subst(&self.rt.registration.ty(m.return_type), class_args, &[]);
+            for &v in call.results.iter().filter(|&&v| self.is_merged(v)) {
+                found.push((v, ty.clone()));
+            }
+        }
+        self.merged_results.extend(found);
+    }
+
     /// The ops that read `results` from where the inlined method had them, not
     /// one made before (a merge the call's receiver has too).
     pub(super) fn made_by_reads(&self, results: &[VarnodeId]) -> Vec<OpId> {
         (results.iter())
+            .filter(|&&v| !self.is_merged(v))
             .filter_map(|&v| self.f.vn(v).get_def())
-            .filter(|&d| matches!(self.op(d).code(), OpCode::Load | OpCode::Subpiece))
+            .filter(|&d| {
+                matches!(
+                    self.op(d).code(),
+                    OpCode::Load | OpCode::Subpiece | OpCode::IntAnd
+                )
+            })
             .collect()
     }
 
@@ -1776,6 +1859,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     }
                     continue;
                 }
+                // The field cut out of a wider register.
+                if op.code() == OpCode::IntAnd
+                    && size < 8
+                    && self.constant(op.get_in(1)) == Some((1 << (8 * size)) - 1)
+                    && let (Some(out), wide) = (op.get_out(), op.get_in(0))
+                    && let Some((p, src)) = self.place_of_field_vn(wide, false)
+                    && (self.external_struct_ancestors(&p).iter()).any(|(p, od, _, fp)| {
+                        *od == owner && fp == path && self.same_place(p, receiver)
+                    })
+                {
+                    found.push((out, src));
+                    continue;
+                }
                 if op.code() == OpCode::Multiequal && b != null_out {
                     continue;
                 }
@@ -1784,7 +1880,11 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                         && op.get_out().is_none_or(|out| self.space(out) != "stack")
                         && let Some(src) = is_result(self, v)
                     {
-                        found.push((v, src));
+                        // What a merge takes is the copy.
+                        let copy = (op.get_out()).filter(|&out| {
+                            matches!(op.code(), OpCode::Copy | OpCode::Cast) && self.is_merged(out)
+                        });
+                        found.push((copy.unwrap_or(v), src));
                     }
                 }
             }
@@ -1802,7 +1902,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 by_block,
                 preds,
             )? {
-                return Ok(None);
+                // The slot holds something else by then (the next `await` of
+                // the same type uses it again). It stays the read it is.
+                continue;
             }
             // Read only where the call has been made.
             for &u in self.f.vn(v).descend() {
@@ -2119,7 +2221,6 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         transferred_eh_seeds: &mut HashMap<i32, i32>,
     ) -> R<()> {
         let empty = Vec::new();
-        let _ = by_index;
 
         // Build current live CFG edges.
         let mut live_succs: HashMap<i32, Vec<i32>> = HashMap::default();
@@ -2135,6 +2236,8 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             };
             live_succs.insert(idx, succs);
         }
+
+        let flow_before = live_succs.clone();
 
         // Compute currently reachable blocks from entry so we never request templates
         // for dead init/unreachable code, and build `live_preds` strictly from
@@ -3182,11 +3285,18 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                             if !matches_store_place {
                                 continue;
                             }
+                            let stored = ns_op.get_in(2);
+                            let mut call_args = call_args;
                             if !self.same_vn(
-                                self.peel_copy_cast(ns_op.get_in(2)),
+                                self.peel_copy_cast(stored),
                                 self.peel_copy_cast(expected_param),
                             ) {
-                                continue;
+                                let gone =
+                                    |b: i32| arm_chain.contains(&b) || null_chain.contains(&b);
+                                if !self.same_when_stored(stored, expected_param, gone) {
+                                    continue;
+                                }
+                                call_args[*p_idx] = ExtArg::Vn(stored);
                             }
                             let null_end = *null_chain.last().unwrap();
                             let null_end_succs =
@@ -3377,6 +3487,7 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                                                         object,
                                                         &arm,
                                                         by_block,
+                                                        by_index,
                                                     )
                                                 })
                                             {
@@ -4044,6 +4155,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     self.dropped.insert(ld_id);
                 }
             }
+        }
+
+        if !self.ext_calls.is_empty() {
+            self.find_merged_results();
+            self.find_dead_ways(blocks, by_block, (&flow_before, &live_succs), &{
+                let mut entered: Vec<i32> =
+                    eh_seed_lps.map_or(Vec::new(), |lps| lps.values().copied().collect());
+                entered.extend(blocks.first().map(|&b| self.block_index(b)));
+                entered
+            });
         }
 
         // Copies of a struct's private bytes made for a lookup that is gone.
