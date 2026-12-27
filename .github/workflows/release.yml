@@ -56,12 +56,13 @@ jobs:
       - name: Package artifact
         shell: bash
         run: |
-          mkdir -p dist
-          BIN_DIR="target/${{ matrix.target }}/release"
+          mkdir -p dist pack
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" README.md pack/
+          python3 tools/release/licenses.py pack/THIRD-PARTY-LICENSES.txt
           if [ "${{ matrix.archive }}" = "zip" ]; then
-            powershell -NoProfile -Command "Compress-Archive -Path '$BIN_DIR/${{ matrix.bin_name }}' -DestinationPath 'dist/${{ matrix.asset }}' -Force"
+            powershell -NoProfile -Command "Compress-Archive -Path 'pack/*' -DestinationPath 'dist/${{ matrix.asset }}' -Force"
           else
-            tar -C "$BIN_DIR" -czf "dist/${{ matrix.asset }}" "${{ matrix.bin_name }}"
+            tar -C pack -czf "dist/${{ matrix.asset }}" "${{ matrix.bin_name }}" README.md THIRD-PARTY-LICENSES.txt
           fi
           ls -lh "dist/${{ matrix.asset }}"
 
