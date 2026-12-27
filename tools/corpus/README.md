@@ -40,7 +40,7 @@ $FATHOM_CORPUS/<group>/<package>/in/
   `OUT_DIR/cs/NAME.cs` with Roslyn (`csc.dll`) against Unity reference
   assemblies and `OUT_DIR/dll/*.dll`.
 - `compile-cli-cs.sh FATHOM_OUT ASSEMBLY DLL_DIR [UNITY_CONTENTS]` — compiles
-  the per-type files `fathom decompile --csharp` wrote for ASSEMBLY
+  the per-type files `fathom decompile` wrote for ASSEMBLY
   (`FATHOM_OUT/cs/ASSEMBLY/*.cs`) together with Roslyn, against the same
   references as `compile-il2cs.sh` (DLL_DIR is the build's assemblies, such
   as `<game>/lift/dll` from `run.sh`). Each not-lifted body (a comment) gets a

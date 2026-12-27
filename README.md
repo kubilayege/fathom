@@ -1,21 +1,28 @@
 # Fathom
 
-A command-line decompiler for Unity IL2CPP games. Point it at an APK and it writes readable ARM64 pseudocode for the game's own methods, with managed names for methods, fields, enum values and arguments, or, with `--csharp`, C# lifted from the machine code with pseudocode for the methods that do not lift. It is one self-contained Rust binary: it reads the APK, builds the method and type index from `global-metadata.dat` and `libil2cpp.so` itself, decompiles with the [Ghidra decompiler Rust port](https://crates.io/crates/ghidra-decompiler), and formats the result. It needs no Cpp2IL, Il2CppDumper, Ghidra or Java.
+A command-line decompiler for Unity IL2CPP games. Point it at an APK and it writes the game's own code as C#, lifted from the machine code, with readable pseudocode for the methods that do not lift. With `--pseudocode` it writes pseudocode for every method instead, with managed names for methods, fields, enum values and arguments. It is one self-contained Rust binary: it reads the APK, builds the method and type index from `global-metadata.dat` and `libil2cpp.so` itself, decompiles with the [Ghidra decompiler Rust port](https://crates.io/crates/ghidra-decompiler), and formats the result. It needs no Cpp2IL, Il2CppDumper, Ghidra or Java.
+
+Download the binary for Windows, macOS or Linux from [Releases](https://github.com/kubilayege/fathom/releases) and unpack it, or build it:
 
 ```sh
 cargo install --locked --path .
+```
+
+Then:
+
+```sh
 fathom decompile game.apk split_config.arm64_v8a.apk -o out
 ```
 
-The install adds two commands with the same program behind them: `fathom`, and `binary-inspector` for tools that call it by its older name.
+The macOS binary is not signed. If macOS blocks a downloaded one, run `xattr -d com.apple.quarantine fathom`. The install from source adds two commands with the same program behind them: `fathom`, and `binary-inspector` for tools that call it by its older name.
 
 ## Decompile a game
 
 ```sh
 fathom info INPUT...                       # what the build holds and what would be decompiled
-fathom decompile INPUT... -o out           # the studio's own code, one listing per type
+fathom decompile INPUT... -o out           # the studio's own code as C#, one file per type
 fathom decompile INPUT... -m Bee.Tick      # print the matching methods instead
-fathom decompile INPUT... --csharp -o out  # C#, one file per type (see "C# output")
+fathom decompile INPUT... --pseudocode -o out  # pseudocode, one listing per type
 fathom methods INPUT... [--json]           # address, length, type, method and signature
 fathom types INPUT... --json               # fields with offsets, enum values, base class
 fathom diff OLD NEW                        # what changed between two builds (see "Compare two builds")
@@ -30,7 +37,7 @@ fathom symbolicate --index build.json --address 0x2CC87A0
 - an iOS `.ipa` archive, an `.xcarchive`, an extracted `.app` bundle, or `UnityFramework` together with `global-metadata.dat`
 - `libil2cpp.so` (ARM64 or `armeabi-v7a`) together with its `global-metadata.dat`, or a folder with both
 
-`decompile` writes into the output folder (`<input name>.fathom` when `-o` is absent):
+`decompile` writes into the output folder (`<input name>.fathom` when `-o` is absent). "C# output" below says what is in it. With `--pseudocode` it is:
 
 | Path | Contents |
 | --- | --- |
@@ -38,7 +45,7 @@ fathom symbolicate --index build.json --address 0x2CC87A0
 | `methods.jsonl` | One JSON row per native body: `address`, `fileOffset`, `length`, `assembly`, `type`, `method`, `signature`, `symbol`, `code` or `error`, and `sharedWith` for methods compiled into the same bytes |
 | `summary.json` | Inputs, selected assemblies, counts and stage timings |
 
-It refuses to write into a folder that has other content and replaces the `code` folder of an earlier run.
+It refuses to write into a folder that has other content and replaces the `code` or `cs` folder of an earlier run.
 
 ### Selection
 
@@ -50,14 +57,16 @@ Without options, `decompile`, `methods` and `types` take the studio's own code. 
 | `-t, --type NAME` | Only these types by full name, such as `Game.Colony.Bee` |
 | `-m, --method NAME` | Only these methods, as `Method` or `Type.Method`, with or without the namespace |
 | `--all` | Every assembly and namespace |
-| `--raw` | Keep the unformatted pseudocode in `methods.jsonl` as `raw` |
-| `--evidence` | Keep line-to-instruction anchors, control flow and proven interface calls |
+| `--dlls` | Also write the rebuilt .NET assemblies under `dll` |
+| `--pseudocode` | Pseudocode for every method instead of C# |
+| `--raw` | With `--pseudocode`: keep the unformatted pseudocode in `methods.jsonl` as `raw` |
+| `--evidence` | With `--pseudocode`: keep line-to-instruction anchors, control flow and proven interface calls |
 | `--json` | `info`, `methods`, `types`: JSON Lines |
 | `-q, --quiet` | No progress on stderr |
 
 Filters repeat, and `*` in a name matches any text. A method on a generic type or a generic method has one body per instantiation the build compiled. Each is listed with its type arguments.
 
-### What the listing names
+### What the pseudocode names
 
 - **Methods.** Every call to a method the index knows reads as `Namespace_Type__Method`. A name two bodies would share ends in the body's address.
 - **Fields.** `this->_speed` for instance fields of the method's class and its base classes, when the field is a scalar, a reference or an enum. Struct-typed fields and fields of generic classes stay as offsets.
@@ -86,7 +95,7 @@ Bee Colony 1.0.4 (Unity 6000.0.68f1, 103 MiB `libil2cpp.so`, 123,130 methods in 
 | Step | Result |
 | --- | --- |
 | `fathom info`, from the APK folder | 0.34 s |
-| `fathom decompile`, default selection, from the APK folder | 6,952 of 6,952 bodies recovered in 12.6 s, 12.7 s and 18.4 s over three runs |
+| `fathom decompile --pseudocode`, default selection, from the APK folder | 6,952 of 6,952 bodies recovered in 12.6 s, 12.7 s and 18.4 s over three runs |
 | The same, one method (`-m Game.Colony.Simulation.Bee.AdvancePhase`) | 1.2 s |
 | Two full runs compared | `methods.jsonl` byte-identical |
 
@@ -103,18 +112,18 @@ FATHOM_GAME=/path/to/apk-folder cargo test --release --test game -- --ignored
 ## C# output
 
 ```sh
-fathom decompile INPUT... --csharp -o out                # the studio's own code as C#, one file per type
-fathom decompile INPUT... --csharp -m Bee.AdvancePhase   # print the C# of the matching methods
-fathom decompile INPUT... --csharp -t Game.Colony.Bee    # print the C# files of the matching types
+fathom decompile INPUT... -o out                # the studio's own code as C#, one file per type
+fathom decompile INPUT... -m Bee.AdvancePhase   # print the C# of the matching methods
+fathom decompile INPUT... -t Game.Colony.Bee    # print the C# files of the matching types
 ```
 
-With `--csharp`, `decompile` rebuilds the build's .NET assemblies from `global-metadata.dat` and lifts each selected method's body from its ARM64 code to C#. [crates/il2cpp/README.md](crates/il2cpp/README.md) explains how lifting works and what it models. It needs only the inputs: no Unity install, no reference assemblies and no environment variables. Two runs on the same machine write the same bytes.
+`decompile` rebuilds the build's .NET assemblies from `global-metadata.dat` and lifts each selected method's body from its ARM64 code to C#. [crates/il2cpp/README.md](crates/il2cpp/README.md) explains how lifting works and what it models. It needs only the inputs: no Unity install, no reference assemblies and no environment variables. Two runs on the same machine write the same bytes.
 
 A method the lifter does not model keeps its C# signature and gets a body of comments: `// fathom: not lifted: <reason>`, then its native pseudocode in a `/* ... */` block. That is the same text the pseudocode listing has for it. No body in the output is a `throw null` stub. Where lifted code needs a `throw` only to end a path after a call that never returns, the line reads `// fathom: not reached (the code before it never returns)`.
 
 It takes the same selection as the listing (default studio code, `-a`, `-t`, `-m`, `--all`). Lifting is per top-level type: every method of a selected type is lifted, nested types included, so a lambda, a local function or an async or iterator state machine is written back into the method it belongs to. With `-m`, only the types that hold a matching method are lifted. A single method therefore takes a few seconds, not the time of a whole assembly.
 
-Two limits keep one method from holding up a game, and neither depends on how fast the machine is, so a second run gives up on the same methods. A method whose values take more than 400 million steps to work out is not lifted (one method in the 30 games below). A body of more than 6,144 instructions (24 KB) gets neither C# nor pseudocode: the comment says so and names the methods it calls. Only the last resorts go by the clock: the pseudocode of one method is stopped after 30 seconds, or after 600 with `--csharp`.
+Two limits keep one method from holding up a game, and neither depends on how fast the machine is, so a second run gives up on the same methods. A method whose values take more than 400 million steps to work out is not lifted (one method in the 30 games below). A body of more than 6,144 instructions (24 KB) gets neither C# nor pseudocode: the comment says so and names the methods it calls. Only the last resorts go by the clock: the pseudocode of one method is stopped after 30 seconds, or after 600 beside C#.
 
 30 games outside the 18 of [docs/LIFT_STATUS.md](docs/LIFT_STATUS.md), each with at most 20,000 studio methods, all finish: 17 seconds to 3.8 minutes, a median of 88 seconds, and at most 8.1 GB at the peak, on the M5 above. 93.4% of their 252,313 methods lift, which is 71.2% of the bytes of their code, since long methods fail more often.
 
@@ -129,7 +138,7 @@ A lambda, local function or state machine method that lifted is written inside t
 
 The files of an assembly compile together once each not-lifted body gets a `throw null;` back. `tools/corpus/compile-cli-cs.sh` does that and runs Roslyn against Unity 6000.0's reference assemblies and the build's other assemblies. Bee Colony's `Assembly-CSharp` (680 files) compiles with no errors.
 
-Compiling does not show that the code is right, so [tools/difftest](tools/difftest/README.md) runs a method's ARM64 code and its lifted code on the same inputs and compares the calls, memory, results and exceptions. Over `Assembly-CSharp` of the 18 corpus games (December 27, 2026, 32 to 256 runs per method), 109,850 of 115,221 methods behaved the same, 20 differed and 1,973 could not be compared. In the other 3,378 nothing differed either, but the inputs reached less than half of the code. Of the 3,926 with exception handlers, run with each call throwing in turn, 3,814 behaved the same and 2 differed. [docs/LIFT_STATUS.md](docs/LIFT_STATUS.md) lists each difference and what is known of it.
+Compiling does not show that the code is right, so [tools/difftest](tools/difftest/README.md) runs a method's ARM64 code and its lifted code on the same inputs and compares the calls, memory, results and exceptions. Over `Assembly-CSharp` of the 18 corpus games (December 27, 2026, 32 to 256 runs per method), 109,855 of 115,221 methods behaved the same, 15 differed and 1,973 could not be compared. In the other 3,378 nothing differed either, but the inputs reached less than half of the code. Of the 3,926 with exception handlers, run with each call throwing in turn, 3,814 behaved the same and 2 differed. [docs/LIFT_STATUS.md](docs/LIFT_STATUS.md) lists each difference and what is known of it.
 
 ### What "not lifted" means
 

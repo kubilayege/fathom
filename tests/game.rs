@@ -37,6 +37,7 @@ fn decompiles_the_game_the_same_way_twice() {
         fathom(&[
             "decompile".as_ref(),
             game.as_os_str(),
+            "--pseudocode".as_ref(),
             "-o".as_ref(),
             output.as_os_str(),
             "-q".as_ref(),
@@ -117,7 +118,6 @@ fn writes_csharp_the_same_way_twice() {
         fathom(&[
             "decompile".as_ref(),
             game.as_os_str(),
-            "--csharp".as_ref(),
             "-a".as_ref(),
             assembly.as_ref(),
             "-o".as_ref(),

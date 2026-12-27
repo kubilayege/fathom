@@ -1,4 +1,4 @@
-//! `decompile --csharp`: the selected types as C#, each method's body lifted
+//! `decompile`: the selected types as C#, each method's body lifted
 //! from its ARM64 code where the lifter models everything it does, and its
 //! native pseudocode, in a comment, where not.
 
@@ -162,7 +162,7 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
         Lift::TypesClosed(&accept)
     };
     let build = csharp::build(&game.library.bytes, &metadata, lift).map_err(|error| {
-        format!("No C# for this build: {error}. Without --csharp, decompile writes pseudocode")
+        format!("No C# for this build: {error}. decompile --pseudocode writes pseudocode")
     })?;
     let lift_seconds = lift_started.elapsed().as_secs_f64();
     if let Some(error) = &build.lift_error {

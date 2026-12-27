@@ -43,7 +43,7 @@ This writes every assembly to `out/dll` and the C# of `Assembly-CSharp` to
 In the C#, a lifted assembly's method whose body does not lift, or that the
 C# writer cannot write, keeps its signature and gets a body of comments:
 `// fathom: not lifted: <reason>`, then the method's native pseudocode with
-managed names as `fathom decompile` prints it, in a block comment (with
+managed names as `fathom decompile --pseudocode` prints it, in a block comment (with
 `*/` written `*\/`). PairIP-encrypted methods get it too, their encrypted
 usages left unnamed. A generic definition the build never compiled says so
 and has no pseudocode. The engine runs once for all such bodies of a run,
@@ -70,7 +70,7 @@ method that makes it did not: the C# is not written inside pseudocode.
 images, or every method of chosen top-level types with their nested types),
 and `Build::csharp` writes the C#, one file per assembly or one per top-level
 type, with the pseudocode of the bodies that do not lift from an engine the
-caller passes in. `fathom decompile --csharp` uses the same entry point with
+caller passes in. `fathom decompile` uses the same entry point with
 `binary-inspector`'s pseudocode engine; the root [README](../../README.md#c-output)
 describes its output.
 
@@ -548,6 +548,6 @@ Status on December 5, 2026:
   The files do not contain the keys. Methods that need the encrypted usages
   fail closed (`metadata usage encrypted by PairIP`) and are shown as native
   pseudocode; Fathom does not try to decrypt them.
-- Method bodies are lifted only on request (`FATHOM_LIFT`, or `fathom decompile --csharp`), and only
+- Method bodies are lifted only on request (`FATHOM_LIFT`, or `fathom decompile`), and only
   where the lifter models everything the method does.
 - Generic-parameter custom attributes and marshalling information are not stored in IL2CPP's `global-metadata.dat` (`fathom-csharp` writes generic-parameter attributes when present in managed assemblies, and `fathom-il2cpp` writes return-value attributes from `MethodDef.return_parameter_token`).

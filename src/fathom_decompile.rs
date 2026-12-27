@@ -440,7 +440,7 @@ pub(crate) fn pseudocode_in(
             raw: false,
             evidence: false,
             quiet: true,
-            csharp: false,
+            pseudocode: true,
             dlls: false,
             stat: false,
         };

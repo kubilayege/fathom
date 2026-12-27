@@ -1,6 +1,6 @@
 # Fathom — IL2CPP Lift Durumu, Proje Matrisi, Kalan Eksikler ve Alternatif Karşılaştırması
 
-> **Son güncelleme:** 2026-12-27 · **Workspace testleri:** `310/310` geçti
+> **Son güncelleme:** 2026-12-27 · **Workspace testleri:** `311/311` geçti
 
 ---
 
@@ -9,8 +9,8 @@
 | Boyut | Mevcut Durum | Doğrulama |
 | --- | --- | --- |
 | **Metadata sürümleri** | **v24 (24.0–24.5), v27 (27.0–27.2), v29 (29.0–29.1), v31, v39, v107** | Tamamı gerçek Android oyunlarda canlı doğrulandı; v107 (Unity 6000.5) tek oyunda: `Assembly-CSharp`'ta pseudocode 7.151 / 7.151, C# lift 6.573 / 7.151 (%91,9), Roslyn'de 6 hata |
-| **Android ARM64 (`arm64-v8a`)** | Tam destek (`info`, `methods`, `types`, pseudocode, `--csharp` C# lifter) | **24 gerçek build** (korpusta 18 oyunun 17'si 0 Roslyn hatası) |
-| **Android ARM32 (`armeabi-v7a`)** | Tam destek (`info`, `methods`, `types`, pseudocode, `--csharp` AAPCS32 softfp lifter) | **3 gerçek build** (%99,5–100 pseudocode, **%67,6–77,7** C# lift, Vita Mahjong'da **0 Roslyn hatası**) |
+| **Android ARM64 (`arm64-v8a`)** | Tam destek (`info`, `methods`, `types`, pseudocode, C# lifter) | **24 gerçek build** (korpusta 18 oyunun 17'si 0 Roslyn hatası) |
+| **Android ARM32 (`armeabi-v7a`)** | Tam destek (`info`, `methods`, `types`, pseudocode, AAPCS32 softfp lifter) | **3 gerçek build** (%99,5–100 pseudocode, **%67,6–77,7** C# lift, Vita Mahjong'da **0 Roslyn hatası**) |
 | **iOS ARM64 (`Mach-O` / `UnityFramework`)** | Tam loader + `.ipa`/`.app` keşfi (`LC_DYLD_CHAINED_FIXUPS`, `LC_DYLD_INFO_ONLY`, fat slicing, `LC_SYMTAB`, `__eh_frame`) | Gerçek bir `.xcarchive` ile doğrulandı (2026-12-25, metadata v31, 128.662 metot): `Assembly-CSharp`'ta pseudocode 7.027 / 7.027, C# lift 5.859 / 6.814 (%86,0). Pseudocode'da interface çağrıları henüz adlandırılmıyor |
 | **ELF Relocations** | `DT_RELA`, `DT_REL` (ARM32), `DT_RELR` / `DT_ANDROID_RELR` / `SHT_RELR`, Android `APS2` (`DT_ANDROID_RELA`/`DT_ANDROID_REL`) | Birim + end-to-end `deep_il2cpp_metadata` testleri |
 | **Custom Attributes** | v29+ tam blob (return-value dahil); **v24/v27** metadata + **ARM64 & ARM32/Thumb-2** `customAttributeGenerators` statik decode | Gerçek v24 (`3.754` ARM32 / `3.601` ARM64 parametreli attr) ve v27 (`3.498` ARM32 / `3.372` ARM64 parametreli attr) build'lerde doğrulandı |
@@ -44,13 +44,13 @@
 | **Can Knockdown 3** (`pl.idreams.CanKnockdown3`) | v39 (PairIP) | 1.770 / 2.836 | **%62,4** | 0 hata |
 | **Toplam** | | 116.525 / 125.942 | **%92,5** | |
 
-Korpus dışındaki 30 oyunda (her biri en çok 20.000 stüdyo metodu, `fathom decompile --csharp`, varsayılan seçim) hepsi tamamlandı: metotların %93,4'ü (235.671 / 252.313), kod baytlarının %71,2'si lift edildi. Uzun metotlar daha sık başarısız olduğu için bayt oranı daha düşük. Süre 17 sn – 3,8 dk (ortanca 88 sn), en yüksek bellek 8,0 GB.
+Korpus dışındaki 30 oyunda (her biri en çok 20.000 stüdyo metodu, `fathom decompile`, varsayılan seçim) hepsi tamamlandı: metotların %93,4'ü (235.671 / 252.313), kod baytlarının %71,2'si lift edildi. Uzun metotlar daha sık başarısız olduğu için bayt oranı daha düşük. Süre 17 sn – 3,8 dk (ortanca 88 sn), en yüksek bellek 8,0 GB.
 
 PairIP'li oyunlarda oran, bilinçli olarak lift edilmeyen şifreli metotlar yüzünden düşüktür.
 
-**Makine koduyla karşılaştırma (`tools/difftest`).** Lift edilen her metot, ARM64 koduyla aynı girdilerde çalıştırılıp çağrıları, belleği, sonucu ve istisnası karşılaştırıldı (metot başına 32 deneme, tek yöne giden dalları olan metotlarda 256'ya kadar). 115.221 metottan **109.850'si aynı, 3.378'i "ince", 20'si farklı**, 1.973'ü belirsiz (araç metodu çalıştıramadı ya da karşılaştıramadı). "İnce" sonuçta fark yok, ama girdiler metodun kodunun yarısından azına ulaştı; eskiden bunlar da "aynı" sayılıyordu. Dallı 35.783 metodun 27.651'inde (%77) her dal iki yöne de gitti. Aynı çıkanlarda denemelerin %98,2'si sonuna kadar karşılaştırılabildi. Bu koşuda oyunun kullandığı kütüphaneler (`UniTask`, `mscorlib`, `System.Core`, `UnityEngine.CoreModule`) de lift edildi.
+**Makine koduyla karşılaştırma (`tools/difftest`).** Lift edilen her metot, ARM64 koduyla aynı girdilerde çalıştırılıp çağrıları, belleği, sonucu ve istisnası karşılaştırıldı (metot başına 32 deneme, tek yöne giden dalları olan metotlarda 256'ya kadar). 115.221 metottan **109.855'i aynı, 3.378'i "ince", 15'i farklı**, 1.973'ü belirsiz (araç metodu çalıştıramadı ya da karşılaştıramadı). "İnce" sonuçta fark yok, ama girdiler metodun kodunun yarısından azına ulaştı; eskiden bunlar da "aynı" sayılıyordu. Dallı 35.788 metodun 27.653'inde (%77) her dal iki yöne de gitti. Aynı çıkanlarda denemelerin %98,2'si sonuna kadar karşılaştırılabildi. Bu koşuda oyunun kullandığı kütüphaneler (`UniTask`, `mscorlib`, `System.Core`, `UnityEngine.CoreModule`) de lift edildi.
 
-Girdilere NaN, sonsuz, metodun kendi sabitleri ve her denemede yeni statik alanlar eklenince, önceki sürümde gözden kaçan yanlış kodlar bulundu ve düzeltildi: NaN'da ters çıkan karşılaştırmalar, yanlış alandan ya da yarım okunan değerler, kaybolan null ve sınır denetimleri.
+Girdilere NaN, sonsuz, metodun kendi sabitleri ve her denemede yeni statik alanlar eklenince, önceki sürümde gözden kaçan yanlış kodlar bulundu ve düzeltildi: NaN'da ters çıkan karşılaştırmalar, 32 bitlik karşılaştırmada 64 bit kullanılan çağrı sonuçları, yanlış alandan ya da yarım okunan değerler, kaybolan null ve sınır denetimleri.
 
 **İstisna blokları (`--throw`).** `catch`/`finally` içeren her metotta çağrılar sırayla istisna fırlatıyor: 3.926 metottan **3.814'ü aynı, 2'si farklı**, 110'u belirsiz. Farklı ikisi lift hatası değil (tabloda). Bu test ilk çalıştığında yanlış yazılmış istisna blokları buldu; hepsi düzeltildi ya da lift edilmiyor (9 metot, sebepleri aşağıda). Testin gücü: blokların içine bilerek konan ve çalıştırılan 1.463 hatanın 1.307'sini (%89,3) yakalıyor, yani küçük bir hata yine de gözden kaçabilir. Genel (generic) metotlar bu testte yok. Ayrıca `roundtrip/` testlerinde (gerçek Unity derlemesi) 58 programın 53'ü aynı çıktıyı veriyor.
 
@@ -62,7 +62,7 @@ Girdilere NaN, sonsuz, metodun kendi sabitleri ve her denemede yeni statik alanl
 | 1 metot | Iterator'ın `fault` bloğu ayrı bir fonksiyona taşınmış |
 | 1 metot | Çağrılan metoda başka tipte bir argüman geçiyor (eskiden sessizce `null` yazılıyordu) |
 
-Kalan 20 farkın 15'i açıklandı ve lift hatası görünmüyor. Son satırdaki 5'inin sebebi henüz bulunmadı; bunlar gerçek hata olabilir. Yirmisi de önceki sürümde vardı.
+Kalan 15 farkın hepsine bakıldı; hiçbiri lift hatası görünmüyor.
 
 | Oyun (metot sayısı) | Durum |
 | --- | --- |
@@ -71,7 +71,6 @@ Kalan 20 farkın 15'i açıklandı ve lift hatası görünmüyor. Son satırdaki
 | Mind Stack (2: `SkeletonClipping.Clip`, `TimelineExtensions.Evaluate`) | İki hata birden olduğunda farklı istisna önce fırlıyor |
 | Cat Block Jam (1, `PerformLogin…`) | Çağrılan metot her durumda istisna fırlatıyor |
 | Ant Flow (1, `RankItem.ClaimPrize`) | Metot zaten istisnayla bitiyor; bir alan yazımı istisnadan önce mi sonra mı, o değişiyor |
-| Loop Defense (1, `LeanSpawnBetween.Spawn`), Pack Wars (2: `FtueOverlayView.ClearContext`, `PlaceButtonBox`), Cube Blast (1, `MetaProgressionController.Start`), Color Grass (1, `RewardInfoBubble.PositionBubble`) | **Açıklanmadı.** İkisi yalnızca NaN ya da sonsuz değerde ayrılıyor |
 
 **Iterator ve async.** Fathom'ın yazdığı C#, Roslyn'le yeniden derlenip lift edilmiş hâliyle adım adım karşılaştırıldı (`--state-machines`). Lift edilen 640 iterator'ın hepsi, async metotların yaklaşık %91'i `yield` / `await` olarak yazılıyor. Derlenen 17 oyunda (Whack Stack hariç) test edilen 1.399 iterator ve async metottan 1.377'si aynı davrandı. Farklı çıkan 2 metotta araç, birbirine benzeyen lambdaları karıştırıyor; kalan 20'si belirsiz.
 
@@ -96,7 +95,7 @@ Kalan 20 farkın 15'i açıklandı ve lift hatası görünmüyor. Son satırdaki
 
 ### C. Android 32-bit `armeabi-v7a` (ARM32 / Thumb-2) Gerçek Oyunlar (`Assembly-CSharp`)
 
-| Oyun (`armeabi-v7a`) | Sürüm | Pseudocode Kurtarma | `--csharp` Lift | Lift % | Roslyn / Pre-v29 Attribute |
+| Oyun (`armeabi-v7a`) | Sürüm | Pseudocode Kurtarma | C# Lift | Lift % | Roslyn / Pre-v29 Attribute |
 | --- | --- | ---: | ---: | ---: | --- |
 | **Vita Mahjong** (`com.vitastudio.mahjong`, v1.8.1) | v29 | 6.412 / 6.418 (%99,9) | **4.909 / 6.319** | **%77,7** | **0 Roslyn hatası** (617/617 dosya; 4 `CS0030` → 0) |
 | **Dash Run** (`1.apk`) | v24 | 1.529 / 1.529 (%100,0) | **1.153 / 1.513** | **%76,2** | `Assembly-CSharp`'ta `81`, tüm 43 asm'de **3.754** parametreli attr |

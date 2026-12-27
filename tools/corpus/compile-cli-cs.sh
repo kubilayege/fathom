@@ -1,6 +1,6 @@
 #!/bin/sh
 # compile-cli-cs.sh FATHOM_OUT ASSEMBLY DLL_DIR [UNITY_CONTENTS]: compile the
-# per-type C# files `fathom decompile --csharp` wrote for ASSEMBLY
+# per-type C# files `fathom decompile` wrote for ASSEMBLY
 # (FATHOM_OUT/cs/ASSEMBLY/*.cs) together, as one assembly, with Roslyn.
 #
 # A body that did not lift is a comment (why, then its pseudocode), which

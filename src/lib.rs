@@ -39,19 +39,19 @@ const GAME_HELP: &str = "Usage:
   PROGRAM symbol-index INPUT... [-o FILE] [options]
   PROGRAM symbolicate --index FILE --address ADDR [options]
 
-Decompile a Unity IL2CPP game to readable pseudocode, list what it holds, or
+Decompile a Unity IL2CPP game to C#, list what it holds, or
 build a reusable method index to symbolicate IL2CPP crash addresses.
 INPUT is an APK (the base plus its arm64 split), an AAB, a folder or XAPK/APKS
 bundle of them, an iOS IPA/.app/.xcarchive, or libil2cpp.so/UnityFramework
 together with its global-metadata.dat.
 
-decompile writes one listing per type under DIR/code, every method as a row of
-DIR/methods.jsonl and a DIR/summary.json. With --csharp it writes C# instead,
-one file per type under DIR/cs: each method lifted from its ARM64 code, or its
-pseudocode in a comment where it does not lift. With --type or --method and no
--o it prints the selected methods instead. Without options it takes the
-studio's own code: every assembly except the runtime and the engine, minus
-bundled libraries.
+decompile writes one C# file per type under DIR/cs, every method as a row of
+DIR/methods.jsonl and a DIR/summary.json. Each method is lifted from its ARM
+code, or its pseudocode stands in a comment where it does not lift. With
+--pseudocode it writes one pseudocode listing per type under DIR/code instead,
+which is faster. With --type or --method and no -o it prints the selected
+methods. Without options it takes the studio's own code: every assembly except
+the runtime and the engine, minus bundled libraries.
 
 diff compares two builds of a game, OLD first (one path each), and prints the
 types, fields and methods that changed as a unified diff of their C#.
@@ -125,10 +125,10 @@ fn run(program: &'static str, out: &mut impl Write) -> inspect::Result<()> {
         }
         Some("decompile") if !function_form => game(
             |options, out| {
-                if options.csharp {
-                    fathom_cs::run(options, out)
-                } else {
+                if options.pseudocode {
                     fathom_decompile::run(options, out)
+                } else {
+                    fathom_cs::run(options, out)
                 }
             },
             out,

@@ -236,9 +236,9 @@ pub(crate) struct Options {
     pub(crate) raw: bool,
     pub(crate) evidence: bool,
     pub(crate) quiet: bool,
-    /// decompile: C# instead of pseudocode listings.
-    pub(crate) csharp: bool,
-    /// decompile --csharp: also write rebuilt .NET assemblies under DIR/dll.
+    /// decompile: pseudocode listings instead of C#.
+    pub(crate) pseudocode: bool,
+    /// decompile: also write rebuilt .NET assemblies under DIR/dll.
     pub(crate) dlls: bool,
     /// diff: only what changed, one line each.
     pub(crate) stat: bool,
@@ -252,10 +252,10 @@ pub(crate) const OPTIONS_HELP: &str = "Options:
       --all             Include engine, runtime and bundled library code
       --json            methods, types, info, diff: JSON Lines instead of text
       --stat            diff: only what changed, one line each (A added, D removed, M changed)
-      --raw             decompile: also keep the unformatted pseudocode
-      --evidence        decompile: also keep line anchors, control flow and proven calls
-      --csharp          decompile: C# under DIR/cs, native pseudocode where a body does not lift
-      --dlls            decompile --csharp: also write rebuilt .NET assemblies under DIR/dll
+      --dlls            decompile: also write rebuilt .NET assemblies under DIR/dll
+      --pseudocode      decompile: pseudocode listings under DIR/code instead of C#
+      --raw             decompile --pseudocode: also keep the unformatted pseudocode
+      --evidence        decompile --pseudocode: also keep line anchors, control flow and proven calls
   -q, --quiet           No progress on stderr";
 
 pub(crate) fn parse_options(args: impl Iterator<Item = OsString>) -> Result<Options> {
@@ -267,10 +267,11 @@ pub(crate) fn parse_options(args: impl Iterator<Item = OsString>) -> Result<Opti
         raw: false,
         evidence: false,
         quiet: false,
-        csharp: false,
+        pseudocode: false,
         dlls: false,
         stat: false,
     };
+    let mut csharp = false;
     let mut args = args;
     while let Some(arg) = args.next() {
         let Some(text) = arg.to_str() else {
@@ -295,9 +296,11 @@ pub(crate) fn parse_options(args: impl Iterator<Item = OsString>) -> Result<Opti
             "-m" | "--method" => options.selection.methods.push(value(text)?),
             "--all" => options.selection.all = true,
             "--json" => options.json = true,
+            "--pseudocode" => options.pseudocode = true,
             "--raw" => options.raw = true,
             "--evidence" => options.evidence = true,
-            "--csharp" => options.csharp = true,
+            // The default now; scripts written before still say it.
+            "--csharp" => csharp = true,
             "--dlls" => options.dlls = true,
             "--stat" => options.stat = true,
             "-q" | "--quiet" => options.quiet = true,
@@ -306,6 +309,12 @@ pub(crate) fn parse_options(args: impl Iterator<Item = OsString>) -> Result<Opti
             }
             _ => options.inputs.push(PathBuf::from(text)),
         }
+    }
+    if options.pseudocode && (csharp || options.dlls) {
+        return Err("--pseudocode does not go with --csharp or --dlls".into());
+    }
+    if (options.raw || options.evidence) && !options.pseudocode {
+        return Err("--raw and --evidence need --pseudocode".into());
     }
     Ok(options)
 }
@@ -771,8 +780,7 @@ mod tests {
                 "-a",
                 "Game.dll",
                 "--raw",
-                "--csharp",
-                "--dlls",
+                "--pseudocode",
                 "split.apk",
             ]
             .into_iter()
@@ -787,7 +795,13 @@ mod tests {
         assert_eq!(options.selection.types, ["Game.*", "Loose"]);
         assert_eq!(options.selection.assemblies, ["Game"]);
         assert!(options.raw && !options.evidence && options.selection.narrowed());
-        assert!(options.csharp && options.dlls);
+        assert!(options.pseudocode && !options.dlls);
+        let parse = |args: &[&str]| parse_options(args.iter().map(OsString::from));
+        assert!(!parse(&["game"]).unwrap().pseudocode);
+        assert!(parse(&["game", "--csharp", "--dlls"]).unwrap().dlls);
+        assert!(parse(&["game", "--pseudocode", "--csharp"]).is_err());
+        assert!(parse(&["game", "--pseudocode", "--dlls"]).is_err());
+        assert!(parse(&["game", "--evidence"]).is_err());
         assert!(parse_options(["--nope"].into_iter().map(OsString::from)).is_err());
         assert!(parse_options(["-o"].into_iter().map(OsString::from)).is_err());
     }
