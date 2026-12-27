@@ -1887,6 +1887,9 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                 self.wrap_single_field_struct(ret, &d)?;
             }
         }
+        if let Some((_, conv)) = self.low_half(ret, self.f.vn(v).get_size()) {
+            self.asm.unary(conv);
+        }
         self.store(v)
     }
 

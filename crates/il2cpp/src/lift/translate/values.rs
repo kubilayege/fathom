@@ -2109,6 +2109,21 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
     }
 
     pub(super) fn compute_ty(&mut self, v: VarnodeId) -> R<Option<Ty>> {
+        let ty = self.compute_whole_ty(v)?;
+        // A call whose 64-bit result the machine reads only the low half of.
+        if self
+            .def(v)
+            .is_some_and(|op| matches!(op.code(), OpCode::Call | OpCode::Callind))
+            && let Some((low, _)) = ty
+                .as_ref()
+                .and_then(|t| self.low_half(t, self.f.vn(v).get_size()))
+        {
+            return Ok(Some(low));
+        }
+        Ok(ty)
+    }
+
+    fn compute_whole_ty(&mut self, v: VarnodeId) -> R<Option<Ty>> {
         if let Some((ri, ai)) = self
             .eh
             .as_ref()

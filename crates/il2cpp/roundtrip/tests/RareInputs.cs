@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 
 /// Shapes that only went wrong on inputs a program rarely has: NaN in a loop
-/// condition and in a clamp, a null object, numbers past 32 bits, and arrays
+/// condition, in a clamp and where one compare is read twice, a null object, numbers past 32 bits, and arrays
 /// that fail one check but not the next.
 public class Program
 {
@@ -101,6 +101,60 @@ public class Program
         return kind == 1 ? wall * 0.25f : 0f;
     }
 
+    abstract class Count
+    {
+        public abstract long Value { get; }
+    }
+
+    class Fixed : Count
+    {
+        public long N;
+        public override long Value { get { return N; } }
+    }
+
+    /// A 64-bit result, of which only the low half is compared and kept.
+    static int Reached(Count count, int last)
+    {
+        return Math.Min((int)count.Value, last);
+    }
+
+    /// A clamp to 0 and 1, whose two halves read one compare.
+    static float Unit(float x)
+    {
+        if (x > 1f) x = 1f;
+        else if (x < 0f) x = 0f;
+        return x * 2f;
+    }
+
+    /// Both must hold, and the second is only compared after the first.
+    static float Fits(float top, float bottom, float height, float from, float to)
+    {
+        bool above = top + height <= to || bottom - height < from;
+        return above ? top * 0.5f : bottom * 0.25f;
+    }
+
+    static float Raise(float speed, float least)
+    {
+        speed = Math.Max(speed, least);
+        return speed * 3f;
+    }
+
+    /// Two compares joined, then a value chosen and a flag set.
+    static float Clear(float[] lows, float[] highs, float edge, float gap, bool up)
+    {
+        bool moved = false;
+        for (int i = 0; i < lows.Length; i++)
+        {
+            float low = lows[i], high = highs[i];
+            if (up)
+            {
+                if (!(high <= edge) && !(low >= edge + gap)) { edge = high; moved = true; }
+            }
+            else if (!(low >= edge) && !(high <= edge - gap)) { edge = low; moved = true; }
+        }
+        return moved ? edge : -edge;
+    }
+
     static string Try(Func<object> f)
     {
         try
@@ -143,7 +197,18 @@ public class Program
         {
             Console.WriteLine("project:" + Project(x, 2f) + "," + Project(x, float.NaN));
             Console.WriteLine("half:" + Half(x, 4));
+            Console.WriteLine("unit:" + Unit(x) + "," + Unit(x / 18f));
+            foreach (float y in new[] { 1f, float.NaN, -1f })
+            {
+                Console.WriteLine("fits:" + Fits(x, y, 1f, 0f, 2f) + "," + Fits(y, x, 1f, 0f, 2f) + "," + Fits(y, 3f, x, 0f, 2f));
+                Console.WriteLine("raise:" + Raise(x, y) + "," + Raise(y, x));
+                float[] lows = { x, 0f }, highs = { y, 2f };
+                Console.WriteLine("clear:" + Clear(lows, highs, 0.5f, 1f, true) + "," + Clear(lows, highs, 0.5f, 1f, false)
+                    + "," + Clear(highs, lows, y, 1f, true) + "," + Clear(highs, lows, y, 1f, false));
+            }
         }
+        foreach (long n in new[] { 3L, 9L, -1L, 0x1_0000_0002L, 0x8000_0000L, -0x1_0000_0000L })
+            Console.WriteLine("reached:" + Reached(new Fixed { N = n }, 5));
 
         float[] three = s_wall, two = { 7f, 8f };
         foreach (float[] wall in new[] { three, two, null })

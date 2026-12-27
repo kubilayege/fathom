@@ -1090,18 +1090,16 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
                     None
                 }
             }
+            // The condition a `fccmp` compares under: its two ways are not
+            // where the machine code jumps, so only the code says it.
+            FloatCondInstr::CondCompare { .. } => self
+                .float_order_nan_at(cmp_op, addr)
+                .map(|holds| holds ^ flip),
             FloatCondInstr::Select { nan_true } => {
                 // Ghidra puts selects on the same flags in one block, where
                 // the edges may be those of another select. The condition
                 // code says it for `<` and `<=`.
-                if let Some(strict) = strict_float_order(cmp_op)
-                    && let conds = self
-                        .rt
-                        .arch
-                        .float_flag_conds(self.rt.image, self.code_address(addr))
-                    && let [cond] = conds[..]
-                    && let Some(holds) = arm64_float_order_nan(cond, strict)
-                {
+                if let Some(holds) = self.float_order_nan_at(cmp_op, addr) {
                     return Some(holds ^ flip);
                 }
                 let fb_false = self.f.block(false_blk);
@@ -1170,6 +1168,15 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
         }
     }
 
+    /// What `cmp_op` is for NaNs to the instruction at `addr`, which reads
+    /// the flags of its compare.
+    fn float_order_nan_at(&self, cmp_op: &PcodeOp, addr: u64) -> Option<bool> {
+        let strict = strict_float_order(cmp_op)?;
+        let address = self.code_address(addr);
+        let conds = self.rt.arch.float_flag_conds(self.rt.image, address);
+        arm64_float_order_nan(*conds.first()?, strict)
+    }
+
     /// What `cmp_op` is for NaNs, from the conditions the machine code reads
     /// the flags of its compare with. Ghidra writes `!(a < b)` as `b <= a`,
     /// which only the condition code tells apart.
@@ -1182,7 +1189,19 @@ impl<'x, 'e, 'a, 'r> Translator<'x, 'e, 'a, 'r> {
             .float_flag_conds(self.rt.image, address)
             .into_iter()
             .filter_map(|c| arm64_float_order_nan(c, strict));
-        let first = found.next()?;
+        let Some(first) = found.next() else {
+            let float_register = |v| {
+                let name = self.register(v)?;
+                name.strip_prefix(['s', 'd'])?.parse().ok()
+            };
+            return self.rt.arch.moved_float_order_nan(
+                self.rt.image,
+                address,
+                float_register(cmp_op.get_in(0)),
+                float_register(cmp_op.get_in(1)),
+                strict,
+            );
+        };
         found.all(|x| x == first).then_some(first)
     }
 

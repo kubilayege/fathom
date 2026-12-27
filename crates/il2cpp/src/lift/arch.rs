@@ -370,6 +370,21 @@ pub trait Arch: Sync {
     fn float_flag_conds(&self, _image: &Image, _address: u64) -> Vec<u8> {
         Vec::new()
     }
+
+    /// What `below < above` (`<=` when not `strict`) is for NaNs when Ghidra
+    /// has it at `address`, after the compare it comes from: the compare
+    /// before `address` of these float registers whose flags are read so.
+    /// A side that is not in a register is `None`.
+    fn moved_float_order_nan(
+        &self,
+        _image: &Image,
+        _address: u64,
+        _below: Option<u32>,
+        _above: Option<u32>,
+        _strict: bool,
+    ) -> Option<bool> {
+        None
+    }
 }
 
 /// Where one stored field of a leaf struct constructor comes from.
@@ -2926,6 +2941,35 @@ impl Arch for Arm64 {
         }
         found
     }
+
+    fn moved_float_order_nan(
+        &self,
+        image: &Image,
+        address: u64,
+        below: Option<u32>,
+        above: Option<u32>,
+        strict: bool,
+    ) -> Option<bool> {
+        if below.is_none() && above.is_none() {
+            return None;
+        }
+        for step in 1..=16u64 {
+            let at = address.wrapping_sub(step * 4);
+            let word = code_word(image, at)?;
+            if word & 0x1c00_0000 == 0x1400_0000 {
+                return None;
+            }
+            let mut found = self
+                .float_flag_conds(image, at)
+                .into_iter()
+                .filter(|&c| arm64_compares_so(word, c, below, above, strict))
+                .filter_map(|c| arm64_float_order_nan(c, strict));
+            if let Some(nan) = found.next() {
+                return found.all(|n| n == nan).then_some(nan);
+            }
+        }
+        None
+    }
 }
 
 /// The condition code an AArch64 instruction reads the flags with.
@@ -2952,6 +2996,30 @@ pub fn arm64_float_order_nan(cond: u8, strict: bool) -> Option<bool> {
         _ => return None,
     };
     Some(arm64_float_cond_nan_true(cond)? ^ (strict != strict_cond))
+}
+
+/// Whether the compare `word` read with `cond` is `below < above`, or `<=`
+/// when not `strict`. A side in no float register is `None`.
+fn arm64_compares_so(
+    word: u32,
+    cond: u8,
+    below: Option<u32>,
+    above: Option<u32>,
+    strict: bool,
+) -> bool {
+    // FCMP, FCMPE
+    if word & 0xff20_fc07 != 0x1e20_2000 {
+        return false;
+    }
+    let first = Some(word >> 5 & 31);
+    let second = (word & 8 == 0).then_some(word >> 16 & 31);
+    // HI(8), LS(9), GT(12), LE(13) ask whether the first is above
+    let (low, high) = if matches!(cond, 8 | 9 | 12 | 13) == strict {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    (below.is_none() || below == low) && (above.is_none() || above == high)
 }
 
 /// What the order in a condition of two halves is for NaNs: `x >= y` when
@@ -3200,6 +3268,23 @@ mod tests {
             assert_eq!(arm64_float_cond_nan_true(cond), Some(holds));
         }
         assert_eq!(arm64_float_half_nan(4, true), None);
+    }
+
+    #[test]
+    fn knows_the_order_a_float_compare_is_read_for() {
+        // fcmp s14, s0: `hi` is s0 < s14, `ls` is s14 <= s0, `mi` is s14 < s0
+        let compare = 0x1e20_21c0;
+        assert!(arm64_compares_so(compare, 8, Some(0), Some(14), true));
+        assert!(!arm64_compares_so(compare, 8, Some(14), Some(0), true));
+        assert!(arm64_compares_so(compare, 9, Some(14), Some(0), false));
+        assert!(arm64_compares_so(compare, 4, Some(14), Some(0), true));
+        assert!(arm64_compares_so(compare, 8, None, Some(14), true));
+        assert!(!arm64_compares_so(compare, 8, None, Some(3), true));
+        // fcmp s14, #0.0 has no second register
+        assert!(!arm64_compares_so(0x1e20_21c8, 8, Some(0), Some(14), true));
+        assert!(arm64_compares_so(0x1e20_21c8, 8, None, Some(14), true));
+        // fcsel is no compare
+        assert!(!arm64_compares_so(0x1e22_cc00, 12, None, Some(0), true));
     }
 
     #[test]
