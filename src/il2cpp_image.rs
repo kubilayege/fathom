@@ -68,6 +68,7 @@ const CPU_SUBTYPE_ARM64_ALL: u32 = 0;
 // Mach-O load commands.
 const LC_SEGMENT_64: u32 = 0x19;
 const LC_DYLD_INFO: u32 = 0x22;
+const LC_ENCRYPTION_INFO_64: u32 = 0x2c;
 const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
 const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
 
@@ -121,6 +122,9 @@ pub(crate) struct Image<'a> {
     code_ranges: Vec<CodeRange>,
     /// A slot the loader rewrites: `Some` is a local pointer, `None` depends on a symbol.
     relocated: HashMap<u64, Option<u64>>,
+    /// File range an App Store copy keeps encrypted (`LC_ENCRYPTION_INFO_64` with a non-zero
+    /// `cryptid`), as (offset, end). Its bytes mean nothing, so nothing is read from it.
+    encrypted: Option<(u64, u64)>,
 }
 
 impl<'a> Image<'a> {
@@ -219,6 +223,7 @@ impl<'a> Image<'a> {
             segments,
             code_ranges,
             relocated: HashMap::new(),
+            encrypted: None,
         };
         let mut tags: HashMap<u64, u64> = HashMap::new();
         if let Some((address, size)) = dynamic {
@@ -545,6 +550,7 @@ impl<'a> Image<'a> {
             segments,
             code_ranges,
             relocated: HashMap::new(),
+            encrypted: None,
         };
         let mut tags: HashMap<u64, u64> = HashMap::new();
         if let Some((address, size)) = dynamic {
@@ -776,6 +782,7 @@ impl<'a> Image<'a> {
         let mut first_file_vmaddr = None;
         let mut chained_fixups = None;
         let mut dyld_rebase = None;
+        let mut encrypted = None;
 
         let mut cursor = 32usize;
         for _ in 0..ncmds {
@@ -876,6 +883,17 @@ impl<'a> Image<'a> {
                         chained_fixups = Some((dataoff, datasize));
                     }
                 }
+                LC_ENCRYPTION_INFO_64 => {
+                    if cmdsize < 24 {
+                        return Err(truncated.into());
+                    }
+                    let offset = u64::from(u32_at(cursor + 8).ok_or(truncated)?);
+                    let size = u64::from(u32_at(cursor + 12).ok_or(truncated)?);
+                    let cryptid = u32_at(cursor + 16).ok_or(truncated)?;
+                    if cryptid != 0 && size > 0 {
+                        encrypted = Some((offset, offset + size));
+                    }
+                }
                 LC_DYLD_INFO | LC_DYLD_INFO_ONLY => {
                     if cmdsize < 48 {
                         return Err(truncated.into());
@@ -913,6 +931,7 @@ impl<'a> Image<'a> {
             segments,
             code_ranges,
             relocated: HashMap::new(),
+            encrypted,
         };
 
         let mut relocated = HashMap::new();
@@ -1006,6 +1025,12 @@ impl<'a> Image<'a> {
         })
     }
 
+    /// Whether the code is encrypted, as in an iOS app downloaded from the App Store. The type
+    /// tables live outside that range and stay readable.
+    pub(crate) fn is_encrypted(&self) -> bool {
+        self.encrypted.is_some()
+    }
+
     pub(crate) fn bytes(&self, address: u64, length: u64) -> Option<&'a [u8]> {
         let segment = self.segments.iter().find(|segment| {
             address
@@ -1016,7 +1041,14 @@ impl<'a> Image<'a> {
         if delta.checked_add(length)? > segment.file_size {
             return None;
         }
-        let start = usize::try_from(segment.offset + delta).ok()?;
+        let offset = segment.offset + delta;
+        if let Some((from, to)) = self.encrypted
+            && offset < to
+            && offset + length > from
+        {
+            return None;
+        }
+        let start = usize::try_from(offset).ok()?;
         self.data
             .get(start..start.checked_add(usize::try_from(length).ok()?)?)
     }

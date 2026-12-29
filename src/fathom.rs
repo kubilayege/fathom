@@ -406,6 +406,13 @@ pub(crate) fn info(options: &Options, out: &mut dyn Write) -> Result<()> {
         index.methods.len(),
         rows.iter().map(|row| row.native_bodies).sum::<usize>()
     )?;
+    if index.encrypted {
+        writeln!(
+            out,
+            "code      {}: types, fields and signatures only",
+            fathom_il2cpp::ENCRYPTED
+        )?;
+    }
     writeln!(
         out,
         "selected  {} native bodies in {} assemblies\n",

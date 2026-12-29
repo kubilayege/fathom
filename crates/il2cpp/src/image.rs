@@ -80,6 +80,7 @@ const LC_SYMTAB: u32 = 0x02;
 const LC_DYSYMTAB: u32 = 0x0b;
 const LC_SEGMENT_64: u32 = 0x19;
 const LC_DYLD_INFO: u32 = 0x22;
+const LC_ENCRYPTION_INFO_64: u32 = 0x2c;
 const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
 const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
 
@@ -183,6 +184,9 @@ pub struct Image<'a> {
     readonly_reloc: Vec<(u64, u64)>,
     /// A slot the loader rewrites: `Some` is a local pointer, `None` depends on a symbol.
     relocated: HashMap<u64, Option<u64>>,
+    /// File range an App Store copy keeps encrypted (`LC_ENCRYPTION_INFO_64` with a non-zero
+    /// `cryptid`), as (offset, end). Its bytes mean nothing, so nothing is read from it.
+    encrypted: Option<(u64, u64)>,
     has_pairip: bool,
 }
 
@@ -297,6 +301,7 @@ impl<'a> Image<'a> {
             eh_fdes: Vec::new(),
             readonly_reloc,
             relocated: HashMap::default(),
+            encrypted: None,
             has_pairip: false,
         };
         let mut tags: HashMap<u64, u64> = HashMap::default();
@@ -650,6 +655,7 @@ impl<'a> Image<'a> {
             eh_fdes: Vec::new(),
             readonly_reloc,
             relocated: HashMap::default(),
+            encrypted: None,
             has_pairip: false,
         };
         let mut tags: HashMap<u64, u64> = HashMap::default();
@@ -899,6 +905,7 @@ impl<'a> Image<'a> {
         let mut eh_frame_section = None;
         let mut chained_fixups = None;
         let mut dyld_rebase = None;
+        let mut encrypted = None;
 
         let mut cursor = 32usize;
         for _ in 0..ncmds {
@@ -1010,6 +1017,17 @@ impl<'a> Image<'a> {
                         chained_fixups = Some((dataoff, datasize));
                     }
                 }
+                LC_ENCRYPTION_INFO_64 => {
+                    if cmdsize < 24 {
+                        return Err(truncated.into());
+                    }
+                    let offset = u64::from(u32_at(cursor + 8).ok_or(truncated)?);
+                    let size = u64::from(u32_at(cursor + 12).ok_or(truncated)?);
+                    let cryptid = u32_at(cursor + 16).ok_or(truncated)?;
+                    if cryptid != 0 && size > 0 {
+                        encrypted = Some((offset, offset + size));
+                    }
+                }
                 LC_DYLD_INFO | LC_DYLD_INFO_ONLY => {
                     if cmdsize < 48 {
                         return Err(truncated.into());
@@ -1053,6 +1071,7 @@ impl<'a> Image<'a> {
             eh_fdes: Vec::new(),
             readonly_reloc,
             relocated: HashMap::default(),
+            encrypted,
             has_pairip: false,
         };
 
@@ -1206,6 +1225,12 @@ impl<'a> Image<'a> {
         })
     }
 
+    /// Whether the code is encrypted, as in an iOS app downloaded from the App Store. The type
+    /// tables live outside that range and stay readable.
+    pub fn is_encrypted(&self) -> bool {
+        self.encrypted.is_some()
+    }
+
     pub fn bytes(&self, address: u64, length: u64) -> Option<&'a [u8]> {
         let segment = self.segments.iter().find(|segment| {
             address
@@ -1216,7 +1241,14 @@ impl<'a> Image<'a> {
         if delta.checked_add(length)? > segment.file_size {
             return None;
         }
-        let start = usize::try_from(segment.offset + delta).ok()?;
+        let offset = segment.offset + delta;
+        if let Some((from, to)) = self.encrypted
+            && offset < to
+            && offset + length > from
+        {
+            return None;
+        }
+        let start = usize::try_from(offset).ok()?;
         self.data
             .get(start..start.checked_add(usize::try_from(length).ok()?)?)
     }
@@ -2904,6 +2936,7 @@ mod tests {
             eh_fdes: Vec::new(),
             readonly_reloc: Vec::new(),
             relocated: HashMap::default(),
+            encrypted: None,
             has_pairip: false,
         }
     }
@@ -4545,6 +4578,59 @@ mod tests {
             reg.ty(1),
             crate::registration::Ty::Primitive(crate::registration::kind::I4)
         );
+
+        // The same build as the App Store hands it out: code and image names encrypted, types not.
+        let mut encryption = Vec::new();
+        for word in [LC_ENCRYPTION_INFO_64, 24, 0x1000, 0x3000, 1, 0] {
+            push32(&mut encryption, word);
+        }
+        let fixups = linkedit_cmd(LC_DYLD_CHAINED_FIXUPS, 0x8000, fixups_blob.len() as u32);
+        let header =
+            build_macho_header_and_cmds(CPU_TYPE_ARM64, &segments, &[fixups, encryption], 0x1000);
+        let mut store = macho.clone();
+        store[..0x1000].copy_from_slice(&header);
+        for byte in &mut store[0x1000..0x4000] {
+            *byte ^= 0xa5;
+        }
+        let image = Image::parse(&store).expect("an encrypted UnityFramework parses");
+        assert!(image.is_encrypted());
+        // Nothing is read from the encrypted range, or across its edge.
+        assert_eq!(image.bytes(method_run_va, 4), None);
+        assert_eq!(image.bytes(0xffc, 8), None);
+        assert!(image.bytes(0xff8, 8).is_some() && image.bytes(DATA_VA, 8).is_some());
+        let reg = crate::registration::Registration::find(&image, &metadata)
+            .expect("the types are found without the code");
+        assert_eq!(reg.method_pointer("Assembly-CSharp.dll", 0x0600_0001), None);
+        assert_eq!(
+            reg.ty(1),
+            crate::registration::Ty::Primitive(crate::registration::kind::I4)
+        );
+        let everything = |_: &str| true;
+        let build = crate::csharp::build(
+            &store,
+            &meta_bytes,
+            crate::csharp::Lift::Images(&everything),
+        )
+        .expect("an encrypted build still gives its declarations");
+        assert_eq!(build.lift_error.as_deref(), Some(crate::ENCRYPTED));
+        assert_eq!(build.assemblies.len(), 1);
+        assert_eq!(
+            build.outcomes[&0]
+                .as_ref()
+                .map(|failure| failure.reason.as_str()),
+            Some(crate::ENCRYPTED)
+        );
+        // A decrypted copy keeps the command with cryptid 0: that one is read as usual.
+        let at = store
+            .windows(8)
+            .position(|w| w == [0x2c, 0, 0, 0, 24, 0, 0, 0])
+            .unwrap();
+        let mut plain = macho.clone();
+        plain[..0x1000].copy_from_slice(&header);
+        plain[at + 16] = 0;
+        let image = Image::parse(&plain).unwrap();
+        assert!(!image.is_encrypted() && image.bytes(method_run_va, 4).is_some());
+        let image = Image::parse(&macho).unwrap();
 
         // Verify ghidra-decompiler loads the thin ARM64 Mach-O bytes cleanly.
         let mut program = ghidra_decompiler::program::Program::from_image(

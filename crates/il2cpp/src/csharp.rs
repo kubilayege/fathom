@@ -233,7 +233,7 @@ pub fn build<'a>(library: &[u8], metadata: &'a [u8], lift: Lift) -> Result<Build
                                 token,
                                 address: None,
                                 code_size: 0,
-                                reason: format!("the lifter could not start: {error}"),
+                                reason: not_started(&error),
                             }),
                         );
                     }
@@ -266,7 +266,7 @@ pub fn build<'a>(library: &[u8], metadata: &'a [u8], lift: Lift) -> Result<Build
                             token,
                             address: None,
                             code_size: 0,
-                            reason: format!("the lifter could not start: {error}"),
+                            reason: not_started(&error),
                         }),
                     );
                 }
@@ -767,6 +767,15 @@ fn readable(
     (out, at)
 }
 
+/// Why a method has no body when the lifter did not start.
+fn not_started(error: &str) -> String {
+    if error == crate::ENCRYPTED {
+        error.to_owned()
+    } else {
+        format!("the lifter could not start: {error}")
+    }
+}
+
 /// A body of comments: why the method is not lifted, then its pseudocode.
 fn fallback_body(reason: &str, pseudocode: &std::result::Result<String, String>) -> String {
     let mut body = format!("// fathom: not lifted: {}\n", reason.replace('\n', " "));
@@ -777,6 +786,8 @@ fn fallback_body(reason: &str, pseudocode: &std::result::Result<String, String>)
             body.push_str(&code.trim_end().replace("*/", "*\\/"));
             body.push_str("\n*/\n");
         }
+        // Encrypted code has said it all.
+        Err(_) if reason == crate::ENCRYPTED => {}
         Err(why) => {
             body.push_str(&format!(
                 "// fathom: no pseudocode: {}\n",

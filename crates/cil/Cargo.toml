@@ -1,6 +1,6 @@
 [package]
 name = "fathom-cil"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "Reads .NET (ECMA-335) assemblies: PE/CLI container, metadata tables and heaps, signatures and IL method bodies."
 

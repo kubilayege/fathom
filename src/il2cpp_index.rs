@@ -174,6 +174,8 @@ pub(crate) struct Index {
     by_full_name: HashMap<String, Vec<u32>>,
     /// Loaded segments as (address, file offset, size).
     segments: Vec<(u64, u64, u64)>,
+    /// Whether the code is encrypted (an App Store copy), so no method has a body.
+    pub(crate) encrypted: bool,
 }
 
 struct Signature {
@@ -499,7 +501,12 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
     let mut code_modules_slot = None;
     let mut flat_generic_pointers = None;
 
-    if metadata.has_code_gen_modules() {
+    // An App Store copy encrypts the code and the image names the code registration is recognised
+    // by. Without them no method has a body; the types are still all there.
+    let encrypted = image.is_encrypted();
+    if encrypted {
+        // Nothing to find.
+    } else if metadata.has_code_gen_modules() {
         let image_names: HashSet<&str> = (0..metadata.image_count())
             .filter_map(|index| Some(metadata.image(index)?.name))
             .collect();
@@ -645,7 +652,9 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
             || !field_offsets.is_multiple_of(p)
             || type_sizes < 0x40
             || !type_sizes.is_multiple_of(p)
+            // What these two tables point at is encrypted along with the code.
             || (type_count > 0
+                && !encrypted
                 && (!image.pointer(field_offsets).is_some_and(|addr| {
                     addr == 0 || (addr >= 0x40 && image.u32_at(addr).is_some())
                 }) || !image.pointer(type_sizes).is_some_and(|addr| {
@@ -685,7 +694,9 @@ fn find_registration(image: &Image<'_>, metadata: &Metadata<'_>) -> Result<Regis
         }
         true
     };
-    let (generic_table_stride, generic_pointers) = if let Some(pair) = flat_generic_pointers {
+    let (generic_table_stride, generic_pointers) = if encrypted {
+        (16u64, (0, 0))
+    } else if let Some(pair) = flat_generic_pointers {
         if !validate_generic_table(12, pair.1) {
             return Err("Could not find the IL2CPP generic method pointers".into());
         }
@@ -1145,7 +1156,10 @@ impl Index {
             if let Some(&existing_idx) = seen.get(&(definition, address)) {
                 let existing = &mut method.instances[existing_idx];
                 if existing.arguments != arguments_text
-                    && !existing.shared_arguments.iter().any(|a| a == &arguments_text)
+                    && !existing
+                        .shared_arguments
+                        .iter()
+                        .any(|a| a == &arguments_text)
                 {
                     existing.shared_arguments.push(arguments_text);
                 }
@@ -1200,6 +1214,7 @@ impl Index {
             code_end,
             by_full_name,
             segments: image.segments(),
+            encrypted: image.is_encrypted(),
         })
     }
 
@@ -1216,6 +1231,7 @@ impl Index {
         let mut starts: Vec<u64> = methods.iter().filter_map(|method| method.address).collect();
         starts.sort_unstable();
         Self {
+            encrypted: false,
             metadata_version: 31,
             pointer_size: 8,
             assemblies: vec![Assembly {

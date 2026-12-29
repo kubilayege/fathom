@@ -66,6 +66,9 @@ struct Summary<'a> {
     all_assemblies: Vec<&'a str>,
     types: usize,
     methods: usize,
+    /// The code is encrypted (an App Store copy): declarations only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    encrypted: bool,
     lifted: usize,
     not_lifted: usize,
     /// Methods not lifted whose native pseudocode is shown.
@@ -143,6 +146,13 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
         assemblies.len()
     ));
 
+    if index.encrypted {
+        note(&format!(
+            "{}: writing types, fields and method signatures without bodies",
+            fathom_il2cpp::ENCRYPTED
+        ));
+    }
+
     let output = match (&options.output, to_stdout) {
         (_, true) => None,
         (Some(path), _) => Some(path.clone()),
@@ -165,7 +175,9 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
         format!("No C# for this build: {error}. decompile --pseudocode writes pseudocode")
     })?;
     let lift_seconds = lift_started.elapsed().as_secs_f64();
-    if let Some(error) = &build.lift_error {
+    if let Some(error) = &build.lift_error
+        && !index.encrypted
+    {
         note(&format!("nothing lifted: {error}"));
     }
     note(&format!(
@@ -467,6 +479,7 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
             tool: "fathom",
             version: env!("CARGO_PKG_VERSION"),
             language: "csharp",
+            encrypted: index.encrypted,
             library: &library_origin,
             metadata: &metadata_origin,
             metadata_version: index.metadata_version,

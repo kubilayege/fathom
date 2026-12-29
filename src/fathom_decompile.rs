@@ -154,6 +154,13 @@ pub(crate) fn run(options: &Options, out: &mut dyn Write) -> Result<()> {
     let (game, index) = fathom::load_index(options)?;
     let bodies = fathom::collect_bodies(&index, &options.selection);
     let targets: Vec<&Body> = bodies.values().filter(|body| body.selected).collect();
+    if index.encrypted {
+        return Err(format!(
+            "No pseudocode for this build: {}. decompile without --pseudocode writes its types, fields and method signatures",
+            fathom_il2cpp::ENCRYPTED
+        )
+        .into());
+    }
     if targets.is_empty() {
         return Err("Nothing selected: no method with a native body matches. Try `info` to see the assemblies, or --all".into());
     }

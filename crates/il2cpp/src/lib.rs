@@ -18,6 +18,9 @@ mod replay;
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// Why no method of an App Store copy has a body.
+pub const ENCRYPTED: &str = "the code is encrypted (an iOS app as downloaded from the App Store)";
+
 pub use assemblies::{Layout, Written};
 
 /// Every assembly of a build, with `throw null` method bodies.
@@ -89,6 +92,9 @@ pub fn write_assemblies_lifting(
     lift: &(dyn Fn(u32) -> bool + Sync),
 ) -> Result<Lifted> {
     let image = image::Image::parse(library)?;
+    if image.is_encrypted() {
+        return Err(ENCRYPTED.into());
+    }
     let metadata = metadata::Metadata::parse(metadata)?;
     let registration = registration::Registration::find(&image, &metadata)?;
     let layout = Layout::new(&metadata)?;
@@ -175,6 +181,9 @@ pub(crate) fn write_assemblies_lifting_closed(
     type_by_row: &fathom_cil::det::HashMap<(u32, u32), u32>,
 ) -> Result<Lifted> {
     let image = image::Image::parse(library)?;
+    if image.is_encrypted() {
+        return Err(ENCRYPTED.into());
+    }
     let parsed = metadata::Metadata::parse(metadata)?;
     let registration = registration::Registration::find(&image, &parsed)?;
     let layout = Layout::new(&parsed)?;

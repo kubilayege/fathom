@@ -178,7 +178,12 @@ impl<'a> Registration<'a> {
         let mut flat_generic_pointers = None;
         let mut flat_custom_attr_generators = None;
 
-        if metadata.has_code_gen_modules() {
+        // An App Store copy encrypts the code and the image names the code registration is
+        // recognised by. Without them no method has a body; the types are still all there.
+        let encrypted = image.is_encrypted();
+        if encrypted {
+            // Nothing to find.
+        } else if metadata.has_code_gen_modules() {
             let image_names: HashSet<&str> = (0..metadata.image_count())
                 .filter_map(|i| Some(metadata.image(i)?.name))
                 .collect();
@@ -356,7 +361,9 @@ impl<'a> Registration<'a> {
                 || !field_offsets.0.is_multiple_of(p)
                 || type_sizes.0 < 0x40
                 || !type_sizes.0.is_multiple_of(p)
+                // What these two tables point at is encrypted along with the code.
                 || (type_count > 0
+                    && !encrypted
                     && (!image.pointer(field_offsets.0).is_some_and(|addr| {
                         addr == 0 || (addr >= 0x40 && image.u32_at(addr).is_some())
                     }) || !image.pointer(type_sizes.0).is_some_and(|addr| {
@@ -415,7 +422,9 @@ impl<'a> Registration<'a> {
             true
         };
         let (has_adjustor_thunks, generic_method_pointers, custom_attribute_generators) =
-            if let Some(pair) = flat_generic_pointers {
+            if encrypted {
+                (metadata.version >= 27, (0, 0), None)
+            } else if let Some(pair) = flat_generic_pointers {
                 if !validate_generic_table(12, pair.1) {
                     return Err("Could not find the IL2CPP generic method pointers".into());
                 }

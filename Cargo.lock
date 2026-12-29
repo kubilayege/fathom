@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "binary-inspector"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "capstone",
  "fathom-il2cpp",
@@ -158,18 +158,18 @@ dependencies = [
 
 [[package]]
 name = "fathom-cil"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "fathom-csharp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "fathom-cil",
 ]
 
 [[package]]
 name = "fathom-il2cpp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "binary-inspector",
  "fathom-cil",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "fathom-readable"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "fancy-regex",
  "serde",
